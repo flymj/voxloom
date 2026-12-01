@@ -436,6 +436,7 @@ describe("first-contact account binding", () => {
     expect(f.issued.map(link => link.purpose)).toEqual(["link_existing"]);
     expect(f.state.admitted).toBe(1);
     expect(deliveries.filter(d => d.targetKind === "conversation").every(d => !URL_RE.test(d.text))).toBe(true);
+    expect(deliveries.some(d => d.dedupeKey === "onboarding:binding-receipt")).toBe(false);
     expect(JSON.stringify(f.events(id))).not.toContain("TOKEN");
     const second = f.submit("继续", group ? f.group : {}); await c.tick();
     expect(f.bodies(second).some(d => d.dedupeKey === "onboarding:welcome")).toBe(false);

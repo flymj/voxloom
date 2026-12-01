@@ -287,7 +287,7 @@ export function scheduleStreamFence(delivery: ScheduleConversationDelivery) {
       const schedule = occurrence?.schedule;
       // A one-shot is something the person asked for at that moment; a task page has nothing to notify; a private result is never merged.
       if (!occurrence || !schedule || occurrence.destination.kind !== 'conversation' || schedule.schedule.kind === 'once' || tainted(intake)) return { action: 'deliver' };
-      if (!delivery.check(intake, false)) return { action: 'wait', recheckAt: now + PACE_IDLE_RECHECK_MS };
+      if (!delivery.check(intake, false)) return { action: 'deliver' };
       const policy = attention.policyFor(schedule.ownerAccountId, schedule.agentId, schedule.scheduleId);
       const trace = (kind: 'attention.deferred' | 'attention.suppressed' | 'attention.merged', row: { intakeId: string }, detail: Record<string, string | number | boolean>) => {
         const target = delivery.ports.ledger.getIntake(row.intakeId);

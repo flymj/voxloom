@@ -32,11 +32,14 @@ import { ANSWER_MESSAGE_CHARS, GROUP_CARD_BODY_MAX_CHARS, GROUP_CARD_KEY_ANSWER_
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
 
 const OWNER = "stream-delivery-pump";
-/** A long-answer chunk is tried this many times, with the delivery pump's backoff between tries. */
+/** A long-answer chunk or terminal fallback is tried this many times, with the delivery pump's backoff between tries. */
 const TAIL_MAX_ATTEMPTS = 5;
 const TAIL_BACKOFF_MS = [2_000, 10_000, 30_000, 120_000] as const;
+const FALLBACK_MAX_ATTEMPTS = TAIL_MAX_ATTEMPTS;
+const FALLBACK_BACKOFF_MS = TAIL_BACKOFF_MS;
 const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
+const DEFAULT_CREATE_TIMEOUT_MS = 15_000;
 export const GROUP_PROGRESS_LIMIT = 5;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
 
@@ -129,6 +132,7 @@ export interface StreamDeliveryPumpPorts {
   now?: () => number;
   throttleMs?: number;
   updateTimeoutMs?: number;
+  createTimeoutMs?: number;
   consoleUrl?: string;
   taskUrl?: (streamId: string) => string;
   /** Signed, directly openable report page for a task's full answer. */
@@ -180,6 +184,12 @@ interface InflightSend {
   terminal: boolean;
 }
 
+type FallbackOutcome =
+  | { status: "sent"; receipt: SendReceipt & { publicReply?: string } }
+  | { status: "wait" }
+  | { status: "retry"; errorCode: string; outcomeUnknown?: boolean; nextAttemptAt?: number; chunkManaged?: boolean }
+  | { status: "failed"; errorCode: string; outcomeUnknown?: boolean };
+
 export class StreamDeliveryPump {
   readonly #scheduleFence: StreamDeliveryPumpPorts["scheduleFence"];
   readonly #ledger: StreamLedgerPort;
@@ -189,6 +199,7 @@ export class StreamDeliveryPump {
   readonly #now: () => number;
   readonly #throttleMs: number;
   readonly #updateTimeoutMs: number;
+  readonly #createTimeoutMs: number;
   readonly #consoleUrl: string;
   readonly #taskUrl: ((streamId: string) => string) | undefined;
   readonly #reportUrl: ((taskId: string) => string | null) | undefined;
@@ -204,14 +215,15 @@ export class StreamDeliveryPump {
   readonly #lastUpdateAt = new Map<string, number>();
   readonly #facts = new Map<string, VisibilityFacts>();
   readonly #quarantined = new Set<string>();
-  /** Streams whose last whole-message fallback (no card exists) ended without a definite answer; consumed by the settle that follows. */
-  readonly #fallbackUnknown = new Set<string>();
   readonly #created = new Set<string>();
   readonly #generation = new Map<string, number>();
   readonly #retries = new Map<string, number>();
   readonly #lastAttempt = new Map<string, number>();
   readonly #fallbackSent = new Set<string>();
+  readonly #fallbackFailed = new Set<string>();
   readonly #fallbackInflight = new Set<string>();
+  readonly #fallbackAttempts = new Map<string, number>();
+  readonly #fallbackNextAttemptAt = new Map<string, number>();
   readonly #fallbackReceipts = new Map<string, SendReceipt & { publicReply?: string }>();
   readonly #tailInflight = new Set<string>();
   readonly #tailSettled = new Set<string>();
@@ -234,6 +246,7 @@ export class StreamDeliveryPump {
     this.#now = ports.now ?? (() => Date.now());
     this.#throttleMs = ports.throttleMs ?? DEFAULT_THROTTLE_MS;
     this.#updateTimeoutMs = ports.updateTimeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
+    this.#createTimeoutMs = ports.createTimeoutMs ?? ports.updateTimeoutMs ?? DEFAULT_CREATE_TIMEOUT_MS;
     this.#consoleUrl = ports.consoleUrl ?? "/";
     this.#taskUrl = ports.taskUrl;
     this.#reportUrl = ports.reportUrl;
@@ -297,7 +310,7 @@ export class StreamDeliveryPump {
 
   #tickStream(streamId: string, now: number): void {
     const record = this.#ledger.streamRecord(streamId);
-    if (record === null || record.mode !== "streaming") return;
+    if (record === null || record.mode !== "streaming") { this.#known.delete(streamId); return; }
     // A scheduled run is proactive: no card exists until the run ends or needs a person, so a silent end leaves nothing behind.
     if (this.#scheduleFence?.matches(record) && record.createState !== "created" && !this.#created.has(streamId)) {
       const hold = this.#scheduleHold(record);
@@ -309,11 +322,23 @@ export class StreamDeliveryPump {
         if (pace === "end") { this.#endPaced(record); return; }
       }
     }
-    if (this.#scheduleFence?.matches(record) && !this.#scheduleFence.allowed(record)) return;
+    if (this.#scheduleFence?.matches(record) && !this.#scheduleFence.allowed(record)) {
+      this.#endDisallowedSchedule(record);
+      return;
+    }
     // The card that promised a tail is delivered: its chunks live in the ledger, so a restart or a failed send resumes here.
     if (record.terminalVersion !== null && record.ackedVersion >= record.terminalVersion && record.fallbackState === "none" && !this.#tailSettled.has(streamId)) void this.#sendAnswerMessages(streamId);
-    if (this.#quarantined.has(streamId) || record.fallbackState === "required" || record.fallbackState === "sent") {
-      if (record.terminalVersion !== null && record.fallbackState !== "sent" && !this.#fallbackSent.has(streamId)) void this.#sendFallback(streamId, record.terminalVersion);
+    if (this.#quarantined.has(streamId) || record.fallbackState === "required" || record.fallbackState === "sent" || record.fallbackState === "failed") {
+      if (record.terminalVersion !== null && record.fallbackState !== "sent" && record.fallbackState !== "failed"
+        && !this.#fallbackSent.has(streamId) && !this.#fallbackFailed.has(streamId)) {
+        const nextAt = this.#fallbackNextAttemptAt.get(streamId) ?? 0;
+        if (now >= nextAt) void this.#sendFallback(streamId, record.terminalVersion);
+      }
+      if (record.fallbackState === "sent" || record.fallbackState === "failed") this.#known.delete(streamId);
+      return;
+    }
+    if (record.terminalVersion !== null && record.ackedVersion >= record.terminalVersion && record.inflightOwner === null && this.#tailSettled.has(streamId)) {
+      this.#known.delete(streamId);
       return;
     }
     const facts = this.#visibility(streamId);
@@ -359,7 +384,8 @@ export class StreamDeliveryPump {
     const gen = (this.#generation.get(streamId) ?? 0) + 1;
     this.#generation.set(streamId, gen);
     this.#lastAttempt.set(streamId, now);
-    this.#inflight.set(streamId, { version: claim.version, startedAt: now, timeoutMs: this.#updateTimeoutMs + (summaryInput !== null ? SUMMARY_WAIT_MS : 0), terminal: claim.terminal });
+    const baseTimeoutMs = created ? this.#updateTimeoutMs : this.#createTimeoutMs;
+    this.#inflight.set(streamId, { version: claim.version, startedAt: now, timeoutMs: baseTimeoutMs + (summaryInput !== null ? SUMMARY_WAIT_MS : 0), terminal: claim.terminal });
     const resolveMaxChars = !preview && record.conversationKind === "direct" && record.targetKind !== "robot" && this.#send.streamingMaxChars !== undefined;
     if (summaryInput !== null || resolveMaxChars) {
       void (async () => {
@@ -430,7 +456,8 @@ export class StreamDeliveryPump {
     if (inflight && !preview && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 1 && text.length > maxChars) {
       // A long snapshot uses serial bounded requests. Allow each chunk the
       // ordinary send budget, including a UTF-16 boundary losing one code unit.
-      inflight.timeoutMs = this.#updateTimeoutMs * Math.ceil(text.length / (maxChars - 1));
+      const baseTimeoutMs = created ? this.#updateTimeoutMs : this.#createTimeoutMs;
+      inflight.timeoutMs = baseTimeoutMs * Math.ceil(text.length / (maxChars - 1));
     }
     const hasReply = card?.hasReply ?? false;
     if (preview) { this.#lastPreview.set(streamId, text); this.#lastUpdateAt.set(streamId, now); }
@@ -474,9 +501,13 @@ export class StreamDeliveryPump {
 
   /** `wait`: the run is still working quietly; `silent`: it ended with the no-reply sentinel; `send`: show it (question, approval, any other end). */
   #scheduleHold(record: StreamRecordView): "wait" | "silent" | "send" | "notify" {
-    const events = this.#cardPage(record).events;
+    const page = this.#cardPage(record);
+    const events = page.events;
     const terminal = events.findLast(e => e.event.kind === "terminal")?.event;
-    if (terminal === undefined) return events.some(e => e.event.kind === "question" || (e.event.kind === "status" && e.event.code.startsWith("waiting_"))) ? "send" : "wait";
+    if (terminal === undefined) {
+      if (page.expired && record.terminalVersion !== null) return "send";
+      return events.some(e => e.event.kind === "question" || (e.event.kind === "status" && e.event.code.startsWith("waiting_"))) ? "send" : "wait";
+    }
     if (terminal.kind !== "terminal" || terminal.code !== "completed" || terminal.resultOutputId === undefined || events.some(e => e.event.kind === "question")) return "send";
     let body: string | null = null;
     try { body = this.#log.finalBody(record.intakeId); } catch { body = null; }
@@ -514,14 +545,34 @@ export class StreamDeliveryPump {
     this.#trace({ kind: "channel.schedule_paced", title: "定时任务结果已按节奏策略处理，未单独发送", detail: { stream_id: record.streamId }, level: "info" });
   }
 
-  /** Records `silent` through the fence, then closes the stream without sending. A rejected binding leaves the usual fence outcome. */
+  /** Records `silent` through the fence, then closes the stream without sending. A rejected binding closes a terminal stream so it stops polling. */
   #endSilently(record: StreamRecordView): void {
-    if (record.terminalVersion === null || this.#scheduleFence?.silent(record) !== true) return;
+    if (record.terminalVersion === null) return;
+    if (this.#scheduleFence?.silent(record) !== true) {
+      if (!this.#scheduleFence?.allowed(record)) this.#endDisallowedSchedule(record);
+      return;
+    }
     const claim = this.#ledger.claimStreamSend(OWNER, record.streamId);
     if (claim === null) return;
     this.#ledger.settleStreamSend(OWNER, record.streamId, claim.version, { status: "created" });
     if (claim.terminal) this.#markTerminal(record.streamId, claim.version);
+    this.#known.delete(record.streamId);
     this.#trace({ kind: "channel.schedule_silent", title: "定时任务无需通知，未发送消息", detail: { stream_id: record.streamId }, level: "info" });
+  }
+
+  /** Settles a terminal scheduled stream that the fence permanently disallowed so it leaves `pendingStreamIds()` instead of re-reading logs on every tick. */
+  #endDisallowedSchedule(record: StreamRecordView): void {
+    if (record.terminalVersion === null || record.inflightOwner !== null) return;
+    if (record.ackedVersion >= record.terminalVersion && record.fallbackState !== "required") {
+      this.#known.delete(record.streamId);
+      return;
+    }
+    const claim = this.#ledger.claimStreamSend(OWNER, record.streamId);
+    if (claim === null) return;
+    try {
+      this.#ledger.settleStreamSend(OWNER, record.streamId, claim.version, { status: "failed", errorCode: "schedule_delivery_stopped" });
+      this.#known.delete(record.streamId);
+    } catch { /* a missed settle is retried on the next tick */ }
   }
 
   #scheduledSend<T>(record: StreamRecordView, key: string, terminal: boolean, send: () => Promise<T>): Promise<T> {
@@ -607,29 +658,68 @@ export class StreamDeliveryPump {
   }
 
   async #sendFallback(streamId: string, version: number): Promise<void> {
-    if (this.#fallbackInflight.has(streamId) || this.#fallbackSent.has(streamId)) return;
+    if (this.#fallbackInflight.has(streamId) || this.#fallbackSent.has(streamId) || this.#fallbackFailed.has(streamId)) return;
     const record = this.#ledger.streamRecord(streamId);
-    if (record === null || record.terminalVersion === null || record.terminalVersion !== version || record.fallbackState === "sent") return;
-    if (this.#scheduleFence?.matches(record)) { this.#scheduleFence.failed(record, "card_unavailable"); return; }
+    if (record === null || record.terminalVersion === null || record.terminalVersion !== version || record.fallbackState === "sent" || record.fallbackState === "failed") return;
+    if (this.#scheduleFence?.matches(record)) {
+      this.#scheduleFence.failed(record, "card_unavailable");
+      this.#endDisallowedSchedule(record);
+      return;
+    }
     this.#fallbackInflight.add(streamId);
     try {
       // A previous send or receipt write can have failed before releasing its claim.
       if (record.inflightOwner === OWNER) this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry" });
       const claim = this.#ledger.claimStreamSend(OWNER, streamId);
       if (claim === null) return;
-      const receipt = this.#fallbackReceipts.get(streamId) ?? await this.#fallback(streamId);
-      if (receipt === null) {
-        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry", ...(this.#fallbackUnknown.delete(streamId) ? { sendUnknown: true } : {}) });
+      const cachedReceipt = this.#fallbackReceipts.get(streamId);
+      const outcome: FallbackOutcome = cachedReceipt !== undefined
+        ? { status: "sent", receipt: cachedReceipt }
+        : await this.#fallback(streamId);
+      if (outcome.status === "sent") {
+        this.#fallbackAttempts.delete(streamId);
+        this.#fallbackNextAttemptAt.delete(streamId);
+        this.#fallbackReceipts.set(streamId, outcome.receipt);
+        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "finalized", receipt: outcome.receipt.providerMessageId, ...(outcome.receipt.publicReply === undefined ? {} : { publicReply: outcome.receipt.publicReply }) });
+        this.#fallbackSent.add(streamId);
+        this.#notifyReplyStarted(record);
+        this.#fallbackReceipts.delete(streamId);
+        this.#known.delete(streamId);
         return;
       }
-      this.#fallbackUnknown.delete(streamId);
-      this.#fallbackReceipts.set(streamId, receipt);
-      this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "finalized", receipt: receipt.providerMessageId, ...(receipt.publicReply === undefined ? {} : { publicReply: receipt.publicReply }) });
-      this.#fallbackSent.add(streamId);
-      this.#notifyReplyStarted(record);
-      this.#fallbackReceipts.delete(streamId);
+      if (outcome.status === "wait") {
+        this.#fallbackNextAttemptAt.set(streamId, this.#now() + 1_000);
+        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry" });
+        return;
+      }
+      if (outcome.status === "retry" && outcome.chunkManaged === true) {
+        this.#fallbackNextAttemptAt.set(streamId, outcome.nextAttemptAt ?? (this.#now() + FALLBACK_BACKOFF_MS[0]!));
+        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry" });
+        return;
+      }
+      const attempts = (this.#fallbackAttempts.get(streamId) ?? 0) + 1;
+      const exhausted = outcome.status === "failed" || attempts >= FALLBACK_MAX_ATTEMPTS;
+      if (exhausted) {
+        this.#fallbackAttempts.delete(streamId);
+        this.#fallbackNextAttemptAt.delete(streamId);
+        this.#fallbackFailed.add(streamId);
+        try { this.#ledger.abandonStreamTail?.(streamId, "fallback", outcome.errorCode); } catch { /* best effort */ }
+        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "failed", errorCode: outcome.errorCode, ...(outcome.outcomeUnknown ? { sendUnknown: true } : {}) });
+        this.#known.delete(streamId);
+        return;
+      }
+      this.#fallbackAttempts.set(streamId, attempts);
+      const delay = FALLBACK_BACKOFF_MS[Math.min(attempts, FALLBACK_BACKOFF_MS.length) - 1]!;
+      this.#fallbackNextAttemptAt.set(streamId, outcome.nextAttemptAt ?? (this.#now() + delay));
+      this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry", ...(outcome.outcomeUnknown ? { sendUnknown: true } : {}) });
     } catch {
       this.#trace({ kind: "channel.stream_settle_failed", title: "成品回退投递回写失败", detail: { stream_id: streamId, error_code: "send_rejected" }, level: "error" });
+      if (!this.#fallbackReceipts.has(streamId)) {
+        const attempts = (this.#fallbackAttempts.get(streamId) ?? 0) + 1;
+        this.#fallbackAttempts.set(streamId, attempts);
+        const delay = FALLBACK_BACKOFF_MS[Math.min(attempts, FALLBACK_BACKOFF_MS.length) - 1]!;
+        this.#fallbackNextAttemptAt.set(streamId, this.#now() + delay);
+      }
     } finally { this.#fallbackInflight.delete(streamId); }
   }
 
@@ -729,11 +819,11 @@ export class StreamDeliveryPump {
     } finally { this.#tailInflight.delete(streamId); }
   }
 
-  async #fallback(streamId: string): Promise<(SendReceipt & { publicReply?: string }) | null> {
+  async #fallback(streamId: string): Promise<FallbackOutcome> {
     const record = this.#ledger.streamRecord(streamId);
-    if (record === null) return null;
+    if (record === null) return { status: "failed", errorCode: "stream_missing" };
     // A preview has no finalized copy: the answer reaches the conversation as its own delivery, so there is nothing to fall back to.
-    if (this.#isPreview(record)) return { providerMessageId: `${streamId}:preview`, mode: "proactive" };
+    if (this.#isPreview(record)) return { status: "sent", receipt: { providerMessageId: `${streamId}:preview`, mode: "proactive" } };
     let bodyAllowed = false;
     let questionAllowed = false;
     const page = this.#cardPage(record);
@@ -773,34 +863,61 @@ export class StreamDeliveryPump {
             const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + chunks[index]!);
             if (index === 0 && typeof receipt === "object" && receipt !== null) providerMessageId = receipt.providerMessageId;
           }
-          return { providerMessageId, mode: "proactive", ...publicReply };
+          return { status: "sent", receipt: { providerMessageId, mode: "proactive", ...publicReply } };
         }
         // Chunks the channel already accepted stay accepted: a retry continues after them instead of sending them again.
         ledger.syncStreamTail(streamId, "fallback", chunks);
+        const existingTail = ledger.streamTailState(streamId, "fallback");
+        if (existingTail !== null && existingTail.failed > 0) {
+          return { status: "failed", errorCode: "tail_failed" };
+        }
         for (;;) {
           const now = this.#now();
           const claimed = ledger.claimStreamTailChunk(OWNER, streamId, "fallback", now);
           if (claimed.status === "done") break;
-          if (claimed.status === "wait") return null;
+          if (claimed.status === "wait") return { status: "wait" };
           const prefix = claimed.total === 1 ? "（完整回答）\n\n" : `（完整回答 ${claimed.idx + 1}/${claimed.total}）\n\n`;
           try {
             const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + claimed.text);
             ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "sent", ...(typeof receipt === "object" && receipt !== null ? { receipt: receipt.providerMessageId } : {}) });
           } catch (error) {
-            // The fallback's own retry owns the schedule; hand the chunk back at once.
-            try { ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_rejected", nextAttemptAt: 0, ...(isUnknownOutcomeSendError(error) ? { outcomeUnknown: true } : {}) }); } catch { /* released on the next start */ }
-            throw error;
+            const errorCode = channelDeliveryCode(error) ?? "send_rejected";
+            const outcomeUnknown = isUnknownOutcomeSendError(error);
+            const permanent = !isRetryableSendError(error) || claimed.attempts >= FALLBACK_MAX_ATTEMPTS;
+            this.#trace({
+              kind: "channel.stream_fallback_failed",
+              title: permanent ? "流式通道回退消息放弃投递" : "流式通道回退消息失败",
+              detail: { stream_id: streamId, index: claimed.idx, attempt: claimed.attempts, error_code: errorCode, ...(permanent ? { abandoned: true } : {}) },
+              level: "error",
+            });
+            if (permanent) {
+              try { ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "failed", errorCode, ...(outcomeUnknown ? { outcomeUnknown: true } : {}) }); } catch { /* released on the next start */ }
+              return { status: "failed", errorCode };
+            }
+            const delay = FALLBACK_BACKOFF_MS[Math.min(claimed.attempts, FALLBACK_BACKOFF_MS.length) - 1]!;
+            const nextAttemptAt = now + delay;
+            try { ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "retry", errorCode, nextAttemptAt, ...(outcomeUnknown ? { outcomeUnknown: true } : {}) }); } catch { /* released on the next start */ }
+            return { status: "retry", errorCode, nextAttemptAt, chunkManaged: true };
           }
         }
-        return { providerMessageId: ledger.streamTailState(streamId, "fallback")?.firstReceipt ?? `${streamId}:plain`, mode: "proactive", ...publicReply };
+        const finalTail = ledger.streamTailState(streamId, "fallback");
+        if (finalTail !== null && finalTail.failed > 0) {
+          return { status: "failed", errorCode: "tail_failed" };
+        }
+        return { status: "sent", receipt: { providerMessageId: finalTail?.firstReceipt ?? `${streamId}:plain`, mode: "proactive", ...publicReply } };
       } catch (error) {
+        const errorCode = channelDeliveryCode(error) ?? "unknown";
+        const retryable = isRetryableSendError(error);
+        const outcomeUnknown = isUnknownOutcomeSendError(error);
         this.#trace({
           kind: "channel.stream_fallback_failed",
-          title: "流式通道回退消息失败",
-          detail: { stream_id: streamId, error_code: channelDeliveryCode(error) ?? "unknown" },
+          title: retryable ? "流式通道回退消息失败" : "流式通道回退消息被永久拒绝",
+          detail: { stream_id: streamId, error_code: errorCode, ...(!retryable ? { abandoned: true } : {}) },
           level: "error",
         });
-        return null;
+        return retryable
+          ? { status: "retry", errorCode, ...(outcomeUnknown ? { outcomeUnknown: true } : {}) }
+          : { status: "failed", errorCode };
       }
     }
     try {
@@ -810,16 +927,20 @@ export class StreamDeliveryPump {
         replyToMessageId: record.intakeId,
         presentation: { kind: "text", text, format: "markdown" },
       });
-      return { ...receipt, ...publicReply };
+      return { status: "sent", receipt: { ...receipt, ...publicReply } };
     } catch (error) {
+      const errorCode = channelDeliveryCode(error) ?? "unknown";
+      const retryable = isRetryableSendError(error);
+      const outcomeUnknown = isUnknownOutcomeSendError(error);
       this.#trace({
         kind: "channel.stream_fallback_failed",
-        title: "流式通道回退成品消息失败",
-        detail: { stream_id: streamId, error_code: channelDeliveryCode(error) ?? "unknown" },
+        title: retryable ? "流式通道回退成品消息失败" : "流式通道回退成品消息被永久拒绝",
+        detail: { stream_id: streamId, error_code: errorCode, ...(!retryable ? { abandoned: true } : {}) },
         level: "error",
       });
-      if (isUnknownOutcomeSendError(error)) this.#fallbackUnknown.add(streamId);
-      return null;
+      return retryable
+        ? { status: "retry", errorCode, ...(outcomeUnknown ? { outcomeUnknown: true } : {}) }
+        : { status: "failed", errorCode };
     }
   }
 
