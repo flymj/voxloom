@@ -44,6 +44,16 @@ test("a shared group task delivers and finalizes the original card in IM_GROUP, 
   } finally { await adapter.disconnect("c"); }
 });
 
+test("group task card carries the topic mount id from the target into delivery", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "test-group", inboundTransportEventId: "intake", conversationKind: "group", senderId: "u1", replyToMessageId: null, openRepliedMsgId: "topic-1" }, streamId: "group-topic", templateId: "tpl", contentKey: "content", content: "执行中", title: "任务", feedbackEnabled: false });
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "test-group", inboundTransportEventId: "intake", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "group-plain", templateId: "tpl", contentKey: "content", content: "执行中", title: "任务", feedbackEnabled: false });
+    expect(api.createdCards.find(c => c.streamId === "group-topic")?.openRepliedMsgId).toBe("topic-1");
+    expect(api.createdCards.find(c => c.streamId === "group-plain")?.openRepliedMsgId).toBeUndefined();
+  } finally { await adapter.disconnect("c"); }
+});
+
 
 test("verified task-card limit splits a long answer on the original group card without losing text", async () => {
   const { adapter, api } = dingtalkTaskCardAdapter({ taskCardVerdict: verdict });

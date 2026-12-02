@@ -1385,6 +1385,16 @@ export class AppHost {
           replyStarted: (record, window) => replyReactions?.stream(record, window) ?? Promise.resolve(),
           // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.
           preview: (record) => ledger.getIntake(record.intakeId)?.provider === "workbench",
+          topicMountId: (intakeId) => {
+            const inboxId = ledger.getIntake(intakeId)?.inboxId;
+            if (!inboxId) return null;
+            return registry.getInbox(inboxId)?.event.openRepliedMsgId ?? null;
+          },
+          inboxQuestion: (intakeId) => {
+            const inboxId = ledger.getIntake(intakeId)?.inboxId;
+            if (!inboxId) return null;
+            return registry.getInbox(inboxId)?.event.text ?? null;
+          },
           visibility: createAppStreamVisibility(ledger, userId => registry.accounts().getUser(userId)?.enabled === true, requestId => personalRequestRevoked(paths.root, requestId) === true),
         });
         streamPump.start();
