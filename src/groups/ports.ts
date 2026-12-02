@@ -41,6 +41,34 @@ const QCA_FAILURES: Record<string, { outcome: "unavailable" | "failed"; reason: 
   remote_bridge_revoked: { outcome: "unavailable", reason: "qca_offline", detail: "The Qoder connection of this Agent was removed. Reconnect it in Flybots." },
   submission_unknown: { outcome: "failed", reason: "qca_unknown_outcome", detail: "It is not known whether Qoder received the message; it was not sent again." },
 };
+/** An imported A2A Agent's turn runs under this run id: `a2a:<requestId>` of the direct A2A run (`createA2aDirectTask`) the owner's engine started for it. */
+const A2A_RUN = "a2a:";
+type A2aFailure = { outcome: "unavailable" | "failed"; reason: string; detail: string };
+/**
+ * What a person is told when the call to an imported A2A Agent ends without an answer, by the direct run's own reason code. The words are ours: the provider's
+ * text is never copied into a reason or a detail (except the quoted question of `a2a_needs_input`), and nothing here names a key, a token or an address.
+ */
+const A2A_FAILURES: Record<string, A2aFailure> = {
+  remote_auth_missing: { outcome: "unavailable", reason: "a2a_key_missing", detail: "The key of this A2A Agent is not on this engine. Re-import the Agent with a valid key." },
+  remote_auth_required: { outcome: "unavailable", reason: "a2a_auth_refused", detail: "The A2A Agent did not answer: its provider refused the key. Re-import it with a valid key." },
+  remote_unreachable: { outcome: "unavailable", reason: "a2a_unreachable", detail: "The A2A Agent did not answer: its provider could not be reached, or its card is gone. Check that the Agent is still online, or import it again." },
+  remote_card_invalid: { outcome: "unavailable", reason: "a2a_unreachable", detail: "The A2A Agent did not answer: its card is gone or unreadable. Import it again." },
+  pin_mismatch: { outcome: "unavailable", reason: "a2a_certificate", detail: "The A2A Agent did not answer: its provider's certificate is not the one pinned when it was imported. Check the Agent, then import it again." },
+  cert_expired: { outcome: "unavailable", reason: "a2a_certificate", detail: "The A2A Agent did not answer: its provider's certificate has expired." },
+  missing_cert: { outcome: "unavailable", reason: "a2a_certificate", detail: "The A2A Agent did not answer: its provider presented no certificate to check against the pin. Import it again." },
+  https_required: { outcome: "unavailable", reason: "a2a_certificate", detail: "The A2A Agent did not answer: a pinned certificate needs an https address. Import it again." },
+  origin_mismatch: { outcome: "unavailable", reason: "a2a_unreachable", detail: "The A2A Agent did not answer: its card points to another address than the one imported. Import it again." },
+  redirect_refused: { outcome: "unavailable", reason: "a2a_unreachable", detail: "The A2A Agent did not answer: its provider redirected the request, which is not followed. Import it again." },
+  invalid_url: { outcome: "unavailable", reason: "a2a_unreachable", detail: "The A2A Agent did not answer: its address is not valid. Import it again." },
+  remote_rejected: { outcome: "failed", reason: "a2a_rejected", detail: "The A2A Agent's provider rejected the message and gave no answer." },
+  remote_cancelled: { outcome: "failed", reason: "a2a_cancelled_by_provider", detail: "The A2A Agent's provider cancelled the turn and gave no answer." },
+  remote_failed: { outcome: "failed", reason: "a2a_failed", detail: "The A2A Agent reported a failure and gave no answer." },
+  interrupted_by_restart: { outcome: "failed", reason: "a2a_unknown_outcome", detail: "This engine restarted while the message was being handed to the A2A Agent. It is not known whether its provider received it; it was not sent again." },
+};
+/** Every reason an imported A2A member's turn can end with (the SDK lists them as `GROUP_A2A_TURN_REASONS`; a test keeps the two the same). */
+export const A2A_TURN_REASONS: readonly string[] = [...new Set([...Object.values(A2A_FAILURES).map(item => item.reason), "a2a_needs_input", "a2a_gone", "a2a_unavailable"])].sort();
+const A2A_FAILED_GENERIC: A2aFailure = { outcome: "failed", reason: "a2a_failed", detail: "The A2A Agent ended the turn without an answer." };
+const A2A_GONE_DETAIL = "The A2A Agent this member stands for is no longer imported on this engine (deleted, disabled or without a card). Remove it from the group, or import it again.";
 const OFFLINE_DETAIL = "This Qoder Cloud Agent is online at Qoder only while its owner's Flybots is connected to this engine, and it is not right now. Open Flybots and mention it again.";
 
 export function createGroupTurnPort(deps: { service: PersonalToolsService; agents: TaskOpsAgents }): GroupTurnPort {
@@ -90,9 +118,57 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
       default: return { state: "running", cursor, deltas: [] };
     }
   };
+  const a2aStart = async (input: Parameters<GroupTurnPort["start"]>[0]): Promise<{ runId: string }> => {
+    const view = agents.get(input.accountId, input.agent);
+    if (view === null || view.kind !== "a2a" || !view.a2aCardUrl) throw new TurnRefused("unavailable", "a2a_gone", "The imported A2A Agent is gone.", A2A_GONE_DETAIL);
+    try {
+      // Words only: the service already turned images and files into lines of the transcript, so nothing else is handed over (the direct run would refuse images).
+      const task = await submitTask(service, agents, { userId: input.accountId }, { ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: [], conversation: input.conversation });
+      return { runId: `${A2A_RUN}${task.request.requestId}` };
+    } catch (error) {
+      if (error instanceof PersonalControlError && error.code === "UNAVAILABLE") throw new TurnRefused("unavailable", "a2a_unavailable", "A2A calls are not available on this engine.", "This engine cannot call A2A Agents right now (the A2A feature is off or not ready). Try again later.");
+      if (error instanceof McpToolError && error.code === "not_found") throw new TurnRefused("unavailable", "a2a_gone", "The imported A2A Agent is gone.", A2A_GONE_DETAIL);
+      const { outcome, reason } = reasonOf(error);
+      throw new TurnRefused(outcome, reason, error instanceof Error ? error.message : undefined);
+    }
+  };
+  const a2aPoll = async (accountId: string, runId: string, cursor: number): Promise<TurnPoll> => {
+    const requestId = runId.slice(A2A_RUN.length);
+    const view = await service.task(accountId, requestId);
+    const deltas: string[] = [];
+    let next = cursor;
+    try {
+      const page = service.taskEventsPage(accountId, requestId, cursor, 200);
+      if (!page.expired) for (const logged of page.events) { next = logged.readSeq; if (logged.event.kind === "body.delta") deltas.push(logged.event.delta); }
+    } catch { /* streaming is best effort */ }
+    switch (view.status) {
+      case "completed": {
+        const answer = view.result?.text !== undefined ? { text: view.result.text } : answerOf(accountId, requestId);
+        return { state: "done", cursor: next, deltas, status: "completed", text: answer.text };
+      }
+      case "cancelled": {
+        // Cancelled by this engine (Stop, the room's removal): `owner_cancelled`. Cancelled by the provider on its own is a failure of the turn.
+        const reason = answerOf(accountId, requestId).reason;
+        if (reason === "remote_cancelled") return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: A2A_FAILURES.remote_cancelled!.reason, detail: A2A_FAILURES.remote_cancelled!.detail };
+        return { state: "done", cursor: next, deltas, status: "cancelled", text: null, reason: "cancelled" };
+      }
+      case "failed": {
+        const known = A2A_FAILURES[answerOf(accountId, requestId).reason ?? ""] ?? A2A_FAILED_GENERIC;
+        return known.outcome === "unavailable" ? { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: known.reason, detail: known.detail }
+          : { state: "done", cursor: next, deltas, status: "failed", text: null, reason: known.reason, detail: known.detail };
+      }
+      // The Agent asked its caller a question. A group has no one to answer it per turn (the room's people answer in the room): the turn ends and says what was asked; the service cancels the parked run.
+      case "waiting_for_input": case "waiting_for_approval":
+        return { state: "refused", cursor: next, deltas, outcome: "failed", reason: "a2a_needs_input", detail: `The A2A Agent asked a question instead of answering: ${Array.from(view.question ?? "").slice(0, TURN_DETAIL_MAX_CHARS - 90).join("")}` };
+      case "unavailable": case "waiting_for_account": return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "a2a_unavailable", detail: "This engine cannot call A2A Agents right now. Try again later." };
+      case "unknown": return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: A2A_FAILURES.interrupted_by_restart!.reason, detail: A2A_FAILURES.interrupted_by_restart!.detail };
+      default: return { state: "running", cursor: next, deltas };
+    }
+  };
   return {
-    supportsImages: (accountId, agent) => service.agentTakesImages(accountId, agent),
+    supportsImages: (accountId, agent) => { const view = agents.get(accountId, agent); return view?.kind === "a2a" ? false : service.agentTakesImages(accountId, agent); },
     async start(input) {
+      if (input.agentKind === "a2a") return await a2aStart(input);
       // A QCA Agent is no catalog Agent: it resolves only as the account's own connected target.
       if (agents.get(input.accountId, input.agent) === null && service.qcaGroupTarget(input.accountId, input.agent) !== null) return await qcaStart(input);
       try {
@@ -108,6 +184,7 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
     },
     async poll(accountId, runId, cursor): Promise<TurnPoll> {
       if (runId.startsWith(QCA_RUN)) return qcaPoll(accountId, runId, cursor);
+      if (runId.startsWith(A2A_RUN)) return await a2aPoll(accountId, runId, cursor);
       const view = await service.task(accountId, runId);
       const deltas: string[] = [];
       let next = cursor;
@@ -132,12 +209,13 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
     },
     async cancel(accountId, runId) {
       if (runId.startsWith(QCA_RUN)) await service.cancelQcaGroupTurn(accountId, runId.slice(QCA_RUN.length));
+      else if (runId.startsWith(A2A_RUN)) await service.cancelTask(accountId, runId.slice(A2A_RUN.length));
       else await service.cancelTask(accountId, runId);
     },
   };
 }
 
-/** The Agent catalog as the group chat reads it: what an account may use, with its kind (`local` Agents and the account's own connected `qca` Agents join a group). */
+/** The Agent catalog as the group chat reads it: what an account may use, with its kind (`local` Agents, the account's own connected `qca` Agents and its imported `a2a` Agents join a group). */
 export function createGroupDirectory(deps: {
   agents: TaskOpsAgents; accountLabel: (accountId: string) => string | null; accountEnabled: (accountId: string) => boolean;
   /** The Qoder Cloud Agents the account connected (not catalog Agents: they register through the desktop bridge); null when the account has none by this ref. */
@@ -146,7 +224,7 @@ export function createGroupDirectory(deps: {
   return {
     agent: (accountId, ref): GroupAgentInfo | null => {
       const view = deps.agents.get(accountId, ref);
-      if (view !== null) return { ref: { ownerAccountId: view.ownerAccountId, agentId: view.agentId }, name: view.name, kind: view.kind, enabled: true };
+      if (view !== null) return { ref: { ownerAccountId: view.ownerAccountId, agentId: view.agentId }, name: view.name, kind: view.kind, enabled: true, ...(view.kind === "a2a" ? { hasCard: typeof view.a2aCardUrl === "string" && view.a2aCardUrl !== "" } : {}) };
       const qca = deps.qca?.(accountId, ref);
       return qca === null || qca === undefined ? null : { ref: { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }, name: qca.name, kind: "qca", enabled: true };
     },
@@ -168,7 +246,10 @@ export function createGroupMemoryDirectory(groups: { store(): import("./store.ts
     const store = groups.store();
     const state = store.state(groupId);
     if (state === null) return null;
-    const member = state.members.some(m => m.ref.kind === "agent" && m.ref.ownerAccountId === agent.ownerAccountId && m.ref.agentId === agent.agentId);
+    const found = state.members.find(m => m.ref.kind === "agent" && m.ref.ownerAccountId === agent.ownerAccountId && m.ref.agentId === agent.agentId);
+    // An imported A2A Agent has no group memory (no notebook, no Dream): it is not a memory subject here.
+    if (found?.agentKind === "a2a") return null;
+    const member = found !== undefined;
     const last = store.event(groupId, store.head(groupId));
     return {
       groupId, name: state.name, policy: groupMemoryOf(state.settings), gone: state.deleted || !member, lastActiveAt: last?.at ?? state.createdAt,

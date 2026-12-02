@@ -212,3 +212,15 @@ test("the window's attachments come from the messages the transcript shows, minu
   expect(windowAttachments(events, 3, new Set([2, 3])).map(item => [item.seq, item.removed])).toEqual([[2, false], [3, false]]);
   expect([...privateAttachmentSeqs(events)]).toEqual([3]);
 });
+
+test("an external A2A Agent is given words only: images stay the text line of a model without vision, files are listed by name and are never handed over", () => {
+  const w = win([[3, img(1)], [4, att(2)], [5, img(3), true]]);
+  const plan = planTurnAttachments(w, { vision: false, external: true });
+  expect(plan.images).toEqual([]);
+  expect(plan.files).toEqual([]);
+  expect(describeAttachment(w[0]!, plan.fates.get(`3:${w[0]!.attachment.sha256}`), false)).toBe("[image: pic-1.png, 10x20]");
+  expect(describeAttachment(w[1]!, plan.fates.get(`4:${w[1]!.attachment.sha256}`), false)).toBe("[file: file-2, text/plain, 100 bytes; not sent to you: files of this room are not passed to an external Agent]");
+  expect(describeAttachment(w[2]!, plan.fates.get(`5:${w[2]!.attachment.sha256}`), false)).toBe("[attachment removed: pic-3.png]");
+  // Not external: the same file is handed over as before.
+  expect(planTurnAttachments(w, { vision: false }).files.map(item => item.seq)).toEqual([4]);
+});

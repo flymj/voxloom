@@ -4,7 +4,7 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { AGENT_API_VERSION } from "../src/agents/api/contract.ts";
 import { randomUUID } from "node:crypto";
-import { createAgentClient, createSseParser, supportsGroups, supportsGroupOpenRouting, GROUP_EVERYONE_TOKENS, type AccountEventMessage, type AgentBackend, type GroupEvent, type GroupStreamMessage, type GroupView, type Meta } from "../sdk/agent-client/src/index.ts";
+import { createAgentClient, createSseParser, supportsGroups, supportsGroupA2aMembers, supportsGroupOpenRouting, GROUP_EVERYONE_TOKENS, type AccountEventMessage, type AgentBackend, type GroupEvent, type GroupStreamMessage, type GroupView, type Meta } from "../sdk/agent-client/src/index.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { gatewayTexts, runFixtureCleanups, setup } from "./agent-api-fixture.ts";
@@ -292,7 +292,7 @@ test("membership: add and remove Agents; owner stays in their own right; removal
   await stream.close();
 });
 
-test("only an Agent's owner adds it: another account's Agent and an imported A2A Agent are refused with not_owner", async () => {
+test("only an Agent's owner adds it: another account's Agent is refused with not_owner; an Agent the account imported over A2A is admitted as kind a2a (capability groupA2aMembers)", async () => {
   const f = await newSetup();
   // Bob's own Agent, then Alice trying to put it in her group.
   const bobToken = await f.mcpToken(f.bob);
@@ -301,20 +301,30 @@ test("only an Agent's owner adds it: another account's Agent and an imported A2A
   const refused = await f.api(f.token, "POST", "/groups", { name: "Mine", agents: [foreign] });
   expect(refused.status).toBe(403);
   expect(refused.body).toMatchObject({ code: "not_granted", details: { toolCode: "not_owner" } });
-  // An imported A2A Agent lives in the importer's own registry: it is "theirs" by account, but not by ownership.
+  // An imported A2A Agent lives in the importer's own registry: since `groupA2aMembers` it is the importer's to add.
+  const meta = await f.api(null, "GET", "/meta");
+  expect(meta.body.capabilities.groupA2aMembers).toBe(true);
+  expect(supportsGroupA2aMembers(meta.body as Meta)).toBe(true);
   const leaf = f.leaves.get(f.alice.user.userId)!;
   const registry = Registry.open(resolvePaths(leaf.root).registryDb);
   let imported;
   try { imported = registry.createAgent({ displayName: "Imported", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "https://peer.example.com/.well-known/agent-card.json" } as never); } finally { registry.close(); }
-  const viaImport = await f.api(f.token, "POST", "/groups", { name: "Mine", agents: [{ ownerAccountId: f.alice.user.userId, agentId: imported.agentId }] });
-  expect(viaImport.status).toBe(403);
-  expect(viaImport.body).toMatchObject({ code: "not_granted", details: { toolCode: "not_owner" } });
-  expect(viaImport.body.message).toMatch(/imported A2A Agent belongs to its provider/);
+  const importedRef = { ownerAccountId: f.alice.user.userId, agentId: imported.agentId };
+  const viaImport = await f.api(f.token, "POST", "/groups", { name: "Imported crew", agents: [importedRef] });
+  expect(viaImport.status).toBe(201);
+  expect(viaImport.body.group.members.map((member: { ref: { kind: string }; agentKind?: string }) => [member.ref.kind, member.agentKind])).toEqual([["human", undefined], ["agent", "a2a"]]);
+  expect(viaImport.body.group.members[1]).toMatchObject({ displayName: "Imported", ref: importedRef });
+  // Someone else's imported Agent is not Alice's to add, and the account that does not own it sees it as not_owner.
+  const bobsImport = await f.api(f.token, "POST", "/groups", { name: "Theirs", agents: [{ ownerAccountId: f.bob.user.userId, agentId: imported.agentId }] });
+  expect(bobsImport.body).toMatchObject({ code: "not_granted", details: { toolCode: "not_owner" } });
   const group = await f.api(f.token, "POST", "/groups", { name: "Mine", agents: [f.agent] });
   expect(group.status).toBe(201);
-  expect((await f.api(f.token, "POST", `/groups/${group.body.group.groupId}/members`, { agents: [{ ownerAccountId: f.alice.user.userId, agentId: imported.agentId }] })).body.details.toolCode).toBe("not_owner");
+  const added = await f.api(f.token, "POST", `/groups/${group.body.group.groupId}/members`, { agents: [importedRef] });
+  expect(added.status).toBe(200);
+  expect(added.body.group.members.at(-1)).toMatchObject({ agentKind: "a2a" });
+  expect((await f.api(f.token, "GET", `/groups/${group.body.group.groupId}`)).body.group.members.at(-1)).toMatchObject({ agentKind: "a2a" });
   expect((await f.api(f.token, "POST", "/groups", { name: "Ghost", agents: [{ ownerAccountId: f.alice.user.userId, agentId: "no-such-agent" }] })).body).toMatchObject({ code: "not_found", details: { toolCode: "agent_not_found" } });
-  expect((await f.api(f.token, "GET", "/groups")).body.groups).toHaveLength(1); // the refused creations left nothing behind
+  expect((await f.api(f.token, "GET", "/groups")).body.groups).toHaveLength(2); // the refused creations left nothing behind (only the imported crew and Mine exist)
 });
 
 test("a second account sees nothing: its list is empty and every route answers not_found for the first account's group", async () => {

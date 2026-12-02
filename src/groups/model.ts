@@ -163,12 +163,18 @@ interface EventBase {
   sig?: string;
 }
 
-/** What kind of Agent a member is. Absent means `local`: an Agent of the owner's engine. `qca` is a Qoder Cloud Agent the owner connected (it runs in Qoder's cloud, called through the owner's Flybots). */
-export type GroupAgentKind = "local" | "qca";
+/**
+ * What kind of Agent a member is. Absent means `local`: an Agent of the owner's engine. `qca` is a Qoder Cloud Agent the owner connected (it runs in Qoder's
+ * cloud, called through the owner's Flybots). `a2a` (`capabilities.groupA2aMembers`) is an external Agent the owner imported over A2A: its owner's engine calls
+ * it with the owner's own key, in one remote conversation per group, and the room's transcript window goes to its provider on every turn it takes.
+ */
+export type GroupAgentKind = "local" | "qca" | "a2a";
+/** The kinds an Agent member can carry in the log (`local` is the absence of the key). */
+export type GroupMemberAgentKind = Exclude<GroupAgentKind, "local">;
 export interface MemberJoinedBody {
   member: MemberRef;
-  /** An Agent member of a kind other than `local` (only `qca` is written; absent is `local`). */
-  agentKind?: "qca";
+  /** An Agent member of a kind other than `local` (`qca` or `a2a` is written; absent is `local`). */
+  agentKind?: GroupMemberAgentKind;
   role: "admin" | "member";
   /** What mentions and the member list show; unique in the group. */
   handle: string;
@@ -301,8 +307,8 @@ export interface MemberState {
   own: boolean;
   /** Humans (G2): other accounts, on other engines, that a person link ties to this member: one person, shown once. */
   aliases: HumanRef[];
-  /** An Agent member that is not `local` (only `qca`); absent is `local`. */
-  agentKind?: "qca";
+  /** An Agent member that is not `local` (`qca` or `a2a`); absent is `local`. */
+  agentKind?: GroupMemberAgentKind;
   joinedSeq: number;
 }
 

@@ -214,6 +214,13 @@ ignored. `idempotencyKey` becomes the message id. A rejected task is a failed ru
 `unsupported` is a client-side code (`CLIENT_ERROR_CODES`), not part of the server contract. `checkCompatible(meta)` is
 for the Agent API; for an A2A peer read `meta.backend` and `meta.api.a2a`.
 
+## Group chat: imported A2A Agents as members (1.4.26)
+
+`supportsGroupA2aMembers(meta)` (`capabilities.groupA2aMembers`): a person can add an Agent they imported over A2A to a group. It takes turns like any member, called by
+the importer's own engine with the importer's key. The member carries `agentKind: "a2a"` (`GroupMember`, `member.joined`, `AgentAttestation.body.kind`), a turn that
+cannot run ends `unavailable` / `failed` with a `GROUP_A2A_TURN_REASONS` code and a `detail` in words. The group's transcript window is sent to the Agent's provider on
+every turn it takes. Wiring: `docs/group-a2a-members-client-wiring.md` in the VoxLoom repository.
+
 ## Versioning
 
 The version is `<apiMajor>.<revision>.<patch>`. The major is the `v1` in the path; every additive server change bumps the

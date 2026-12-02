@@ -17,7 +17,9 @@ test("the contract describes group chat and its reasons carried in details.toolC
   expect(contract.accountEvents.managementOnly).toEqual(expect.arrayContaining(["group.changed", "group.activity"]));
   expect(contract.accountEvents.keys).toMatchObject({ "group.changed": ["groupId"], "group.activity": ["groupId", "groupSeq"] });
   expect(contract.groups.eventTypes).toContain("turn.waiting");
-  expect(contract.groups.agentKinds).toEqual(["local", "qca"]);
+  expect(contract.groups.agentKinds).toEqual(["local", "qca", "a2a"]);
+  expect(contract.capabilities.groupA2aMembers).toBe(true);
+  expect(contract.groups.reasons).toEqual(expect.arrayContaining(["a2a_unsupported", "a2a_card_missing"]));
   expect(contract.groups.memberOptionalKeys).toEqual(["agentKind"]);
   expect(contract.groups.turnEndedOptionalKeys).toEqual(["detail", "messageSeq", "reason"]);
   expect(contract.groups.turnDetailMaxChars).toBe(300);

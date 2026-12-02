@@ -50,4 +50,25 @@ for (const filename of ['voxloom-ai-card-template.json', 'voxloom-code-review-ca
       expect(nativeRow).toContain("data.cardData.flowStatus");
     }
   });
+
+  test(`${filename} conditionally hides empty footer metadata, images, and question loops`, () => {
+    const document = JSON.parse(readFileSync(new URL(`../assets/dingtalk/${filename}`, import.meta.url), 'utf8'));
+    const editor = JSON.parse(document.editorData);
+    const all = nodes(editor.schema.componentsTree);
+    for (const [id, variable] of [
+      ['node_ocmtgx85tgj', 'generationMeta'],
+      ['node_voxloop1', 'loopArray'],
+      ['node_voxloop2', 'loopArray'],
+      ['node_voxloom_question_loop_2', 'questionChoices'],
+      ['node_voxloom_question_loop_3', 'questionChoices'],
+    ] as const) {
+      const node = all.find(n => n.id === id);
+      expect(node?.props?.visible).toMatchObject({
+        type: 'dynamicVisible',
+        valueType: 'condition',
+        condition: { op: 'and', conditions: [expect.objectContaining({ op: 'isNotEmpty', variable })] },
+      });
+    }
+    expect(document.widgetInfo).toContain('userId="voxloom_question_choices" visibility="@triple{@not{@isEmpty{@data{data.cardData.questionChoices}}}');
+  });
 }

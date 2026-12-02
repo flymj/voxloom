@@ -14,10 +14,10 @@ export const PIN = "ab".repeat(32);
 export const until = async (predicate: () => boolean, ms = 8_000, what = "condition"): Promise<void> => { const end = Date.now() + ms; while (!predicate() && Date.now() < end) await Bun.sleep(10); if (!predicate()) throw new Error(`timed out waiting for ${what}`); };
 export const ref = (owner: string, id: string): AgentRef => ({ ownerAccountId: owner, agentId: id });
 
-export interface AgentSpec { name: string; kind?: string }
+export interface AgentSpec { name: string; kind?: string; /** An `a2a` Agent: false when its import has no card address (default: it has one). */ card?: boolean }
 export interface PeopleEngine {
   name: string; accountId: string; origin: string; identity: EngineIdentity; store: GroupStore; service: GroupService; handler: ReturnType<typeof createGroupLinkHandler>;
-  started: Array<{ agent: string; input: string; files: number; images: number }>; secrets: Map<string, string>; clock: { t: number }; down: { value: boolean };
+  started: Array<{ agent: string; input: string; files: number; images: number; agentKind?: string }>; secrets: Map<string, string>; clock: { t: number }; down: { value: boolean };
   /** While set, this engine's runs do not finish (a turn in flight). */ hold: { value: boolean }; /** The state its directory reports for its Qoder Cloud Agents. */ qca: { value: "online" | "offline" | "unknown" };
   /** What an Agent of this engine answers (by agent id, input); `null`: "<name> here". */
   script: { fn: ((agent: string, input: string) => string | null) | null };
@@ -28,7 +28,7 @@ export interface Fabric { engines: Map<string, PeopleEngine>; closers: Array<() 
 export const newFabric = (): Fabric => ({ engines: new Map(), closers: [] });
 export const closeFabric = (fabric: Fabric): void => { for (const close of fabric.closers.splice(0).reverse()) close(); fabric.engines.clear(); };
 
-export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; qca?: boolean; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined; ownerTimeoutMs?: number | undefined } = {}): PeopleEngine {
+export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; qca?: boolean; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined; ownerTimeoutMs?: number | undefined; /** false: an engine without `capabilities.groupA2aMembers` (version skew). */ a2aMembers?: boolean | undefined } = {}): PeopleEngine {
   const origin = `https://${name.toLowerCase()}.example:4430`;
   const identity = createEngineIdentity();
   const store = new GroupStore(new Database(":memory:"), { signer: eventSignerOf(identity), blobRoot: makeTempDir(`vox-people-${name}-`) });
@@ -40,7 +40,7 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
   const hold = { value: false };
   const qca: PeopleEngine["qca"] = { value: "online" };
   const directory: GroupDirectory = {
-    agent: (account, r) => account === accountId && agents[r.agentId] !== undefined ? { ref: r, name: agents[r.agentId]!.name, kind: agents[r.agentId]!.kind ?? "local", enabled: true } : null,
+    agent: (account, r) => account === accountId && agents[r.agentId] !== undefined ? { ref: r, name: agents[r.agentId]!.name, kind: agents[r.agentId]!.kind ?? "local", enabled: true, ...(agents[r.agentId]!.kind === "a2a" ? { hasCard: agents[r.agentId]!.card !== false } : {}) } : null,
     accountLabel: id => id === accountId ? options.label ?? accountId.replace(/^acct-/u, "") : id,
     accountEnabled: () => true,
     qcaState: () => qca.value,
@@ -49,7 +49,7 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
   const turns: GroupTurnPort = {
     supportsImages: () => options.vision === true,
     async start(input) {
-      started.push({ agent: input.agent.agentId, input: input.input, files: input.files?.length ?? 0, images: input.images?.length ?? 0 });
+      started.push({ agent: input.agent.agentId, input: input.input, files: input.files?.length ?? 0, images: input.images?.length ?? 0, ...(input.agentKind === undefined ? {} : { agentKind: input.agentKind }) });
       const runId = `${name}-run-${input.idempotencyKey}`;
       if (!runs.has(runId)) runs.set(runId, script.fn?.(input.agent.agentId, input.input) ?? `${agents[input.agent.agentId]?.name ?? "Agent"} here`);
       return { runId };
@@ -60,6 +60,7 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
   const build = (): GroupService => new GroupService({
     store, directory, turns, pollMs: 5, ...(options.ownerTimeoutMs === undefined ? {} : { ownerTimeoutMs: options.ownerTimeoutMs }), turnTimeoutMs: 3_000, link: TIMING, now: () => clock.t,
     ...(options.postsPerMinute === undefined ? {} : { postsPerMinute: options.postsPerMinute }), ...(options.blobDailyBytes === undefined ? {} : { blobDailyBytes: options.blobDailyBytes }),
+    ...(options.a2aMembers === undefined ? {} : { a2aMembers: options.a2aMembers }),
     engine: { identity, ...(options.public === false ? {} : { publicLink: { origin, certPin: PIN } }) },
     secrets: { get: id => secrets.get(id) ?? null, put: (id, token) => { secrets.set(id, token); }, delete: id => { secrets.delete(id); } },
     transport: () => (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -96,7 +97,7 @@ export const caught = async (task: () => unknown | Promise<unknown>): Promise<{ 
 /** Alice's group on engine A with her Agent, and Bob accepted (with his Agent) from engine B. Everyone reports presence `online`. */
 export async function aliceAndBob(fabric: Fabric, options: { history?: "all" | "from_join"; bobAgents?: string[]; postsPerMinute?: number; blobDailyBytes?: number; vision?: boolean; bobOwnerTimeoutMs?: number } = {}) {
   const a = peopleEngine(fabric, "A", "acct-alice", { builder: { name: "Builder" } }, { ...(options.postsPerMinute === undefined ? {} : { postsPerMinute: options.postsPerMinute }), ...(options.blobDailyBytes === undefined ? {} : { blobDailyBytes: options.blobDailyBytes }), ...(options.vision === undefined ? {} : { vision: options.vision }) });
-  const b = peopleEngine(fabric, "B", "acct-bob", { scribe: { name: "Scribe" }, helper: { name: "Helper" }, remote: { name: "Remote", kind: "a2a" } }, { ...(options.vision === undefined ? {} : { vision: options.vision }), ...(options.bobOwnerTimeoutMs === undefined ? {} : { ownerTimeoutMs: options.bobOwnerTimeoutMs }) });
+  const b = peopleEngine(fabric, "B", "acct-bob", { scribe: { name: "Scribe" }, helper: { name: "Helper" }, remote: { name: "Remote", kind: "a2a", card: false }, imported: { name: "Imported", kind: "a2a" } }, { ...(options.vision === undefined ? {} : { vision: options.vision }), ...(options.bobOwnerTimeoutMs === undefined ? {} : { ownerTimeoutMs: options.bobOwnerTimeoutMs }) });
   const group = a.service.create(a.accountId, { name: "Crew", agents: [ref(a.accountId, "builder")] });
   if (options.history !== undefined) a.service.patch(a.accountId, group.groupId, { settings: { history: options.history } });
   const invitation = a.service.createInvitation(a.accountId, group.groupId, { note: "welcome" });

@@ -127,12 +127,12 @@ test("a code is one-time, expires, can be revoked, declined, tampered with or gu
   void swapped;
 });
 
-test("only a person's own local Agents join with them: an imported A2A Agent or another account's Agent is not_owner; a human may join without Agents", async () => {
+test("only a person's own Agents join with them: an imported A2A Agent without a card or another account's Agent is refused; a human may join without Agents", async () => {
   const a = peopleEngine(fabric, "A", "acct-alice", { builder: { name: "Builder" } });
-  const b = peopleEngine(fabric, "B", "acct-bob", { scribe: { name: "Scribe" }, remote: { name: "Remote", kind: "a2a" } });
+  const b = peopleEngine(fabric, "B", "acct-bob", { scribe: { name: "Scribe" }, remote: { name: "Remote", kind: "a2a", card: false } });
   const group = a.service.create(a.accountId, { name: "Crew", agents: [ref(a.accountId, "builder")] });
   const invitation = a.service.createInvitation(a.accountId, group.groupId, {});
-  expect(await caught(() => b.service.acceptInvitation(b.accountId, { code: invitation.code, agents: [ref(b.accountId, "remote")] }))).toEqual({ code: "not_granted", reason: "not_owner" });
+  expect(await caught(() => b.service.acceptInvitation(b.accountId, { code: invitation.code, agents: [ref(b.accountId, "remote")] }))).toEqual({ code: "invalid_request", reason: "a2a_card_missing" });
   expect(await caught(() => b.service.acceptInvitation(b.accountId, { code: invitation.code, agents: [ref("acct-alice", "builder")] }))).toEqual({ code: "not_granted", reason: "not_owner" });
   expect(await caught(() => b.service.acceptInvitation(b.accountId, { code: invitation.code, agents: [] }))).toEqual({ code: "invalid_request", reason: "choose_agents" });
   expect(a.store.state(group.groupId)!.members).toHaveLength(2); // nothing happened
@@ -240,9 +240,9 @@ test("removing another person: their Agents go with them, their token dies at on
   expect(await caught(() => a.service.removePerson(a.accountId, groupId, b.accountId))).toEqual({ code: "not_found", reason: "member_not_found" });
 });
 
-test("a person adds more of their own Agents and removes them through their own engine; an imported Agent is not theirs to add; another person's Agent cannot be removed by them", async () => {
+test("a person adds more of their own Agents and removes them through their own engine; an imported Agent without a card is not addable; another person's Agent cannot be removed by them", async () => {
   const { a, b, groupId } = await aliceAndBob(fabric);
-  expect(await caught(() => b.service.addMyAgents(b.accountId, groupId, [ref(b.accountId, "remote")]))).toEqual({ code: "not_granted", reason: "not_owner" });
+  expect(await caught(() => b.service.addMyAgents(b.accountId, groupId, [ref(b.accountId, "remote")]))).toEqual({ code: "invalid_request", reason: "a2a_card_missing" });
   expect(b.service.addMyAgents(b.accountId, groupId, [ref(b.accountId, "helper")]).state).toBe("pending");
   await until(() => a.service.get(a.accountId, groupId).members.some(member => member.handle === "Helper"));
   await until(() => sameLog(a, b, groupId));
@@ -398,4 +398,49 @@ test("deleting the group ends every member's link: each engine is told once (gro
   expect(frames.indexOf("group.deleted")).toBeLessThan(frames.indexOf("link.closed:group_deleted")); // the end of the group arrives first
   expect(a.store.hasLinkToken(groupId, b.identity.id, Date.now())).toBe(false);
   expect(b.store.events(groupId).at(-1)!.type).toBe("group.deleted");
+});
+
+// ---- another person's imported A2A Agent joins with them (`capabilities.groupA2aMembers`) ------------------------------------------------
+
+test("a person joins by invitation with an Agent they imported over A2A: it carries kind a2a on both engines, its turn runs on its owner's engine with the external-Agent prompt, and its owner's controls apply", async () => {
+  const { a, b, groupId } = await aliceAndBob(fabric, { bobAgents: ["imported"] });
+  const member = a.service.get(a.accountId, groupId).members.find(item => item.ref.kind === "agent" && item.ref.agentId === "imported")!;
+  expect(member).toMatchObject({ displayName: "Imported", agentKind: "a2a" });
+  expect(b.service.get(b.accountId, groupId).members.find(item => item.handle === "Imported")).toMatchObject({ agentKind: "a2a" });
+  const joined = a.store.events(groupId).filter((event): event is Extract<GroupEvent, { type: "member.joined" }> => event.type === "member.joined" && event.body.agentKind === "a2a");
+  expect(joined).toHaveLength(1);
+  expect(joined[0]!.body).toMatchObject({ ownerOf: { accountId: b.accountId }, member: { agentId: "imported", engineId: b.identity.id } });
+  const copy = b.store.events(groupId);
+  for (let i = 0; i < copy.length; i += 1) expect(verifyLoggedEvent(i === 0 ? null : foldGroup(copy.slice(0, i)), copy[i]!)).toEqual({ ok: true });
+  // Alice mentions it: the turn runs on Bob's engine only, with the prompt for an external Agent; the other person's text is marked untrusted for it.
+  a.service.post(a.accountId, groupId, { eventId: "evt-a2a-00001", text: `@${member.handle} what do you think?` });
+  await until(() => a.store.events(groupId).some(event => event.type === "turn.ended"));
+  expect(a.started).toEqual([]);
+  expect(b.started).toHaveLength(1);
+  expect(b.started[0]).toMatchObject({ agent: "imported", agentKind: "a2a", files: 0, images: 0 });
+  expect(b.started[0]!.input).toContain("external Agent");
+  expect(b.started[0]!.input).toContain("[other person]");
+  expect(a.store.events(groupId).filter(event => event.type === "message.posted").at(-1)).toMatchObject({ body: { text: "Imported here" } });
+  // Bob mutes it on his engine: the next mention ends unavailable on his word, and nothing is called.
+  const view = b.service.getControls(b.accountId, groupId, ref(b.accountId, "imported"));
+  b.service.putControls(b.accountId, groupId, ref(b.accountId, "imported"), { ...view.controls, muted: true });
+  a.service.post(a.accountId, groupId, { eventId: "evt-a2a-00002", text: `@${member.handle} again` });
+  await until(() => a.store.events(groupId).filter(event => event.type === "turn.ended").length === 2);
+  expect(a.store.events(groupId).filter(event => event.type === "turn.ended").at(-1)).toMatchObject({ body: { outcome: "unavailable", reason: "muted" } });
+  expect(b.started).toHaveLength(1);
+});
+
+test("an invitation accepted with an A2A Agent is refused with a2a_unsupported by a home without the capability, and by an invitee's engine without it; nothing is joined", async () => {
+  const oldHome = peopleEngine(fabric, "A", "acct-alice", { builder: { name: "Builder" } }, { a2aMembers: false });
+  const bob = peopleEngine(fabric, "B", "acct-bob", { imported: { name: "Imported", kind: "a2a" }, scribe: { name: "Scribe" } });
+  const group = oldHome.service.create(oldHome.accountId, { name: "Crew", agents: [ref(oldHome.accountId, "builder")] });
+  const invitation = oldHome.service.createInvitation(oldHome.accountId, group.groupId, {});
+  expect(await caught(() => bob.service.acceptInvitation(bob.accountId, { code: invitation.code, agents: [ref(bob.accountId, "imported")] }))).toEqual({ code: "not_granted", reason: "a2a_unsupported" });
+  expect(oldHome.store.state(group.groupId)!.members).toHaveLength(2);
+  // The same invitation still works for the same person with a local Agent.
+  await bob.service.acceptInvitation(bob.accountId, { code: invitation.code, agents: [ref(bob.accountId, "scribe")] });
+  const oldMember = peopleEngine(fabric, "C", "acct-carol", { imported: { name: "Imported", kind: "a2a" } }, { a2aMembers: false });
+  const second = oldHome.service.createInvitation(oldHome.accountId, group.groupId, {});
+  expect(await caught(() => oldMember.service.acceptInvitation(oldMember.accountId, { code: second.code, agents: [ref(oldMember.accountId, "imported")] }))).toEqual({ code: "not_granted", reason: "a2a_unsupported" });
+  expect(oldHome.store.state(group.groupId)!.members.some(member => member.agentKind === "a2a")).toBe(false);
 });

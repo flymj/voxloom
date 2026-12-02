@@ -34,8 +34,8 @@ reach (its `meta.engine.link`) and that is running when the others are. `GroupVi
 
 ## 3. Add an Agent that lives on another engine B
 
-1. On B: `attestGroupAgent({ ownerAccountId, agentId })` → a **signed attestation** (B vouches the Agent exists, is enabled, is `local`/`qca`
-   and is the caller's; valid 10 minutes). Imported A2A Agents are refused `not_owner`.
+1. On B: `attestGroupAgent({ ownerAccountId, agentId })` → a **signed attestation** (B vouches the Agent exists, is enabled, is `local`, `qca` or `a2a`
+   and is the caller's; valid 10 minutes). An imported A2A Agent is attested as `kind: "a2a"` (`groupA2aMembers`, see `docs/group-a2a-members-client-wiring.md`).
 2. On A: `addRemoteGroupAgents(groupId, [attestation])` (`POST /groups/:id/members { remote: [...] }`). A checks the attestation signature
    against B's pinned key and that a person link ties B's account to the adding owner's (`not_owner` otherwise). The Agent joins at once (no
    invitation); `member.joined` carries `engine {id, publicKey}`, `sameAs` and the person link. The answer is `{ group, links? }`: for each member

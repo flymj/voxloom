@@ -32,7 +32,7 @@ interface Engine {
   reopen(): Engine;
 }
 
-function engine(name: string, accountId: string, agents: Record<string, string>, shared: { identity?: EngineIdentity; file?: string; secrets?: Map<string, string>; to?: () => Engine | null; script?: (agent: string, input: string) => string | null } = {}): Engine {
+function engine(name: string, accountId: string, agents: Record<string, string>, shared: { identity?: EngineIdentity; file?: string; secrets?: Map<string, string>; to?: () => Engine | null; script?: (agent: string, input: string) => string | null; /** false: an engine without `capabilities.groupA2aMembers`. */ a2aMembers?: boolean } = {}): Engine {
   const dir = shared.file === undefined ? mkdtempSync(join(tmpdir(), "vlg2-link-")) : null;
   if (dir !== null) dirs.push(dir);
   const file = shared.file ?? join(dir!, "groups.db");
@@ -41,7 +41,7 @@ function engine(name: string, accountId: string, agents: Record<string, string>,
   const secrets = shared.secrets ?? new Map<string, string>();
   const started: Engine["started"] = [];
   const directory: GroupDirectory = {
-    agent: (account, r) => account === accountId && r.agentId in agents ? { ref: r, name: agents[r.agentId]!, kind: "local", enabled: true } : null,
+    agent: (account, r) => account === accountId && r.agentId in agents ? { ref: r, name: agents[r.agentId]!, kind: r.agentId.startsWith("imp") ? "a2a" : "local", enabled: true, ...(r.agentId.startsWith("imp") ? { hasCard: true } : {}) } : null,
     accountLabel: id => id === people.a ? "ann" : id === people.b ? "ann-laptop" : id,
     accountEnabled: () => true,
   };
@@ -63,7 +63,7 @@ function engine(name: string, accountId: string, agents: Record<string, string>,
   const down = { value: false };
   const wire: Engine["wire"] = { alter: null };
   const service = new GroupService({
-    store, directory, turns, pollMs: 5, turnTimeoutMs: 2_000, link: TIMING,
+    store, directory, turns, pollMs: 5, turnTimeoutMs: 2_000, link: TIMING, ...(shared.a2aMembers === undefined ? {} : { a2aMembers: shared.a2aMembers }),
     engine: { identity, link: { origin: ORIGIN, certPin: PIN } },
     secrets: { get: id => secrets.get(id) ?? null, put: (id, token) => { secrets.set(id, token); }, delete: id => { secrets.delete(id); } },
     transport: () => (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -85,11 +85,11 @@ function engine(name: string, accountId: string, agents: Record<string, string>,
 }
 
 /** A and B, one person (a1 / b1), a group created on A with A's Builder and B's Scribe, B linked to A. */
-async function pair(script?: (agent: string, input: string) => string | null) {
+async function pair(script?: (agent: string, input: string) => string | null, skew: { home?: boolean; member?: boolean } = {}) {
   let a: Engine | null = null;
   let b: Engine | null = null;
-  a = engine("A", people.a, { builder: "Builder" }, { script: script ?? (() => null), to: () => b });
-  b = engine("B", people.b, { scribe: "Scribe" }, { script: script ?? (() => null), to: () => a });
+  a = engine("A", people.a, { builder: "Builder" }, { script: script ?? (() => null), to: () => b, ...(skew.home === undefined ? {} : { a2aMembers: skew.home }) });
+  b = engine("B", people.b, { scribe: "Scribe", imported: "Imported" }, { script: script ?? (() => null), to: () => a, ...(skew.member === undefined ? {} : { a2aMembers: skew.member }) });
   const holder = { a, b };
   const accounts = (): { link: { personId: string; accounts: Array<{ engineId: string; accountId: string }> } } => ({ link: { personId: "person-ann-0001", accounts: [{ engineId: holder.a.identity.id, accountId: people.a }, { engineId: holder.b.identity.id, accountId: people.b }] } });
   const { link } = accounts();
@@ -496,4 +496,40 @@ test("an admin on the member engine switches the group to open: the home logs th
   expect(first.seq).toBe(change.seq + 1);
   expect(first).toMatchObject({ body: { reason: "routing.open", chainId: change.eventId } });
   await until(() => same(a, b, groupId));
+});
+
+// ---- an imported A2A Agent of the person's other engine (`capabilities.groupA2aMembers`) ------------------------------------------------------------
+
+test("the home adds an imported A2A Agent of the person's other engine from its attestation; it carries kind a2a on both engines, in the signed log, and runs on its own engine", async () => {
+  const { a, b, groupId, link, signatures } = await pair();
+  const attestation = b.service.attest(people.b, ref(people.b, "imported"));
+  expect(attestation.body.kind).toBe("a2a");
+  void link; void signatures;
+  const added = a.service.addRemoteMembers(people.a, groupId, [attestation]);
+  expect(added.group.members.at(-1)).toMatchObject({ displayName: "Imported", agentKind: "a2a" });
+  await until(() => b.store.head(groupId) === a.store.head(groupId));
+  expect(b.service.get(people.b, groupId).members.at(-1)).toMatchObject({ displayName: "Imported", agentKind: "a2a" });
+  const events = b.store.events(groupId);
+  for (let i = 0; i < events.length; i += 1) expect(verifyLoggedEvent(i === 0 ? null : foldGroup(events.slice(0, i)), events[i]!)).toEqual({ ok: true });
+  a.service.post(people.a, groupId, { eventId: "evt-a2a-00001", text: "@Imported hello there" });
+  await until(() => a.store.events(groupId).some(event => event.type === "turn.ended"));
+  expect(b.started.map(item => item.agent)).toEqual(["imported"]);
+  expect(a.store.events(groupId).filter(event => event.type === "message.posted").at(-1)).toMatchObject({ body: { text: "Imported here" }, author: { kind: "agent", agentId: "imported", engineId: b.identity.id } });
+});
+
+test("version skew: an engine without the capability refuses the a2a Agent, its attestation or its proposed membership with a2a_unsupported (never not_owner)", async () => {
+  const oldHome = await pair(undefined, { home: false });
+  const attestation = oldHome.b.service.attest(people.b, ref(people.b, "imported"));
+  expect(() => oldHome.a.service.addRemoteMembers(people.a, oldHome.groupId, [attestation])).toThrow(expect.objectContaining({ code: "not_granted", reason: "a2a_unsupported" }));
+  // A member engine that is itself old cannot vouch for it.
+  const oldMember = await pair(undefined, { member: false });
+  await until(() => oldMember.b.store.head(oldMember.groupId) === oldMember.a.store.head(oldMember.groupId));
+  expect(() => oldMember.b.service.attest(people.b, ref(people.b, "imported"))).toThrow(expect.objectContaining({ code: "not_granted", reason: "a2a_unsupported" }));
+  expect(() => oldMember.b.service.addMyAgents(people.b, oldMember.groupId, [ref(people.b, "imported")])).toThrow(expect.objectContaining({ reason: "a2a_unsupported" }));
+  // A new member engine proposing it to an old home: the home's own check refuses the proposal.
+  await until(() => oldHome.b.store.head(oldHome.groupId) === oldHome.a.store.head(oldHome.groupId));
+  const sent = oldHome.b.service.addMyAgents(people.b, oldHome.groupId, [ref(people.b, "imported")]);
+  expect(sent.state).toBe("pending");
+  await until(() => oldHome.b.service.get(people.b, oldHome.groupId).pending.length === 0 && oldHome.b.store.outbox(oldHome.groupId).length === 0);
+  expect(oldHome.a.service.get(people.a, oldHome.groupId).members.some(member => member.agentKind === "a2a")).toBe(false);
 });
