@@ -5,7 +5,7 @@
  * JSON `docs/contracts/voxloom-agent-api.v1.json` must equal its output (tests/agent-api-contract.test.ts).
  */
 import {
-  AGENT_API_ACCOUNT_EVENTS, AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_GROUPS, AGENT_API_GROUP_FILES, AGENT_API_GROUP_LINKS, AGENT_API_GROUP_MEMORY, AGENT_API_GROUP_PEOPLE, AGENT_API_GROUP_TAKEOVER, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_MARKETPLACE, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION, AGENT_API_WATCHES,
+  AGENT_API_ACCOUNT_EVENTS, AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_GROUPS, AGENT_API_GROUP_FILES, AGENT_API_GROUP_LINKS, AGENT_API_GROUP_MEMORY, AGENT_API_GROUP_PEOPLE, AGENT_API_GROUP_TAKEOVER, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_MARKETPLACE, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PEER_REPLIES, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION, AGENT_API_WATCHES,
 } from "../agents/api/contract.ts";
 import { agentPayload } from "../control/catalog.ts";
 import { SUBMIT_FILE_MAX_BYTES, SUBMIT_FILES_MAX, SUBMIT_FILES_MAX_TOTAL } from "../control/task-ops.ts";
@@ -13,7 +13,7 @@ import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES, type UserRunEvent } from "..
 import { sortKeys, taskPayloadKeys } from "./aerie-bridge-contract.ts";
 
 /** Exhaustive over the event union: adding a kind to run-events/model.ts fails the typecheck until it is listed here. */
-const RUN_EVENT_KINDS: Record<UserRunEvent["kind"], true> = { status: true, stage: true, "body.start": true, "body.delta": true, "body.reset": true, "body.commit": true, question: true, terminal: true, "user.steer": true };
+const RUN_EVENT_KINDS: Record<UserRunEvent["kind"], true> = { status: true, stage: true, "body.start": true, "body.delta": true, "body.reset": true, "body.commit": true, question: true, terminal: true, "user.steer": true, "peer.reply": true };
 
 const sorted = (values: Iterable<string>): string[] => [...new Set(values)].sort();
 
@@ -44,7 +44,8 @@ export function buildAgentApiContract() {
     runRequest: { fields: ["agent", "context", "conversation", "fileRefs", "files", "idempotencyKey", "images", "input", "management"], management: { type: "boolean", requiresPreset: "management", refusalCode: "scope_required" } },
     runViewKeys: sorted([...taskPayloadKeys(), "conversation"]),
     // Present only when the run's model proposed a Change or produced artifacts (additive; `selfApprovals` stays as it was).
-    runViewOptionalKeys: ["artifacts", "changes"],
+    runViewOptionalKeys: ["artifacts", "changes", "origin", "peerReplies", "wake"],
+    peerReplies: JSON.parse(JSON.stringify(AGENT_API_PEER_REPLIES)),
     changes: Object.fromEntries(Object.entries(AGENT_API_CHANGES).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     accountEvents: JSON.parse(JSON.stringify(AGENT_API_ACCOUNT_EVENTS)),
     groups: JSON.parse(JSON.stringify(AGENT_API_GROUPS)),
@@ -69,6 +70,11 @@ export function buildAgentApiContract() {
       idPattern: AGENT_API_LIMITS.conversationId.pattern,
       listRowKeys: ["agent", "busy", "createdAt", "id", "lastActivityAt", "runCount", "title"],
       historyRowKeys: ["input", "run"],
+      /** `capabilities.conversationWake`: an entry may carry `origin` ("routine" for a scheduled run, "wake" for a turn the host started to wake the Agent) and, for a wake, `wake`. */
+      historyRowOptionalKeys: ["origin", "progress", "steers", "wake"],
+      historyOrigins: ["routine", "wake"],
+      wakeKinds: ["background", "watch"],
+      wakeKeys: ["kind", "title"],
       titleMaxChars: AGENT_API_LIMITS.conversationTitleMaxChars,
       page: AGENT_API_LIMITS.conversationPage,
       scanRuns: AGENT_API_LIMITS.conversationScanRuns,

@@ -8,6 +8,7 @@
       "agent.changed",
       "change.pending",
       "change.settled",
+      "conversation.run_started",
       "dream.report",
       "group.activity",
       "group.changed",
@@ -34,6 +35,13 @@
       "change.settled": [
         "changeId",
         "state"
+      ],
+      "conversation.run_started": [
+        "agentId",
+        "conversationId",
+        "origin",
+        "ownerAccountId",
+        "runId"
       ],
       "dream.report": [
         "agentId",
@@ -67,6 +75,7 @@
     "managementOnly": [
       "change.pending",
       "change.settled",
+      "conversation.run_started",
       "dream.report",
       "group.activity",
       "group.changed",
@@ -246,6 +255,7 @@
     "changes": true,
     "chatTimeline": true,
     "context": true,
+    "conversationWake": true,
     "conversations": true,
     "deliverySteer": true,
     "events": "sse",
@@ -263,6 +273,7 @@
     "mcpOAuth": true,
     "modelExecutorState": true,
     "models": true,
+    "peerReplies": true,
     "personalMemory": true,
     "providers": true,
     "qcaOutbound": true,
@@ -403,9 +414,19 @@
     "renderedInputMaxBytes": 65536
   },
   "conversations": {
+    "historyOrigins": [
+      "routine",
+      "wake"
+    ],
     "historyRowKeys": [
       "input",
       "run"
+    ],
+    "historyRowOptionalKeys": [
+      "origin",
+      "progress",
+      "steers",
+      "wake"
     ],
     "idPattern": "^[A-Za-z0-9._-]{1,64}$",
     "listRowKeys": [
@@ -422,7 +443,15 @@
       "max": 200
     },
     "scanRuns": 1000,
-    "titleMaxChars": 80
+    "titleMaxChars": 80,
+    "wakeKeys": [
+      "kind",
+      "title"
+    ],
+    "wakeKinds": [
+      "background",
+      "watch"
+    ]
   },
   "errorBody": {
     "detailsKeys": [
@@ -1842,6 +1871,29 @@
       "modelId"
     ]
   },
+  "peerReplies": {
+    "agentKeys": [
+      "agentId",
+      "name",
+      "ownerAccountId"
+    ],
+    "eventKeys": [
+      "agent",
+      "at",
+      "callId",
+      "kind",
+      "remote",
+      "text"
+    ],
+    "eventKind": "peer.reply",
+    "replyKeys": [
+      "agent",
+      "at",
+      "callId",
+      "remote",
+      "text"
+    ]
+  },
   "providers": {
     "discoverStatuses": [
       "listed",
@@ -2457,6 +2509,7 @@
       "body.delta",
       "body.reset",
       "body.start",
+      "peer.reply",
       "question",
       "stage",
       "status",
@@ -2537,7 +2590,10 @@
   ],
   "runViewOptionalKeys": [
     "artifacts",
-    "changes"
+    "changes",
+    "origin",
+    "peerReplies",
+    "wake"
   ],
   "schedules": {
     "createFields": [

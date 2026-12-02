@@ -127,13 +127,25 @@ type WatchPredicate =
    - Arguments are frozen at creation time; credentials never leave the host process; output text is scrubbed via `client.redact(...)`.
 2. **Evaluation**:
    - Extract JSON payload from `structuredContent` or JSON-parsed `text` (fallback `{ text }`).
-   - If `condition.until` matches: atomically transition `active -> triggered` (auto-disarm!), admit wake run carrying `onWake.message` + bounded JSON snapshot (<= 8 KiB).
-   - Else if `condition.notifyOn` matches and `sha256(summary/payload) !== last_notified_digest`: update `last_notified_digest`, admit intermediate wake run while keeping watch `active`.
+   - If `condition.until` matches: atomically transition `active -> triggered` (auto-disarm!), then wake the Agent (see "Wake delivery" below) with `onWake.message` + bounded JSON snapshot (<= 8 KiB).
+   - Else if `condition.notifyOn` matches and `sha256(summary/payload) !== last_notified_digest`: update `last_notified_digest`, send an intermediate wake while keeping watch `active`.
    - Else: increment `checks_run`, compute next backoff delay, update `last_probe_summary` and `next_check_at`. **0 LLM tokens consumed.**
 3. **Failure & Expiry**:
    - `unauthorized` / `unknown_server` / `tool_not_read_tier` / `unknown_tool`: immediate `failed` + wake Agent so user knows why monitoring stopped.
    - Transient network/5xx errors: increment `consecutive_errors`; at `>= 5`, trip circuit breaker -> `failed` + wake Agent.
    - `now >= expires_at` or `checks_run >= maxChecks`: transition `active -> expired` + wake Agent with last observed summary.
+
+### Wake delivery (`agent_thread` destination)
+
+A wake (`triggered` / `notify` / `expired` / `failed`) of a watch whose destination is `agent_thread` is **not** a fresh-session run any more. The host first writes it to the durable wake queue
+(`personal_wakes`, `src/accounts/personal-tools/wake-store.ts`; one row per wake, unique `source_key` = `watch:<id>:<suffix>`), because the watch is already disarmed and this row is the only thing that
+still tells the Agent. The service's delivery pass then admits the oldest pending wake of the conversation as an ordinary **foreground turn of that conversation** (provider `mcp`, the conversation's
+session key, idempotency key `wake:<wakeId>`), with a host-written notice that quotes the payload as `<untrusted_agent_output>` data. `conversation_busy` (the user's own turn is running), an executor that
+is not connected and any other transient failure leave the wake pending and retried (on enqueue, whenever a run finishes, every few seconds, at service start); only a user disabled, an Agent gone or a
+conversation of another Agent drops it, with the reason, and a wake not admitted within 24 h is dropped `expired`. Wakes of one conversation are delivered one at a time, in order (not coalesced). The turn is
+announced by the account event `conversation.run_started { origin: "wake" }` and listed in `GET /conversations/:id/runs` as `origin: "wake"` with `wake: { kind: "watch", title }`.
+`run_in_background` schedules (marked in `personal_schedule_background`) use the same queue when their run ends. A wake that cannot be queued falls back to the old fresh-session admit.
+Watches with another destination keep the fresh-session admit; a failing admit is now recorded in the watch's `last_error` (`wake_failed: ...`). `agent_check` runs are checks and never go through the queue.
 
 ### Mode B: `agent_check` (Bounded Agent Reasoning Fallback)
 - On each due tick, admits a personal run tagged with `source.watch = { watchId, mode: "agent_check", checkNumber }`.
@@ -152,7 +164,7 @@ type WatchPredicate =
   - `working` -> stays `active`; uses upstream `pollInterval` (clamped `[10_000, 300_000]` ms) when provided, otherwise backoff cadence.
 - **`event` / Push Webhook Wake**:
   - Creating a watch with `mode: "event"` (or `enable_wake_webhook: true` on `mcp_tool`/`mcp_task`) generates 32 random bytes (`base64url`), stores `sha256(token)` in `wake_token_hash`, and returns `{ wake_path: "/api/agent/v1/watches/wake/<token>" }` **once** in the `watch_create` result (never persisted in plaintext, never returned by `watch_list`/`watch_get` or Agent API).
-  - `POST /api/agent/v1/watches/wake/:token` (unauthenticated, scoped solely by constant-time token hash lookup, max 32 KiB JSON body) atomically disarms an `active` watch (`status = "triggered"`) and immediately admits the wake run with the sanitized payload. Replays return `200 { ok: true, alreadySettled: true }` idempotently.
+  - `POST /api/agent/v1/watches/wake/:token` (unauthenticated, scoped solely by constant-time token hash lookup, max 32 KiB JSON body) atomically disarms an `active` watch (`status = "triggered"`) and immediately wakes the Agent (queued for an `agent_thread` destination, see "Wake delivery") with the sanitized payload. Replays return `200 { ok: true, alreadySettled: true }` idempotently.
   - If `fallbackProbe` is configured on an `event` watch, `WatchHost` runs it at low frequency (default 300s) as a safety net against dropped webhooks.
 
 ---

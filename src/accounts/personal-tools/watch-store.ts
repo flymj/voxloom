@@ -732,6 +732,12 @@ export class PersonalWatchStore {
       .run(requestId, now, watchId);
   }
 
+  /** Why the Agent could not be woken for this watch (its other fields are already final). */
+  recordWakeError(watchId: string, error: string, now = Date.now()): void {
+    const note = `wake_failed: ${error}`.slice(0, 200);
+    this.#db.query("UPDATE personal_watches SET last_error=CASE WHEN last_error IS NULL OR last_error='' THEN ? ELSE substr(last_error || ' | ' || ?, 1, 400) END, updated_at=? WHERE watch_id=?").run(note, note, now, watchId);
+  }
+
   resolveFromAgent(
     userId: string,
     watchId: string,

@@ -74,6 +74,9 @@ test("protocol: find and describe are operations with strict args and result sch
 
 test("instruction tells the lead to look before delegating and to respect not_for", () => {
   for (const needle of ["agent_call.find", "agent_call.list", "agent_call.describe", "when_to_call", "not_for", "说明哪些部分由谁完成"]) expect(AGENT_CALL_INSTRUCTION).toContain(needle);
+  // Who answers the user: direct by default in app conversations (the callee's own message, never restated), private only when the user wants the caller's own answer.
+  for (const needle of ["reply:\"direct\"", "在应用内对话里是默认值", "你不要复述、引用或改写", "reply_note", "NO_REPLY", "reply:\"private\"", "总结、对比、合并多个 Agent 的结果、翻译、评判", "中间输入"]) expect(AGENT_CALL_INSTRUCTION).toContain(needle);
+  expect(AGENT_CALL_INSTRUCTION).not.toContain("用结果继续自己的工作");
 });
 
 test("list: existing fields are unchanged and the card fields appear only when filled in", async () => {

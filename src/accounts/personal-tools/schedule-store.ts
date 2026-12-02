@@ -145,7 +145,7 @@ export class PersonalScheduleStore {
     return row;
   }
 
-  create(input: { userId: string; ownerAccountId: string; agentId: string; message: unknown; schedule: unknown; destination: unknown; executionSource?: unknown; createdFromRequestId: string; now: number }): ScheduleRecord {
+  create(input: { userId: string; ownerAccountId: string; agentId: string; message: unknown; schedule: unknown; destination: unknown; executionSource?: unknown; createdFromRequestId: string; now: number; /** `run_in_background`: the finished run wakes its conversation's Agent. */ background?: boolean }): ScheduleRecord {
     const message = checkedMessage(input.message);
     const schedule = checkedSchedule(input.schedule, input.now);
     const destination = checkedDestination(input.destination);
@@ -165,8 +165,16 @@ export class PersonalScheduleStore {
       if (this.#db.query<{ name: string }, []>("PRAGMA table_info(personal_schedules)").all().some(column => column.name === "execution_source_json")) {
         this.#db.query("UPDATE personal_schedules SET execution_source_json=? WHERE schedule_id=?").run(parsedSource.data === null ? null : JSON.stringify(parsedSource.data), scheduleId);
       }
+      if (input.background === true) {
+        this.#db.exec(SCHEDULE_BACKGROUND_SCHEMA);
+        this.#db.query("INSERT OR IGNORE INTO personal_schedule_background(schedule_id,marked_at) VALUES(?,?)").run(scheduleId, input.now);
+      }
       return record(this.#row(userId, scheduleId)!);
     }).immediate();
+  }
+  /** Whether the schedule was registered by `run_in_background` (the flag table exists only once one was). */
+  isBackground(scheduleId: string): boolean {
+    try { return this.#db.query("SELECT 1 FROM personal_schedule_background WHERE schedule_id=?").get(scheduleId) !== null; } catch { return false; }
   }
   /** Includes tombstones so a delayed browser retry cannot resurrect a deleted creation command. */
   findCreation(userId: string, prefix: string): { schedule: ScheduleRecord; deleted: boolean } | null {
@@ -369,6 +377,14 @@ export class PersonalScheduleStore {
       });
   }
 }
+
+/**
+ * Marks a schedule as a background task (`run_in_background`). A side table created on first use, like `personal_watches`: the control schema's
+ * version chain and its offline gates stay untouched, and plain schedules have no row.
+ */
+export const SCHEDULE_BACKGROUND_SCHEMA = `CREATE TABLE IF NOT EXISTS personal_schedule_background (
+  schedule_id TEXT PRIMARY KEY NOT NULL REFERENCES personal_schedules(schedule_id), marked_at INTEGER NOT NULL
+);`;
 
 export const PERSONAL_SCHEDULE_SCHEMA = `
 CREATE TABLE personal_schedules (

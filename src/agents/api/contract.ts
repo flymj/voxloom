@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -296,10 +296,23 @@ export const AGENT_API_ACTIVITY = {
   nameMaxChars: 128,
 } as const;
 /**
+ * Direct replies (`capabilities.peerReplies`, SDK 1.4.28): when the user asks an Agent to ask or talk to another Agent, the other Agent's answer is shown as its own message in
+ * the conversation turn (the calling Agent does not repeat it). A run view (and every `GET /conversations/:id/runs` entry's `run`) then carries `peerReplies`, oldest first, in
+ * publication order, and the run's event stream carries one `peer.reply` event per reply the moment it is published. A reply is visible exactly to whoever can read the run; the
+ * callee's own run id is never part of it. A turn that showed a reply and wrote nothing of its own ends with `outcomeKind: "silent"` and no `resultText`.
+ */
+export const AGENT_API_PEER_REPLIES = {
+  eventKind: "peer.reply",
+  eventKeys: ["agent", "at", "callId", "kind", "remote", "text"],
+  replyKeys: ["agent", "at", "callId", "remote", "text"],
+  agentKeys: ["agentId", "name", "ownerAccountId"],
+} as const;
+
+/**
  * Account events (`capabilities.accountEvents`): `GET /events?after=` (or `Last-Event-ID`) is one SSE stream of what changed for the caller's
  * account, so an app re-reads a list when told to instead of on a timer. Events carry ids and revisions, never content. Frames:
  * `ready {seq}` first on every stream; `agent.changed {ownerAccountId, agentId, revision|null}`, `models.changed {}`, `change.pending {changeId}`,
- * `change.settled {changeId, state}`, `group.changed {groupId}` (a group was created, renamed, re-routed, its members changed or it ended: re-read it) and
+ * `change.settled {changeId, state}`, `conversation.run_started {conversationId, ownerAccountId, agentId, runId, origin: "wake"}` (`capabilities.conversationWake`: finished background work woke the conversation's Agent and a turn began without the client starting it: attach to `runId`; management preset only), `group.changed {groupId}` (a group was created, renamed, re-routed, its members changed or it ended: re-read it) and
  * `group.activity {groupId, groupSeq}` (an event was logged in a group; `groupSeq` is the group's own sequence, `seq` stays the account cursor), each with `seq` (the SSE id) and `at`. Resume replays what the per-account ring still holds (newest
  * `ringMax` events within `ringMs`); an older, future or previous-process cursor gets one `reset {seq}`: re-read everything, continue from `seq`.
  * Any key may open it; `agent.changed` mirrors `GET /agents` (any key), the other types mirror management-only endpoints and are not sent to a
@@ -307,10 +320,10 @@ export const AGENT_API_ACTIVITY = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["agent.changed", "change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "watch.changed", "watch.triggered"],
+  eventTypes: ["agent.changed", "change.pending", "change.settled", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "watch.changed", "watch.triggered"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "watch.changed", "watch.triggered"],
-  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
+  managementOnly: ["change.pending", "change.settled", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "watch.changed", "watch.triggered"],
+  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],

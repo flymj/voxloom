@@ -99,9 +99,9 @@ export async function runScheduleOperation(input: {
           ?? (request.source.provider === "dingtalk" ? null : { kind: "personal" as const });
         if (destination.kind === "conversation" && executionSource?.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: supportedNonChannel() });
         const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.mission,
-          schedule: { kind: "once", at, timezone: "Asia/Shanghai" }, destination, executionSource, createdFromRequestId: input.requestId, now });
+          schedule: { kind: "once", at, timezone: "Asia/Shanghai" }, destination, executionSource, createdFromRequestId: input.requestId, now, background: true });
         const note = destination.kind === "agent_thread"
-          ? "后台任务已登记，约 1 秒后开始；完成后结果将直接回到当前应用对话。现在请用一句话告知用户并结束本轮，不要等待或轮询。"
+          ? "后台任务已登记，约 1 秒后开始；完成（或失败）后系统会在当前应用对话里唤醒你，把结果交给你，由你向用户汇报并继续后续工作。现在请用一句话告知用户并结束本轮，不要等待或轮询。"
           : `后台任务已登记，约 1 秒后开始；完成后结果以 AI 卡片发到${destination.kind === "task_page" ? "Console 任务页" : destination.deliveryTarget === "initiator" ? "发起人的钉钉私聊" : "当前钉钉会话"}。现在请用一句话告知用户并结束本轮，不要等待或轮询。`;
         return { schedule_id: created.scheduleId, starts_at: isoWithZone(created.nextRunAt!, created.timezone), report_to: scheduleDestinationView(created.destination),
           note };

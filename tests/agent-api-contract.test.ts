@@ -51,7 +51,21 @@ test("the revision 4 contract lists the closed error set and owner routes", () =
     "GET /changes", "POST /changes", "GET /changes/:id", "POST /changes/:id", "POST /changes/:id/undo", "GET /changes/tools",
   ]);
   expect(contract.changes.decideFields).toContain("digest");
-  expect(contract.runViewOptionalKeys).toEqual(["artifacts", "changes"]);
+  expect(contract.runViewOptionalKeys).toEqual(["artifacts", "changes", "origin", "peerReplies", "wake"]);
   expect(contract.runRequest.fields).toContain("management");
   expect(contract.routes.map(route => route.path)).toEqual(expect.arrayContaining(["/conversations", "/conversations/:id/runs", "/agents/:ownerAccountId/:agentId/bundle", "/bundles/preview", "/bundles/import"]));
+});
+
+test("the contract describes the conversation wake: capability, account event and history entry keys", () => {
+  const contract = buildAgentApiContract();
+  expect(contract.capabilities.conversationWake).toBe(true);
+  expect(contract.capabilities.peerReplies).toBe(true);
+  expect(contract.runEvents.kinds).toContain("peer.reply");
+  expect(contract.peerReplies.eventKeys).toEqual(["agent", "at", "callId", "kind", "remote", "text"]);
+  expect(contract.runViewOptionalKeys).toContain("peerReplies");
+  expect(contract.accountEvents.eventTypes).toContain("conversation.run_started");
+  expect(contract.accountEvents.managementOnly).toContain("conversation.run_started");
+  expect(contract.accountEvents.keys).toMatchObject({ "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"] });
+  expect(contract.conversations.historyOrigins).toEqual(["routine", "wake"]);
+  expect(contract.conversations.wakeKinds).toEqual(["background", "watch"]);
 });

@@ -10,9 +10,9 @@ import { randomUUID } from "node:crypto";
 import { DEFAULT_AGENT_CALL_LIMITS, effectiveCallLimits } from "./agent-call-limits.ts";
 import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import {
-  AGENT_CALL_FIND_LIMIT_DEFAULT, AGENT_CALL_LIMITS, AGENT_CALL_LIST_BUDGET_BYTES, AgentCallError, agentCallArgsSchemas, agentCallDescribeResultSchema,
+  AGENT_CALL_FIND_LIMIT_DEFAULT, AGENT_CALL_LIMITS, PEER_REPLY_SHOWN_NOTE, PEER_REPLY_UNAVAILABLE_NOTE, AGENT_CALL_LIST_BUDGET_BYTES, AgentCallError, agentCallArgsSchemas, agentCallDescribeResultSchema,
   agentCallFindResultSchema, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
-  type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus, type DryRunBlockedWrite,
+  type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallReplyMode, type AgentCallState, type AgentCallStatus, type DryRunBlockedWrite,
 } from "./agent-call-protocol.ts";
 import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
 import type { TeamRole, TeamSnapshot } from "./team-snapshot.ts";
@@ -54,6 +54,10 @@ export interface DetachedHost {
   /** The peer's display name for the follow-up text, best effort. */
   peerName?(ref: { ownerAccountId: string; agentId: string }): string | null;
 }
+/** A callee's answer shown to the user as the callee's own message (`reply: "direct"`). */
+export interface PeerReplyPublication { callId: string; agent: { ownerAccountId: string; agentId: string; name: string }; remote: boolean; text: string; at: number }
+/** The host side of direct replies: where a run can show a callee's answer to its user. False: it could not be shown (the call is then handled as private). */
+export interface PeerReplySink { publish(reply: PeerReplyPublication): Promise<boolean> }
 /** A follow-up the host should deliver into the lead's conversation. */
 export interface DetachedFollowup {
   callId: string; userId: string; parentRequestId: string; chainId: string; caller: { ownerAccountId: string; agentId: string };
@@ -146,6 +150,8 @@ export interface AgentCallParent extends AgentCallParentIdentity {
   deadlineAt: () => number | null; runRound: () => number; isLive: () => boolean;
   /** The run is a conversation lead that may dispatch detached children (decided by the host from the run's origin, never by the model). */
   detachedLead?: boolean;
+  /** Set only when the run is an interactive app conversation turn of the user's own Agent (decided by the host from the run's origin, never by the model): callees may then answer the user directly, and `direct` is the default. */
+  peerReplies?: PeerReplySink;
   /** Set on a follow-up turn: the detached call whose settle started it (verified here against the record and the conversation). */
   followsCall?: string;
 }
@@ -179,6 +185,8 @@ export class AgentCallCoordinator {
   readonly #observed = new Set<string>();
   /** Detached calls cancelled by the host because their lead was cancelled: nobody is told. */
   readonly #silent = new Set<string>();
+  /** Calls that asked for `reply: "direct"` where no peer reply can be shown (handled as private; the status says so). */
+  readonly #downgraded = new Set<string>();
   /** Calls submitted with `dry_run: true`, so #status always attaches `blocked_writes`. */
   readonly #dryRunCalls = new Set<string>();
 
@@ -212,12 +220,12 @@ export class AgentCallCoordinator {
       case "describe": return this.#describe(parent, args.target);
       case "call": case "submit": {
         if (!parent.isLive()) fail("agent_call_unavailable");
-        const record = await this.#create(parent, args.target, args.message, context.toolCallId, args.data, args.artifacts, operation === "submit" && args.detached === true, args.dry_run === true);
-        if (operation === "submit" || isTerminalCallState(record.state)) return this.#seen(this.#status(record), record.detached && operation === "submit");
-        return await this.#wait(parent, record, args.wait_seconds, context.signal);
+        const record = await this.#create(parent, args.target, args.message, context.toolCallId, args.data, args.artifacts, operation === "submit" && args.detached === true, args.dry_run === true, args.reply);
+        if (operation === "submit" || isTerminalCallState(record.state)) return this.#seen(await this.#shown(parent, this.#status(record)), record.detached && operation === "submit");
+        return await this.#shown(parent, await this.#wait(parent, record, args.wait_seconds, context.signal));
       }
-      case "wait": return this.#seen(await this.#wait(parent, this.#own(parent, args.call_id), args.wait_seconds, context.signal));
-      case "get": return this.#seen(this.#status(this.#own(parent, args.call_id)));
+      case "wait": return this.#seen(await this.#shown(parent, await this.#wait(parent, this.#own(parent, args.call_id), args.wait_seconds, context.signal)));
+      case "get": return this.#seen(await this.#shown(parent, this.#status(this.#own(parent, args.call_id))));
       case "send_input": {
         if (!parent.isLive()) fail("agent_call_unavailable");
         const record = this.#own(parent, args.call_id);
@@ -245,7 +253,7 @@ export class AgentCallCoordinator {
           this.#finishCall(record.callId, "failed", null, "child_reply_failed");
           return this.#seen(this.#status(this.#own(parent, args.call_id)));
         }
-        return this.#seen(await this.#wait(parent, this.#own(parent, args.call_id), args.wait_seconds, context.signal));
+        return this.#seen(await this.#shown(parent, await this.#wait(parent, this.#own(parent, args.call_id), args.wait_seconds, context.signal)));
       }
       case "cancel": return this.#seen(await this.#cancel(parent, this.#own(parent, args.call_id)));
     }
@@ -352,7 +360,7 @@ export class AgentCallCoordinator {
   // ------------------------------------------------------------------ call / dedup / limits
 
   async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, rawMessage: string, toolCallId: string,
-    data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined, detached = false, dryRun = false): Promise<AgentCallRecord> {
+    data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined, detached = false, dryRun = false, reply?: AgentCallReplyMode): Promise<AgentCallRecord> {
     const agent = this.#resolveTarget(parent, targetArg);
     if (dryRun && (detached || parent.surface !== undefined || agent.kind === "a2a" || agent.delegation !== undefined || agent.consult !== undefined)) {
       fail("agent_call_not_permitted");
@@ -399,6 +407,13 @@ export class AgentCallCoordinator {
     if (!created.created) {
       if (record.detached !== detached || !this.#guard(() => store.matchesInitialRequest(parent.userId, record.callId, parts))) fail("agent_call_invalid_input");
       return record;
+    }
+    // Who answers the user is decided once, when the call is created. `direct` needs a run that can show it: an interactive app conversation turn of the user's own
+    // Agent (depth 1, attached, not a dry run). Without one, a requested `direct` is handled as `private` and the result says so.
+    const canShow = parent.peerReplies !== undefined && parent.surface === undefined && record.depth === 1 && !record.detached && !dryRun;
+    if ((reply ?? (canShow ? "direct" : "private")) === "direct") {
+      if (canShow) this.#guard(() => store.markDirectReply(record.callId, agent.name, this.#now()));
+      else this.#remember(this.#downgraded, record.callId);
     }
     const deadlineAt = record.deadlineAt;
     this.#starting += 1;
@@ -876,6 +891,29 @@ export class AgentCallCoordinator {
     set.add(id);
   }
 
+  /**
+   * A direct call that completed is shown to the user as its callee's own message, exactly once (the store's claim), and the model is told so.
+   * Anything that cannot be shown (the run is over, the event log refused it) is handed back to the model as a private result.
+   */
+  async #shown(parent: AgentCallParent, status: AgentCallStatus): Promise<AgentCallStatus> {
+    if (status.reply !== "direct" || status.state !== "completed") return status;
+    const store = this.#o.store;
+    let shown = this.#guard(() => store.directReplyOf(status.call_id))?.published === true;
+    if (!shown && parent.peerReplies !== undefined) {
+      const call = this.#guard(() => store.getById(status.call_id));
+      const claimed = call === null ? null : this.#guard(() => store.claimPeerReply(call.callId, call.childKind === "a2a", this.#now()));
+      if (claimed !== null) {
+        try {
+          shown = await parent.peerReplies.publish({ callId: claimed.callId, agent: { ownerAccountId: claimed.targetOwnerAccountId, agentId: claimed.targetAgentId, name: claimed.name }, remote: claimed.remote, text: claimed.text, at: claimed.at });
+        } catch { shown = false; }
+        if (!shown) { try { store.releasePeerReply(claimed.callId); } catch { /* the next read of the call tries again */ } }
+      }
+    }
+    if (shown) return { ...status, reply_note: PEER_REPLY_SHOWN_NOTE };
+    const { reply: _direct, ...rest } = status;
+    return status.result_text === undefined ? rest : { ...rest, reply: "private", reply_note: PEER_REPLY_UNAVAILABLE_NOTE };
+  }
+
   #status(record: AgentCallRecord, stillWaiting = false): AgentCallStatus {
     const blocked = record.childRequestId !== null && this.#o.readDryRunBlocked !== undefined
       ? this.#o.readDryRunBlocked(record.childRequestId)
@@ -886,10 +924,16 @@ export class AgentCallCoordinator {
       ...(record.resultText !== null ? { result_text: record.resultText } : {}),
       ...(record.state === "input_required" && record.question !== null ? { question: record.question } : {}),
       ...(record.reason !== null ? { reason: record.reason } : {}),
-      ...(stillWaiting ? { still_waiting: true } : {}), depth: record.depth, ...(record.detached ? { detached: true } : {}), ...this.#statusArtifacts(record),
+      ...(stillWaiting ? { still_waiting: true } : {}), ...this.#replyFields(record), depth: record.depth, ...(record.detached ? { detached: true } : {}), ...this.#statusArtifacts(record),
       ...(isDryRun ? { blocked_writes: (blocked ?? []).slice(0, 128) } : {}),
     });
     return parsed.success ? parsed.data : fail("agent_call_failed");
+  }
+
+  /** `reply` of a status: `direct` for a call whose callee answers the user, `private` plus its note for a requested `direct` that cannot be shown here. */
+  #replyFields(record: AgentCallRecord): { reply?: "direct" | "private"; reply_note?: string } {
+    if (this.#downgraded.has(record.callId)) return { reply: "private", reply_note: PEER_REPLY_UNAVAILABLE_NOTE };
+    return this.#guard(() => this.#o.store.directReplyOf(record.callId)) === null ? {} : { reply: "direct" };
   }
 
   /** Revisions the callee published for this call that the caller can read (granted when the child answered or ended). */

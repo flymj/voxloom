@@ -1,10 +1,15 @@
 // Run activity (`capabilities.activity`): the projection, the route over the real Agent API server, the SDK and the contract.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgentClient, supportsActivity, type Meta, type RunActivity } from "../sdk/agent-client/src/index.ts";
+import { createAgentClient, supportsActivity, supportsPeerReplies, type Meta, type RunActivity } from "../sdk/agent-client/src/index.ts";
+import { PersonalCollaborationStore } from "../src/accounts/personal-tools/collaboration-store.ts";
+import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { activityAgentCalls, activityItems } from "../src/agents/api/activity.ts";
-import { AGENT_API_ACTIVITY } from "../src/agents/api/contract.ts";
+import { AGENT_API_ACTIVITY, AGENT_API_PEER_REPLIES } from "../src/agents/api/contract.ts";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import type { TraceStep } from "../src/trace/run-trace.ts";
 import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
@@ -120,4 +125,65 @@ test("the contract carries the route, the capability and the shapes", () => {
   expect(contract.capabilities.activity).toBe(true);
   expect(contract.routes.some((route: { method: string; path: string }) => route.method === "GET" && route.path === "/runs/:id/activity")).toBe(true);
   expect(contract.activity).toEqual(JSON.parse(JSON.stringify(AGENT_API_ACTIVITY)));
+});
+
+test("peer replies (`capabilities.peerReplies`): the run view and every conversation entry carry them in publication order, the event is replayable from the log, activity stays bounded", async () => {
+  const f = await setup();
+  const meta = await f.api(null, "GET", "/meta");
+  expect(meta.body.capabilities.peerReplies).toBe(true);
+  expect(supportsPeerReplies(meta.body as Meta)).toBe(true);
+  expect(supportsPeerReplies({ capabilities: {} } as unknown as Meta)).toBe(false);
+  const created = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "Researcher" });
+  const peer = { ownerAccountId: f.agent.ownerAccountId, agentId: created.payload.agentId as string };
+  const root = (await f.run("ask the researcher", { conversation: "peers" })).body.run.taskId as string;
+  expect((await f.finish(root)).status).toBe("completed");
+  expect((await f.api(f.token, "GET", `/runs/${root}`)).body.run.peerReplies).toBeUndefined();
+  const long = "R".repeat(5_000);
+  const db = new Database(join(f.paths.root, "control", "personal-tools.sqlite"));
+  let callId: string;
+  try {
+    const store = new PersonalCollaborationStore(db);
+    const call = store.createCall({ userId: f.agent.ownerAccountId, parentRequestId: root, parentToolCallId: randomUUID(), callerOwnerAccountId: f.agent.ownerAccountId, callerAgentId: f.agent.agentId,
+      target: peer, chainId: root, depth: 1, path: [], deadlineAt: null, now: 15 }).record;
+    callId = call.callId;
+    store.bindChild(callId, randomUUID(), 16);
+    store.markDirectReply(callId, "Researcher", 16);
+    store.appendMessage({ callId, userId: f.agent.ownerAccountId, direction: "to_child", purpose: "request", text: "the question", now: 17 });
+    store.appendMessage({ callId, userId: f.agent.ownerAccountId, direction: "from_child", purpose: "result", text: long, now: 20 });
+    store.transition(callId, "completed", { resultText: long, now: 20 });
+    expect(store.claimPeerReply(callId, false, 21)).toMatchObject({ text: long, name: "Researcher" });
+    expect(store.claimPeerReply(callId, false, 22)).toBeNull();
+  } finally { db.close(); }
+  const expected = [{ callId, agent: { ...peer, name: "Researcher" }, remote: false, text: long, at: 21 }];
+  expect((await f.api(f.token, "GET", `/runs/${root}`)).body.run.peerReplies).toEqual(expected);
+  const history = await f.api(f.token, "GET", "/conversations/peers/runs");
+  expect(history.body.runs[0].run.peerReplies).toEqual(expected);
+  // Another account reads neither the run nor its replies.
+  expect((await f.api(await f.mcpToken(f.bob), "GET", `/runs/${root}`)).status).toBe(404);
+  // The activity excerpt is unchanged: still the bounded request / result, never the full reply as a new field.
+  const activity = await f.api(f.token, "GET", `/runs/${root}/activity`);
+  expect(activity.body.agentCalls[0].result.length).toBeLessThan(long.length);
+  expect(Object.keys(activity.body.agentCalls[0]).sort()).toEqual([...AGENT_API_ACTIVITY.agentCallKeys]);
+});
+
+test("the peer.reply run event is an ordinary log entry: stored whole, replayed from any cursor and kept in order with the body", () => {
+  const root = mkdtempSync(join(tmpdir(), "peer-reply-log-"));
+  try {
+    const log = new RunEventLog(root);
+    const source = { taskId: "t1", runRound: 0, sourceSeq: 0 };
+    const peer = { kind: "peer.reply" as const, callId: "c1", agent: { ownerAccountId: "o", agentId: "a", name: "Beta" }, remote: true, text: "x".repeat(60_000), at: 5 };
+    log.appendBatch("t1", "u1", false, [{ source, event: { kind: "body.commit", outputId: "r", text: "hello", purpose: "progress" } }]);
+    log.appendBatch("t1", "u1", false, [{ source, event: peer }]);
+    log.appendBatch("t1", "u1", true, [{ source, event: { kind: "terminal", code: "completed" } }]);
+    const all = log.readPage("t1", 0, 100);
+    expect(all.events.map(entry => entry.event.kind)).toEqual(["body.commit", "peer.reply", "terminal"]);
+    expect(all.events[1]!.event).toEqual(peer);
+    // A client that reconnects after the progress note gets the reply again, and one that already saw it does not.
+    expect(log.readPage("t1", all.events[0]!.readSeq, 100).events.map(entry => entry.event.kind)).toEqual(["peer.reply", "terminal"]);
+    expect(log.readPage("t1", all.events[1]!.readSeq, 100).events.map(entry => entry.event.kind)).toEqual(["terminal"]);
+    expect(log.finalBody("t1")).toBeNull();
+    expect(contract.runEvents.kinds).toContain("peer.reply");
+    expect(contract.peerReplies).toEqual(JSON.parse(JSON.stringify(AGENT_API_PEER_REPLIES)));
+    expect(contract.runViewOptionalKeys).toContain("peerReplies");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

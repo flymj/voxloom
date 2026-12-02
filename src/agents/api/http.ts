@@ -26,6 +26,7 @@ import { describeSchedule, isoWithZone, scheduleDestinationView, type ScheduleDe
 import type { SelfApprovalState } from "../../accounts/personal-tools/self-approvals.ts";
 import { canonicalStandingView, parseStandingSetArgs } from "../../accounts/personal-tools/standing-approvals.ts";
 import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
+import type { PersonalRequestSource } from "../../accounts/personal-tools/model.ts";
 import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
 import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
 import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./activity.ts";
@@ -316,12 +317,21 @@ export class AgentApiHttp {
         createdAt: record.createdAt,
         ...(record.source === null ? {} : { source: record.source }),
       }));
+    const wake = this.wakeOf(view.request.source, userId);
+    const peerReplies = this.options.service.peerRepliesOf?.(userId, view.request.requestId) ?? [];
     return {
       ...runView(view, userId),
+      ...(peerReplies.length === 0 ? {} : { peerReplies: peerReplies.map(reply => ({ callId: reply.callId, agent: { ownerAccountId: reply.targetOwnerAccountId, agentId: reply.targetAgentId, name: reply.name }, remote: reply.remote, text: reply.text, at: reply.at })) }),
       ...(changes.length === 0 ? {} : { changes }),
       ...(artifacts.length === 0 ? {} : { artifacts }),
+      ...(wake === null ? {} : { origin: "wake" as const, wake }),
       ...this.delivery(view),
     };
+  }
+
+  /** `{kind, title}` when the run is the turn the host started to wake the Agent with finished background work (`capabilities.conversationWake`); null for every other run. */
+  private wakeOf(source: PersonalRequestSource, userId: string): { kind: "background" | "watch"; title: string } | null {
+    try { return this.options.service.wakeOfRequest?.(userId, source) ?? null; } catch { return null; }
   }
 
   /** `delivery` of a run that is final or waiting: what the channel can prove (queued, accepted, uncertain, failed, suppressed). */
@@ -1255,16 +1265,18 @@ export class AgentApiHttp {
     const limit = pageLimit(url);
     const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id, { includeRoutine: true });
     if (requests.length === 0) throw new AgentApiError("not_found", "Conversation not found.");
-    const runs: Array<{ input: string; run: Record<string, unknown>; origin?: "routine"; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
+    const runs: Array<{ input: string; run: Record<string, unknown>; origin?: "routine" | "wake"; wake?: { kind: "background" | "watch"; title: string }; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
     for (const request of requests.slice(0, limit).reverse()) {
       const view = await service.task(principal.userId, request.requestId);
       const progress = service.chatProgress(principal.userId, request.requestId);
       const steers = service.chatSteers(principal.userId, request.requestId);
       const routine = request.source.provider === "routine";
+      const wake = routine ? null : this.wakeOf(request.source, principal.userId);
       runs.push({
-        input: routine ? "" : stripRenderedContext(view.input),
+        input: routine || wake !== null ? "" : stripRenderedContext(view.input),
         run: this.run(view, principal.userId),
         ...(routine ? { origin: "routine" as const } : {}),
+        ...(wake === null ? {} : { origin: "wake" as const, wake }),
         ...(progress.length === 0 ? {} : { progress }),
         ...(steers.length === 0 ? {} : { steers }),
       });

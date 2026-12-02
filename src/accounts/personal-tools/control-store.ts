@@ -36,6 +36,7 @@ import { A2A_OUTBOUND_V14_SCHEMA, HANDOFF_V16_SCHEMA, MESSAGE_PARTS_V15_SCHEMA, 
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
 import { PERSONAL_SCHEDULE_SCHEMA, SCHEDULE_DELIVERY_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
 import { PersonalWatchStore } from "./watch-store.ts";
+import { PersonalWakeStore } from "./wake-store.ts";
 import { SCHEDULE_EXECUTION_SOURCE_SCHEMA } from "./schedule-source.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
@@ -836,6 +837,7 @@ export class PersonalControlStore {
   readonly #db: Database;
   #schedules: PersonalScheduleStore | null = null;
   #watches: PersonalWatchStore | null = null;
+  #wakes: PersonalWakeStore | null = null;
   #loops: LoopStore | null = null;
   #parks: TaskParkStore | null = null;
   #changes: ChangeStore | null = null;
@@ -1187,6 +1189,13 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#watches ??= new PersonalWatchStore(this.#db);
+    });
+  }
+  /** The wake queue (`personal_wakes`: finished background work waiting to wake its conversation's Agent) shares this database. */
+  wakes(): PersonalWakeStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#wakes ??= new PersonalWakeStore(this.#db);
     });
   }
   /** Agent collaboration state shares this database. */
