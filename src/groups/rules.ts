@@ -736,7 +736,15 @@ export interface TranscriptInput {
 
 const bytes = (text: string): number => Buffer.byteLength(text, "utf8");
 
-/** The recent messages up to the grant, newest kept first within a byte budget, oldest first in the text; says how many earlier ones it left out. */
+/** The executor's run preparation refuses a run message longer than this many UTF-16 code units
+ * (flyclaw-runtime `agent-core/src/rpc-server/run-preparation.ts`). A byte budget alone does not
+ * guarantee it: ASCII text is one byte per code unit, so a transcript under `windowBytes` can
+ * still exceed the executor and every member's turn fails at admission. The window is therefore
+ * also budgeted in code units, with headroom for the omitted-count line and the joins. */
+export const TURN_INPUT_MAX_UNITS = 20_000;
+const TURN_INPUT_UNIT_HEADROOM = 256;
+
+/** The recent messages up to the grant, newest kept first within the byte and code-unit budgets, oldest first in the text; says how many earlier ones it left out. */
 /** The most bytes of pins a turn carries (the newest first); older pins are still in `GET /groups/:id` and `memory_search`. */
 export const PINS_WINDOW_BYTES = 6_000;
 /** The pins of the room, as a block of the turn input: facts people of this room confirmed, shown the same to every member Agent. Empty when there are none. */
@@ -781,6 +789,7 @@ export function renderTurnWindow(input: TranscriptInput): { text: string; shown:
   const tail = "--- end of transcript ---";
   const pinned = renderPins(state.pins);
   let budget = (input.maxBytes ?? GROUP_LIMITS.windowBytes) - bytes(head) - bytes(marker) - bytes(tail) - bytes(pinned) - 64;
+  let units = TURN_INPUT_MAX_UNITS - TURN_INPUT_UNIT_HEADROOM - head.length - marker.length - tail.length - pinned.length;
   const lines: string[] = [];
   const shown: number[] = [];
   let omitted = 0;
@@ -790,10 +799,11 @@ export function renderTurnWindow(input: TranscriptInput): { text: string; shown:
     const mark = !multi || fromOwner(event.author) ? "" : event.author.kind === "agent" ? " [other person's Agent]" : " [other person]";
     const line = `#${event.seq} ${handleOf(event.author)}${mark}${event.body.replyTo === undefined ? "" : ` (reply to ${event.body.replyTo})`}: ${event.body.text}${extra.map(item => `\n    ${item}`).join("")}`;
     const size = bytes(line) + 1;
-    // The trigger is always kept (clipped if it alone is too large); older messages only while they fit.
-    if (event.seq === triggerSeq || (size <= budget && lines.length < GROUP_LIMITS.windowMessagesMax)) {
-      const clipped = size > budget ? `${Array.from(line).slice(0, Math.max(200, Math.floor(budget / 4))).join("")}…[clipped]` : line;
-      lines.unshift(clipped); shown.unshift(event.seq); budget -= bytes(clipped) + 1;
+    const unitSize = line.length + 1;
+    // The trigger is always kept (clipped if it alone is too large); older messages only while they fit both budgets.
+    if (event.seq === triggerSeq || (size <= budget && unitSize <= units && lines.length < GROUP_LIMITS.windowMessagesMax)) {
+      const clipped = size > budget || unitSize > units ? `${Array.from(line).slice(0, Math.max(200, Math.floor(Math.min(budget, units) / 4))).join("")}…[clipped]` : line;
+      lines.unshift(clipped); shown.unshift(event.seq); budget -= bytes(clipped) + 1; units -= clipped.length + 1;
     } else { omitted = index + 1; break; }
   }
   return { text: [head, ...(pinned === "" ? [] : [pinned]), marker, ...(omitted > 0 ? [`[${omitted} earlier message${omitted === 1 ? "" : "s"} not shown]`] : []), ...lines, tail].join("\n"), shown };

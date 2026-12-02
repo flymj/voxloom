@@ -172,6 +172,23 @@ test("the transcript window keeps the newest messages within the budget, says wh
   expect(Buffer.byteLength(clipped)).toBeLessThan(4_000);
 });
 
+test("the transcript window also respects the executor's 20000 UTF-16 code-unit message limit", () => {
+  const body = (text: string): GroupEventBody => ({ type: "message.posted", body: { text, mentions: [] } });
+  // ASCII-heavy room: 24 messages of ~1500 ASCII chars fit the 40000-byte window budget (~36KB)
+  // but are ~36k code units — over the executor's limit. The unit budget must bind instead.
+  const events = log(created(), aliceJoined, agentJoined(A, "Builder"), ...Array.from({ length: 24 }, (_, index) => body(`message ${index} ${"z".repeat(1500)}`)));
+  const state = foldGroup(events)!;
+  const input = renderTurnInput({ state, events, agent: A, triggerSeq: 27, upToSeq: 27 });
+  expect(input.length).toBeLessThanOrEqual(20_000);
+  expect(input).toContain("#27 alice");
+  expect(input).toMatch(/\[\d+ earlier messages not shown\]/);
+  // A trigger alone over the unit limit is clipped, not dropped, even though it fits the byte budget.
+  const huge = log(created(), aliceJoined, agentJoined(A, "Builder"), body("w".repeat(25_000)));
+  const clipped = renderTurnInput({ state: foldGroup(huge)!, events: huge, agent: A, triggerSeq: 4, upToSeq: 4 });
+  expect(clipped).toContain("[clipped]");
+  expect(clipped.length).toBeLessThanOrEqual(20_000);
+});
+
 test("an Agent's conversation id is group.<id>.<digest>, valid as an Agent API conversation and different per Agent", () => {
   const id = groupConversationId("0123456789ABCDEFGHJKMNPQRS", A);
   expect(id).toMatch(/^group\.[A-Za-z0-9_-]{26}\.[0-9a-f]{8}$/u);
