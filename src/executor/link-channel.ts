@@ -119,6 +119,8 @@ interface Outgoing {
 
 const MAX_TIMER_MS = 2 ** 31 - 1;
 export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
+/** Ping period of the supervised same-machine link, which never closes for silence: the ping only keeps `lastReceivedAt` fresh for diagnostics. */
+export const SUPERVISED_HEARTBEAT_INTERVAL_MS = 60_000;
 
 function armDeadline(deadlineAt: number, fire: () => void): () => void {
   let handle: ReturnType<typeof setTimeout> | undefined;
@@ -434,7 +436,11 @@ export class LinkChannel {
 
   // ---------------------------------------------------------- heartbeat
 
-  /** Retries each probe every intervalMs; closes after missLimit consecutive intervals without a pong. */
+  /**
+   * Retries each probe every intervalMs; closes with `link_heartbeat_lost` after missLimit consecutive intervals without a pong.
+   * `missLimit = Number.POSITIVE_INFINITY` is the supported "never close" contract (the supervised same-machine link, where a dead
+   * peer is detected by the OS closing the socket): pings keep being sent, a late pong still settles the probe, only the close is off.
+   */
   startHeartbeat(intervalMs: number, missLimit = Math.ceil(DEFAULT_HEARTBEAT_TIMEOUT_MS / intervalMs)): () => void {
     if (this.isClosedFlag) throw new LinkError("link_closed");
     if (!this.isReady) throw new LinkError("link_not_ready");
