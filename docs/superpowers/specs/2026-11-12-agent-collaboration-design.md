@@ -338,3 +338,13 @@ Decisions:
 Defaults are budgets, not walls: the admin agentCallLimits default to the hard ceilings (12 child calls per task, depth 4), a stored admin value still wins, and the effective limit remains the minimum of ceiling, admin setting and team policy.
 
 A newly created team is unrestricted (restrictCalls=false, allowMemberToMember=true): the coordinator prefers its members but may call any Agent it can use, the owner can restrict it explicitly, and stored teams and the frozen team snapshots of running tasks keep the policy they were saved with.
+
+## 15. Addendum: direct replies (the callee answers in its own voice)
+
+When a person asks their Agent X to ask or talk to Agent Y, Y's answer is Y's message, not X's paraphrase. `agent_call.call` / `agent_call.submit` therefore take `reply: "direct" | "private"`.
+
+- **Default.** `direct` only where the host can show a peer reply: an interactive Agent API conversation turn (`apiConversationOf`) of the user's own Agent, not a group turn, a host-started wake turn or a dry run, at call depth 1 and not detached. Everywhere else `private`, i.e. §3's "the lead folds the result into its own answer". An explicit `direct` where it cannot be shown is handled as `private` and the tool result says so.
+- **Publication.** A `completed` direct call is published when the caller reads it settled (`call` / `wait` / `get` / `send_input`): one `peer.reply` event on the caller's run plus a row in `agent_call_replies` (claimed once, so repeated reads and replays never publish twice). The text is the call's stored `result_text`. The caller still receives `result_text` with a fixed `reply_note` ("already shown, do not repeat"). Failed, cancelled and question-asking calls publish nothing; the caller tells the user in its own words.
+- **Reading.** `peerReplies` on the run view and conversation entries (full text, same visibility as the run); `GET /runs/:id/activity` keeps its bounded excerpts. The callee's own run id is not part of a reply.
+- **The caller's turn.** A turn that published a reply and wrote nothing, or only `NO_REPLY`, completes with `outcomeKind: "silent"` (the one existing "nothing more to say" outcome) and no `resultText`. Silence stays unavailable to a person's turn otherwise.
+

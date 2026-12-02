@@ -105,7 +105,7 @@ import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOption
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
 import { planResult } from "./delivery-port.ts";
-import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
+import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, isSilentResult, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
 import { silentRunInstructions } from "./silent-run-instructions.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
@@ -175,7 +175,9 @@ import { runScheduleOperation } from "./self-schedule.ts";
 import { runWatchOperation } from "./self-watch.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import type { PersonalWatchStore } from "./watch-store.ts";
-import type { WatchHostEvent, WatchWakeAdmission } from "./watch-host.ts";
+import type { WatchHostEvent, WatchWakeAdmission, WatchWakeEnqueue } from "./watch-host.ts";
+import type { PersonalWakeStore, WakeRecord, WakeRunStartedEvent } from "./wake-store.ts";
+import { wakeNoticeText } from "./wake-notice.ts";
 import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memorySearchArgsSchema, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type MemoryOperation } from "./self-protocol.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, WATCH_OPERATIONS, type McpOperation, type WatchOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
@@ -202,6 +204,8 @@ const RECONCILE_BOUND_MS = 30_000;
  */
 export const LOCAL_EXECUTOR_WAIT_MS = 20_000;
 const LOCAL_EXECUTOR_POLL_MS = 100;
+/** The slow pass that admits pending wakes (a finished run and a new wake also trigger one at once). */
+const WAKE_TICK_MS = 3_000;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
 /** The control error a refused self-approval decision becomes: not found, a conflict, values only the app can collect, or values that do not fit. */
 function selfApprovalFailure(code: SelfApprovalErrorCode): "NOT_FOUND" | "CONFLICT" | "INVALID_INPUT" | "fields_required" | "placement_elsewhere" {
@@ -218,7 +222,7 @@ const CONSULT_SENTENCE = "你正在回答另一个账号的 Agent 在用户同�
 /** How a room Agent involves a peer: a mention is public turn-taking, agent_call is private work folded into the answer. */
 const ROOM_MENTION_SENTENCE = "在回答里写 @名称 提到群里的某个 Agent，会让它在群里公开接话作答（所有人可见，用它自己的口吻）。只为致谢或确认而 @ 同伴会引发来回接话，不要这样做。";
 const ROOM_CALL_SENTENCE = "需要同伴完成一块工作、再并入你自己的回答时，用 agent_call，不要用 @。";
-import { AgentCallCoordinator, followupOfMessageId, type AgentCallParentIdentity, type CallableAgent, type DetachedFollowup } from "./agent-calls.ts";
+import { AgentCallCoordinator, followupOfMessageId, type AgentCallParentIdentity, type CallableAgent, type DetachedFollowup, type PeerReplySink } from "./agent-calls.ts";
 import { narrowCallables } from "../agent-teams.ts";
 import { peerCardOf, peerFactsOf } from "../agent-capability.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "./channel-ledger.ts";
@@ -238,6 +242,7 @@ import { AgentArtifactError } from "./agent-artifact-protocol.ts";
 import { AGENT_ARTIFACT_INSTRUCTION } from "./agent-artifact-protocol.ts";
 import { agentArtifactBindingForDispatch, createAgentArtifactCapabilityProvider, type AgentArtifactCapabilityRun } from "../../executor/agent-artifacts-capability.ts";
 import { AGENT_CALL_INSTRUCTION } from "./agent-call-protocol.ts";
+import type { PeerReplyRecord } from "./collaboration-store.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "../../executor/agent-call-capability.ts";
 import type { inProcess } from "@aerie/agent-core";
 import type { PersonalKnowledgeLease, PersonalKnowledgeOptions } from "../../knowledge/personal-knowledge.ts";
@@ -823,6 +828,8 @@ export interface PersonalToolsServiceOptions {
   rehearsal?: boolean;
   /** Test seam: how long a run waits for the shared local executor to connect before it is refused (default {@link LOCAL_EXECUTOR_WAIT_MS}; 0 = do not wait). */
   executorWaitMs?: number;
+  /** Test seam: the slow pass that admits pending wakes (default {@link WAKE_TICK_MS}). */
+  wakeTickMs?: number;
   /**
    * Step trace of every task (see src/trace): what the host, the executor and the Runtime did, kept as one local JSON
    * Lines file per task under `platformRoot/traces/personal`. Default: on. `false` records nothing and reads as empty.
@@ -1050,6 +1057,9 @@ export class PersonalToolsService implements PersonalHttpService {
   #shutdownStarted = false;
   #shutdownPromise: Promise<void> | null = null;
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
+  #wakeTimer: ReturnType<typeof setInterval> | null = null;
+  #wakePass: Promise<void> | null = null;
+  #wakeAgain = false;
   #parkSweep: Promise<number> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
@@ -1157,6 +1167,12 @@ export class PersonalToolsService implements PersonalHttpService {
       try { this.#artifacts?.expire(Date.now()); } catch { /* retention is best effort */ }
     }, 60_000);
     this.#pruneTimer.unref?.();
+    if (!this.#rehearsal) {
+      // Pending wakes survive a restart: one pass now, then a slow ticker (a run finishing and a new wake also kick a pass).
+      this.#wakeTimer = setInterval(() => this.#kickWakes(), options.wakeTickMs !== undefined && Number.isFinite(options.wakeTickMs) && options.wakeTickMs > 0 ? options.wakeTickMs : WAKE_TICK_MS);
+      this.#wakeTimer.unref?.();
+      this.#kickWakesSoon();
+    }
     this.#execution = options.execution ?? null;
     this.#admissionFactsOf = options.admissionFacts;
     if (featureEnabled("a2a")) {
@@ -1862,6 +1878,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#a2aDirectRunner?.close();
     try { this.#a2aDirect?.close(); } catch { /* ignore */ }
     if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
+    if (this.#wakeTimer !== null) { clearInterval(this.#wakeTimer); this.#wakeTimer = null; }
     this.#ownerMessages?.close();
     for (const controller of this.#managedStops.values()) controller.abort();
     this.#managedCloud?.close();
@@ -3455,11 +3472,110 @@ export class PersonalToolsService implements PersonalHttpService {
     return row?.status === "running" && row.generation === origin.generation && row.requestId === origin.requestId;
   }
   /** The durable schedules of this service's control store (every method is scoped by user id). */
-  #watchObserver: ((userId: string, event: WatchHostEvent) => void) | null = null;
+  #watchObserver: ((userId: string, event: WatchHostEvent | WakeRunStartedEvent) => void) | null = null;
   schedules(): PersonalScheduleStore { return this.#store.schedules(); }
   watches(): PersonalWatchStore { return this.#store.watches(); }
-  setWatchObserver(observer: ((userId: string, event: WatchHostEvent) => void) | null): void {
+  /** The wake queue of this service's control store (every method but the delivery pass's is scoped by user id). */
+  wakes(): PersonalWakeStore { return this.#store.wakes(); }
+  setWatchObserver(observer: ((userId: string, event: WatchHostEvent | WakeRunStartedEvent) => void) | null): void {
     this.#watchObserver = observer;
+  }
+
+  /**
+   * Queues a finished Watch's wake for its `agent_thread` conversation (durable; the same `source` never queues twice). The delivery pass then admits it as
+   * a foreground turn of that conversation. Returns whether a row was written (false: already queued, or the queue is unavailable and the caller falls back).
+   */
+  enqueueWatchWake(userId: string, input: WatchWakeEnqueue): boolean {
+    if (this.#rehearsal) return false;
+    try {
+      const wakeId = randomUUID();
+      const row = this.#store.wakes().enqueue({ wakeId, userId, ownerAccountId: input.agent.ownerAccountId, agentId: input.agent.agentId, conversationId: input.conversationId,
+        sourceKind: "watch", sourceKey: input.sourceKey, title: input.title, mission: input.mission, outcome: input.outcome, reason: input.reason, resultText: input.resultText,
+        messageId: mcpTaskMessageId(`wake:${wakeId}`, []), now: Date.now() });
+      if (row !== null) this.#kickWakesSoon();
+      return true;
+    } catch { return false; }
+  }
+
+  /** A run of a `run_in_background` schedule ended in an `agent_thread` conversation: queue the wake that tells that conversation's Agent (silent ends and other schedules queue nothing). */
+  #enqueueBackgroundWake(tracked: Tracked, final: Final, reason: string): void {
+    if (tracked.authority.requester.kind !== "schedule" || this.#rehearsal) return;
+    try {
+      const userId = principalAccountId(tracked.authority);
+      const origin = this.#store.readRequest(userId, tracked.requestId).source.schedule;
+      if (origin === undefined || !this.schedules().isBackground(origin.scheduleId)) return;
+      const occurrence = this.schedules().occurrence(origin.scheduleId, origin.scheduledFor);
+      if (!occurrence || occurrence.destination.kind !== "agent_thread" || occurrence.deliveryOutcome === "silent") return;
+      const request = this.#store.readRequest(userId, tracked.requestId);
+      const mission = occurrence.schedule?.message ?? "";
+      const text = final === "completed" ? tracked.result?.text ?? tracked.finalBody ?? "" : tracked.finalBody ?? tracked.result?.text ?? "";
+      const wakeId = randomUUID();
+      this.#store.wakes().enqueue({ wakeId, userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, conversationId: occurrence.destination.conversationId,
+        sourceKind: "background", sourceKey: `schedule:${origin.scheduleId}:${origin.scheduledFor}`, title: mission.split("\n").find(line => line.trim() !== "") ?? "", mission,
+        outcome: final, reason: final === "completed" ? "completed" : reason, resultText: text, messageId: mcpTaskMessageId(`wake:${wakeId}`, []), now: Date.now() });
+    } catch { /* the schedule run's own delivery record stays; the next finish of the run is idempotent on the source key */ }
+  }
+
+  /** The pass that admits pending wakes: now (after a short turn of the event loop), on a run finishing, and on the slow ticker. */
+  #kickWakesSoon(): void {
+    if (this.#shutdownStarted || this.#rehearsal) return;
+    const timer = setTimeout(() => this.#kickWakes(), 0);
+    timer.unref?.();
+  }
+  #kickWakes(): void {
+    if (this.#shutdownStarted || this.#rehearsal) return;
+    if (this.#wakePass !== null) { this.#wakeAgain = true; return; }
+    this.#wakePass = (async () => {
+      try { do { this.#wakeAgain = false; await this.#runWakePass(); } while (this.#wakeAgain); }
+      catch { /* retried by the next trigger */ }
+      finally { this.#wakePass = null; }
+    })();
+  }
+  /** Test hook: runs a pass and resolves when no pass is left in flight. */
+  async deliverWakes(): Promise<void> {
+    this.#kickWakes();
+    while (this.#wakePass !== null) await this.#wakePass;
+  }
+  async #runWakePass(): Promise<void> {
+    const wakes = this.#store.wakes();
+    wakes.expire(Date.now());
+    for (const wake of wakes.pendingHeads()) {
+      if (this.#shutdownStarted) return;
+      await this.#deliverWake(wake);
+    }
+  }
+  /**
+   * Admits one wake as a foreground turn of its conversation, exactly as `#continueInterruptedDelivery` admits a successor turn (provider `mcp`, the conversation's
+   * session, an idempotency key derived from the wake id). A busy conversation, a missing executor or any transient failure leaves it pending; only a condition that
+   * cannot change (user disabled, Agent gone, the conversation belongs to another Agent) drops it, with the reason.
+   */
+  async #deliverWake(wake: WakeRecord): Promise<void> {
+    const wakes = this.#store.wakes();
+    const userId = wake.userId;
+    if (!this.#isUserEnabled(userId)) { wakes.drop(userId, wake.wakeId, "user_disabled", Date.now()); return; }
+    let resolved: PersonalTaskPolicy | null;
+    try { resolved = this.#resolveAgent(userId, { ownerAccountId: wake.ownerAccountId, agentId: wake.agentId, revision: 1 }); }
+    catch (error) { wakes.recordAttempt(userId, wake.wakeId, error instanceof Error ? error.message : "agent_lookup_failed", Date.now()); return; }
+    if (resolved === null) { wakes.drop(userId, wake.wakeId, "agent_unavailable", Date.now()); return; }
+    const agent = { ownerAccountId: wake.ownerAccountId, agentId: wake.agentId, revision: Math.max(1, resolved.revision) };
+    try {
+      const view = await this.createTask(userId, { agent, input: wakeNoticeText(wake), idempotencyKey: `wake:${wake.wakeId}` }, "mcp", { conversation: wake.conversationId });
+      if (!wakes.markAdmitted(userId, wake.wakeId, view.request.requestId, Date.now())) return;
+      try { this.#watchObserver?.(userId, { type: "conversation.run_started", conversationId: wake.conversationId, ownerAccountId: wake.ownerAccountId, agentId: wake.agentId, runId: view.request.requestId, origin: "wake" }); }
+      catch { /* an event is a hint */ }
+    } catch (error) {
+      const code = error instanceof PersonalControlError ? error.code : error instanceof Error ? error.message : "admission_failed";
+      if (code === "conversation_agent_mismatch") wakes.drop(userId, wake.wakeId, "conversation_agent_mismatch", Date.now());
+      else wakes.recordAttempt(userId, wake.wakeId, String(code), Date.now());
+    }
+  }
+  /** The wake a conversation run was admitted for (`{kind, title}`), or null for every ordinary run. */
+  wakeOfRequest(userId: string, source: PersonalRequestSource): { kind: "background" | "watch"; title: string } | null {
+    if (source.provider !== "mcp") return null;
+    try {
+      const row = this.#store.wakes().byMessageId(userId, source.messageId);
+      return row === null ? null : { kind: row.sourceKind, title: row.title };
+    } catch { return null; }
   }
 
   /** Admits a background Watch wake or agent_check run onto the originating thread/destination. */
@@ -6031,7 +6147,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return this.#runEventLog.finalStatus(taskId) === "completed" ? this.#runEventLog.finalBody(taskId) : null; } catch { return null; }
   }
   /** Present once the task is final or waiting; absent while it is queued or running. */
-  #outcomeKindOf(taskId: string, source: PersonalRequestSource, status: PersonalTaskView["status"], text: string | null): { outcomeKind?: RunOutcomeKind } {
+  #outcomeKindOf(taskId: string, source: PersonalRequestSource, status: PersonalTaskView["status"], text: string | null, peerShown = false): { outcomeKind?: RunOutcomeKind } {
     if (status === "completed" && source.schedule !== undefined) {
       try {
         const occurrence = this.schedules().occurrence(source.schedule.scheduleId, source.schedule.scheduledFor);
@@ -6049,7 +6165,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const decided = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, watch: source.watch, loopCycle, provider: source.provider }), held: twin.held,
       unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown"),
       interrupted: status === "failed" && isInterruptedReason(this.#terminalReason(taskId)) });
-    const kind = refineTwinOutcome(decided, twin);
+    // `silent` is the one "nothing more to say" outcome: here the Agent's callees already answered the user and it added nothing.
+    const kind = peerShown && decided === "notify" && (text === null || isSilentResult(text)) ? "silent" : refineTwinOutcome(decided, twin);
     return kind === null ? {} : { outcomeKind: kind };
   }
   #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {
@@ -6112,12 +6229,14 @@ export class PersonalToolsService implements PersonalHttpService {
     ]).then(() => undefined).catch(() => undefined);
     this.#terminalFollowups.add(followup); void followup.finally(() => this.#terminalFollowups.delete(followup));
     this.#settleAgentThreadSchedule(tracked, final, reason);
+    this.#enqueueBackgroundWake(tracked, final, reason);
     this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
       { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
       final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");
     tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null;
     if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
     this.#retire(tracked, final);
+    this.#kickWakesSoon(); // a conversation that was busy with this run may now take its pending wake
   }
 
   /** Bounded tombstone: insertion order doubles as eviction order. */
@@ -6913,6 +7032,9 @@ export class PersonalToolsService implements PersonalHttpService {
       const text = full === null ? null : safeResult(full);
       if (text !== null) result = { text, completedAt: this.#runEventLog.terminal(taskId)?.at ?? 0 };
     }
+    // A turn that showed a callee's answer to the user and wrote nothing of its own (or only NO_REPLY) is a clean silent turn, not an empty or "NO_REPLY" answer.
+    const peerShown = status === "completed" && this.peerRepliesOf(userId, taskId).length > 0;
+    if (peerShown && result !== null && isSilentResult(result.text)) result = null;
     const selfApprovals = detail ? this.#selfApprovals.list(userId, taskId) : [];
     const mcpApprovals = detail ? this.#mcpApprovals.list(userId, taskId) : [];
     // A running task whose own status needs nothing but whose unfinished agent_call child does surfaces that need (design §5).
@@ -6931,7 +7053,7 @@ export class PersonalToolsService implements PersonalHttpService {
       ...(selfApprovals.length === 0 ? {} : { selfApprovals }),
       ...(mcpApprovals.length === 0 ? {} : { mcpApprovals }),
       ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}),
-      ...this.#outcomeKindOf(taskId, stored.source, status, result?.text ?? null),
+      ...this.#outcomeKindOf(taskId, stored.source, status, result?.text ?? null, peerShown),
       ...(this.#agentCalls === null ? {} : { collaboration: this.#collaborationView(userId, taskId) }) };
   }
   /**
@@ -8862,6 +8984,29 @@ export class PersonalToolsService implements PersonalHttpService {
     return cancelled.length;
   }
 
+  /**
+   * Where a callee's answer can be shown to the user in its own voice: only an interactive Agent API conversation turn of the user's own Agent (the app's
+   * chat). Group turns, wake turns (host-started), dry runs, rehearsals and every other origin have none, so there `direct` is never the default.
+   */
+  #peerReplySink(tracked: Tracked, stored: { source: PersonalRequestSource }): PeerReplySink | undefined {
+    const userId = principalAccountId(tracked.authority);
+    if (tracked.dryRun === true || this.#rehearsal || apiConversationOf(stored.source, userId) === null || this.#isGroupChatRun(tracked) || this.wakeOfRequest(userId, stored.source) !== null) return undefined;
+    return {
+      publish: async reply => {
+        if (tracked.final !== null || tracked.retired || this.#revoked(tracked)) return false;
+        const sink = tracked.sink ?? this.taskEventSink(tracked.requestId, userId);
+        if (sink === null) return false;
+        await sink.writeParentEvent({ kind: "peer.reply", callId: reply.callId, agent: reply.agent, remote: reply.remote, text: reply.text, at: reply.at }, { taskId: tracked.requestId, runRound: tracked.runRound, sourceSeq: 0 });
+        return true;
+      },
+    };
+  }
+
+  /** What a run showed to its user in its callees' voice, in publication order (`peerReplies` of the run view); empty for every run without direct calls. */
+  peerRepliesOf(userId: string, taskId: string): PeerReplyRecord[] {
+    try { return this.#agentCalls === null ? [] : this.#store.collaboration().peerRepliesOf(userId, taskId); } catch { return []; }
+  }
+
   /** The port one tracked parent hands to the executor (or the in-process capability) for agent_call. */
   #agentCallPort(tracked: Tracked, request?: PersonalTaskRequest) {
     const stored = request ?? this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
@@ -8887,9 +9032,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const detachedLead = this.#detachedChannel !== null && channel && tracked.authority.requester.kind === "channel_member" && tracked.ingressContext?.restricted !== true
       && this.#store.loops().byRequest(tracked.requestId) === null;
     const follows = channel ? followupOfMessageId(stored.source.messageId)?.callId : undefined;
+    const peerReplies = this.#peerReplySink(tracked, stored);
     const basePort = this.#agentCalls!.port({
       userId: principalAccountId(tracked.authority), requestId: tracked.requestId, agent: key, team, role: team === null ? null : roleOf(team, key),
-      allowRemote: tracked.ingressContext?.restricted !== true, ...(detachedLead ? { detachedLead } : {}), ...(follows === undefined ? {} : { followsCall: follows }),
+      allowRemote: tracked.ingressContext?.restricted !== true, ...(detachedLead ? { detachedLead } : {}), ...(follows === undefined ? {} : { followsCall: follows }), ...(peerReplies === undefined ? {} : { peerReplies }),
       deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
       isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
     });

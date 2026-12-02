@@ -29,6 +29,7 @@ export const STAGE_TEXT: Record<StageCode, string> = {
 };
 export const TERMINAL_CODES = ["completed", "failed", "cancelled", "not_started", "stream_lost", "partial"] as const;
 export type TerminalCode = typeof TERMINAL_CODES[number];
+export interface PeerReplyAgent { ownerAccountId: string; agentId: string; name: string }
 export type UserRunEvent =
   | { kind: "status"; code: StatusCode }
   | { kind: "stage"; code: StageCode }
@@ -37,6 +38,8 @@ export type UserRunEvent =
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
   | { kind: "user.steer"; inputId: string; text: string }
+  /** A callee Agent's answer shown to the user as its own message (`agent_call` with `reply: "direct"`); written by the parent on the caller's run, never by an executor. */
+  | { kind: "peer.reply"; callId: string; agent: PeerReplyAgent; remote: boolean; text: string; at: number }
   | { kind: "question"; text: string; interaction?: QuestionEventInteraction }
   | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 export interface SourceIdentity { taskId: string; runRound: number; sourceSeq: number }

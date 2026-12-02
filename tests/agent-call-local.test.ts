@@ -153,15 +153,17 @@ async function fixture() {
   });
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
-  expect(inner.hostCapabilities).toHaveLength(2);
+  expect(inner.hostCapabilities).toHaveLength(3);
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => { for (const n of NAMES) released.add(n); }, () => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   /** `team` runs the task under that team revision (explicit reference); omitted lets the host resolve a lone coordinated team. */
-  const start = (name: Name, options: { team?: AgentTeam } = {}) => service.createTask(USER, { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision },
-    input: `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID(),
-    ...(options.team === undefined ? {} : { team: { teamId: options.team.teamId, revision: options.team.revision } }) });
+  const start = (name: Name, options: { team?: AgentTeam; conversation?: string } = {}) => {
+    const input = { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision }, input: `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID(),
+      ...(options.team === undefined ? {} : { team: { teamId: options.team.teamId, revision: options.team.revision } }) };
+    return options.conversation === undefined ? service.createTask(USER, input) : service.createTask(USER, input, "mcp", { conversation: options.conversation });
+  };
   const until = async (id: string, pick: (view: PersonalTaskView) => boolean): Promise<PersonalTaskView> => {
     for (let i = 0; i < 1200; i += 1) { const view = await service.task(USER, id); if (pick(view)) return view; await Bun.sleep(25); }
     throw new Error("timeout: " + (await service.task(USER, id)).status);
@@ -924,3 +926,79 @@ test("managed Forward authority is durably interrupted on service restart", asyn
   await expect(reopened.invokeManagedCloudParent(USER, { ...input, taskId: next.taskId, toolUseId: "next-discovery", operation: "list", args: {} }))
     .resolves.toEqual({ targets: [] });
 });
+
+// Direct replies: in an interactive app conversation the callee's answer is the callee's own message (design 2026-11-12 addendum).
+const peerEvents = (f: Awaited<ReturnType<typeof fixture>>, id: string) => f.service.taskEventsPage(USER, id, 0, 500).events.map(logged => logged.event).filter(event => event.kind === "peer.reply");
+
+test("D1 in an app conversation the default is direct: B's answer is B's own message, A writes nothing and the turn is a clean silent completion", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.finals.ALPHA = "NO_REPLY"; f.finals.BETA = "B-FULL-ANSWER";
+  const created = await f.start("ALPHA", { conversation: "chat1" });
+  const aId = created.request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(f.results("ALPHA")[0]).toContain("B-FULL-ANSWER");
+  expect(f.results("ALPHA")[0]).toContain("reply_note");
+  expect(f.results("ALPHA")[0]).toMatch(/"reply": "direct"/);
+  // The live event is in the replayable log, once, with the full text and the callee's name.
+  const events = peerEvents(f, aId);
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ kind: "peer.reply", text: "B-FULL-ANSWER", remote: false, agent: { ownerAccountId: USER, agentId: f.agents.BETA.agentId, name: "BETA" } });
+  // The run view carries it and the turn ended silent: no "NO_REPLY" answer.
+  expect(f.service.peerRepliesOf(USER, aId)).toEqual([expect.objectContaining({ text: "B-FULL-ANSWER", name: "BETA" })]);
+  expect(done.result).toBeNull();
+  expect(done.outcomeKind).toBe("silent");
+  // A restart-style re-read (a fresh view from the stores) shows the same and publishes nothing new.
+  expect((await f.service.task(USER, aId)).outcomeKind).toBe("silent");
+  expect(peerEvents(f, aId)).toHaveLength(1);
+}, 60_000);
+
+test("D2 the asked Agent may still write its own text: both are kept, the peer reply first in the log", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.finals.ALPHA = "A-ALSO-SAYS"; f.finals.BETA = "B-FULL-ANSWER";
+  const created = await f.start("ALPHA", { conversation: "chat2" });
+  const done = await f.until(created.request.requestId, v => v.status === "completed");
+  expect(done.result?.text).toBe("A-ALSO-SAYS");
+  expect(done.outcomeKind).toBe("notify");
+  const logged = f.service.taskEventsPage(USER, created.request.requestId, 0, 500).events;
+  const peerAt = logged.findIndex(entry => entry.event.kind === "peer.reply");
+  const terminalAt = logged.findIndex(entry => entry.event.kind === "terminal");
+  expect(peerAt).toBeGreaterThanOrEqual(0);
+  expect(peerAt).toBeLessThan(terminalAt);
+}, 60_000);
+
+test("D3 a turn that is not an app conversation (a plain task) keeps today's private behaviour", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  const done = await f.until(created.request.requestId, v => v.status === "completed");
+  expect(f.results("ALPHA")[0]).not.toContain("reply");
+  expect(done.result?.text).toBe("A-DONE");
+  expect(peerEvents(f, created.request.requestId)).toEqual([]);
+  expect(f.service.peerRepliesOf(USER, created.request.requestId)).toEqual([]);
+}, 60_000);
+
+test("D4 an explicit private in an app conversation keeps today's tool result and shows nothing", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ, reply: "private" } }];
+  f.finals.ALPHA = "A-SUMMARY"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA", { conversation: "chat3" });
+  const done = await f.until(created.request.requestId, v => v.status === "completed");
+  expect(f.results("ALPHA")[0]).not.toContain("reply");
+  expect(done.result?.text).toBe("A-SUMMARY");
+  expect(peerEvents(f, created.request.requestId)).toEqual([]);
+}, 60_000);
+
+test("D5 the model is told the rule: instruction and call schema carry reply", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "list", args: {} }];
+  const created = await f.start("ALPHA", { conversation: "chat4" });
+  await f.until(created.request.requestId, v => v.status === "completed");
+  const request = f.requests.get("ALPHA")![0]!;
+  const call = request.tool_schemas.find(schema => flat(schemaName(schema)) === "agentcallcall");
+  expect(JSON.stringify(call)).toContain("direct");
+  expect(JSON.stringify(call)).toContain("private");
+  expect(request.messages.map(message => String(message.content)).join("\n")).toContain('reply:"direct"');
+}, 60_000);

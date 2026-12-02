@@ -8,6 +8,8 @@ export type StreamEventView =
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string }
   | { kind: "question"; text: string }
+  /** A known event this view does not draw (another Agent's direct reply, a steer): it only advances the cursor. */
+  | { kind: "other" }
   | { kind: "terminal"; code: string; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 
 export interface LoggedEventView { readSeq: number; at: number; event: StreamEventView }
@@ -164,6 +166,7 @@ function str(value: unknown, max: number): string {
 function streamEvent(value: unknown): StreamEventView {
   if (!isRecord(value)) throw new Error("Invalid events");
   const kind = str(value.kind, 32);
+  if (kind === "peer.reply" || kind === "user.steer") return { kind: "other" };
   if (!(EVENT_KINDS as readonly string[]).includes(kind)) throw new Error("Invalid events");
   switch (kind as typeof EVENT_KINDS[number]) {
     case "status": return { kind: "status", code: str(value.code, CODE_MAX) };

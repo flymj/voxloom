@@ -220,7 +220,10 @@ async function fixture(options: { delegated?: boolean; markInstructions?: boolea
   side.activateCandidate(claim, attempt, candidate.generation, identity, [{ id: "dws", ready: true, reason: null }]);
   side.releaseClaim(claim);
 
-  const start = (name: AgentName, text: string) => service.createTask(USER, { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision }, input: `${marker(name)} ${text}`, idempotencyKey: randomUUID() });
+  const start = (name: AgentName, text: string, conversation?: string) => {
+    const input = { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision }, input: `${marker(name)} ${text}`, idempotencyKey: randomUUID() };
+    return conversation === undefined ? service.createTask(USER, input) : service.createTask(USER, input, "mcp", { conversation });
+  };
   const until = async (id: string, pick: (view: PersonalTaskView) => boolean, ms = 80_000): Promise<PersonalTaskView> => {
     const limit = Date.now() + ms;
     for (;;) {
@@ -297,6 +300,31 @@ test("a) A calls B through the executor; B answers; A's next turn sees the resul
   expect(aView.collaboration?.children[0]).toMatchObject({ childRequestId: bId, state: "completed", targetAgentId: f.agents.BETA.agentId, depth: 1 });
   expect(f.runRefs).toHaveLength(2); // both runs went through the executor child
   expect(hostStarts!).toHaveBeenCalledTimes(0);
+}, 90_000);
+
+test("a2) through the executor link an app conversation answers in B's own voice (reply direct by default); a plain task stays private", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [() => ({ tool: "agent_call.call", args: { target: target(f, "BETA"), message: `${marker("BETA")} ${REQ}` } })];
+  f.upstream.finals.ALPHA = "NO_REPLY"; f.upstream.finals.BETA = "B-OWN-VOICE";
+  const aId = (await f.start("ALPHA", "ask beta", "executor-chat")).request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.results[0]).toContain("B-OWN-VOICE");
+  expect(f.upstream.seen.ALPHA.results[0]).toContain("reply_note");
+  expect(f.service.peerRepliesOf(USER, aId)).toEqual([expect.objectContaining({ text: "B-OWN-VOICE", remote: false })]);
+  expect(f.service.taskEventsPage(USER, aId, 0, 200).events.filter(entry => entry.event.kind === "peer.reply")).toHaveLength(1);
+  expect(done.result).toBeNull();
+  expect(done.outcomeKind).toBe("silent");
+}, 90_000);
+
+test("a3) the same call from a plain (non-conversation) task through the executor shows nothing and carries no reply fields", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [() => ({ tool: "agent_call.call", args: { target: target(f, "BETA"), message: `${marker("BETA")} ${REQ}` } })];
+  f.upstream.finals.ALPHA = "A-FINAL"; f.upstream.finals.BETA = "B-RESULT";
+  const aId = (await f.start("ALPHA", "ask beta")).request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.results[0]).not.toContain("reply");
+  expect(done.result?.text).toBe("A-FINAL");
+  expect(f.service.peerRepliesOf(USER, aId)).toEqual([]);
 }, 90_000);
 
 test("f) A finds and describes a peer through the executor: the card fields reach the model", async () => {

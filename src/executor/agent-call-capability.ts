@@ -64,6 +64,7 @@ const target = {
 const message = { type: "string", minLength: 1, maxLength: AGENT_CALL_LIMITS.messageMaxChars } as const;
 const waitSeconds = { type: "integer", minimum: 0, maximum: AGENT_CALL_LIMITS.maxWaitSeconds } as const;
 const callId = { type: "string", pattern: UUID_PATTERN } as const;
+const reply = { type: "string", enum: ["direct", "private"], description: "谁来回答用户。direct：对方的完整回答会作为它自己的消息直接展示给用户，你不要复述（用户要你转告、问一下、让某个 Agent 回答或聊天时用，应用内对话里是默认值）；private：对方的回答只交给你，由你向用户作答（用户明确要你自己的答案——总结、对比、合并、翻译、评判——或对方的输出只是你的中间输入时用）。" } as const;
 // Structured hand-off and artifact revisions (from agent_artifacts) the callee may read; the parent enforces bounds and access.
 const data = { type: "object" } as const;
 const artifacts = { type: "array", maxItems: 32, items: { type: "string", pattern: UUID_PATTERN } } as const;
@@ -85,12 +86,12 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
         parameters: { type: "object", additionalProperties: false, required: ["target"], properties: { target } },
       },
       call: {
-        description: "把一项明确的子任务交给另一个 Agent 并等待结果。target 来自 list；message 要写清范围和完成标准；wait_seconds 为最长等待秒数（默认 120，最大 600）；dry_run 为 true 时仅允许只读试运行并拦截记录写操作到 blocked_writes。返回 call_id 与 state：completed 时 result_text 是对方的答复；still_waiting 为 true 表示尚未完成，请用 wait 继续等；input_required 时 question 是对方的问题，用 send_input 回答。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, wait_seconds: waitSeconds, dry_run: { type: "boolean" } } },
+        description: "把一项明确的子任务交给另一个 Agent 并等待结果。target 来自 list；message 要写清范围和完成标准；wait_seconds 为最长等待秒数（默认 120，最大 600）；dry_run 为 true 时仅允许只读试运行并拦截记录写操作到 blocked_writes；reply 决定谁来回答用户（见参数说明）。返回 call_id 与 state：completed 时 result_text 是对方的答复，reply 为 direct 时它已作为对方自己的消息展示给用户（见 reply_note，不要复述）；still_waiting 为 true 表示尚未完成，请用 wait 继续等；input_required 时 question 是对方的问题，用 send_input 回答。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, wait_seconds: waitSeconds, reply, dry_run: { type: "boolean" } } },
       },
       submit: {
-        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。dry_run 为 true 时仅允许只读试运行并拦截写操作；detached 为 true 时是后台派发：本轮结束后子任务继续运行，完成或需要你回答时系统会以「系统通知」开启新的一轮告诉你；只用于用户不必等的长任务（先告知用户已转入后台再结束本轮），当前回答要用的结果不要后台派发；仅部分会话支持，同一会话最多 4 个，后台任务不能再后台派发。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, detached: { type: "boolean" }, dry_run: { type: "boolean" } } },
+        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。reply 决定谁来回答用户（见参数说明），direct 的回答在你用 get / wait 读到它完成时展示给用户（后台派发 detached 不能用 direct）。dry_run 为 true 时仅允许只读试运行并拦截写操作；detached 为 true 时是后台派发：本轮结束后子任务继续运行，完成或需要你回答时系统会以「系统通知」开启新的一轮告诉你；只用于用户不必等的长任务（先告知用户已转入后台再结束本轮），当前回答要用的结果不要后台派发；仅部分会话支持，同一会话最多 4 个，后台任务不能再后台派发。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, detached: { type: "boolean" }, reply, dry_run: { type: "boolean" } } },
       },
       wait: {
         description: "继续等待一次之前的调用，最多 wait_seconds 秒（默认 120，最大 600）。返回当前 state；仍未完成时 still_waiting 为 true。",

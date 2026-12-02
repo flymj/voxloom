@@ -41,7 +41,9 @@ export type AccountEventBody =
   | { type: "change.pending"; changeId: string }
   | { type: "change.settled"; changeId: string; state: Exclude<AccountChangeState, "pending"> }
   | { type: "watch.changed"; watchId: string; status: string }
-  | { type: "watch.triggered"; watchId: string; status: string; title: string; ownerAccountId: string; agentId: string; conversationId: string | null };
+  | { type: "watch.triggered"; watchId: string; status: string; title: string; ownerAccountId: string; agentId: string; conversationId: string | null }
+  /** `capabilities.conversationWake`: a run began in a conversation without the client having started it (`origin: "wake"`, the Agent was woken by finished background work): attach to `runId`. */
+  | { type: "conversation.run_started"; conversationId: string; ownerAccountId: string; agentId: string; runId: string; origin: "wake" };
 
 export type AccountEvent = AccountEventBody & { seq: number; at: number };
 /** `ready`: first frame of every stream, carrying the account's newest cursor. `reset`: the cursor is unusable; re-read everything, then continue from `seq`. */

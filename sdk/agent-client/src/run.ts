@@ -157,6 +157,22 @@ export function supportsGroupA2aMembers(meta: Meta): boolean {
   return meta?.capabilities?.groupA2aMembers === true;
 }
 
+/**
+ * True when the engine wakes a conversation's Agent when background work finishes (`conversationWake`, SDK 1.4.27): the `conversation.run_started` account event,
+ * and history entries with `origin: "wake"` / `wake`. Older engines never start a turn by themselves.
+ */
+export function supportsConversationWake(meta: Meta): boolean {
+  return meta?.capabilities?.conversationWake === true;
+}
+
+/**
+ * True when the engine shows another Agent's answer as that Agent's own message (`peerReplies`, SDK 1.4.28): `RunView.peerReplies`, the `peer.reply` run event, and a turn
+ * that ends `outcomeKind: "silent"` when the asked Agent added nothing. Older engines never show a callee's answer except through the asked Agent's own text.
+ */
+export function supportsPeerReplies(meta: Meta): boolean {
+  return meta?.capabilities?.peerReplies === true;
+}
+
 /** True when the server lets other people join groups (`groupInvitations`, SDK 1.4.22): invitations, roles, leaving, the owner's controls, presence. */
 export function supportsGroupInvitations(meta: Meta): boolean {
   return meta?.capabilities?.groupInvitations === true && typeof meta.engine?.id === "string";

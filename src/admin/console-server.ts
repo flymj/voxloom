@@ -1515,6 +1515,7 @@ export async function startAdminConsole(options: {
           store: service.watches(),
           mcpHost: mcpMount,
           admit: async (userId, input) => ({ requestId: (await service.admitWatchTask(userId, input)).request.requestId }),
+          enqueueWake: (userId, input) => service.enqueueWatchWake(userId, input),
           isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
           loadAgent: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
           resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },

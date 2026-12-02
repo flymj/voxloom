@@ -223,6 +223,11 @@ export interface RunView {
   mcpApprovals: McpApprovalInfo[];
   /** The Changes this run's model proposed; present only when there are any (revision 4). */
   changes?: ChangeInfo[];
+  /** The answers other Agents gave in their own voice during this run, oldest first (SDK 1.4.28); absent when there are none. */
+  peerReplies?: PeerReply[];
+  /** `wake` when this run is the turn that woke the Agent with finished background work (SDK 1.4.27); absent for every other run. */
+  origin?: "wake";
+  wake?: WakeInfo;
   cancellationRequested: boolean;
   /** The conversation this run belongs to, or null (Agent API revision 2). */
   conversation: string | null;
@@ -260,6 +265,13 @@ export interface RunArtifact {
   source?: Record<string, unknown>;
 }
 
+/**
+ * A callee Agent's answer shown to the user in its own voice (SDK 1.4.28, `capabilities.peerReplies`): the user asked the Agent of this turn to ask or talk to
+ * another Agent, and that Agent's full answer is its own message in the turn, which the asked Agent does not repeat. `remote` is true for an imported (A2A / Qoder)
+ * Agent. `callId` is unique per reply (use it to de-duplicate a live event against `RunView.peerReplies`).
+ */
+export interface PeerReply { callId: string; agent: { ownerAccountId: string; agentId: string; name: string }; remote: boolean; text: string; at: number }
+
 export type KnownRunEvent =
   | { kind: "status"; code: string }
   | { kind: "stage"; code: string }
@@ -268,6 +280,8 @@ export type KnownRunEvent =
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
   | { kind: "user.steer"; inputId: string; text: string }
+  /** SDK 1.4.28 (`capabilities.peerReplies`): another Agent's answer, shown to the user as that Agent's own message. Same payload as {@link PeerReply}. */
+  | ({ kind: "peer.reply" } & PeerReply)
   | { kind: "question"; text: string; interaction?: { token: string; choices: string[] } }
   | { kind: "terminal"; code: string; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 
@@ -319,7 +333,14 @@ export interface ConversationInfo {
 
 /** One turn of a conversation: what the user typed (empty for a scheduled routine run) and the run that answered. */
 export interface ChatProgressNote { id: string; at: number; text: string }
-export interface ConversationTurn { input: string; run: RunView; origin?: "user" | "routine"; progress?: ChatProgressNote[]; steers?: ChatProgressNote[] }
+/**
+ * `origin` `wake` (SDK 1.4.27, `capabilities.conversationWake`): a turn the engine started to wake the Agent when background work it launched finished;
+ * `input` is empty (the notice is host-written, not something the user typed), `wake` says what finished and `run` is the Agent's reply, streamed like any run.
+ * Treat an unknown origin as a turn without a user bubble.
+ */
+export interface ConversationTurn { input: string; run: RunView; origin?: "user" | "routine" | "wake"; wake?: WakeInfo; progress?: ChatProgressNote[]; steers?: ChatProgressNote[] }
+/** What a wake turn is about: a background task (`run_in_background`) or a Watch; `title` is the task's or watch's own short title. */
+export interface WakeInfo { kind: "background" | "watch"; title: string }
 
 /** Owner-visible delivery metadata for Agent API chat, without a message body or any tool data. */
 export interface AgentExchange {
@@ -393,7 +414,9 @@ export type AccountEvent =
   /** Generic background Watch state changed (`capabilities.watches`); re-read `listWatches()`. */
   | { type: "watch.changed"; seq: number; at: number; watchId: string; status: WatchStatus }
   /** A background Watch triggered, expired or failed (`capabilities.watches`). */
-  | { type: "watch.triggered"; seq: number; at: number; watchId: string; status: WatchStatus; title: string; ownerAccountId: string; agentId: string; conversationId: string | null };
+  | { type: "watch.triggered"; seq: number; at: number; watchId: string; status: WatchStatus; title: string; ownerAccountId: string; agentId: string; conversationId: string | null }
+  /** SDK 1.4.27 (`capabilities.conversationWake`): the engine began a turn in a conversation by itself to wake the Agent; attach to `runId` (`run`/`conversation` handles, `events(runId)`). */
+  | { type: "conversation.run_started"; seq: number; at: number; conversationId: string; ownerAccountId: string; agentId: string; runId: string; origin: "wake" };
 /**
  * `ready`: the stream is open and `seq` is the newest cursor (list after this to miss nothing). `reset`: the resume cursor was too old
  * (or from another server run), events may have been missed: re-read everything; the stream continues from `seq`.

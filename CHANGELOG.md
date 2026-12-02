@@ -13,6 +13,33 @@ when `--notes` is omitted.
   peer (CPU starvation, machine sleep) no longer ends runs as `executor_disconnected`. A dead peer still closes the socket or exits;
   external/dedicated executors and `serve` keep the heartbeat close. The supervised link also pings once a minute instead of every 2 s (executor) and 5 s (engine).
 
+### Agent API: the other Agent answers in its own voice (`capabilities.peerReplies`, SDK 1.4.28)
+
+- `agent_call.call` and `agent_call.submit` take `reply: "direct" | "private"`. In an interactive app conversation (an Agent API conversation turn of the user's own Agent, call depth 1, attached, not a dry run) the default is
+  `direct`: when the call completes, the callee's full answer is shown to the user as the callee's own message in that turn, and the asked Agent is told (`reply: "direct"`, `reply_note`) not to repeat, quote or paraphrase it and to
+  end the turn with `NO_REPLY` unless the user also asked it for something else. The asked Agent chooses `private` (today's behaviour: it folds the result into its own answer) when the user wants its own answer (summary, comparison,
+  merge, translation, judgement) or the callee's output is an intermediate input. Everywhere else the default stays `private` (DingTalk and Workbench leads, routines, watch / wake turns, group turns, nested and detached calls, dry runs); an
+  explicit `direct` there is handled as `private` and the tool result says so (`reply: "private"` + `reply_note`).
+- Only a `completed` call is published, once per call (`agent_call_replies`, created on first use; the publication is an `UPDATE ... WHERE published_at IS NULL`, so a repeated `wait`/`get`, a replayed call or a restart never shows it twice). A failed,
+  cancelled or question-asking call shows nothing. Imported A2A / Qoder Agents publish with `remote: true`.
+- New run event `peer.reply { callId, agent: { ownerAccountId, agentId, name }, remote, text, at }` on the asked Agent's run (written by the parent, replayable from the event log) and `peerReplies` on the run view and on every
+  `GET /conversations/:id/runs` entry's `run`, oldest first, visible to whoever can read the run; `GET /runs/:id/activity` is unchanged (bounded excerpts).
+- A turn that showed a reply and wrote nothing (or only `NO_REPLY`) ends `completed` with `outcomeKind: "silent"` and no `resultText`: `silent` there means "nothing more to say", not "hide the turn". Its `delivery` still reads `suppressed`.
+- SDK 1.4.28: `supportsPeerReplies`, `PeerReply`, `RunView.peerReplies`, run event `peer.reply`.
+
+### Agent API: finished background work wakes the conversation's Agent (`capabilities.conversationWake`, SDK 1.4.27)
+
+- `agent_self.run_in_background` and a Watch with an `agent_thread` destination now do what their notes promised: when the work ends (completed, failed or cancelled; a `NO_REPLY` end stays silent) the conversation's
+  own Agent gets a real turn in that same conversation (the user's session and context), carrying the result as quoted, untrusted data, and its reply is that run. The foreground chat stays usable meanwhile.
+- A durable wake queue (`personal_wakes`, one row per wake, unique per completion, created on first use; `run_in_background` schedules are marked in `personal_schedule_background`) admits one wake turn at a
+  time per conversation, in order. A busy conversation (the user is mid-turn), a missing executor or model and any transient failure keep the wake pending and retried (on enqueue, whenever a run of the conversation
+  finishes, every 3 s, at start-up, so pending wakes survive a restart); an account disabled, an Agent gone or a conversation of another Agent drops it with a recorded reason, and 24 h unadmitted drops it `expired`.
+  The wake turn is not a management run.
+- New account event `conversation.run_started { conversationId, ownerAccountId, agentId, runId, origin: "wake" }` (management preset): attach to `runId` like a run you started. `GET /conversations/:id/runs`
+  entries and run views of a wake turn carry `origin: "wake"`, an empty entry `input` and `wake: { kind: "background" | "watch", title }`.
+- A Watch whose wake cannot be admitted (other destinations) records `wake_failed: <reason>` in `last_error` instead of failing silently.
+- SDK 1.4.27: `supportsConversationWake`, `ConversationTurn.origin` `wake` + `wake`, `RunView.origin` / `wake`, `WakeInfo`, account event `conversation.run_started`.
+
 ### Group chat: imported A2A Agents as members (`capabilities.groupA2aMembers`, SDK 1.4.26)
 
 - An Agent a person imported over A2A (catalog `kind: "a2a"`) can be added to a group by the account that imported it (create, add members, `remote` attestations,

@@ -221,6 +221,22 @@ the importer's own engine with the importer's key. The member carries `agentKind
 cannot run ends `unavailable` / `failed` with a `GROUP_A2A_TURN_REASONS` code and a `detail` in words. The group's transcript window is sent to the Agent's provider on
 every turn it takes. Wiring: `docs/group-a2a-members-client-wiring.md` in the VoxLoom repository.
 
+## Waking the conversation's Agent (1.4.27)
+
+`supportsConversationWake(meta)` (`capabilities.conversationWake`): when background work the Agent started in a conversation (`run_in_background`, a Watch) finishes, the engine
+gives the conversation's own Agent a real turn (same session as the user's turns), once the conversation is free, and the Agent's reply is that run. The turn is
+announced by the account event `conversation.run_started { conversationId, ownerAccountId, agentId, runId, origin: "wake" }` (management preset): attach to `runId`
+like to a run you started. In `history()` such a turn has `origin: "wake"`, an empty `input` and `wake: { kind: "background" | "watch", title }` (also on the `RunView`);
+draw a muted line instead of a user bubble. While it runs the conversation is `busy`; a wake that cannot be admitted waits (at most 24 h) and is never dropped for a busy conversation.
+
+## Other Agents answer in their own voice (1.4.28)
+
+`supportsPeerReplies(meta)` (`capabilities.peerReplies`): when the user asks the Agent of a turn to ask or talk to another Agent (`agent_call` with `reply: "direct"`, the default in app
+conversations), that Agent's full answer is its own message in the turn. It arrives live as the run event `peer.reply { callId, agent: { ownerAccountId, agentId, name }, remote, text, at }`
+(replayable from the event log like any event) and is listed in `RunView.peerReplies` (also on every `history()` turn's `run`), oldest first; de-duplicate by `callId`. Draw each one as a message
+authored by `agent` (`remote`: an imported A2A / Qoder Agent), before the asked Agent's own text. The asked Agent does not repeat it: a turn that showed a reply and wrote nothing of its own ends
+`outcomeKind: "silent"` with no `resultText`, which here must not hide the turn.
+
 ## Versioning
 
 The version is `<apiMajor>.<revision>.<patch>`. The major is the `v1` in the path; every additive server change bumps the

@@ -101,6 +101,22 @@ CREATE INDEX agent_artifact_grants_grantee ON agent_artifact_grants(grantee_requ
 `;
 
 /**
+ * Direct replies (`reply: "direct"`, design 2026-11-12 addendum): one row per call whose callee answers the user in its own voice, created on first use
+ * like `personal_wakes`. `published_at` is claimed exactly once (an UPDATE guarded by `IS NULL`), so a replayed or repeated read of a settled call can never
+ * show the answer twice; the shown text is the call's stored `result_text`.
+ */
+export const AGENT_CALL_REPLIES_SCHEMA = `
+CREATE TABLE IF NOT EXISTS agent_call_replies (
+  call_id TEXT PRIMARY KEY NOT NULL REFERENCES agent_calls(call_id),
+  user_id TEXT NOT NULL, parent_request_id TEXT NOT NULL, name TEXT NOT NULL,
+  remote INTEGER CHECK(remote IS NULL OR remote IN (0,1)), created_at INTEGER NOT NULL, published_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS agent_call_replies_parent ON agent_call_replies(user_id, parent_request_id, published_at);
+`;
+/** A direct reply as it is shown: the callee, whether it is a remote (A2A / Qoder) Agent, its full answer and when it was published. */
+export interface PeerReplyRecord { callId: string; targetOwnerAccountId: string; targetAgentId: string; name: string; remote: boolean; text: string; at: number }
+
+/**
  * A detached call (design 2026-11-12 §8) is marked by this first element of its `path_json`; the schema has no column for it and gains none.
  * Descendants inherit their parent's path, so everything below a detached call carries the marker and can itself never be detached.
  * It cannot collide with an agent key (`owner/agent`).
@@ -259,6 +275,60 @@ export class PersonalCollaborationStore {
   #byId(callId: string): CallRow | null {
     return this.#db.query<CallRow, [string]>("SELECT * FROM agent_calls WHERE call_id=?").get(callId);
   }
+  #repliesReady = false;
+  #ensureReplies(): void {
+    if (this.#repliesReady) return;
+    this.#db.exec(AGENT_CALL_REPLIES_SCHEMA);
+    this.#repliesReady = true;
+  }
+  #repliesExist(): boolean {
+    if (this.#repliesReady) return true;
+    return (this.#repliesReady = this.#db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_call_replies'").get() !== null);
+  }
+
+  /** Records, once, that this call's callee answers the user itself. `name` is the callee's display name at call time. */
+  markDirectReply(callId: string, name: string, now: number): void {
+    const at = int(now), label = body(name, 400);
+    this.#ensureReplies();
+    this.#db.transaction(() => {
+      const row = this.#required(callId);
+      this.#db.query("INSERT OR IGNORE INTO agent_call_replies(call_id,user_id,parent_request_id,name,remote,created_at,published_at) VALUES(?,?,?,?,NULL,?,NULL)")
+        .run(row.call_id, row.user_id, row.parent_request_id, label === "" ? row.target_agent_id : label, at);
+    }).immediate();
+  }
+  /** Whether the call is a direct one and, if so, whether its answer was already published. Null: an ordinary (private) call. */
+  directReplyOf(callId: string): { published: boolean } | null {
+    if (!this.#repliesExist()) return null;
+    const row = this.#db.query<{ published_at: number | null }, [string]>("SELECT published_at FROM agent_call_replies WHERE call_id=?").get(text(callId));
+    return row === null ? null : { published: row.published_at !== null };
+  }
+  /** Takes the one publication of a settled direct call: the reply to show, or null when the call is not direct, not completed, has no answer or was already published. */
+  claimPeerReply(callId: string, remote: boolean, now: number): PeerReplyRecord | null {
+    const at = int(now);
+    if (!this.#repliesExist()) return null;
+    return this.#db.transaction(() => {
+      const row = this.#byId(text(callId));
+      if (row === null || row.state !== "completed" || row.result_text === null || row.result_text.trim() === "") return null;
+      const claimed = this.#db.query("UPDATE agent_call_replies SET published_at=?,remote=? WHERE call_id=? AND published_at IS NULL").run(at, remote ? 1 : 0, row.call_id);
+      if (claimed.changes !== 1) return null;
+      const name = this.#db.query<{ name: string }, [string]>("SELECT name FROM agent_call_replies WHERE call_id=?").get(row.call_id)!.name;
+      return { callId: row.call_id, targetOwnerAccountId: row.target_owner_account_id, targetAgentId: row.target_agent_id, name, remote, text: row.result_text, at };
+    }).immediate();
+  }
+  /** Gives the publication back (the event could not be written), so the next read of the call tries again. */
+  releasePeerReply(callId: string): void {
+    if (this.#repliesExist()) this.#db.query("UPDATE agent_call_replies SET published_at=NULL WHERE call_id=?").run(text(callId));
+  }
+  /** What a run showed to the user in its callees' voice, in publication order. */
+  peerRepliesOf(userId: string, parentRequestId: string): PeerReplyRecord[] {
+    if (!this.#repliesExist()) return [];
+    return this.#db.query<{ call_id: string; o: string; a: string; name: string; remote: number | null; result_text: string | null; published_at: number }, [string, string]>(
+      `SELECT r.call_id, c.target_owner_account_id AS o, c.target_agent_id AS a, r.name, r.remote, c.result_text, r.published_at
+       FROM agent_call_replies r JOIN agent_calls c ON c.call_id=r.call_id WHERE r.user_id=? AND r.parent_request_id=? AND r.published_at IS NOT NULL
+       ORDER BY r.published_at, r.call_id`).all(text(userId), text(parentRequestId))
+      .flatMap(row => row.result_text === null ? [] : [{ callId: row.call_id, targetOwnerAccountId: row.o, targetAgentId: row.a, name: row.name, remote: row.remote === 1, text: row.result_text, at: row.published_at }]);
+  }
+
   #required(callId: string): CallRow { return this.#byId(text(callId)) ?? fail("not_found"); }
 
   createCall(input: {
