@@ -804,6 +804,30 @@ describe("session end", () => {
     await expect(awaited).rejects.toThrow("executor_disconnected");
     await expect(server.dispatchRun(dispatchArgs())).rejects.toThrow("executor_unavailable");
   });
+  test("an infinite missLimit keeps a silent session and its runs; a closed socket still drops them and a new executor connects", async () => {
+    const { server, dir, ended, dropped } = await startServer({ heartbeat: { intervalMs: 20, missLimit: Number.POSITIVE_INFINITY } });
+    const first = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    await first.channel.call("personal.bindRun", { runRef, ...IDS });
+    first.mute();
+    await tick(400);
+    expect(server.isLive()).toBe(true);
+    expect(ended).toEqual([]);
+    expect(dropped).toEqual([]);
+    expect(server.failureOf(runRef)).toBeNull();
+    // A genuinely live (even if silent) session still wins over a newcomer.
+    const intruder = await connectExecutor(dir);
+    await tick(100);
+    expect(server.isLive()).toBe(true);
+    intruder.close();
+    // The OS closing the socket is what ends the session.
+    first.close();
+    await until(() => !server.isLive());
+    expect(ended).toEqual([ADMISSION]);
+    expect(server.failureOf(runRef)).toBe("executor_disconnected");
+    await connectReady(server, dir);
+    expect(server.isLive()).toBe(true);
+  });
   test("a healthy executor stays live across several heartbeats", async () => {
     const { server, dir } = await startServer({ heartbeat: { intervalMs: 20, missLimit: 2 } });
     await connectReady(server, dir);

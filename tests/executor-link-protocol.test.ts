@@ -861,6 +861,25 @@ test("heartbeat: missing pongs close the channel with link_heartbeat_lost", asyn
   expect((await pending).code).toBe("link_closed");
 });
 
+test("heartbeat: an infinite missLimit never closes a muted peer, keeps pinging, and a later pong still settles", async () => {
+  const pair = await pairOf();
+  const pings = () => pair.wire.map((b) => Buffer.from(b).toString("utf8")).join("").split('"type":"ping"').length - 1;
+  const stop = pair.server.startHeartbeat(10, Number.POSITIVE_INFINITY);
+  pair.mute();
+  await tick(150);
+  expect(pair.server.isClosed).toBe(false);
+  expect(pair.server.closeCode).toBeNull();
+  const before = pings();
+  await tick(60);
+  expect(pings()).toBeGreaterThan(before);
+  // The peer wakes up: its pong for the pending probe is accepted and the link is still usable.
+  const lastSeen = pair.server.lastReceivedAt;
+  pair.server.receive(encodeMessage({ type: "pong", n: 1 }));
+  expect(pair.server.lastReceivedAt).toBeGreaterThanOrEqual(lastSeen);
+  expect(pair.server.isClosed).toBe(false);
+  stop();
+});
+
 // -------------------------------------------------- bun socket transport
 
 test("BunSocketTransport: partial writes are continued on drain, in order", async () => {

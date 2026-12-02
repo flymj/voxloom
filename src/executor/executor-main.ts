@@ -75,7 +75,7 @@ import { ExecutorParkFile } from "./park-file.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 import { mcpMountInstruction, mcpMountServerName, type McpRunGrant } from "./mcp-mount.ts";
-import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
+import { LinkChannel, SUPERVISED_HEARTBEAT_INTERVAL_MS, bunLinkSocketHandlers } from "./link-channel.ts";
 import { personalToolsDeadline } from "../runtime/run-deadline.ts";
 import { z } from "zod";
 import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
@@ -400,6 +400,14 @@ const FINAL_RUN_GRACE_MS = 30_000;
 
 /** Set by `voxloom up` only: the executor's stdin is a pipe held by its supervisor; EOF means the supervisor is gone. */
 export const EXECUTOR_LIFELINE_ENV = "VOXLOOM_EXECUTOR_LIFELINE";
+
+/**
+ * Heartbeat of the executor's side of the link. A supervised child (lifeline env) never closes for missed pongs: a stalled but alive
+ * parent must not cost the link, and a dead one closes the socket. Any other executor closes after the default 30 s window.
+ */
+export function startLinkHeartbeat(channel: LinkChannel, environment: Readonly<Record<string, string | undefined>> = process.env): () => void {
+  return environment[EXECUTOR_LIFELINE_ENV] === "stdin" ? channel.startHeartbeat(SUPERVISED_HEARTBEAT_INTERVAL_MS, Number.POSITIVE_INFINITY) : channel.startHeartbeat(2_000);
+}
 
 /**
  * Supervised mode (personal mode, design 2026-11-14 D11): when stdin reaches EOF the executor shuts down exactly as on
@@ -1355,7 +1363,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     if (connected === null || channel === null) return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable);
     const live: LinkChannel = channel;
     try { await live.ready; } catch { return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable); }
-    live.startHeartbeat(2_000);
+    startLinkHeartbeat(live);
     // Fetched on every start (and on every reconnect), before the Runtime reads its model config.
     try {
       writeModelConfig(paths, linkSchemas.modelConfig.parse(await live.call(PARENT_METHODS.modelConfig, {}, { result: linkSchemas.modelConfig })));
@@ -1422,7 +1430,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           if (handshake === "signal") { try { attempt.close(); } catch { /* gone */ } return { kind: "signal" }; }
           if (handshake === "ready") {
             try {
-              attempt.startHeartbeat(2_000);
+              startLinkHeartbeat(attempt);
               // Adopt before the config fetch: the parent may dispatch as soon as the handshake is done.
               channel = attempt;
               try { writeModelConfig(paths, linkSchemas.modelConfig.parse(await attempt.call(PARENT_METHODS.modelConfig, {}, { result: linkSchemas.modelConfig }))); }

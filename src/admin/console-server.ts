@@ -1,3 +1,4 @@
+import { SUPERVISED_HEARTBEAT_INTERVAL_MS } from "../executor/link-channel.ts";
 import { WorkbenchLoopTransport } from '../loops/workbench-transport.ts';
 import { startWorkbenchLoopConsumer } from '../loops/workbench-gateway.ts';
 import { WorkbenchGroupSharing } from '../channels/workbench/group-sharing.ts';
@@ -1550,6 +1551,8 @@ export async function startAdminConsole(options: {
         const modelSync = options.executor?.modelSync;
         modelSync?.readServed(() => executorLink?.modelConfigServed() ?? null);
         executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root,
+          // `voxloom up` supervises this child on the same machine: a dead child is seen by the OS (socket close) and the supervisor, so silence never closes the link.
+          supervised: options.executor?.mode === "local",
           // The executor just read the configuration: `GET /models` now answers `executorCurrent` and the account stream says `models.changed`.
           onModelConfigServed: () => { modelSync?.served(); nudgeAgentEvents(); } });
         for (const entry of executorPool.executors) {
@@ -2921,6 +2924,8 @@ export async function startPersonalExecutorLink(input: {
   platformRoot: string;
   /** Token/grant principal; a dedicated executor has its own so sessions never revoke each other's tokens. */
   principal?: string;
+  /** True only for the child `voxloom up` supervises on this machine: pings continue but the link is never closed for missed pongs. */
+  supervised?: boolean;
   /** Called when the executor has just been served its model configuration. */
   onModelConfigServed?: () => void;
 }): Promise<ExecutorLinkServer | null> {
@@ -2931,6 +2936,7 @@ export async function startPersonalExecutorLink(input: {
     const proxyHandle = () => ensureLlmProxy(input.platformRoot);
     return await startExecutorLinkServer({
       linkDir: config.linkDir, linkGroupGid: config.linkGroupGid, secret,
+      ...(input.supervised === true ? { heartbeat: { intervalMs: SUPERVISED_HEARTBEAT_INTERVAL_MS, missLimit: Number.POSITIVE_INFINITY } } : {}),
       parentPort: input.callbacks.parentPort, endRun: input.callbacks.endRun, readiness: input.callbacks.readiness,
       ...(input.callbacks.nativeCli !== undefined ? { nativeCli: input.callbacks.nativeCli } : {}),
       onRunDropped: input.callbacks.onRunDropped,

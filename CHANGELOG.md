@@ -9,6 +9,9 @@ when `--notes` is omitted.
 ## Unreleased
 
 - Update the FlyClaw Runtime release pin to `0578f861`.
+- Personal mode: the supervised executor link no longer closes after 30 s without a pong (`link_heartbeat_lost`), so a stalled but alive
+  peer (CPU starvation, machine sleep) no longer ends runs as `executor_disconnected`. A dead peer still closes the socket or exits;
+  external/dedicated executors and `serve` keep the heartbeat close. The supervised link also pings once a minute instead of every 2 s (executor) and 5 s (engine).
 
 ### Group chat: imported A2A Agents as members (`capabilities.groupA2aMembers`, SDK 1.4.26)
 

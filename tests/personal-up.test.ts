@@ -13,7 +13,7 @@ import { acquireInstanceLock, InstanceLockHeld } from "../src/personal/instance-
 import { OwnerRefused, resolveOwner, usernameFromOs } from "../src/personal/owner.ts";
 import { rotateLocalKey } from "../src/personal/local-key.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor } from "../src/personal/local-executor.ts";
-import { EXECUTOR_LIFELINE_ENV, watchExecutorLifeline } from "../src/executor/executor-main.ts";
+import { EXECUTOR_LIFELINE_ENV, startLinkHeartbeat, watchExecutorLifeline } from "../src/executor/executor-main.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -195,6 +195,14 @@ test("supervisor: restarts with backoff, resets after a stable run, gives up as 
   const count = spawns;
   await Bun.sleep(30);
   expect(spawns).toBe(count);
+});
+
+test("executor heartbeat: a supervised child (lifeline env) never closes for missed pongs; any other executor keeps the default window", () => {
+  const calls: Array<[number, number | undefined]> = [];
+  const channel = { startHeartbeat: (interval: number, limit?: number) => { calls.push([interval, limit]); return () => {}; } };
+  startLinkHeartbeat(channel as never, { [EXECUTOR_LIFELINE_ENV]: "stdin" });
+  startLinkHeartbeat(channel as never, {});
+  expect(calls).toEqual([[60_000, Number.POSITIVE_INFINITY], [2_000, undefined]]);
 });
 
 async function spawnExecutor(extra: Record<string, string>) {

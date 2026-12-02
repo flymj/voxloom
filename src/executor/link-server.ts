@@ -530,6 +530,7 @@ export interface ExecutorLinkServerOptions {
    * that never bound: E4 releases that run's store slot here. Runs the owner releases or whose dispatch fails are not reported.
    */
   onRunDropped?: (runRef: string) => void;
+  /** Ping period and consecutive misses before `link_heartbeat_lost`; `missLimit: Infinity` never closes for silence. Default 5 s / 30 s window. */
   heartbeat?: { intervalMs: number; missLimit: number };
   onSessionChange?: (live: boolean) => void;
   /** Called after the executor was served its model configuration (it has just picked it up). */
@@ -750,6 +751,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   let current: Session | null = null;
   const tombstones = new Map<string, "executor_disconnected">();
+  // missLimit may be Infinity (supervised local executor): pings continue but the session is never closed for silence, and the
+  // stale-session takeover below (`intervalMs * Infinity` is Infinity, never NaN) only fires for a session whose channel is closed.
   const heartbeat = options.heartbeat ?? { intervalMs: 5_000, missLimit: DEFAULT_HEARTBEAT_TIMEOUT_MS / 5_000 };
   const followupProbes = new WeakMap<Session, Promise<boolean>>();
   const followupBindings = new WeakMap<RunEntry, { inputs: Map<string, string>; routed?: (route: FollowupRoute) => Promise<void> }>();
