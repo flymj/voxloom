@@ -783,6 +783,8 @@ export interface QcaOutboundReport {
 }
 
 export interface AgentBackend {
+  /** Owner-only text draft with the selected Agent's model, public skills and profile. It has no tools, run or conversation. */
+  draftPublicReply?(input: { agent: AgentRef; message: string }, options?: { signal?: AbortSignal }): Promise<{ text: string }>;
   registerQcaOutbound?(target: QcaOutboundTarget): Promise<void>;
   reviewQcaOutbound?(): Promise<QcaOutboundReview[]>;
   decideQcaOutbound?(input: { deliveryId: string; digest: string; approve: boolean }): Promise<void>;

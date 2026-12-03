@@ -104,6 +104,7 @@ import { PersonalControlError } from "../accounts/personal-tools/control-validat
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
 import { createChannelGuestAnswer } from "../accounts/personal-tools/channel-guest.ts";
 import { createChannelGuestCompletion } from "../accounts/personal-tools/channel-guest-completion.ts";
+import { createPublicDraft, publicSkillGuidance } from "../agents/api/public-draft.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ConversationFollowupStore } from "../accounts/personal-tools/conversation-followups.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
@@ -2469,6 +2470,22 @@ export async function startAdminConsole(options: {
       const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
       const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;
       accountContext.agentApi = new AgentApiHttp({
+        publicDraft: createPublicDraft({
+          load: (ownerAccountId, agentId) => {
+            if (!agentResolver?.ownsAgent(ownerAccountId, agentId)) return null;
+            return loadTenantAgentDefinition(options.paths, { ownerAccountId, agentId, revision: 0 });
+          },
+          modelAvailable: (ownerAccountId, modelId) => {
+            try { resolveDispatchModel(options.paths, ownerAccountId, modelId); return true; } catch { return false; }
+          },
+          publicSkills: (ownerAccountId, agentId, refs, signal) => {
+            const file = tenantRegistryFile(options.paths, ownerAccountId);
+            if (!file || !refs.length) return Promise.resolve([]);
+            const { snapshotsDir } = new AgentSkillStore(dirname(file)).locations(agentId);
+            return publicSkillGuidance(snapshotsDir, refs, signal);
+          },
+          complete: createChannelGuestCompletion({ paths: options.paths, sharedComplete: async input => (await ensureRuntime()).completePrompt(input) }),
+        }),
         ...(marketplace === undefined ? {} : {
           marketplace: {
             service: marketplace,

@@ -82,6 +82,7 @@ export interface AgentApiScheduleRow {
 }
 
 export interface AgentApiOptions {
+  publicDraft?(ownerAccountId: string, agentId: string, message: string, signal: AbortSignal): Promise<{ text: string }>;
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
   authenticate(request: Request): McpPrincipal | null;
   service: PersonalToolsService;
@@ -432,6 +433,23 @@ export class AgentApiHttp {
           owns: agentId => ctx.ownedAgents?.().some(agent => agent.agentId === agentId) === true,
           memory: this.options.service.personalMemoryService(), body: allowed => this.body(request, allowed),
         });
+      }
+      if (head === "agents" && rest.length === 4 && approvalId === "public-draft") {
+        allow("POST");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Public drafts require a management credential.");
+        if (id !== principal.userId || !action || action.length > 128 || action.includes("\u0000")) throw new AgentApiError("not_found", "Agent not found.", "public_draft_agent_missing");
+        if (!this.options.publicDraft) throw new AgentApiError("not_found", "Public drafting is not supported.");
+        const body = await this.body(request, ["message"], 160 * 1024);
+        const message = requireString(body.message, "message", 1, 32_768);
+        const authorize = () => {
+          const current = this.options.authenticate(request);
+          if (current?.userId !== id || current.preset !== "management") throw new AgentApiError("unauthorized", "Sign in again to draft.");
+        };
+        authorize();
+        const draft = await this.options.publicDraft(id, action, message, request.signal);
+        authorize();
+        return json(draft);
       }
       if (head === "agents" && rest.length === 4 && approvalId === "a2a-invite") {
         allow("POST");

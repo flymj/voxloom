@@ -76,6 +76,8 @@ interface PackageFile {
 }
 
 export interface AgentSkillInspection {
+  /** The package author's optional, explicitly public instructions. */
+  publicGuidance?: string;
   name: string;
   description: string;
   digest: string;
@@ -514,7 +516,11 @@ export async function inspectAgentSkillPackage(
       const step = steps.next();
       if (step.done) {
         const { name, description, digest, totalBytes } = step.value;
-        return { name, description, digest, source: directory, totalBytes, access: storedAccessOf(step.value, options) };
+        const metadata = step.value.accessInput.frontmatter.metadata;
+        const publicGuidance = typeof metadata === "object" && metadata !== null && "voxloom-public-guidance" in metadata
+          ? metadata["voxloom-public-guidance"] : undefined;
+        return { name, description, digest, source: directory, totalBytes, access: storedAccessOf(step.value, options),
+          ...(typeof publicGuidance === "string" && publicGuidance.trim() && publicGuidance.length <= 2_048 ? { publicGuidance } : {}) };
       }
       await new Promise<void>(resolve => setImmediate(resolve));
     }

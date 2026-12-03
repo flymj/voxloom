@@ -207,6 +207,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
 
   return {
     meta: async () => ({ backend: "agent-api", ...await json<Meta>("/meta", { auth: false }) }),
+    draftPublicReply: ({ agent, message }, opts = {}) => json(`${agentPath(agent)}/public-draft`, { method: "POST", body: { message }, ...opts }),
     registerQcaOutbound: async target => { await json("/qca-outbound/register", { method: "POST", body: target }); },
     reviewQcaOutbound: async () => (await json<{ reviews: QcaOutboundReview[] }>("/qca-outbound/review", { method: "POST", body: {} })).reviews,
     decideQcaOutbound: async ({ approve, ...body }) => { await json(approve ? "/qca-outbound/approve" : "/qca-outbound/deny", { method: "POST", body }); },
