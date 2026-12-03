@@ -120,7 +120,10 @@ export function createChannelGuestCompletion(options: ChannelGuestCompletionOpti
           : Array.isArray(route.entry.capabilities) && route.entry.capabilities.some(capability => typeof capability === "string" && ["vision", "image_input"].includes(capability.toLowerCase()));
         if (!supported) return deny();
       }
-      const gateway = new RuntimeModelGatewayV2({ resolver, cancellation: { is_cancelled: () => { assertPrivateCurrent(); return false; } } });
+      const gateway = new RuntimeModelGatewayV2({ resolver, cancellation: {
+        is_cancelled: () => { if (input.signal?.aborted) return true; assertPrivateCurrent(); return false; },
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      } });
       let result = "";
       let stopped = false;
       try {
@@ -136,7 +139,10 @@ export function createChannelGuestCompletion(options: ChannelGuestCompletionOpti
             result += event.payload.delta;
             if (result.length > 64_000) return deny();
           }
-          if (event.kind === "model.stop") stopped = true;
+          if (event.kind === "model.stop") {
+            if (input.requireComplete && !["stop", "end_turn", "completed", "stop_sequence"].includes(String(event.payload.reason))) return deny();
+            stopped = true;
+          }
         }
         assertPrivateCurrent();
         if (!stopped || !result.trim()) return deny();

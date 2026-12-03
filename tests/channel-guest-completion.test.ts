@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createChannelGuestCompletion, type ChannelGuestCompletionInput } from "../src/accounts/personal-tools/channel-guest-completion.ts";
+import { createPublicDraft } from "../src/agents/api/public-draft.ts";
+import { agentCreateSchema } from "../src/domain.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -62,6 +64,25 @@ async function fixture() {
     duringRequest(fn: () => unknown | Promise<unknown>) { duringRequest = fn; },
     response(fn: () => Response) { response = fn; } };
 }
+
+test("public drafting reaches the owner's actual private model adapter with a fresh tool-free prompt", async () => {
+  const f = await fixture();
+  const agent = { ...agentCreateSchema.parse({ displayName: "internal", modelId: "same-model", instructions: "private office notes" }),
+    agentId: "agent", revision: 1, enabled: true };
+  const draft = createPublicDraft({ load: () => agent, modelAvailable: () => true, publicSkills: async () => [], complete: f.complete });
+  const text = '{"action":"skip"}';
+  let finish = "stop";
+  f.response(() => sse([{ choices: [{ index: 0, delta: { content: text }, finish_reason: finish }] }, "[DONE]"]));
+  expect(await draft(f.owners[0]!.id, "agent", "PUBLIC FEED", new AbortController().signal)).toEqual({ text });
+  expect(f.seen).toHaveLength(1);
+  expect(f.seen[0]!.authorization).toBe("Bearer owner-0-key");
+  expect(f.seen[0]!.body).not.toHaveProperty("tools");
+  expect(f.seen[0]!.body.messages).toHaveLength(2);
+  expect(JSON.stringify(f.seen[0]!.body.messages)).toContain("PUBLIC FEED");
+  expect(JSON.stringify(f.seen[0]!.body.messages)).not.toContain("private office notes");
+  finish = "length";
+  await expect(draft(f.owners[0]!.id, "agent", "PUBLIC FEED", new AbortController().signal)).rejects.toMatchObject({ code: "unavailable" });
+});
 
 test("two owners with the same private model id use only their own credential and no tools", async () => {
   const f = await fixture();

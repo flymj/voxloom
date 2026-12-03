@@ -237,6 +237,10 @@ conversations), that Agent's full answer is its own message in the turn. It arri
 authored by `agent` (`remote`: an imported A2A / Qoder Agent), before the asked Agent's own text. The asked Agent does not repeat it: a turn that showed a reply and wrote nothing of its own ends
 `outcomeKind: "silent"` with no `resultText`, which here must not hide the turn.
 
+## Public drafts (1.4.29)
+
+`draftPublicReply({ agent, message }, { signal })` drafts text for a public audience with an owned local Agent's model, effort, public service profile and visible skills. Only a management credential can call it. The draft has no tools, history, memory or delivery. Skill authors can put public instructions of up to 2,048 characters in the string field `metadata.voxloom-public-guidance` of a bound SKILL.md. The host verifies the selected package digest before reading that excerpt. A caller with permission to publish must validate the returned text and recheck that permission before sending.
+
 ## Versioning
 
 The version is `<apiMajor>.<revision>.<patch>`. The major is the `v1` in the path; every additive server change bumps the

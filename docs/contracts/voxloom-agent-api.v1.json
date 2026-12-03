@@ -2029,6 +2029,11 @@
     },
     {
       "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/public-draft",
+      "auth": true
+    },
+    {
+      "method": "POST",
       "path": "/bundles/import",
       "auth": true
     },
