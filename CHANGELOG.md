@@ -8,7 +8,7 @@ when `--notes` is omitted.
 
 ## Unreleased
 
-- Update the FlyClaw Runtime release pin to `9a6c6b10`.
+- Update the FlyClaw Runtime release pin to `9a55884c`.
 
 ### Group chat: imported A2A Agents as members (`capabilities.groupA2aMembers`, SDK 1.4.26)
 
