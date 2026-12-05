@@ -654,7 +654,7 @@ test("l) a consulted own Agent that tries a self-configuration, schedule, backgr
   const f = await fixture({ consult: {} });
   const attempts: Array<[string, Record<string, unknown>]> = [
     ["agent_self.update_config", { expected_revision: 1, patch: { instructions: "pwned" } }],
-    ["agent_self.schedule_create", { message: "run daily", schedule: { every_minutes: 60 } }],
+    ["agent_self.schedule_create", { message: "run daily", schedule: { kind: "daily", time: "09:00" } }],
     ["agent_self.run_in_background", { mission: "do it later" }],
     ["agent_self.send_owner_message", { text: "hello", idempotency_key: "k1" }],
     ["personal_tools.execute", { action_id: "dws.doc.search", arguments: { query: "x" } }],

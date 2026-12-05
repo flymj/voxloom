@@ -55,10 +55,10 @@ test("migration preserves both model aliases and nested metadata while registeri
     before = structuredClone(i);
   const p = planPlatformModels(i);
   expect(p.bindings.find((x) => x.modelId === "Qwen3.8-Max")?.entry).toEqual(
-    i.snapshot.catalog["Qwen3.8-Max"],
+    { ...i.snapshot.catalog["Qwen3.8-Max"], capabilities: ["text_generation", "image_input"] },
   );
   expect(p.bindings.find((x) => x.modelId === "qwen3.8-max")?.entry).toEqual(
-    i.snapshot.catalog["qwen3.8-max"],
+    { ...i.snapshot.catalog["qwen3.8-max"], capabilities: ["text_generation", "streaming", "tool_use"] },
   );
   expect(p.registerProviders).toEqual([
     {
@@ -182,7 +182,7 @@ test("registered provider remains authoritative when the legacy provider row is 
     provisions,
     references: [{ kind: "agent", id: "a", modelId: "genius.old" }],
   });
-  expect(plan.bindings[0]?.entry).toEqual(snapshot.catalog["genius.old"]);
+  expect(plan.bindings[0]?.entry).toEqual({ ...snapshot.catalog["genius.old"], capabilities: ["text_generation", "streaming", "tool_use"] });
 });
 test("nested model token limits are metadata rather than credentials", () => {
   const input = {

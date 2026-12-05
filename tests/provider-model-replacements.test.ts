@@ -238,7 +238,7 @@ test("registered tenant shared aliases block deletion while private IDs remain o
     tenant.createAgent({displayName:"Private",modelId:"private:old"});
     mkdirSync(join(tenantRoot,"runtime"),{recursive:true});
     writeFileSync(join(tenantRoot,"runtime/runtime-models.json"),JSON.stringify({providers:{proxy:{base_url:"http://127.0.0.1:10000/p/p"}},catalog:{"proxy:old":{provider:"proxy",model:"old"},"private:old":{provider:"private",model:"old"}}}));
-    writeSharedProvisionsRoot(tenantRoot,{...emptyProvisions(),knowledge:[],providers:[{providerId:"p",label:"P",apiFormat:"openai",models:["old"]}]});
+    writeSharedProvisionsRoot(tenantRoot,{schemaVersion:1,revision:1,channels:[],knowledge:[],providers:[{providerId:"p",label:"P",apiFormat:"openai",models:["old"]}]});
     writeProvisionsStateRoot(tenantRoot,{digest:"test",appliedAt:"now",errors:[],providers:{p:{digest:"test",models:["old"],runtimeProviderId:"proxy",modelIds:{old:"proxy:old"}}},channels:{}});
     const plan=(await previewPlatformProviderModels(f.root,"p",f.discover)).body as any;
     expect(plan.blockers).toContainEqual(expect.objectContaining({modelId:"p:old",kind:"tenant_agent"}));
@@ -253,7 +253,7 @@ test("registered tenant shared aliases block deletion while private IDs remain o
     expect(()=>tenant.createAgent({displayName:"Stale shared",modelId:"proxy:old"})).toThrow("platform_model_unavailable");
     expect(()=>tenant.updateAgent(disabled.agentId,2,{backupModelId:"proxy:old"})).toThrow("platform_model_unavailable");
     expect(tenant.createAgent({displayName:"Private collision",modelId:"p:old"}).modelId).toBe("p:old");
-    writeSharedProvisionsRoot(tenantRoot,{...emptyProvisions(),knowledge:[],providers:[]});
+    writeSharedProvisionsRoot(tenantRoot,{schemaVersion:1,revision:1,channels:[],knowledge:[],providers:[]});
     expect(()=>tenant.createAgent({displayName:"Retired shared",modelId:"proxy:old"})).toThrow("platform_model_unavailable");
     const privateConfig=JSON.parse(readFileSync(join(tenantRoot,"runtime/runtime-models.json"),"utf8"));
     privateConfig.catalog["proxy:old"].provider="private";
@@ -312,7 +312,7 @@ async function defaultTenantFixture(backupModelId:string){
   const follower=tenant.createAgent({displayName:"Tenant follower",modelId:"platform:default",backupModelId});
   mkdirSync(join(tenantRoot,"runtime"),{recursive:true});
   writeFileSync(join(tenantRoot,"runtime/runtime-models.json"),JSON.stringify({providers:{proxy:{base_url:"http://127.0.0.1:10000/p/p"},private:{base_url:"https://private.invalid"}},catalog:{"proxy:old":{provider:"proxy",model:"old"},"proxy:keep":{provider:"proxy",model:"keep"},"private:keep":{provider:"private",model:"keep"}}}));
-  writeSharedProvisionsRoot(tenantRoot,{...emptyProvisions(),knowledge:[],defaultModel:{providerId:"p",model:"old"},providers:[{providerId:"p",label:"P",apiFormat:"openai",models:["old","keep"]}]});
+  writeSharedProvisionsRoot(tenantRoot,{schemaVersion:1,revision:1,channels:[],knowledge:[],defaultModel:{providerId:"p",model:"old"},providers:[{providerId:"p",label:"P",apiFormat:"openai",models:["old","keep"]}]});
   writeProvisionsStateRoot(tenantRoot,{digest:"test",appliedAt:"now",errors:[],providers:{p:{digest:"test",models:["old","keep"],runtimeProviderId:"proxy",modelIds:{old:"proxy:old",keep:"proxy:keep"}}},channels:{}});
   return {...f,tenant,follower};
 }

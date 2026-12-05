@@ -87,7 +87,7 @@ test.each(['no_conversation_source', 'scheduled_run', 'legacy_source'] as const)
   const { server, client } = await pair();
   const code = `self_destination_unsupported_${reason}`;
   server.register('self.invoke', { params: linkSchemas.selfParams, codes: [code], handler: () => { throw new Error(code); } });
-  await expect(invokeSelfThroughLink(client, 'run-1', 'schedule_create', { message: 'm', schedule: {}, destination: 'conversation' }, context())).rejects.toMatchObject({
+  await expect(invokeSelfThroughLink(client, 'run-1', 'schedule_create', { message: 'm', schedule: { kind: 'daily', time: '09:00' }, destination: 'conversation' }, context())).rejects.toMatchObject({
     code: 'self_destination_unsupported', details: { reason, supported: ['task_page'] },
   });
 });

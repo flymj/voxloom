@@ -42,7 +42,7 @@ test("twin delivery describes owner-controlled sending to the original group", (
 test("owner-sourced group tasks cannot expose or alter the owner's self configuration", () => {
   const statuses = selfOperationStatuses({ owned: true, sourceProvider: "digital_twin" as never });
   expect(statuses.find(item => item.op === "describe")?.available).toBe(true);
-  expect(statuses.filter(item => item.op !== "describe").every(item => !item.available)).toBe(true);
+  expect(statuses.filter(item => item.available).map(item => item.op)).toEqual(["memory_search", "memory_get", "describe"]);
 });
 
 test("twin group and grant partitions never share a personal or another group workspace", () => {
