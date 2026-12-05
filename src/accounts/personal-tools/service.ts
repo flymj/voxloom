@@ -2779,9 +2779,13 @@ export class PersonalToolsService implements PersonalHttpService {
     if (runs.some(run => run.agent.ownerAccountId !== agent.ownerAccountId || run.agent.agentId !== agent.agentId)) throw new PersonalControlError("conversation_agent_mismatch");
     // One turn at a time makes the newest other run the only one that can still be in progress.
     const latest = runs.find(run => run.source.messageId !== messageId);
-    if (latest !== undefined && !["completed", "failed", "cancelled"].includes(this.#status(userId, latest, this.#store.listApprovals(userId, latest.requestId, 100)))) {
-      throw new PersonalControlError("conversation_busy");
-    }
+    if (latest === undefined) return;
+    const status = this.#status(userId, latest, this.#store.listApprovals(userId, latest.requestId, 100));
+    // `unknown` is a run that ended and whose outcome record is gone (the event log keeps only the newest runs of an
+    // account): nothing tracks it, it is not parked and its runtime slot is closed, so nothing can be executing it.
+    // Treating it as in progress would lock the conversation for good.
+    if (status === "unknown") return;
+    if (!["completed", "failed", "cancelled"].includes(status)) throw new PersonalControlError("conversation_busy");
   }
 
   /** The caller's Agent API conversation runs, newest first (all conversations, or the one named); bounded by `limit` rows. */
