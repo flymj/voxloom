@@ -35,7 +35,7 @@ test("schedule delivery awareness uses host-admitted group ownership and denied 
 
 test("an owner of an interactive run sees update_config available", () => {
   const view = describeSelf(base);
-  expect(view.available_operations).toEqual(["twin_context", ...MEMORY_OPERATIONS, "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "mcp_list", "mcp_tools"]);
+  expect(view.available_operations).toEqual(["twin_context", ...MEMORY_OPERATIONS, "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "watch_create", "watch_list", "watch_get", "watch_cancel", "watch_resolve", "mcp_list", "mcp_tools"]);
   expect(selfContextSection(base)).toContain("update_config");
 });
 
@@ -78,7 +78,7 @@ test("shared Agent names the owner and states it cannot be changed; operations c
   const view = describeSelf(input);
   expect(view.agent.ownership).toBe("shared");
   expect(view.agent.owner_display_name).toBe("Alice");
-  expect(view.available_operations).toEqual([...MEMORY_OPERATIONS, "describe", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background"]);
+  expect(view.available_operations).toEqual([...MEMORY_OPERATIONS, "describe", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "watch_create", "watch_list", "watch_get", "watch_cancel", "watch_resolve"]);
   expect(view.unavailable.find(row => row.op === "update_config")?.code).toBe("self_not_owner");
   expect(view.unavailable.find(row => row.op === "host_skills.install")?.code).toBe("self_not_owner");
 });

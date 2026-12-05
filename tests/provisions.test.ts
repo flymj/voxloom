@@ -151,7 +151,7 @@ test("managed catalog upgrades missing api format without resetting probed metad
     runtime.catalog["shared-openai.gpt-4o"] = { provider: "shared-openai", model: "gpt-4o", capabilities: ["text_generation", "vision"], purpose: ["coding"], label: "Probed model", compatibility: { tool_choice: false } };
     runtime.calls.length = 0;
     expect((await applyTenantProvisions(options)).errors).toEqual([]);
-    expect(runtime.calls.find((call) => call.method === "runtime.config.upsert_model")?.params).toMatchObject({ api_format: "openai", capabilities: ["text_generation", "vision"], purpose: ["coding"], label: "Probed model" });
+    expect(runtime.calls.find((call) => call.method === "runtime.config.upsert_model")?.params).toMatchObject({ api_format: "openai", capabilities: ["text_generation", "vision", "image_input", "pdf_input"], purpose: ["coding"], label: "Probed model" });
   } finally { registry.close(); }
 });
 
@@ -386,7 +386,7 @@ test("apply provisions creates shared provider and channel once, then stays idem
       provider_id: "shared-openai",
       upstream_model: "gpt-4o",
       label: "Shared OpenAI gpt-4o",
-      capabilities: ["text_generation", "streaming", "tool_use"],
+      capabilities: ["text_generation", "streaming", "tool_use", "image_input", "pdf_input"],
       api_format: "openai",
     },
   }]);
@@ -775,7 +775,7 @@ test("an old provision state keeps its existing model ID and probed capabilities
       runtimeConfig: runtime.runtimeConfig, proxy })).errors).toEqual([]);
     expect(runtime.calls.filter(call => call.method === "runtime.config.upsert_model")).toHaveLength(1);
     expect(runtime.catalog["shared-openai.gpt-4o"]?.api_format).toBe("openai");
-    expect(runtime.catalog["shared-openai.gpt-4o"]?.capabilities).toEqual(["text_generation", "vision"]);
+    expect(runtime.catalog["shared-openai.gpt-4o"]?.capabilities).toEqual(["text_generation", "vision", "image_input", "pdf_input"]);
     expect(readProvisionsStateRoot(tenant.root)?.providers["shared-openai"]).toMatchObject({
       runtimeProviderId: "shared-openai", modelIds: { "gpt-4o": "shared-openai.gpt-4o" },
     });
@@ -811,7 +811,7 @@ test("a stale platform proxy port is rebound without resetting probed capabiliti
     expect(providers["shared-openai"]).toMatchObject({
       base_url: "http://127.0.0.1:43615/p/shared-openai", api_key: "live-parent-token",
     });
-    expect(catalog["shared-openai.gpt-4o"]!.capabilities).toEqual(["text_generation", "vision", "tool_call"]);
+    expect(catalog["shared-openai.gpt-4o"]!.capabilities).toEqual(["text_generation", "vision", "tool_call", "image_input", "pdf_input"]);
     expect(catalog["shared-openai.gpt-4o"]!.api_format).toBe("openai");
     expect(calls.filter(call => call.method === "runtime.config.upsert_model")).toHaveLength(1);
     expect(readProvisionsStateRoot(tenant.root)?.providers["shared-openai"]?.models).toEqual(["gpt-4o"]);
