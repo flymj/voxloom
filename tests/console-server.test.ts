@@ -88,7 +88,7 @@ test("model listing exposes surfaced string effort levels without raw profile me
   expect(models.catalog["bailian:qwen3.8-27b"].reasoning_profile).toBeUndefined();
   expect(models.reasoningProfiles).toEqual({
     "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"], default: "xhigh", off_allowed: false },
-    "moonshot:kimi-k3": { param_format: "moonshot_reasoning_effort", levels: ["low", "high", "max"], default: "max" },
+    "moonshot:kimi-k3": { param_format: "moonshot_reasoning_effort", levels: ["low", "high", "max"], default: "max", off_allowed: false },
   });
   expect(JSON.stringify(models)).not.toContain("private-ref");
   expect(calls).toEqual(["runtime.config.get", "runtime.config.coding_models"]);

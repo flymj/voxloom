@@ -469,11 +469,11 @@ test("12 a revision imported from another peer is never forwarded outbound (agen
   }
 });
 
-test("12c without a public origin files go inline, bounded to 8 MiB per message: more is agent_call_artifact_too_large and nothing is created", async () => {
+test("12c without a public origin files go inline, bounded to the artifact file limit per message: more is agent_call_artifact_too_large and nothing is created", async () => {
   const big = coordinatorOver(() => ({ kind: "file", name: "n", mediaType: "application/octet-stream", sizeBytes: AGENT_ARTIFACT_LIMITS.fileMaxBytes + 1 }));
   await expect(big.invoke([REV_A])).rejects.toMatchObject({ code: "agent_call_artifact_too_large" });
-  // Two files that fit alone but not together.
-  const two = coordinatorOver(() => ({ kind: "file", name: "n", mediaType: "application/octet-stream", sizeBytes: 5 * 1024 * 1024 }));
+  // Two files that fit alone but not together: each is over half the artifact file limit.
+  const two = coordinatorOver(() => ({ kind: "file", name: "n", mediaType: "application/octet-stream", sizeBytes: Math.ceil(AGENT_ARTIFACT_LIMITS.fileMaxBytes / 2) + 1 }));
   await expect(two.invoke([REV_A, REV_B])).rejects.toMatchObject({ code: "agent_call_artifact_too_large" });
   expect(two.sent).toHaveLength(0);
 });

@@ -14,6 +14,7 @@ import type { llmGateway } from "@aerie/agent-core";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { rpcPost } from "./helpers/a2a-wire.ts";
 import { A2aInboundServer, type A2aClientIdentity } from "../src/accounts/personal-tools/a2a-server.ts";
+import { AGENT_ARTIFACT_LIMITS } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalAgentView, PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
@@ -636,7 +637,7 @@ test("20 a redirecting url is not followed", async () => {
 test("21 an oversize raw part is only a reference next to text; alone it rejects the message", async () => {
   const f = await fixture();
   const client = await f.clientFor("vlu_token-a");
-  const big = Buffer.alloc(8 * 1024 * 1024 + 1);
+  const big = Buffer.alloc(AGENT_ARTIFACT_LIMITS.fileMaxBytes + 1);
   const withText = await client.sendMessage(f.request(withParts(f, "MARK-22 big file", filePart({ $case: "raw", value: big }, "big.bin", "application/octet-stream")))) as Task;
   expect(TaskState[withText.status!.state]).toBe("TASK_STATE_COMPLETED");
   expect(revisionsOf(f, f.inbound.get(withText.id)!.requestId!)).toEqual([]);

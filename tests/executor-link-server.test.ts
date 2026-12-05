@@ -1,7 +1,7 @@
 import { SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
 import { invokeSelfThroughLink } from "../src/executor/self-forward.ts";
 import { invokeAdminThroughLink } from "../src/executor/admin-forward.ts";
-import { AgentArtifactError } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
+import { AGENT_ARTIFACT_LIMITS, AgentArtifactError } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { AgentCallError } from "../src/accounts/personal-tools/agent-call-protocol.ts";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { LinkChannel, bunLinkSocketHandlers } from "../src/executor/link-channel.ts";
+import { MAX_FRAME_BYTES } from "../src/executor/link-protocol.ts";
 import { linkSchemas, startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { describeSelf } from "../src/accounts/personal-tools/self-context.ts";
 import { connectedAccountAwareness } from "../src/accounts/personal-tools/account-awareness.ts";
@@ -96,7 +97,7 @@ async function connectExecutor(dir: string, secret = SECRET, options: FakeExecut
   let muted = false;
   let channel!: LinkChannel;
   const handlers = bunLinkSocketHandlers((transport) => {
-    channel = new LinkChannel({ side: "client", secret, transport });
+    channel = new LinkChannel({ side: "client", secret, transport, maxQueuedWriteBytes: MAX_FRAME_BYTES + 4 });
     channel.register("run.dispatch", { params: options.dispatchParams ?? z.object({ runRef: z.string() }).passthrough(), codes: options.dispatchError === undefined ? [] : [options.dispatchError],
       handler: (p) => {
         dispatches.push(p);
@@ -428,7 +429,7 @@ describe("agent_artifacts bridge", () => {
     } });
     await executor.channel.call("personal.bindRun", { runRef, ...IDS });
     const file = { kind: "file", name: "f", media_type: "application/octet-stream", path: "out/f.bin", sha256: "b".repeat(64) };
-    await expect(executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc", operation: "publish", args: { ...file, bytes_base64: "A".repeat(Math.ceil(8 * 1024 * 1024 / 3) * 4 + 16) } })).rejects.toThrow("agent_artifact_invalid_input");
+    await expect(executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc", operation: "publish", args: { ...file, bytes_base64: "A".repeat(Math.ceil(AGENT_ARTIFACT_LIMITS.fileMaxBytes / 3) * 4 + 16) } })).rejects.toThrow("agent_artifact_invalid_input");
     expect(seen).toHaveLength(0);
     await executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc", operation: "publish", args: { ...file, bytes_base64: "aGk=" } });
     expect(await executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc", operation: "read", args: { revision_id: REV } })).toEqual({ artifact: fileView, bytes_base64: "aGk=" });
@@ -1065,7 +1066,7 @@ test.each(["no_conversation_source", "scheduled_run", "legacy_source"] as const)
     throw new SelfExecutionError("self_destination_unsupported", { reason, supported: ["task_page"] });
   } } });
   await executor.channel.call("personal.bindRun", { runRef, ...IDS });
-  await expect(invokeSelfThroughLink(executor.channel, runRef, "schedule_create", { message: "m", schedule: {}, destination: "conversation" }, { signal: new AbortController().signal, deadlineAt: null })).rejects.toMatchObject({
+  await expect(invokeSelfThroughLink(executor.channel, runRef, "schedule_create", { message: "m", schedule: { kind: "once", at: "2026-01-01T00:00:00Z" }, destination: "conversation" }, { signal: new AbortController().signal, deadlineAt: null })).rejects.toMatchObject({
     code: "self_destination_unsupported", details: { reason, supported: ["task_page"] },
   });
 });

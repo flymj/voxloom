@@ -99,7 +99,7 @@ describe("participant shell", () => {
     expect(h.location.hash).toBe("#health"); expect(primary(h)).toEqual(["用户与授权", "供给", "群接入", "运行与健康", "平台设置"]);
     expect(crumb(h)).toBe("平台管理/运行与健康 / 需要处理");
     expect(topbar(h).querySelectorAll("button").map(node => node.textContent)).toEqual(["切换到个人账号", "退出登录"]);
-    expect(h.root.querySelectorAll("*").some(node => node.className === "rail-bottom")).toBe(false);
+    expect(h.root.querySelectorAll("*").some(node => node.className === "rail-bottom")).toBe(true);
     expect(h.calls.some(call => call.path === summaryPath)).toBe(false);
   });
 });
