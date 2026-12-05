@@ -58,7 +58,7 @@ async function boot() {
   const as = { owner: await login("owner", owner.userId), member: await login("member", member.userId), other: await login("other", other.userId), outsider: await login("outsider", outsider.userId) };
   const call = (path: string, headers: Record<string, string>, body?: unknown, method?: string) => fetch(`${origin}/api/workbench/v1${path}`, { method: method ?? (body === undefined ? "GET" : "POST"),
     headers: { ...headers, origin, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-  const card = async (ref: string, headers: Record<string, string>) => { const r = await call(`/agents/${encodeURIComponent(ref)}/card`, headers); return { status: r.status, body: await r.json() as any, text: JSON.stringify(await r.clone().json().catch(() => null)) }; };
+  const card = async (ref: string, headers: Record<string, string>) => { const r = await call(`/agents/${encodeURIComponent(ref)}/card`, headers); const copy = r.clone(); return { status: r.status, body: await r.json() as any, text: JSON.stringify(await copy.json().catch(() => null)) }; };
   return { registry, accounts, owner, member, other, outsider, group, sql, hidden, mine, bare, as, call, card, origin, token, adapter, close: async () => {
     await adapter.disconnect(connection.connectionId); leaf.stop(true); workspaces.close(); for (const t of Object.values(tenants)) t.close(); registry.close(); removeBuiltinFixture(root);
   } };
