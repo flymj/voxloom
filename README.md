@@ -25,7 +25,7 @@ See the [architecture index](docs/architecture/progress.md) for production entry
 
 ## Build, install, and release
 
-Use Bun **1.3.14** from `package.json` for dependency installation, verification,
+Use Bun **1.4.2** from `package.json` for dependency installation, verification,
 and release builds. Remote deployment uses the same pin by default. If
 `VOXLOOM_BUILD_BUN_VERSION` is set for deployment, put the matching Bun on
 `PATH` for local verification.

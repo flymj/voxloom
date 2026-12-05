@@ -407,8 +407,7 @@ test("the remote Aerie build runs on the Bun version Aerie declares, not VoxLoom
   // whatever bunx defaults to.
   expect(script).toContain("cannot resolve the Aerie build Bun version");
   // VoxLoom's own candidate stays on the toolchain step 1 verified with, and so
-  // do the dependency installs (Aerie's staged install deliberately uses 1.3.14
-  // because Bun 1.4.2's installer rejects its nested file: links).
+  // do the dependency installs.
   expect(script).toContain("bunx bun@${BUN_VERSION} run typecheck");
   expect(script).toContain("bunx bun@${BUN_VERSION} run compile");
   expect(script.match(/bunx bun@\$\{BUN_VERSION\} install --frozen-lockfile/g)).toHaveLength(2);

@@ -123,12 +123,11 @@ if test "\$actual_voxloom" != "${deploy_voxloom}" || test "\$actual_runtime" != 
 fi
 echo "building voxloom \$actual_voxloom runtime \$actual_runtime aerie \$built_aerie"
 # Aerie's unified build refuses to compile unless the Bun process matches the
-# packageManager its own cli-tui/package.json declares (1.4.2 today), which is not
-# VoxLoom's BUN_VERSION. Read the requirement from the revision just pulled
-# instead of duplicating a number Aerie can bump at any time. The dependency
-# installs deliberately stay on BUN_VERSION: Bun 1.4.2's installer rejects
-# Aerie's nested file: links. The unified build itself stages the Runtime
-# dependencies with the pinned Bun, and npm exec supplies that Bun for the build.
+# packageManager its own cli-tui/package.json declares (1.4.2 today). Read the
+# requirement from the revision just pulled instead of duplicating a number Aerie
+# can bump at any time, and let npm exec supply that Bun for the build. The
+# dependency installs stay on VoxLoom's BUN_VERSION, and the unified build stages
+# the Runtime dependencies with the Bun it was given.
 aerie_bun_version="\$(python3 -c 'import json,sys; declared=json.load(open(sys.argv[1])).get("packageManager") or "bun@1.3.14"; print(str(declared).split("@")[-1])' "${REMOTE_AERIE_DIR}/cli-tui/package.json")"
 if test -z "\$aerie_bun_version"; then
   echo "cannot resolve the Aerie build Bun version from ${REMOTE_AERIE_DIR}/cli-tui/package.json" >&2
