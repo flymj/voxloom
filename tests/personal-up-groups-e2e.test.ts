@@ -3,9 +3,9 @@
 // executor, the log survives an up restart and the stream resumes from a cursor. Run alone (it spawns the executor).
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { createAgentClient, supportsGroups, type GroupEvent, type GroupStreamMessage } from "../sdk/agent-client/src/index.ts";
@@ -39,7 +39,7 @@ function scriptedModel() {
 }
 
 test("up: a group of two Agents answers a mention through the real executor, and the log and the stream survive a restart", async () => {
-  const root = mkdtempSync("/tmp/vlupg-");
+  const root = makeShortTempDir("vlupg-");
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   seedDefaultProviderSkills(root);

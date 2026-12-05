@@ -2,9 +2,10 @@
 // server resolves the platform default and runs the default Agent without a restart. Real up logic, supervised executor child and LLM
 // proxy; only the upstream model is scripted. Run alone (it spawns the executor): bun test tests/personal-up-provider-e2e.test.ts
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { createAgentClient, run, supportsChangeFields } from "../sdk/agent-client/src/index.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -35,7 +36,7 @@ function scriptedModel() {
 }
 
 test("no model at start; add_model_provider through a Change makes the running server resolve the default and run the default Agent", async () => {
-  const root = mkdtempSync("/tmp/vlupp-");
+  const root = makeShortTempDir("vlupp-");
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   seedDefaultProviderSkills(root);

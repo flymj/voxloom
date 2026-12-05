@@ -2,10 +2,10 @@
 // real supervised executor child and the real LLM proxy; only the upstream model is scripted (a local HTTP server
 // behind a shared provider in provisions.json). Run alone (it spawns the executor): bun test tests/personal-up-e2e.test.ts
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { conversation, createAgentClient, run } from "../sdk/agent-client/src/index.ts";
@@ -49,7 +49,7 @@ function executorPids(root: string): number[] {
 }
 
 test("up: owner, key, default Agent, a task run through the real supervised executor, clean shutdown", async () => {
-  const root = mkdtempSync(join(tmpdir(), "vlupe-"));
+  const root = makeShortTempDir("vlupe-");
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   seedDefaultProviderSkills(root); // the default bundle location for this data directory
@@ -116,7 +116,7 @@ test("up: owner, key, default Agent, a task run through the real supervised exec
 });
 
 test("conversations: a second turn sees the first through the real executor session, another conversation does not, and it survives an up restart", async () => {
-  const root = mkdtempSync("/tmp/vlupc-");
+  const root = makeShortTempDir("vlupc-");
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   seedDefaultProviderSkills(root);
@@ -215,7 +215,7 @@ test("portable bundle across two installations: instructions, skill and memory e
   }
 
   // ---- installation A: an Agent with identifiable instructions, a skill and memories ----
-  const rootA = mkdtempSync("/tmp/vlupa-"); cleanups.push(() => removeAccountTestRoot(rootA)); install(rootA);
+  const rootA = makeShortTempDir("vlupa-"); cleanups.push(() => removeAccountTestRoot(rootA)); install(rootA);
   const a = await boot(rootA);
   const tenantA = prepareAccountTenant(a.paths, a.report.owner.accountId);
   const skillDir = join(rootA, "skill-src", "shout");
@@ -241,7 +241,7 @@ test("portable bundle across two installations: instructions, skill and memory e
   await a.stop();
 
   // ---- installation B: a fresh data directory and a different account ----
-  const rootB = mkdtempSync("/tmp/vlupb-"); cleanups.push(() => removeAccountTestRoot(rootB)); install(rootB);
+  const rootB = makeShortTempDir("vlupb-"); cleanups.push(() => removeAccountTestRoot(rootB)); install(rootB);
   const b = await boot(rootB);
   expect(b.report.owner.accountId).not.toBe(a.report.owner.accountId);
   const plan = await b.client.previewBundle!(exported.bytes);

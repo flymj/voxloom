@@ -4,10 +4,10 @@
 // never turned into silent holds. Run alone (it spawns an executor).
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { createAgentClient, run, supportsChangeFields, type AgentRef, type DreamReport } from "../sdk/agent-client/src/index.ts";
@@ -78,7 +78,7 @@ function scriptedModel(log: ModelLog) {
 
 const CANARY = "sk-live-CANARY-dream-provider-7f3a9c1e5b2d4a60";
 async function boot(modelUrl: string) {
-  const root = mkdtempSync(join(tmpdir(), "vlg4dream-"));
+  const root = makeShortTempDir("vlg4dream-");
   cleanups.push(() => removeAccountTestRoot(root));
   seedDefaultProviderSkills(root);
   const paths = resolvePaths(root);

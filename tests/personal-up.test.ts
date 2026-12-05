@@ -1,9 +1,10 @@
 // Personal mode units (design 2026-11-14 section 5): lock, owner, closed registration, local key, executor layout,
 // supervisor and lifeline. The end-to-end run is tests/personal-up-e2e.test.ts.
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { readSettings } from "../src/config/settings.ts";
@@ -19,7 +20,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 // Unix socket paths are short: keep roots under /tmp, not the (long) scratch directory.
 function tmp(): string {
-  const dir = mkdtempSync("/tmp/vlu-");
+  const dir = makeShortTempDir("vlu-");
   cleanups.push(() => removeAccountTestRoot(dir));
   return dir;
 }
