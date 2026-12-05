@@ -9,7 +9,7 @@ when `--notes` is omitted.
 ## Unreleased
 
 - Update the FlyClaw Runtime release pin to `9a55884c`.
-- Update the Aerie deploy pin to `a8499874`.
+- Update the Aerie deploy pin to `a84bb9d7`.
 
 ### Group chat: imported A2A Agents as members (`capabilities.groupA2aMembers`, SDK 1.4.26)
 
