@@ -61,7 +61,10 @@ export function parseDwsGroupSearch(stdout: string, returncode: number): {candid
     || typeof result.complete!=="boolean" || typeof result.hasMore!=="boolean" || typeof result.partial!=="boolean"
     || !Number.isSafeInteger(result.failedCount) || !Array.isArray(result.failures) || result.failedCount!==result.failures.length
     || (result.complete && (result.hasMore || result.partial || result.failures.length!==0))
-    || (returncode!==0 && (result.complete || !result.partial || result.failures.length===0))) throw Error("dws_search_unsupported");
+    // The public shortcut marks partial only when at least one row was returned. A later
+    // page can still fail following a successful empty page; that search is incomplete.
+    || (returncode!==0 && (result.complete || result.failures.length===0 || (!result.partial &&
+      (result.count!==0 || !Number.isSafeInteger(result.pagesFetched) || Number(result.pagesFetched)<1 || Number(result.pagesFetched)>10))))) throw Error("dws_search_unsupported");
   const seen=new Set<string>(); const candidates:TwinGroupCandidate[]=[];
   for(const item of result.chats) {
     if(!item || typeof item!=="object" || Array.isArray(item)) throw Error("dws_search_unsupported");

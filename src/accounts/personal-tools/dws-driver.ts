@@ -151,6 +151,9 @@ export function createDwsActionDriver(options: DwsActionDriverOptions): Personal
       operation = store.authoritativeOperation(userId, requestId, input.operation.operationId);
       if (operation.actionId !== action.actionId || operation.provider !== slot || operation.requestId !== requestId
         || operation.bindingGeneration === null) { yield failed("personal_action_invalid"); return; }
+      // Native desktop credentials are scoped to the fixed twin transport; generic actions
+      // must never look for a managed credential directory under a native-only slot.
+      if(store.nativeDwsProfile(userId,slot,operation.bindingGeneration)) {yield failed("personal_provider_unavailable");return;}
       prepared = preparePersonalAction(operation.actionId, operation.normalizedArguments);
       assignment = store.authoritativeRequest(userId, requestId).runtimeAssignment;
       if (!assignment) { yield failed("personal_release_refused"); return; }

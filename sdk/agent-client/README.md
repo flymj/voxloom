@@ -278,3 +278,7 @@ Engines advertising `dingTalkDutyProfiles` include a `profiles` array in the dut
 invalidates its previous selection. Search, bind and configure continue to take the twin ID.
 Use an exact profile label or an exact, unique entry from its optional verified `aliases` for a named search.
 If a label or alias matches multiple accounts, ask the owner to choose.
+
+With `dingTalkDutyOrganizations`, a duty profile label is the DWS organization name.
+Clients can present that label without exposing the signed-in person's name.
+The returned profile ID is opaque and selects the organization for the lifetime of a binding.

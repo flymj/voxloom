@@ -1,3 +1,4 @@
+import { NATIVE_DWS_SCHEMA, verifiedNativeDwsFacts, type NativeDwsInventory, type NativeDwsProfileHost, type NativeDwsProfileFact } from "./native-dws-profiles.ts";
 import { dwsSlotForTaskSource } from "./twin-source-dws.ts";
 import { dwsSlotForIdentity, isDwsSlot, packageForSlot, resolveDwsSlot } from "./dws-connections.ts";
 import { QcaOutboundAdapter, type QcaOutboundOptions } from "./qca-outbound.ts";
@@ -16,7 +17,9 @@ import { LoopStore } from "../../loops/store.ts";
 import { TaskParkStore } from "./park-store.ts";
 import { ChangeStore } from "./change-store.ts";
 import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TWIN_DELIVERY_SCHEMA, TWIN_NOTICE_SCHEMA, TwinStore } from "./digital-twin/store.ts";
+import { groupSearchArgv, validGroupSearchCursor } from "./digital-twin/group-search-page.ts";
 import { DWS_CONTRACT_PROBES } from "./digital-twin/contract-probes.ts";
+import {twinReplyArgv,type TwinReplyDialect} from "./digital-twin/reply-dialect.ts";
 import type { TwinSendInput } from "./digital-twin/dws-port.ts";
 import { probeProcessGroup, readBootIdentity, readProcessIdentity } from "./process-evidence.ts";
 import { publicConversationSchema, type PublicConversation } from "./channel-public-context.ts";
@@ -429,6 +432,9 @@ const GENERIC_PROVIDER_SCHEMA = SCHEMA_V18.replaceAll(" CHECK(provider IN ('a1',
 export const SCHEMA_V19 = GENERIC_PROVIDER_SCHEMA.replace("PRAGMA user_version = 18;", PLUGIN_INSTALLATIONS_SCHEMA + "PRAGMA user_version = 19;");
 export const SCHEMA_V20 = SCHEMA_V19.replace("PRAGMA user_version = 19;", PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version = 20;");
 export interface PluginClaimCapture {
+  /** Local-only authority for fixed digital-twin operations on an independently verified OS org.
+   * Never an installed plugin grant, never valid for auth, generic wrappers or delegated CLI. */
+  nativeTwinGeneration?: number;
   selection: PluginResourceSelection; commandsReady: boolean;
   grantGeneration: number | null; config: Record<string,string|boolean>; capabilities: string[];
 }
@@ -697,6 +703,12 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "
       database.exec(`CREATE TABLE IF NOT EXISTS personal_dws_connection_names (
         user_id TEXT NOT NULL, provider TEXT NOT NULL, generation INTEGER NOT NULL, organization_name TEXT NOT NULL,
         PRIMARY KEY(user_id,provider), FOREIGN KEY(user_id,provider) REFERENCES personal_accounts(user_id,provider))`);
+      database.exec(NATIVE_DWS_SCHEMA);
+      // A disk snapshot never grants the new process access to an OS account. A new attestation
+      // may restore the same generation; an observed sign-out rotates it when the profile returns.
+      if (expireAuth) database.exec("UPDATE personal_native_dws_twin_routes SET available=0 WHERE available=1");
+      if (expireAuth) database.exec(`UPDATE personal_accounts SET state='not_connected',identity_json=NULL,capabilities_json=NULL,
+        revision=revision+1 WHERE state='connected' AND provider IN (SELECT provider FROM personal_native_dws_profiles)`);
       if (expireAuth) database.exec("UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE status='active'");
       if (expireAuth) database.exec(`CREATE TABLE IF NOT EXISTS personal_shared_instructions (
         user_id TEXT PRIMARY KEY NOT NULL,
@@ -852,6 +864,155 @@ export class PersonalControlStore {
   #a2aArtifactLinks: A2aArtifactLinkStore | null = null;
   readonly #isUserEnabled: (userId: string) => boolean;
   #twinKnowledgePreparer: TwinInstanceKnowledgePreparer | undefined;
+  #nativeDwsHost: NativeDwsProfileHost | null = null;
+  #nativeDwsRefresh: Promise<void> | null = null;
+  #nativeDwsRefreshed = 0;
+  #nativeDwsVerified=new Set<string>();
+  #nativeDwsProofCurrent(slot:string,generation:number):boolean {
+    const age=Date.now()-this.#nativeDwsRefreshed;
+    return age>=0 && age<120_000 && this.#nativeDwsVerified.has(slot+":"+generation);
+  }
+  #nativeDwsPartial = false;
+  #nativeDwsChanges=new Set<string>();
+  nativeDwsChangedSlots(owner:string):string[] {
+    if(this.nativeDwsOwner()!==owner)return [];
+    const slots=[...this.#nativeDwsChanges];this.#nativeDwsChanges.clear();return slots;
+  }
+  nativeDwsListeningSlots(owner:string):string[] {
+    if(this.nativeDwsOwner()!==owner)return [];
+    return this.#db.query<{provider:string},[string]>(`WITH bindings AS (
+      SELECT n.user_id,n.provider,n.corp_id,n.subject_id,a.generation FROM personal_native_dws_profiles n JOIN personal_accounts a ON a.user_id=n.user_id AND a.provider=n.provider
+      UNION ALL SELECT user_id,provider,corp_id,subject_id,generation FROM personal_native_dws_twin_routes
+    ) SELECT DISTINCT b.provider FROM bindings b JOIN twin_groups g ON g.owner=b.user_id AND g.organization_id=b.corp_id AND g.subject_id=b.subject_id AND g.generation=b.generation
+      JOIN twin_instances t ON t.owner=g.owner AND t.id=g.twin_id WHERE b.user_id=? AND g.enabled=1 AND t.enabled=1 AND t.archived_at IS NULL`).all(owner).map(x=>x.provider);
+  }
+  nativeDwsCatalogIncomplete(owner:string):boolean{return this.#nativeDwsHost?.ownerAccountId===owner && this.#nativeDwsPartial;}
+  nativeDwsTwinRouteAvailable(owner:string,slot:string,generation:number):boolean {
+    const overlay=this.#nativeDwsOverlay(owner,slot,generation);
+    const native=this.#nativeDwsRow(slot);
+    return !overlay && !native || ((!overlay || !!overlay.available) && (!native || native.owner===owner && !!native.wasPresent) &&
+      this.#nativeDwsHost?.ownerAccountId===owner && this.#nativeDwsProofCurrent(slot,generation));
+  }
+  #nativeDwsOverlay(owner:string,slot:string,generation:number) {
+    return this.#db.query<{corpId:string,userId:string,available:number},[string,string,number]>(
+      "SELECT corp_id AS corpId,subject_id AS userId,available FROM personal_native_dws_twin_routes WHERE user_id=? AND provider=? AND generation=?").get(owner,slot,generation);
+  }
+  /** Process-local desktop grant; never read from a task, session or HTTP request. */
+  setNativeDwsHost(host:NativeDwsProfileHost):void {
+    if(this.#readOnly || this.#rehearsal || this.#closed || this.#nativeDwsHost || typeof host?.listProfiles!=="function")fail("CONFLICT");
+    const owner=uuid(host.ownerAccountId);
+    this.#nativeDwsHost={ownerAccountId:owner,listProfiles:host.listProfiles.bind(host)};
+  }
+  nativeDwsOwner():string|null {return this.#nativeDwsHost?.ownerAccountId??null;}
+  #nativeDwsRow(slot:string) {
+    return this.#db.query<{owner:string,corpId:string,userId:string,wasPresent:number},[string]>(
+      "SELECT user_id AS owner,corp_id AS corpId,subject_id AS userId,was_present AS wasPresent FROM personal_native_dws_profiles WHERE provider=?").get(slot);
+  }
+  /** Null means a managed credential directory. A native row is never allowed to fall back
+   * to a managed directory, including after logout, sidecar restart, or connecting as another owner. */
+  nativeDwsProfile(owner:string,slot:string,generation:number,twinTransport=false):{corpId:string;userId:string;generation:number}|null {
+    // Managed cleanup can proceed even for a disabled owner. This check grants it no OS capability.
+    const own=this.#nativeDwsRow(slot),overlay=!own && twinTransport ? this.#nativeDwsOverlay(owner,slot,generation) : null;
+    if(!own && !overlay)return null;
+    return this.#decision(owner,undefined,()=>{
+      const native=own??overlay!;
+      if(!this.#nativeDwsProofCurrent(slot,generation) || this.#nativeDwsHost?.ownerAccountId!==owner || (own && (own.owner!==owner || !own.wasPresent)) || (overlay && !overlay.available))fail("CONFLICT");
+      const account=this.#account(owner,slot);
+      if(!account || account.state!=="connected" || account.generation!==generation || !account.identity_json)fail("CONFLICT");
+      const id=JSON.parse(account.identity_json);
+      if(id.organizationId!==native.corpId || id.subjectId!==native.userId)fail("CONFLICT");
+      return {corpId:native.corpId,userId:native.userId,generation};
+    });
+  }
+  refreshNativeDwsProfiles(owner:string,maxAge=0):Promise<void> {
+    const host=this.#nativeDwsHost;
+    if(!host || host.ownerAccountId!==owner)return Promise.resolve();
+    this.#decision(owner,undefined,()=>{}); // A disabled or retired owner cannot probe the desktop.
+    if(this.#nativeDwsRefresh)return this.#nativeDwsRefresh;
+    if(maxAge>0 && Date.now()-this.#nativeDwsRefreshed<maxAge)return Promise.resolve();
+    const refresh=async()=>{
+      let facts:NativeDwsProfileFact[], pending:NativeDwsProfileFact[];
+      try {
+        const raw=await host.listProfiles();
+        const inventory=Array.isArray(raw)?{verified:raw,unverified:[]}:raw as NativeDwsInventory;
+        facts=verifiedNativeDwsFacts(inventory.verified);pending=verifiedNativeDwsFacts(inventory.unverified);
+        verifiedNativeDwsFacts([...facts,...pending]); // overlaps or duplicate rows cannot attest a slot
+      } catch {
+        this.#decision(owner,undefined,()=>this.#publishNativeDwsProfiles(owner,[],null));
+        this.#nativeDwsRefreshed=0;this.#nativeDwsPartial=true;this.#nativeDwsVerified.clear();
+        fail("twin_native_dws_profiles_unavailable");
+      }
+      this.#nativeDwsVerified=this.#decision(owner,undefined,()=>this.#publishNativeDwsProfiles(owner,facts,pending));
+      this.#nativeDwsPartial=pending.length>0;
+      this.#nativeDwsRefreshed=Date.now();
+    };
+    const job=Promise.resolve().then(refresh).finally(()=>{if(this.#nativeDwsRefresh===job)this.#nativeDwsRefresh=null;});
+    this.#nativeDwsRefresh=job;return job;
+  }
+  /** One transaction for the full verified inventory. Keep the physical id stable while a
+   * principal remains present. Never allocate duplicate authority for a managed login. */
+  #publishNativeDwsProfiles(owner:string,facts:readonly NativeDwsProfileFact[],unverified:readonly NativeDwsProfileFact[]|null):Set<string> {
+    const valid=new Set<string>();
+    const profiles=this.#db.query<{provider:string,corp_id:string,subject_id:string,was_present:number},[string]>(
+      "SELECT provider,corp_id,subject_id,was_present FROM personal_native_dws_profiles WHERE user_id=?").all(owner);
+    const key=(corp:string,subject:string)=>JSON.stringify([corp,subject]);
+    const managed=new Map(this.accounts(owner).filter(a=>a.state==="connected" && isDwsSlot(a.provider) && !this.#nativeDwsRow(a.provider) && a.identity?.organizationId)
+      .map(a=>[key(a.identity!.organizationId!,a.identity!.subjectId),a]));
+    const uncertain=new Set(unverified?.map(p=>key(p.corpId,p.userId)));
+    const previouslyActive=this.#db.query<{provider:string,generation:number},[string]>(
+      "SELECT provider,generation FROM personal_native_dws_twin_routes WHERE user_id=? AND available=1").all(owner);
+    const overlaySeen=new Set<string>();
+    const present=new Set<string>();
+    for(const fact of facts){
+      const k=key(fact.corpId,fact.userId),managedAccount=managed.get(k);
+      if(managedAccount){
+        // Identical principal in a managed login and the desktop inventory. Keep its existing
+        // revision, twins and ACLs. Only the twin transport may use the exact verified native
+        // selector; ordinary plugin calls remain subject to the original managed credentials.
+        const {provider:p,generation:g}=managedAccount;valid.add(p+":"+g);overlaySeen.add(key(p,String(g)));
+        if(!this.#nativeDwsOverlay(owner,p,g)?.available)this.#nativeDwsChanges.add(p);
+        this.#db.query(`INSERT INTO personal_native_dws_twin_routes VALUES(?,?,?,?,?,1)
+          ON CONFLICT(user_id,provider,generation) DO UPDATE SET available=1
+          WHERE corp_id=excluded.corp_id AND subject_id=excluded.subject_id`).run(owner,p,g,fact.corpId,fact.userId);
+        if(fact.organizationName)this.#db.query(`INSERT INTO personal_dws_connection_names VALUES(?,?,?,?)
+          ON CONFLICT(user_id,provider) DO UPDATE SET organization_name=excluded.organization_name,generation=excluded.generation`).run(owner,p,g,fact.organizationName);
+        continue;
+      }
+      const prior=profiles.find(row=>row.corp_id===fact.corpId && row.subject_id===fact.userId);
+      const slot=prior?.provider??("dws-"+randomUUID());
+      const account=this.#ensureAccount(owner,slot);
+      const generation=prior?.was_present===1 ? account.generation : this.#nextAccountGeneration(owner,slot,account);
+      const person=fact.userName,org=fact.organizationName,displayName=(org?(person?org+" · "+person:org):person??"钉钉身份").slice(0,256).replace(/[\uD800-\uDBFF]$/u,"");
+      const id=JSON.stringify(validateIdentity({subjectId:fact.userId,organizationId:fact.corpId,displayName}));
+      const caps=JSON.stringify([{id:"dws",ready:true,reason:null}]);present.add(slot);valid.add(slot+":"+generation);
+      if(!prior)this.#db.query("INSERT INTO personal_native_dws_profiles VALUES(?,?,?,?,1)").run(owner,slot,fact.corpId,fact.userId);
+      else if(!prior.was_present)this.#db.query("UPDATE personal_native_dws_profiles SET was_present=1 WHERE user_id=? AND provider=?").run(owner,slot);
+      if(account.state!=="connected" || account.generation!==generation)this.#nativeDwsChanges.add(slot);
+      if(account.state!=="connected" || account.generation!==generation || account.identity_json!==id || account.capabilities_json!==caps)
+        this.#changed(this.#db.query(`UPDATE personal_accounts SET counter=?,generation=?,state='connected',identity_json=?,capabilities_json=?,checked_at=?,revision=revision+1
+          WHERE user_id=? AND provider=? AND revision=? AND attempt_id IS NULL`).run(Math.max(generation,account.counter),generation,id,caps,Date.now(),owner,slot,account.revision).changes);
+      if(org)this.#db.query(`INSERT INTO personal_dws_connection_names VALUES(?,?,?,?)
+         ON CONFLICT(user_id,provider) DO UPDATE SET organization_name=excluded.organization_name,generation=excluded.generation`).run(owner,slot,generation,org);
+      else this.#db.query("DELETE FROM personal_dws_connection_names WHERE user_id=? AND provider=?").run(owner,slot);
+    }
+    for(const prior of previouslyActive)if(!overlaySeen.has(key(prior.provider,String(prior.generation)))){
+      this.#nativeDwsChanges.add(prior.provider);
+      this.#db.query("UPDATE personal_native_dws_twin_routes SET available=0 WHERE user_id=? AND provider=? AND generation=?").run(owner,prior.provider,prior.generation);
+    }
+    for(const prior of profiles)if(!present.has(prior.provider)){
+      const complete=unverified!==null && !uncertain.has(key(prior.corp_id,prior.subject_id));
+      if(complete && prior.was_present)this.#db.query("UPDATE personal_native_dws_profiles SET was_present=0 WHERE user_id=? AND provider=?").run(owner,prior.provider);
+      const account=this.#account(owner,prior.provider);
+      if(account?.state!=="connected" && !(complete && prior.was_present))continue;
+      this.#nativeDwsChanges.add(prior.provider);
+      this.#db.query(`UPDATE personal_accounts SET state='not_connected',identity_json=NULL,capabilities_json=NULL,revision=revision+1 WHERE user_id=? AND provider=?`).run(owner,prior.provider);
+      this.#clearAccountApprovals(owner,prior.provider);
+      this.#db.query("UPDATE personal_provider_claims SET cancel=1 WHERE user_id=? AND provider=? AND released_at IS NULL").run(owner,prior.provider);
+      this.#db.query(`UPDATE personal_process_intents SET cancel=1 WHERE closed_at IS NULL AND ticket IN
+        (SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL)`).run(owner,prior.provider);
+    }
+    return valid;
+  }
 
   /** Host-only catalog bridge. Receipts invokes it between transactions, never with HTTP/model fields. */
   setTwinKnowledgePreparer(preparer: TwinInstanceKnowledgePreparer): void {
@@ -959,10 +1120,18 @@ export class PersonalControlStore {
   installations(): PluginInstallationStore {
     return new PluginInstallationStore(this.#db, this.plugins(), this.#isUserEnabled);
   }
-  #captureClaim(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, maintenance=false): PluginClaimCapture | null {
+  #captureClaim(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, maintenance=false,nativeTwinGeneration?:number): PluginClaimCapture | null {
     const packageId = packageForSlot(p);
     const installation = this.installations().get(userId,packageId);
     const captured = new PluginRegistry(this.plugins()).capture(packageId);
+    if(!maintenance && !installation.installed && installation.revision===0 && installation.grantGeneration===0 &&
+      nativeTwinGeneration!==undefined && (purpose==="operation" || purpose==="health") && packageId==="dws" &&
+      this.nativeDwsProfile(userId,p,nativeTwinGeneration,true)) {
+      if(!captured?.commandsReady)fail("UNAVAILABLE");
+      return {selection:captured.selection,commandsReady:true,grantGeneration:null,config:{},capabilities:[],nativeTwinGeneration};
+    }
+    // An explicit uninstall (including a retained cleanup grant) cannot become twin execution authority.
+    if(nativeTwinGeneration!==undefined && !installation.installed && !maintenance)fail("UNAVAILABLE");
     if (purpose === "health" && (maintenance || !installation.installed || !captured?.commandsReady)) {
       const account = this.#account(userId,p);
       const cleanup = account && this.bindingPluginResources(userId,p,account.generation);
@@ -991,6 +1160,13 @@ export class PersonalControlStore {
     const capture = this.#captured(owner);
     if (!capture) fail("CONFLICT");
     if (!capture.commandsReady) fail("CONFLICT");
+    if(capture.nativeTwinGeneration!==undefined) {
+      const grant=this.installations().get(owner.userId,"dws");
+      if(capture.grantGeneration!==null || grant.revision!==0 || grant.grantGeneration!==0 || grant.installed ||
+        packageForSlot(owner.provider)!=="dws" || !this.nativeDwsProfile(owner.userId,owner.provider,capture.nativeTwinGeneration,true) ||
+        this.#claim(owner).generation!==capture.nativeTwinGeneration || owner.purpose==="auth")fail("CONFLICT");
+      return;
+    }
     if (capture.grantGeneration !== null) this.installations().assertGrant(owner.userId,packageForSlot(owner.provider),capture.grantGeneration);
     else if (owner.purpose !== "health") fail("CONFLICT");
   }
@@ -998,11 +1174,22 @@ export class PersonalControlStore {
     const owner=this.#claimOwner(handle);
     this.#decision(owner.userId,undefined,()=>{this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());});
   }
+  /** Host contract-probe only. The command host additionally verifies the exact constant schema/version argv. */
+  assertTwinProbeLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null):void {
+    const owner=this.#claimOwner(handle);
+    this.#decision(userId,undefined,()=>{
+      const capture=this.#captured(owner);
+      if(!capture || (capture.grantGeneration===null && capture.nativeTwinGeneration===undefined) ||
+        owner.kind || owner.userId!==userId || owner.purpose!=="health" || !isDwsSlot(owner.provider) || generation===null)fail("CONFLICT");
+      this.#grantClaim(owner,"health");this.#capturedAuthority(owner);this.#binding(userId,owner.provider,generation);
+      if(this.#claim(owner).generation!==generation)fail("CONFLICT");
+    });
+  }
   /** Trusted command preparation fence, tied to the already captured claim; grants no new authority. */
   assertPluginLaunch(handle:PersonalProviderClaim,userId:string,pluginId:string,generation:number|null,purpose:'auth'|'health'|'disconnect'|'command'):void {
     const owner=this.#claimOwner(handle);
     this.#decision(owner.userId,undefined,()=>{
-      if(owner.kind||owner.userId!==userId||packageForSlot(owner.provider)!==pluginId||purpose==='disconnect'||owner.purpose!==(purpose==='command'?'operation':purpose))fail('CONFLICT');
+      if(this.#captured(owner)?.nativeTwinGeneration!==undefined || owner.kind||owner.userId!==userId||packageForSlot(owner.provider)!==pluginId||purpose==='disconnect'||owner.purpose!==(purpose==='command'?'operation':purpose))fail('CONFLICT');
       this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());
       if(purpose==='auth'){const claim=this.#claim(owner);if(!claim.attempt_id)fail('CONFLICT');if(generation===null)fail('CONFLICT');this.#candidate(owner,claim.attempt_id,generation);}
       else {if(generation===null){if(purpose!=='command'||this.plugins().version(this.#captured(owner)!.selection.ref).pkg.definition.auth!==null)fail('CONFLICT');}else this.#binding(userId,owner.provider,generation);if(purpose==='command'){
@@ -1305,6 +1492,8 @@ export class PersonalControlStore {
   #binding(userId: string, p: PersonalProvider, generation: number): PersonalAccountView {
     const row = this.#account(userId, p);
     if (!row || row.state !== "connected" || row.generation !== generation || !row.identity_json) fail("CONFLICT");
+    const native = this.#nativeDwsRow(p);
+    if(native && (native.owner!==userId || this.#nativeDwsHost?.ownerAccountId!==userId || !native.wasPresent))fail("CONFLICT");
     return accountView(p, row);
   }
   #request(userId: string, requestId: string): RequestRow {
@@ -1554,11 +1743,19 @@ export class PersonalControlStore {
   claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now?: number, runScope?: PersonalRunScope): PersonalProviderClaim {
     return this.#claimProvider(userId,p,purpose,now,false,runScope);
   }
+  /** Dedicated one-scope probe authority granted only to the trusted twin contract host. */
+  claimTwinProbe(userId:string,slot:string,generation:number):PersonalProviderClaim {
+    return this.#decision(userId,undefined,()=>{
+      if(this.#dwsSlot(userId,generation)!==slot)fail("CONFLICT");
+      return this.#claimProvider(userId,slot,"health",undefined,false,undefined,generation);
+    });
+  }
   /** Cleanup-adapter work only: retained binding resources, never business execution. */
   claimPluginMaintenance(userId:string,p:PersonalProvider):PersonalProviderClaim {return this.#claimProvider(userId,p,"health",undefined,true);}
-  #claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now: number | undefined, maintenance:boolean, runScope?:PersonalRunScope): PersonalProviderClaim {
+  #claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now: number | undefined, maintenance:boolean, runScope?:PersonalRunScope,nativeTwinGeneration?:number): PersonalProviderClaim {
     return this.#decision(userId, now, (time) => {
       provider(p);
+      if (this.#nativeDwsRow(p) && (purpose==="auth" || maintenance || this.#nativeDwsHost?.ownerAccountId!==userId)) fail("CONFLICT");
       const scope=runScope===undefined?null:this.#scope(runScope);
       if(scope && (scope.userId!==userId || purpose!=="operation"))fail("CONFLICT");
       const plugin=packageForSlot(p);
@@ -1566,7 +1763,7 @@ export class PersonalControlStore {
       const entry=scope?this.snapshots().assertGrant(scope.requestId,plugin):null;
       const authless=entry!==null&&this.plugins().version(entry.ref).pkg.definition.auth===null;
       if(entry && ((!authless && entry.accountGeneration===null) || (authless && entry.accountGeneration!==null) || entry.commandBindings.length===0))fail("CONFLICT");
-      const capture:PluginClaimCapture|null=entry?{selection:{ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef},commandsReady:true,grantGeneration:entry.installationGrantGeneration,config:entry.config,capabilities:[...this.plugins().version(entry.ref).pkg.definition.capabilities]}:this.#captureClaim(userId,p,purpose,maintenance);
+      const capture:PluginClaimCapture|null=entry?{selection:{ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef},commandsReady:true,grantGeneration:entry.installationGrantGeneration,config:entry.config,capabilities:[...this.plugins().version(entry.ref).pkg.definition.capabilities]}:this.#captureClaim(userId,p,purpose,maintenance,nativeTwinGeneration);
       if(entry) {if(!authless)this.#binding(userId,p,entry.accountGeneration!);new PluginRegistry(this.plugins()).resolveDependencies(capture!.selection);}
       if (purpose !== "auth" && purpose !== "health" && purpose !== "operation") fail("INVALID_INPUT");
       const account = this.#ensureAccount(userId, p);
@@ -1621,7 +1818,7 @@ export class PersonalControlStore {
     const frozen=JSON.parse(JSON.stringify(window)) as TwinCatchupWindow,userId=frozen.identity.ownerAccountId,generation=frozen.identity.generation;
     return this.#decision(userId,undefined,()=>{
       const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation);this.digitalTwins().selfCatchup().assertCurrent(frozen);
-      const config=this.#twinSearchConfiguration(userId,generation),claim=this.claimProvider(userId,providerSlot,"operation");
+      const config=this.#twinSearchConfiguration(userId,generation),claim=this.#claimProvider(userId,providerSlot,"operation",undefined,false,undefined,generation);
       this.#claimOwner(claim).twinHistory={window:frozen,argv:mode==="schema"?["schema","--cli-path","chat +chat-messages","--compact"]:historyArgv(frozen),identityJson:config.identityJson};return claim;
     });
   }
@@ -1631,7 +1828,7 @@ export class PersonalControlStore {
     if(from<frozen.from||to>frozen.to||to<=from||to-from>300000)fail('CONFLICT');
     return this.#decision(userId,undefined,()=>{
       const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation);this.twinInstanceCatchup().assertCurrent(frozen);
-      const config=this.#twinSearchConfiguration(userId,generation,frozen.twinId),claim=this.claimProvider(userId,providerSlot,'operation');
+      const config=this.#twinSearchConfiguration(userId,generation,frozen.twinId),claim=this.#claimProvider(userId,providerSlot,"operation",undefined,false,undefined,generation);
       this.#claimOwner(claim).twinHistory={window:frozen,argv:mode==='schema'?['schema','--cli-path','chat +chat-messages','--compact']:historyArgv({...frozen,from,to}),identityJson:config.identityJson,instance:true};return claim;
     });
   }
@@ -1642,12 +1839,13 @@ export class PersonalControlStore {
       return this.#arm(owner,{kind:"twin_history",generation,identityJson:history.identityJson,window:history.window,argvHash:snapshotHash(history.argv)},time);
     });
   }
-  claimTwinSearch(userId:string,generation:number,query:string,twinId?:string):PersonalProviderClaim {
+  claimTwinSearch(userId:string,generation:number,query:string,twinId?:string,cursor?:string):PersonalProviderClaim {
+    if(cursor!==undefined && !validGroupSearchCursor(cursor)) fail("INVALID_INPUT");
     if(typeof query!=="string" || !query.trim() || query.length>512 || /[\x00-\x1f\x7f]/.test(query)) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
       const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
-      const claim=this.claimProvider(userId,providerSlot,"operation");
-      const argv=["chat","+chat-search","--query",query,"--page-all","--page-limit","10","-f","json"];
+      const claim=this.#claimProvider(userId,providerSlot,"operation",undefined,false,undefined,generation);
+      const argv=groupSearchArgv(query,cursor);
       this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);this.#claimOwner(claim).twinSearchKind="search";if(twinId!==undefined)this.#claimOwner(claim).twinSearchTwinId=twinId;
       this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv,kind:"search",...(twinId===undefined?{}:{twinId})});
       return claim;
@@ -1658,7 +1856,7 @@ export class PersonalControlStore {
     if(typeof twinId!=="string" || !twinId || twinId.length>128 || !Array.isArray(argv) || argv.length<2 || argv.some(value=>typeof value!=="string" || value.length>32768 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) || argv[0]!=="chat" || (argv[1]!=="+messages-send-card" && argv[1]!=="+messages-update-card")) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
       const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
-      const claim=this.claimProvider(userId,providerSlot,"operation");
+      const claim=this.#claimProvider(userId,providerSlot,"operation",undefined,false,undefined,generation);
       const frozen=[...argv];this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(frozen);this.#claimOwner(claim).twinSearchKind="card";this.#claimOwner(claim).twinSearchTwinId=twinId;
       this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv:frozen,kind:"card",twinId});
       return claim;
@@ -1669,7 +1867,7 @@ export class PersonalControlStore {
     return this.#decision(userId,undefined,()=>{
       const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation);
       if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL AND claim_kind='ordinary'").get(userId,providerSlot)) throw new TwinSendBusyError();
-      return this.claimProvider(userId,providerSlot,"health");
+      return this.#claimProvider(userId,providerSlot,"health",undefined,false,undefined,generation);
     });
   }
   /** Exact current-principal lookup only; this is an operation claim, not health authority. */
@@ -1677,7 +1875,7 @@ export class PersonalControlStore {
     return this.#decision(userId,undefined,()=>{
       const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation); const config=this.#twinSelfConfiguration(userId,generation);
       const principal=JSON.parse(config.identityJson) as PersonalExternalIdentity;
-      const claim=this.claimProvider(userId,providerSlot,"operation");
+      const claim=this.#claimProvider(userId,providerSlot,"operation",undefined,false,undefined,generation);
       const argv=["contact","user","search","--query",principal.subjectId,"--format","json"];
       this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);this.#claimOwner(claim).twinSearchKind="self";
       this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv,kind:"self"});
@@ -1694,8 +1892,8 @@ export class PersonalControlStore {
     return {configHash:found.hash,groupHash:snapshotHash(group),identityJson:found.identityJson};
   }
   /** Trusted host only: authorize must recheck Task 4's already-consumed durable permit. */
-  claimTwinSend(userId:string,generation:number,input:TwinSendInput,authorize:()=>boolean,twinId?:string):PersonalProviderClaim {
-    if(typeof authorize!=="function" || isAsyncFunction(authorize) || isProxy(authorize)) fail("INVALID_INPUT");
+  claimTwinSend(userId:string,generation:number,input:TwinSendInput,authorize:()=>boolean,twinId?:string,dialect:TwinReplyDialect="current"):PersonalProviderClaim {
+    if((dialect!=="current" && dialect!=="classic58") || typeof authorize!=="function" || isAsyncFunction(authorize) || isProxy(authorize)) fail("INVALID_INPUT");
     for(const value of [input.conversationId,input.replyToMessageId,input.expectedSenderId,input.idempotencyKey]) if(typeof value!=="string" || !value || value.length>512 || /[\x00-\x1f\x7f]/.test(value)) fail("INVALID_INPUT");
     if(typeof input.text!=="string" || !input.text.trim() || input.text.length>32768 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(input.text)) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
@@ -1705,8 +1903,8 @@ export class PersonalControlStore {
       const groupId=draft?.authority.groupId;const config=this.#twinSendConfiguration(userId,generation,input.conversationId,twinId,groupId);
       if(authorize()!==true) fail("CONFLICT");
       if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL AND claim_kind='ordinary'").get(userId,providerSlot)) throw new TwinSendBusyError();
-      const claim=this.claimProvider(userId,providerSlot,"operation");
-      const argv=["chat","+messages-reply","--group",input.conversationId,"--message-id",input.replyToMessageId,"--content",input.text,"--idempotency-key",input.idempotencyKey];
+      const claim=this.#claimProvider(userId,providerSlot,"operation",undefined,false,undefined,generation);
+      const argv=twinReplyArgv(dialect,input);
       this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,senderHash:snapshotHash(input.expectedSenderId),argv,authorize,...(twinId===undefined?{}:{twinId}),...(groupId===undefined?{}:{groupId})};
       return claim;
     });
@@ -1742,7 +1940,7 @@ export class PersonalControlStore {
       if(this.#db.query("SELECT 1 FROM personal_twin_stream_owners WHERE user_id=? AND provider=?").get(userId,providerSlot)) fail("CONFLICT");
       const selected=this.#twinStreamConfiguration(userId,generation);
       this.#db.query("INSERT INTO personal_twin_stream_owners VALUES(?,?,?,?,?)").run(userId,providerSlot,this.#ownerNonce,generation,selected.hash);
-      const capture = this.#captureClaim(userId, providerSlot, "operation");
+      const capture = this.#captureClaim(userId, providerSlot, "operation",false,generation);
       if (!capture || capture.grantGeneration === null) fail("CONFLICT");
       const previous = this.#db.query<{counter:number},[string,string]>("SELECT counter FROM personal_twin_stream_fences WHERE user_id=? AND provider=?").get(userId,providerSlot);
       let counter = previous?.counter ?? 0;
@@ -1957,6 +2155,8 @@ export class PersonalControlStore {
       return intent;
     }
     this.#capturedAuthority(owner.claim);
+    if(snapshot.kind.startsWith("twin_") && snapshot.generation!==null &&
+      !this.nativeDwsTwinRouteAvailable(owner.claim.userId,owner.claim.provider,snapshot.generation))fail("CONFLICT");
     const claim = this.#grantClaim(owner.claim, owner.claim.purpose); const intent = this.#intent(owner);
     if (intent.cancel || intent.closed_at !== null || (intent.phase !== "armed" && intent.phase !== "spawned")) fail("CONFLICT");
     // Native exec shares the account-hash gate, and also requires the durable run consumer fence.
@@ -2405,7 +2605,8 @@ export class PersonalControlStore {
   /** Immediate authorization fence, not a claim of process or filesystem cleanup. */
   beginRevoke(userId: string, p: PersonalProvider, now?: number): PersonalRevoke {
     return this.#decision(userId, now, () => {
-      provider(p); const row = this.#ensureAccount(userId, p); const generation = this.#nextAccountGeneration(userId,p,row);
+      provider(p); if(this.#nativeDwsRow(p))fail("CONFLICT");
+      const row = this.#ensureAccount(userId, p); const generation = this.#nextAccountGeneration(userId,p,row);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET counter=?,generation=?,revision=?,state='revoking',
         attempt_id=NULL,candidate_generation=NULL WHERE user_id=? AND provider=? AND revision=?`)
         .run(generation, generation, next(row.revision), userId, p, row.revision).changes);

@@ -24,25 +24,26 @@ export function resolveDwsSlot(rows: readonly DwsBindingRow[], identity: TwinIde
   return candidates.length === 1 && row?.generation === identity.generation && row.identity?.organizationId === identity.organizationId && row.identity.subjectId === identity.subjectId ? row.provider : null;
 }
 
-export function dwsConnectionLabel(slot:string,principal:{subjectId:string;displayName:string} | null):string {
-  const clean=principal?.displayName.replace(/[\p{Cf}\u0000-\u001f\u007f-\u009f]/gu,"").trim();
-  const name=clean && clean!==principal?.subjectId ? clean : "钉钉身份";
-  const suffix=slot==="dws" ? "（默认）" : `（${slot.slice(-8)}）`;
-  return name.slice(0,256-suffix.length).replace(/[\uD800-\uDBFF]$/u,"") + suffix;
+/** Duty and organization selectors never fall back to a person's display name, a native selector, or a storage key. */
+export function dwsConnectionLabel(organizationName: string | null | undefined): string {
+  const clean = organizationName?.replace(/[\p{Cf}\u0000-\u001f\u007f-\u009f]/gu,"").trim();
+  return clean?.slice(0,256).replace(/[\uD800-\uDBFF]$/u,"") || "组织名待确认";
 }
 
-export function dwsConnections(control: Pick<PersonalControlStore, "accounts"> & Partial<Pick<PersonalControlStore,"dwsOrganizationName">>, owner: string) {
+export function dwsConnections(control: Pick<PersonalControlStore, "accounts"> & Partial<Pick<PersonalControlStore,"dwsOrganizationName"|"nativeDwsTwinRouteAvailable">>, owner: string) {
   const rows = control.accounts(owner);
   return rows.flatMap(row => {
     const id = row.identity;
-    if (!isDwsSlot(row.provider) || row.state !== "connected" || !id?.organizationId || !id.subjectId) return [];
+    if (!isDwsSlot(row.provider) || control.nativeDwsTwinRouteAvailable?.(owner,row.provider,row.generation)===false || row.state !== "connected" || !id?.organizationId || !id.subjectId) return [];
     const identity = { ownerAccountId: owner, organizationId: id.organizationId, subjectId: id.subjectId, generation: row.generation };
     if (resolveDwsSlot(rows, identity) !== row.provider) return [];
     const org = control.dwsOrganizationName?.(owner,row.provider,row.generation);
-    return [{ profileId: row.provider, label: dwsConnectionLabel(row.provider,id), identity, ...(org ? {aliases:[org]} : {}) }];
+    return [{ profileId: row.provider, label: dwsConnectionLabel(org), identity, ...(org ? {aliases:[org]} : {}) }];
   });
 }
 
-export function dwsSlotForIdentity(control: Pick<PersonalControlStore, "accounts">, identity: TwinIdentity): string {
-  return resolveDwsSlot(control.accounts(identity.ownerAccountId), identity) ?? fail("CONFLICT");
+export function dwsSlotForIdentity(control: Pick<PersonalControlStore, "accounts"> & Partial<Pick<PersonalControlStore,"nativeDwsTwinRouteAvailable">>, identity: TwinIdentity): string {
+  const slot=resolveDwsSlot(control.accounts(identity.ownerAccountId),identity)??fail("CONFLICT");
+  if(control.nativeDwsTwinRouteAvailable?.(identity.ownerAccountId,slot,identity.generation)===false)fail("CONFLICT");
+  return slot;
 }

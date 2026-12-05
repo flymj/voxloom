@@ -1,0 +1,136 @@
+import { execFile } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import { userInfo } from "node:os";
+import { isAbsolute } from "node:path";
+import type { PluginCommandRequest, PluginIsolationPolicy } from "../../plugins/command-host.ts";
+import type { PersonalControlStore } from "./control-store.ts";
+import { verifyFixedFile } from "./dws-binary.ts";
+import { isDwsTwinContractProbe } from "./digital-twin/contract-probes.ts";
+import type { PreparedPersonalIsolation } from "./isolation.ts";
+
+const denied = ():never => {throw Error("native_dws_command_unavailable");};
+const part = /^[a-z0-9][a-z0-9_.@-]{0,127}$/i;
+const same = (a:readonly string[], b:readonly string[]) => a.length===b.length && a.every((v,i)=>v===b[i]);
+function selector(corp:string, user:string) {
+  if(typeof corp!=="string" || !part.test(corp) || typeof user!=="string" || !part.test(user)) return denied();
+  return `${corp}:${user}`;
+}
+function discoveryAllowed(argv:readonly string[]):boolean {
+  if (same(argv,["profile","list","--format","json"])) return true;
+  if (argv.length!==7 || argv[0]!=="--profile" || !same(argv.slice(2),["contact","user","get-self","--format","json"])) return false;
+  const parts=argv[1]?.split(":");
+  return !!parts && parts.length===2 && parts.every(v=>part.test(v));
+}
+
+/** Private assembly. Only the two exact catalog/attestation calls can return output to the catalog parser. */
+export interface NativeDwsHost { runDiscovery(argv:readonly string[],signal?:AbortSignal):Promise<string> }
+interface Capability {
+  readonly sha256:string;
+  plan(argv:readonly string[]):PreparedPersonalIsolation;
+  verifyPin():void;
+}
+const internals=new WeakMap<NativeDwsHost,Capability>();
+const hosts=new WeakMap<PersonalControlStore,Capability>();
+
+export function createNativeDwsHost(options:{path:string;sha256:string;home?:string}):NativeDwsHost {
+  const {path,sha256}=options, home=options.home??userInfo().homedir;
+  const verifyPin=()=>{
+    const dws=verifyFixedFile({path,executable:true,canonical:true});
+    if (!dws.ok || dws.sha256!==sha256) denied();
+  };
+  verifyPin();
+  if (!isAbsolute(home) || home==="/" || realpathSync(home)!==home) denied();
+  const info=lstatSync(home);
+  if (!info.isDirectory() || info.uid!==process.getuid?.() || (info.mode & 0o022)!==0) denied();
+  // The native CLI alone uses its own default login/keychain on this host. Never inherit
+  // environment overrides, runtime/plugin configuration, a shell, or the caller's directory.
+  const plan=(argv:readonly string[]):PreparedPersonalIsolation=>({
+    command:[path,...argv],cwd:"/",environment:{HOME:home,PATH:"/usr/bin:/bin",LANG:"en_US.UTF-8"},
+  });
+  const host:NativeDwsHost=Object.freeze({async runDiscovery(input:readonly string[],signal?:AbortSignal) {
+    const argv=[...input];if(signal?.aborted || !discoveryAllowed(argv)) return denied();
+    verifyPin();
+    const {cwd,environment:env}=plan(argv);
+    return await new Promise<string>((resolve,reject)=>{
+      const child=execFile(path,argv,{env,cwd,timeout:8_000,maxBuffer:262144,killSignal:"SIGKILL",encoding:"utf8"},(error,stdout)=>{
+        signal?.removeEventListener("abort",cancel);
+        if (error || signal?.aborted) reject(Error("native_dws_discovery_unavailable")); else resolve(stdout);
+      });
+      const cancel=()=>{child.kill("SIGKILL");};
+      if(signal?.aborted) cancel(); else signal?.addEventListener("abort",cancel,{once:true});
+      child.stdin?.end();
+    });
+  }});
+  internals.set(host,{plan,verifyPin,sha256});return host;
+}
+
+/** Called once by a trusted local-only startup. Changing a binary requires new proofs in a new host. */
+export function attachNativeDwsHost(store:PersonalControlStore, host:NativeDwsHost):void {
+  const capability=internals.get(host);
+  if(!capability || hosts.has(store)) denied();
+  hosts.set(store,capability!);
+}
+
+/** Private cache provenance. The registry selection remains part of the managed proof key.
+ * Native credentials may become available for a previously managed identity in the same generation. */
+export function nativeDwsTwinFingerprint(store:PersonalControlStore,owner:string,slot:string,generation:number):string {
+  if(!store.nativeDwsProfile(owner,slot,generation,true)) return "managed";
+  const host=hosts.get(store);
+  if(!host) return denied();
+  return "native:"+host.sha256;
+}
+
+const VALUE=Symbol("host-bound value");
+type Template=readonly(string|typeof VALUE)[];
+function matches(argv:readonly string[],expected:Template):boolean {
+  return argv.length===expected.length && expected.every((item,i)=>item===VALUE
+    ? typeof argv[i]==="string" && !argv[i]!.startsWith("-") && !argv[i]!.startsWith("@")
+    : argv[i]===item);
+}
+/** All variable fields here also have to match an independently armed store claim verbatim.
+ * `health` has no argv-bound business authority: it may only inspect these fixed public schemas. */
+function businessAllowed(r:PluginCommandRequest):boolean {
+  const a=r.argv;
+  switch(r.purpose) {
+    case "twin_probe": case "twin_cleanup_probe":
+      return isDwsTwinContractProbe(a);
+    case "twin_search":
+      return matches(a,["chat","+chat-search","--query",VALUE,"--page-all","--page-limit","10","-f","json"])
+        || matches(a,["chat","search","--query",VALUE,"--limit","20","--cursor",VALUE,"-f","json"]);
+    case "twin_stream":
+      return same(a,["event","consume","user_im_message_receive_at","--flatten"])
+        || matches(a,["event","consume","user_im_message_receive_group","--group",VALUE,"--flatten"]);
+    case "twin_stop": return matches(a,["event","stop",VALUE]);
+    case "twin_self": return !!r.identity && same(a,["contact","user","search","--query",r.identity.subjectId,"--format","json"]);
+    case "twin_history":
+      return same(a,["schema","--cli-path","chat +chat-messages","--compact"])
+        || matches(a,["chat","+chat-messages","--group",VALUE,"--start",VALUE,"--end",VALUE,"--order","asc","--page-all","--page-limit","3","--max-items","300","--format","json"]);
+    case "twin_send": return matches(a,["chat","+messages-reply","--group",VALUE,"--message-id",VALUE,"--content",VALUE,"--idempotency-key",VALUE])
+      || matches(a,["chat","+messages-reply","--conversation-id",VALUE,"--message-id",VALUE,"--text",VALUE,"--idempotency-key",VALUE]);
+    case "twin_card": return matches(a,["chat","+messages-send-card","--group",VALUE,"--content",VALUE,"--flow-status",VALUE,"-f","json"])
+        || matches(a,["chat","+messages-update-card","--biz-id",VALUE,"--content",VALUE,"--flow-status",VALUE,"-f","json"]);
+    default: return false;
+  }
+}
+
+/** PluginCommandHost calls this only behind its existing store/contract/argv checks.
+ * A native binding NEVER falls back to a managed credential directory, including on refresh failure. */
+export function prepareBoundNativeDwsLaunch(store:PersonalControlStore, request:PluginCommandRequest, slot:string, policy:PluginIsolationPolicy) {
+  if(request.pluginId!=="dws" || request.generation===null) return null;
+  const generation=request.generation;
+  const current=()=>store.nativeDwsProfile(request.userId,slot,generation,request.purpose.startsWith("twin_"));
+  const binding=current();if(!binding)return null;
+  const principal=request.identity, host=hosts.get(store);
+  if(!host || policy!=="unsandboxed" || request.alias!==undefined || request.stdinBase64!==undefined
+    || !principal || binding.generation!==generation || principal.organizationId!==binding.corpId || principal.subjectId!==binding.userId || !businessAllowed(request)) return denied();
+  const profile=selector(binding.corpId,binding.userId);
+  const confirm=["twin_stop","twin_send","twin_card"].includes(request.purpose);
+  return {
+    prepared:host.plan(["--profile",profile,...request.argv,...(confirm?["--yes"]:[])]),
+    verifyCurrent() {
+      const again=current();
+      if (!again || again.generation!==generation || again.corpId!==binding.corpId || again.userId!==binding.userId) denied();
+      host.verifyPin();
+    }
+  };
+}

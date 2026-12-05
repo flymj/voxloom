@@ -14,6 +14,7 @@ import { buildExecutorModelConfig } from "../executor/link-server.ts";
 import { ExecutorModelSync, executorModelConfigDigest } from "../executor/model-sync.ts";
 import { Registry } from "../storage/registry.ts";
 import { acquireInstanceLock, InstanceLockHeld, type InstanceLock } from "./instance-lock.ts";
+import { personalDwsPin } from "./native-dws-pin.ts";
 import { resolveHostEnv } from "./host-env.ts";
 import { inspectHostEnvironment } from "./host-tools-probe.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
@@ -45,6 +46,8 @@ export interface UpOptions {
   exitWithParent?: boolean;
   /** Inherit the user's host OS environment directly (default: `true` in personal mode; pass `false` for `--isolated-cli`). */
   hostEnv?: boolean;
+  /** The local desktop opts its supervised personal host into its existing DWS organization profiles. */
+  nativeDwsProfiles?: boolean;
   /** Serve the built-in browser Console Web UI (`false` via `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1`). */
   serveWebUi?: boolean;
   /** Resolves when the process should stop (signals); `exitWithParent` adds stdin EOF to it. */
@@ -197,6 +200,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const serveWebUi = options.serveWebUi ?? (env.VOXLOOM_NO_WEB_UI !== "1");
     const resolvedEnv = await resolveHostEnv({ env, hostEnv });
     const hostEnvironment = inspectHostEnvironment({ hostEnv, env: resolvedEnv });
+    const nativeDws = personalDwsPin({ enabled: options.nativeDwsProfiles === true, hostEnv, ownerAccountId: owner.accountId, path: resolvedEnv.PATH ?? "" });
     const a2aIngress = personalA2aIngress(env);
     const sshA2aIngress = personalSshA2aIngress(env);
     // What the supervised executor has read of the model configuration; the host feeds it, gates run admission on it and reports it.
@@ -206,6 +210,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment, serveWebUi,
       // Personal mode has no `serve`: the nightly Dream and hourly memory hygiene run here (feature `personal-memory`).
       memoryUpkeep: true,
+      ...(nativeDws ? { nativeDws } : {}),
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile, modelSync } }),

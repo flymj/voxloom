@@ -65,7 +65,7 @@ export class PersonalPluginService implements PersonalPluginHttpService {
     const global=versions.length===0?'removed':active?.enabled?'enabled':active?.documents_admitted?'documents_only':'disabled';
     const definition=version?.pkg.definition;
     return publicValue(pluginCatalogItemSchema.safeParse({id,
-      display:isExtraDwsSlot(id) ? {name:dwsConnectionLabel(id,binding?.identity??null),description:"独立授权的钉钉 DWS 身份",icon:"office"} : definition?.display??{name:id,description:'Plugin metadata unavailable',icon:'package'},
+      display:isExtraDwsSlot(id) ? {name:dwsConnectionLabel(binding?.generation ? this.store.dwsOrganizationName(userId,id,binding.generation) : null),description:"独立授权的钉钉 DWS 身份",icon:"office"} : definition?.display??{name:id,description:'Plugin metadata unavailable',icon:'package'},
       availability:{global,dependencies,execution},installation:{...installation(prior??current),pluginId:id},account,
       activeAuthSessionId:this.store.liveAuthSession(userId,id)?.sessionId??null,
       authKinds:definition?.auth?.kinds??[],configFields:isExtraDwsSlot(id)?[]:definition?.configFields??[],

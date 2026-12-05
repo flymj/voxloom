@@ -743,6 +743,7 @@ export async function startAdminConsole(options: {
   sshA2aIngress?: PersonalA2aIngress & { ownerId: string };
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
+  nativeDws?: import("../personal/native-dws-pin.ts").PersonalDwsPin;
   /** Serve the built-in browser Console/Workbench Web UI (`false` via `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1`). */
   serveWebUi?: boolean;
   /**
@@ -1452,6 +1453,7 @@ export async function startAdminConsole(options: {
             return { ...(row.a2aCertPin ? { certPin: row.a2aCertPin } : {}), ...(row.a2aAllowPrivate ? { allowPrivate: true } : {}) };
           } } },
         // Shared-UID multi-user operation requires an explicit trusted deployment opt-in.
+        ...(options.nativeDws && options.hostEnvironment?.mode === "host" && options.registration === "closed" ? { nativeDws: options.nativeDws } : {}),
         nativeCliMultiUser: process.env.VOXLOOM_NATIVE_CLI_MULTI_USER === "1",
         ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
         // Otherwise preserve the sole enabled account pin.

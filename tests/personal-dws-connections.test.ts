@@ -24,6 +24,7 @@ test("same owner reserves, uses, pauses and fences two managed DingTalk connecti
     expect(b.generation).toBeGreaterThan(a.generation);
     const ib=publish(b,"B"),ia=publish(a,"A");
     expect(dwsSlotForIdentity(store,ib)).toBe(slot);
+    expect(dwsConnections(store,owner).map(row=>row.label)).toEqual(["企业A","企业B"]);
     expect(dwsConnections(store,owner).map(row=>row.aliases)).toEqual([["企业A"],["企业B"]]);
     expect(dwsConnections(store,randomUUID())).toEqual([]);
     expect(()=>dwsSlotForIdentity(store,{...ia,generation:ib.generation})).toThrow();
@@ -52,8 +53,9 @@ test("same owner reserves, uses, pauses and fences two managed DingTalk connecti
 
 test("DWS profile syntax, labels and exact principal selection fail closed",()=>{
   const slot=newDwsSlot();expect(isDwsSlot(slot)).toBe(true);expect(isDwsSlot("dws-neighbor")).toBe(false);
-  expect(dwsConnectionLabel(slot,{subjectId:"raw-id",displayName:"raw-id"})).not.toContain("raw-id");
-  const long=dwsConnectionLabel(slot,{subjectId:"x",displayName:"😀".repeat(128)});expect(long.length).toBeLessThanOrEqual(256);expect(long.isWellFormed()).toBe(true);
+  expect(dwsConnectionLabel(undefined)).toBe("组织名待确认");
+  expect(dwsConnectionLabel("平头哥半导体")).toBe("平头哥半导体");
+  const long=dwsConnectionLabel("😀".repeat(129));expect(long.length).toBeLessThanOrEqual(256);expect(long.isWellFormed()).toBe(true);
   const identity={ownerAccountId:"owner",organizationId:"tenant",subjectId:"user",generation:1}, row={provider:slot,state:"connected",generation:1,identity};
   expect(resolveDwsSlot([{...row,provider:"dws",identity:{...identity,organizationId:"other"}},row],identity)).toBe(slot);
   expect(resolveDwsSlot([row,{...row,generation:2,provider:"dws"}],identity)).toBeNull();

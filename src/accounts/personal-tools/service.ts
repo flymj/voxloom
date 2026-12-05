@@ -70,6 +70,8 @@ import type { PluginPreparationFact } from "../../executor/plugin-contract.ts";
 import type { PluginDispatch } from "../../executor/link-server.ts";
 import type { StoredPluginPackage } from "../../plugins/model.ts";
 import { bootstrapBuiltinPlugins, stageBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
+import { createNativeDwsHost, attachNativeDwsHost } from "./native-dws-host.ts";
+import { discoverNativeDwsProfiles } from "./native-dws-profiles.ts";
 import { hostEnvCliGuidance, type HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
@@ -838,6 +840,7 @@ export interface PersonalToolsServiceOptions {
   trace?: false;
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
+  nativeDws?: import("../../personal/native-dws-pin.ts").PersonalDwsPin;
 }
 
 
@@ -1144,6 +1147,19 @@ export class PersonalToolsService implements PersonalHttpService {
     const accountEnabled = (id: string) => options.isUserEnabled(id) || this.#mcpEntries.isGuest(id);
     this.#isUserEnabled = accountEnabled;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: accountEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
+    if (!this.#rehearsal && options.nativeDws) {
+      const { ownerAccountId, path, sha256 } = options.nativeDws;
+      // Invalid home permissions or a changed executable disable the DWS directory.
+      // The rest of the local Agent and its conversations must still start normally.
+      let host: ReturnType<typeof createNativeDwsHost> | undefined;
+      try { host = createNativeDwsHost({ path, sha256 }); } catch { /* surfaced to the duty directory */ }
+      if (host) attachNativeDwsHost(this.#store, host);
+      const discovery = host?.runDiscovery;
+      this.#store.setNativeDwsHost({ ownerAccountId, listProfiles: async () => {
+        if (!discovery) throw Error("twin_native_dws_profiles_unavailable");
+        return discoverNativeDwsProfiles(discovery);
+      } });
+    }
     // Changes are durable like parks. A store that cannot be opened (read-only, rehearsal) leaves them in memory only, as before.
     let changeStore: ReturnType<PersonalControlStore["changes"]> | null = null;
     try { changeStore = this.#store.changes(); } catch { changeStore = null; }

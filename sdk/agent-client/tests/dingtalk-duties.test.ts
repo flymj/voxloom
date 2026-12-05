@@ -82,3 +82,9 @@ test("profiles are paired with each binding and secrets or unknown identities ne
     {profiles:[{id:"personal:uid",label}],twins:[]},
   ]) await expect(call({kind:"list",...reply})).rejects.toMatchObject({code:"internal_error"});
 });
+
+test("an incomplete organizational directory is distinct from a complete empty directory", async () => {
+  const list: DutyResult = {kind:"list", profiles:[], twins:[], organizationCatalogIncomplete:true};
+  expect(await backend(list).dingTalkDuties!(agent, {kind:"list"})).toEqual(list);
+  await expect(backend({...list,organizationCatalogIncomplete:"true"}).dingTalkDuties!(agent,{kind:"list"})).rejects.toMatchObject({code:"internal_error"});
+});

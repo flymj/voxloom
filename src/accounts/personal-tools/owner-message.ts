@@ -41,7 +41,7 @@ export class OwnerMessageHost {
  readonly #host:PluginCommandHost;
  readonly #ledger:OwnerMessageLedger;
  constructor(readonly store:PersonalControlStore){this.#host=new PluginCommandHost(store);this.#ledger=new OwnerMessageLedger(join(store.plugins().platformRoot,'control','owner-messages.sqlite'));}
- available(userId:string,requestId?:string):boolean {try {const slot=dwsSlotForTaskSource(this.store,userId,requestId===undefined?undefined:this.store.readRequest(userId,requestId).source);const account=this.store.accounts(userId).find(a=>a.provider===slot);return this.store.installations().get(userId,'dws').installed && account?.state==='connected' && !!account.identity && !!new PluginRegistry(this.store.plugins()).capture('dws')?.commandsReady;}catch{return false;}}
+ available(userId:string,requestId?:string):boolean {try {const slot=dwsSlotForTaskSource(this.store,userId,requestId===undefined?undefined:this.store.readRequest(userId,requestId).source);const account=this.store.accounts(userId).find(a=>a.provider===slot);return this.store.installations().get(userId,'dws').installed && account?.state==='connected' && !!account.identity && !this.store.nativeDwsProfile(userId,slot,account.generation) && !!new PluginRegistry(this.store.plugins()).capture('dws')?.commandsReady;}catch{return false;}}
  async send(input:{userId:string;requestId:string;scope:PersonalRunScope;args:Record<string,unknown>;signal:AbortSignal;deadlineAt:number|null;authorize:()=>boolean}):Promise<Receipt> {
   const parsed=ownerMessageArgsSchema.safeParse(input.args);if(!parsed.success)throw new SelfExecutionError('self_invalid_input');
   const {userId,requestId,signal}=input;
@@ -61,6 +61,10 @@ export class OwnerMessageHost {
   let claim:ReturnType<PersonalControlStore['claimOwnerMessage']>|undefined, armed=false;
   let result:Receipt={status:'failed',reason:'owner_message_unavailable'};
   try {
+   if (this.store.nativeDwsProfile(userId,slot,account.generation)) {
+     this.#ledger.complete(userId,requestId,parsed.data.idempotency_key,result={status:'failed',reason:'twin_native_owner_notify_unavailable'});
+     return result;
+   }
    const key=createHash('sha256').update(JSON.stringify([userId,requestId,parsed.data.idempotency_key])).digest('hex');
    const argv=['chat','+messages-send','--user',account.identity.subjectId,'--text',parsed.data.text,'--idempotency-key',key,'--format=json'];
    claim=this.store.claimOwnerMessage(userId,account.generation,input.scope,argv,input.authorize);
