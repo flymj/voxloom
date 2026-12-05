@@ -453,6 +453,18 @@
       "watch"
     ]
   },
+  "dingTalkDuties": {
+    "actions": [
+      "list",
+      "create",
+      "search",
+      "bind",
+      "toggleTwin",
+      "configure"
+    ],
+    "capability": "dingTalkDuties",
+    "scope": "management"
+  },
   "errorBody": {
     "detailsKeys": [
       "toolCode"
@@ -1945,6 +1957,11 @@
     {
       "method": "GET",
       "path": "/agents/:ownerAccountId/:agentId/bundle",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/dingtalk-duties",
       "auth": true
     },
     {

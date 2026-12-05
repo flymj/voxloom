@@ -1,3 +1,4 @@
+import { dutyAction, type AgentDuties } from "../../accounts/personal-tools/digital-twin/agent-duties.ts";
 import type { VivariumMarketplace } from "../../skills/vivarium-marketplace.ts";
 import { createHash } from "node:crypto";
 import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
@@ -88,6 +89,7 @@ export interface AgentApiOptions {
   service: PersonalToolsService;
   /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
   context(principal: McpPrincipal): AgentListContext;
+  dingTalkDuties?: AgentDuties;
   marketplace?: { service: VivariumMarketplace; withTarget: (principal: McpPrincipal, agentId: string, authorized: () => boolean) => Parameters<VivariumMarketplace["search"]>[2] };
   /** Portable Agent bundles (export, preview, import). Absent: those routes answer `unavailable`. */
   bundles?: AgentBundleService;
@@ -235,6 +237,11 @@ export function toAgentApiError(error: unknown): AgentApiError {
   }
   if (error instanceof PersonalControlError) {
     switch (error.code) {
+      case "twin_dws_not_connected": return new AgentApiError("unavailable", "Connect your managed DingTalk (DWS) account in VoxLoom Console, then retry.", error.code);
+      case "twin_configuration_committed_unrefreshed": return new AgentApiError("unavailable", "The configuration was saved. Refresh duties and check the digital twin runtime in Console.", error.code);
+      case "twin_group_limit": return new AgentApiError("invalid_request", "The active DWS identity has reached its group limit. Review existing digital twin bindings in Console.", error.code);
+      case "twin_contract_unavailable": case "twin_dws_not_ready": case "twin_dws_busy": case "twin_dws_authority_invalid": case "twin_dws_command_failed":
+        return new AgentApiError("unavailable", `${new PersonalControlError(error.code).message} Check the managed DWS connection in VoxLoom Console and retry.`, error.code);
       case "NOT_FOUND": return new AgentApiError("not_found", "The requested object does not exist for this account.");
       case "conversation_busy": return new AgentApiError("conversation_busy", "A run of this conversation is still in progress; wait for it to finish or cancel it.");
       case "conversation_agent_mismatch": return new AgentApiError("invalid_request", "This conversation belongs to a different Agent; use a new conversation id for another Agent.");
@@ -372,7 +379,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
@@ -450,6 +457,26 @@ export class AgentApiHttp {
         const draft = await this.options.publicDraft(id, action, message, request.signal);
         authorize();
         return json(draft);
+      }
+      if (head === "agents" && rest.length === 4 && approvalId === "dingtalk-duties") {
+        allow("POST");
+        queryOf(url, []);
+        if (principal.preset !== "management" || principal.anonymous || principal.guest) throw new AgentApiError("scope_required", "DingTalk group duties require the owner's management credential.");
+        if (id !== principal.userId || !action) throw new AgentApiError("not_found", "Agent not found.");
+        if (!this.options.dingTalkDuties) throw new AgentApiError("unavailable", "Enable personal DWS digital twins on this VoxLoom engine.");
+        const ownedAgentName = () => {
+          const current = this.options.authenticate(request);
+          if (current?.userId !== id || current.preset !== "management" || current.anonymous || current.guest) throw new AgentApiError("unauthorized", "Sign in again to manage DingTalk group duties.");
+          const agent = this.options.context(current).ownedAgents?.().find(row => row.agentId === action && row.kind === "local");
+          if (!agent) throw new AgentApiError("not_found", "This account does not own that local Agent.");
+          return agent.displayName;
+        };
+        const input = dutyAction.safeParse(await this.body(request, ["kind", "twinId", "groupId", "query", "candidateId", "expectedRevision", "enabled", "patch"]));
+        if (!input.success) throw new AgentApiError("invalid_request", "Check the selected group, settings and revision.");
+        ownedAgentName();
+        const result = await this.options.dingTalkDuties(id, action, input.data, ownedAgentName);
+        ownedAgentName();
+        return json(result);
       }
       if (head === "agents" && rest.length === 4 && approvalId === "a2a-invite") {
         allow("POST");

@@ -783,6 +783,8 @@ export interface QcaOutboundReport {
 }
 
 export interface AgentBackend {
+  /** Manage an owned Agent's external DingTalk group duties through the management preset. See supportsDingTalkDuties. */
+  dingTalkDuties?(agent: AgentRef, action: import("./dingtalk-duties.ts").DutyAction): Promise<import("./dingtalk-duties.ts").DutyResult>;
   /** Owner-only text draft with the selected Agent's model, public skills and profile. It has no tools, run or conversation. */
   draftPublicReply?(input: { agent: AgentRef; message: string }, options?: { signal?: AbortSignal }): Promise<{ text: string }>;
   registerQcaOutbound?(target: QcaOutboundTarget): Promise<void>;

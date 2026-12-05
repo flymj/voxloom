@@ -2,6 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
+import { decodeDutyResult } from "./dingtalk-duties.ts";
 import type { GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, UploadedFileRef } from "./types.ts";
 
 export interface AgentClientOptions {
@@ -207,6 +208,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
 
   return {
     meta: async () => ({ backend: "agent-api", ...await json<Meta>("/meta", { auth: false }) }),
+    dingTalkDuties: async (agent, action) => decodeDutyResult(action, await json<unknown>(`${agentPath(agent)}/dingtalk-duties`, { method: "POST", body: action })),
     draftPublicReply: ({ agent, message }, opts = {}) => json(`${agentPath(agent)}/public-draft`, { method: "POST", body: { message }, ...opts }),
     registerQcaOutbound: async target => { await json("/qca-outbound/register", { method: "POST", body: target }); },
     reviewQcaOutbound: async () => (await json<{ reviews: QcaOutboundReview[] }>("/qca-outbound/review", { method: "POST", body: {} })).reviews,

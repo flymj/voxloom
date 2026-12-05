@@ -87,3 +87,33 @@ test('a delivered answer is retained as assistant context and never becomes a tr
  } finally {f.db.close();}
 });
 test('late sibling history cannot reroute old raw after its alias changes',async()=>{const {TwinReceipts}=await import('../src/accounts/personal-tools/digital-twin/receipts.ts');let receipts:InstanceType<typeof TwinReceipts>;const f=fixture((w,e,self,now)=>receipts.ingestMember(w,e,self,now));receipts=new TwinReceipts(f.db,()=>true,()=>1);try{const [a,b]=active(f);const event={...message,text:'@a @c'};f.store.commitMessages(a!,{identity,conversationId:'room',from:a!.from,to:a!.to,members:[a!]},[event],'self',130000);new TwinInstances(f.db,()=>true,()=>true).update(owner,b!.twinId,1,{defaultAliases:['c']});const later=f.store.windows(owner,160000).find(w=>w.groupId===b!.groupId)!;f.store.commitMessages(later,{identity,conversationId:'room',from:later.from,to:later.to,members:[later]},[event],'self',160000);expect(f.db.query('SELECT twin_id FROM twin_instance_triggers ORDER BY twin_id').all()).toEqual([{twin_id:a!.twinId}]);}finally{f.db.close();}});
+
+test('a passive binding receives live and recovered context without host access or a task; pausing and switching roles fence it',async()=>{
+ const {TwinReceipts}=await import('../src/accounts/personal-tools/digital-twin/receipts.ts');
+ let receipts:InstanceType<typeof TwinReceipts>;
+ const f=fixture((w,e,self,now)=>receipts.ingestMember(w,e,self,now));
+ receipts=new TwinReceipts(f.db,()=>true,()=>1);
+ try{
+  const group=f.groups[0]!,instances=new TwinInstances(f.db,()=>true,()=>true);
+  const update=(patch:Parameters<typeof instances.updateGroupRouting>[4])=>instances.updateGroupRouting(owner,group.twinId,group.id,instances.listGroups(owner,group.twinId)[0]!.revision,patch);
+  update({hostExecutionAuthorized:false,aliasOverride:[],defaultReceiver:false});
+  const w=active(f).find(w=>w.groupId===group.id)!;expect(w.kind).toBe('messages');
+  const incoming={...message,senderId:'member',messageId:'live',text:'@a 生产阻塞'};
+  expect(receipts.ingest(identity,{...incoming,type:'mention'},'self',129000).recipients).toEqual([]);
+  f.store.commitMessages(w,{identity,conversationId:'room',from:w.from,to:w.to,members:[w]},[{...incoming,messageId:'recovered',text:'历史补收'}],'self',130000);
+  expect(receipts.context(owner,group.twinId,identity,'room').map(m=>m.text)).toEqual(['@a 生产阻塞','历史补收']);
+  expect(f.db.query("SELECT * FROM twin_instance_triggers WHERE twin_id=?").all(group.twinId)).toEqual([]);
+  expect(f.db.query("SELECT * FROM twin_monitor_evaluations WHERE twin_id=?").all(group.twinId)).toEqual([]);
+  update({enabled:false});
+  expect(f.store.windows(owner,160000).some(w=>w.groupId===group.id)).toBe(false);
+  receipts.ingest(identity,{...incoming,messageId:'paused'},'self',160000);
+  expect(receipts.context(owner,group.twinId,identity,'room')).toHaveLength(0);
+  expect(f.db.query('SELECT * FROM twin_instance_context WHERE twin_id=? AND message_id=?').get(group.twinId,'paused')).toBeNull();
+  update({enabled:true,aliasOverride:['a']});
+  expect(f.store.windows(owner,170000).some(w=>w.groupId===group.id)).toBe(false);
+  update({aliasOverride:[],instructions:'留意延期',monitorEnabled:true});
+  expect(f.store.windows(owner,180000).some(w=>w.groupId===group.id)).toBe(false);
+  update({monitorEnabled:false});
+  expect(f.store.windows(owner,190000).find(w=>w.groupId===group.id)?.kind).toBe('baseline');
+ }finally{f.db.close();}
+});

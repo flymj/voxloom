@@ -177,3 +177,59 @@ test('instance enabling rechecks the enabled group set after a knowledge group a
   expect(store.get(owner,a.id)!.enabled).toBe(false);expect(store.listGroups(owner,a.id).find(group=>group.id===gb.id)!.enabled).toBe(true);
  }finally{release();await f.close();}
 });
+
+test('Agent-scoped duties reuse native candidates, binding and CAS; pause preserves instructions', async () => {
+ const f=fixture(), name=()=>'SLA Assistant', duty=(action:Parameters<typeof f.port.agentDuties>[2])=>f.port.agentDuties(owner,'agent',action,name);
+ try {
+  await Promise.all([duty({kind:'create'}),duty({kind:'create'})]);
+  const initial=await duty({kind:'list'}); if(initial.kind!=='list')throw Error('expected list');
+  expect(initial.twins).toHaveLength(1);const twin=initial.twins[0]!;
+  expect(twin).toMatchObject({name:'SLA Assistant',enabled:false,groups:[]});
+  expect(Object.keys(twin).sort()).toEqual(['enabled','groups','id','name','revision','state']);
+  const search=await duty({kind:'search',twinId:twin.id,query:'群'});if(search.kind!=='search')throw Error('expected search');
+  const candidateId=search.candidates[0]!.id;
+  await duty({kind:'bind',twinId:twin.id,candidateId});
+  const [group]=await f.port.groups(owner,twin.id);expect(group!.enabled).toBe(false);
+  expect(group!.hostExecutionAuthorized).toBe(false);
+  const edit={kind:'configure' as const,twinId:twin.id,groupId:group!.id,expectedRevision:group!.revision,patch:{instructions:'观察 SLA 风险',enabled:true,replyMode:'approval' as const,aliasOverride:[],defaultReceiver:false}};
+  await duty(edit);
+  await duty({kind:'toggleTwin',twinId:twin.id,expectedRevision:twin.revision,enabled:true});
+  expect((await f.port.config(owner,twin.id)).enabled).toBe(true);
+  await expect(duty(edit)).rejects.toMatchObject({code:'CONFLICT'});
+  const [enabled]=await f.port.groups(owner,twin.id);
+  await duty({...edit,expectedRevision:enabled!.revision,patch:{enabled:false}});
+  const [paused]=await f.port.groups(owner,twin.id);
+  expect(paused).toMatchObject({enabled:false,instructions:'观察 SLA 风险',hostExecutionAuthorized:false,aliasOverride:[]});
+  expect(await f.port.agentDuties(owner,'other',{kind:'list'},name)).toEqual({kind:'list',twins:[]});
+  await expect(f.port.agentDuties(owner,'other',{kind:'bind',twinId:twin.id,candidateId},name)).rejects.toMatchObject({code:'NOT_FOUND'});
+  await f.port.archive(owner,twin.id,{expectedRevision:(await f.port.config(owner,twin.id)).revision});expect(await duty({kind:'list'})).toEqual({kind:'list',twins:[]});
+ } finally {await f.close();}
+});
+
+test('an Agent reassignment during a DWS admission check prevents a cross-Agent group change',async()=>{
+ const f=fixture();try{
+  const twin=await f.port.create(owner,{agentId:'agent',name:'first'});
+  const found=await f.port.search(owner,twin.id,'群'),[group]=await f.port.selectGroups(owner,twin.id,[found.candidates[0]!.id]);
+  const observed=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  f.host.prepareForAdmission=async()=>{observed.resolve();await release.promise;return true;};
+  const pending=f.port.agentDuties(owner,'agent',{kind:'configure',twinId:twin.id,groupId:group!.id,expectedRevision:group!.revision,patch:{enabled:true}},()=>'first');
+  await observed.promise;
+  // A parallel Console save moves this instance while checking group resources.
+  f.control.twinInstances().update(owner,twin.id,twin.revision,{agentId:'other'});
+  release.resolve();await expect(pending).rejects.toMatchObject({code:'CONFLICT'});
+  expect((await f.port.groups(owner,twin.id))[0]).toMatchObject({enabled:false,revision:group!.revision});
+ }finally{await f.close();}
+});
+
+test('reconnecting DWS starts a new Agent duty scope and never reuses the previous generation',async()=>{
+ const f=fixture(),name=()=>'同一位助手',duty=(action:Parameters<typeof f.port.agentDuties>[2])=>f.port.agentDuties(owner,'agent',action,name);
+ try {
+  await duty({kind:'create'});const first=await duty({kind:'list'});if(first.kind!=='list')throw Error();const old=first.twins[0]!;
+  const c=f.control.claimProvider(owner,'dws','auth'),attempt=randomUUID(),next=f.control.beginCandidate(c,attempt);
+  f.control.activateCandidate(c,attempt,next.generation,{organizationId:'org',subjectId:'person',displayName:'owner'},[{id:'dws',ready:true,reason:null}]);f.control.releaseClaim(c);
+  expect(await duty({kind:'list'})).toEqual({kind:'list',twins:[]});
+  await expect(duty({kind:'toggleTwin',twinId:old.id,expectedRevision:old.revision,enabled:true})).rejects.toMatchObject({code:'NOT_FOUND'});
+  await duty({kind:'create'});const second=await duty({kind:'list'});if(second.kind!=='list')throw Error();
+  expect(second.twins).toHaveLength(1);expect(second.twins[0]!.id).not.toBe(old.id);
+ }finally{await f.close();}
+});
