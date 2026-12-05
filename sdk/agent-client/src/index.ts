@@ -18,4 +18,4 @@ export { openForwardSession, resumeForwardSession } from "./forward-session.ts";
 export type { ScheduleCommand, ScheduleDetail, ScheduleTiming, WatchInfo, WatchMode, WatchStatus } from "./types.ts";
 export type { MarketplaceSkillInstallInput, MarketplaceSkillInstallResult, MarketplaceSkillPackage, MarketplaceSkillSearch, MarketplaceSkillSearchInput } from "./types.ts";
 
-export type { DutyAction, DutyGroup, DutyPatch, DutyProfile, DutyResult, DutyTwin } from "./dingtalk-duties.ts";
+export type { DutyAction, DutyGroup, DutyPatch, DutyProfile, DutyResult, DutyTwin, UnavailableDutyOrganization } from "./dingtalk-duties.ts";

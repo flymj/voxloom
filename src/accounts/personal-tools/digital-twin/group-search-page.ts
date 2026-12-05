@@ -1,3 +1,6 @@
+import { fail } from "../control-validation.ts";
+import type { DwsSearchFailure } from "./group-search-failure.ts";
+
 // Only the host's bound, read-only search claim can construct and launch these arguments.
 export function validGroupSearchCursor(cursor: string): boolean {
   return typeof cursor==="string" && cursor.length>0 && cursor.length<=512 && !cursor.startsWith("-") && !/[\p{Cc}]/u.test(cursor);
@@ -44,7 +47,7 @@ export function parseGroupSearchPage(stdout:string) {
   return {candidates,hasMore:more[0] as boolean|undefined,nextCursor:cursors[0]??null};
 }
 
-export async function readGroupSearchPages(read:(cursor:string)=>Promise<{stdout:string;returncode:number}>, signal:AbortSignal) {
+export async function readGroupSearchPages(read:(cursor:string)=>Promise<{stdout:string;returncode:number;failure?:DwsSearchFailure|null}>, signal:AbortSignal) {
   const seenCursors=new Set<string>(), found=new Map<string,Candidate>();
   let cursor="0";
   const result=(complete:boolean)=>({candidates:[...found.values()],complete});
@@ -53,8 +56,9 @@ export async function readGroupSearchPages(read:(cursor:string)=>Promise<{stdout
     seenCursors.add(cursor);
     const output=await read(cursor);
     if(signal.aborted) throw Error("twin_search_cancelled");
-    if(output.returncode!==0) {
+    if(output.returncode!==0 || output.failure) {
       if(page>0 && found.size) return result(false);
+      if(output.failure) fail(output.failure);
       throw Error("twin_search_unavailable");
     }
     const {candidates,hasMore,nextCursor}=parseGroupSearchPage(output.stdout);

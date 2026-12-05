@@ -88,3 +88,13 @@ test("an incomplete organizational directory is distinct from a complete empty d
   expect(await backend(list).dingTalkDuties!(agent, {kind:"list"})).toEqual(list);
   await expect(backend({...list,organizationCatalogIncomplete:"true"}).dingTalkDuties!(agent,{kind:"list"})).rejects.toMatchObject({code:"internal_error"});
 });
+
+test("unavailable duty organizations are display-only and never expose personal or CLI fields", async () => {
+  const list={kind:"list" as const,profiles:[],twins:[],organizationCatalogIncomplete:true as const};
+  const safe={label:"阿里巴巴",reason:"session_expired" as const};
+  const input={...list,unavailableOrganizations:[{...safe,selector:"private",userName:"private",credential:"private"}]};
+  expect(await backend(input).dingTalkDuties!(agent,{kind:"list"})).toEqual({...list,unavailableOrganizations:[safe]});
+  for (const invalid of [{...input,organizationCatalogIncomplete:false}, {...list,unavailableOrganizations:[{...safe,reason:"unfiltered CLI output"}]}]) {
+    await expect(backend(invalid).dingTalkDuties!(agent,{kind:"list"})).rejects.toMatchObject({code:"internal_error"});
+  }
+});

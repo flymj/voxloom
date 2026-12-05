@@ -19,18 +19,21 @@ function files(){
  const other='#!/bin/sh\nexit 79\n';writeFileSync(managed,other,{mode:0o700});
  return {root,home,path,script,managed,other,options:{path,home,sha256:hash(script)}};
 }
-test("local DWS discovery only runs list and selector-bound self with a pinned CLI and replacement environment",async()=>{
+test("local DWS discovery only runs list and selector-bound status with a pinned CLI and replacement environment",async()=>{
  const f=files(),restore=process.env.VOXLOOM_FAKE_CREDENTIAL;
  try{
   process.env.VOXLOOM_FAKE_CREDENTIAL="test";
   const host=createNativeDwsHost(f.options);
   for(const argv of [["profile","use","B"],["auth","print-token"],["contact","user","get-self","--format","json"],
-    ["--profile","A:a,B:b","contact","user","get-self","--format","json"],["--profile","A:a","contact","user","get-self","--format","json","--debug"]]){
+    ["auth","status","--profile","A:a,B:b","--format","json"],["auth","status","--profile","A:a","--format","json","--debug"],
+    ["auth","status","--format","json"],["auth","status","--profile","A","--format","json"],
+    ["--profile","A:a","contact","user","get-self","--format","json"]]){
     await expect(host.runDiscovery(argv)).rejects.toThrow("native_dws_command_unavailable");
   }
   expect(existsSync(join(f.home,"calls"))).toBe(false);
   expect((await host.runDiscovery(["profile","list","--format","json"])).trim()).toBe("list");
-  expect((await host.runDiscovery(["--profile","B:b","contact","user","get-self","--format","json"])).trim()).toBe("B:b");
+  expect((await host.runDiscovery(["auth","status","--profile","B:b","--format","json"])).trim()).toBe("status");
+  expect(readFileSync(join(f.home,"calls"),"utf8")).toContain("auth status --profile B:b --format json");
   writeFileSync(f.path,f.script+"# changed");
   await expect(host.runDiscovery(["profile","list","--format","json"])).rejects.toThrow("native_dws_command_unavailable");
   expect(readFileSync(join(f.home,"calls"),"utf8").trim().split("\n")).toHaveLength(2);

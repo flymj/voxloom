@@ -4,7 +4,14 @@ A native DWS profile selects one organization and user inside an existing OS log
 
 The local Flybots bundle starts its personal engine with `up --native-dws-profiles`. The grant belongs to the single owner resolved by personal mode with its supervised host-environment executor. An isolated executor or an ordinary server does not acquire access to the desktop's DWS login. The executable must be a direct, owner-safe local binary. The host pins its digest and checks it before use.
 
-Organization discovery runs `dws profile list --format json` and verifies each selected organization and subject with a profile-scoped `contact user get-self`. Failed verification of one organization leaves the other verified organizations usable. The user interface receives opaque scoped handles, organization names and a completeness indicator. The native selector, user name, home directory and credentials are unnecessary for the organization picker.
+Organization discovery uses the local directory returned by `dws profile list --format json`.
+A usable or renewable login must identify the exact organization and subject. If the list does not
+provide enough local evidence, the host can consult `auth status` with that same selector.
+Opening the directory does not exchange an online authorization code or call the contacts service.
+When a known login cannot be used, its organization name and a classified reason remain visible.
+It has no executable handle. Group search runs under the selected profile and can still fail if
+DingTalk rejects the authorization code or the service is unreachable. Neither failure means that
+the group does not exist.
 
 Each authorized operation supplies the verified `--profile` on that invocation. No global profile switch or credential copy takes place. Existing managed duties that match a verified native login keep their stored identity and revisions. Their native route is limited to duty commands. Changes to the available profile or executable invalidate proofs associated with the old route. Discovery, native command preparation and provider claim checks are in `src/accounts/personal-tools/native-dws-profiles.ts`, `native-dws-host.ts` and `control-store.ts`.
 

@@ -94,6 +94,8 @@ const FAILURES = {
   twin_dws_not_ready: [503, "钉钉 DWS 命令尚未就绪，请稍后重试。"],
   twin_dws_busy: [409, "钉钉 DWS 正在处理其他操作，请稍后重试。"],
   twin_dws_authority_invalid: [503, "钉钉 DWS 授权已失效，请重新连接 DWS 后重试。"],
+  twin_dws_search_auth_rejected: [503, "所选钉钉组织的 DWS 授权未通过。请检查这个组织的登录状态，必要时重新授权后再搜。"],
+  twin_dws_search_network_unavailable: [503, "所选钉钉组织的搜群请求未能连通或已超时。请检查网络后重试。"],
   twin_dws_command_failed: [503, "钉钉 DWS 探测命令执行失败，请检查连接与权限后重试。"],
   twin_configuration_committed_unrefreshed: [503, "配置已保存，但运行状态尚未刷新。请刷新运行状态；不要重复提交相同修改。"],
 } as const;
@@ -152,6 +154,8 @@ function failure(error: unknown): Response {
         case "twin_dws_not_ready": code = "twin_dws_not_ready"; break;
         case "twin_dws_busy": code = "twin_dws_busy"; break;
         case "twin_dws_authority_invalid": code = "twin_dws_authority_invalid"; break;
+        case "twin_dws_search_auth_rejected": code = "twin_dws_search_auth_rejected"; break;
+        case "twin_dws_search_network_unavailable": code = "twin_dws_search_network_unavailable"; break;
         case "twin_dws_command_failed": code = "twin_dws_command_failed"; break;
         case "twin_configuration_committed_unrefreshed": code = "twin_configuration_committed_unrefreshed"; break;
       }

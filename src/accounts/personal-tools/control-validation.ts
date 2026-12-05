@@ -20,6 +20,8 @@ const ERRORS = {
   twin_dws_not_ready: { status: 503, message: "Personal digital twin DWS commands are not ready." },
   twin_dws_busy: { status: 409, message: "Personal digital twin DWS is running another operation." },
   twin_dws_authority_invalid: { status: 503, message: "Personal digital twin DWS authority is invalid." },
+  twin_dws_search_auth_rejected: { status: 503, message: "DWS did not accept the authorization for the selected DingTalk organization. Check that organization's login and retry." },
+  twin_dws_search_network_unavailable: { status: 503, message: "The DWS search for the selected DingTalk organization could not reach the service or timed out. Check the network and retry." },
   twin_dws_command_failed: { status: 503, message: "Personal digital twin DWS probe command failed." },
   /** The configuration committed, but the host could not refresh runtime state. */
   twin_configuration_committed_unrefreshed: { status: 503, message: "Personal twin configuration committed but runtime convergence failed." },

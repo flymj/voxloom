@@ -242,6 +242,8 @@ export function toAgentApiError(error: unknown): AgentApiError {
       case "twin_dws_not_connected": return new AgentApiError("unavailable", "Connect your managed DingTalk (DWS) account in VoxLoom Console, then retry.", error.code);
       case "twin_configuration_committed_unrefreshed": return new AgentApiError("unavailable", "The configuration was saved. Refresh duties and check the digital twin runtime in Console.", error.code);
       case "twin_group_limit": return new AgentApiError("invalid_request", "The active DWS identity has reached its group limit. Review existing digital twin bindings in Console.", error.code);
+      case "twin_dws_search_auth_rejected": case "twin_dws_search_network_unavailable":
+        return new AgentApiError("unavailable", new PersonalControlError(error.code).message, error.code);
       case "twin_contract_unavailable": case "twin_dws_not_ready": case "twin_dws_busy": case "twin_dws_authority_invalid": case "twin_dws_command_failed":
         return new AgentApiError("unavailable", `${new PersonalControlError(error.code).message} Check the managed DWS connection in VoxLoom Console and retry.`, error.code);
       case "NOT_FOUND": return new AgentApiError("not_found", "The requested object does not exist for this account.");

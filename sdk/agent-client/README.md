@@ -282,3 +282,8 @@ If a label or alias matches multiple accounts, ask the owner to choose.
 With `dingTalkDutyOrganizations`, a duty profile label is the DWS organization name.
 Clients can present that label without exposing the signed-in person's name.
 The returned profile ID is opaque and selects the organization for the lifetime of a binding.
+
+An incomplete organization list can include `unavailableOrganizations`. Each entry contains
+only the organization's display label and a classified reason. These entries have no handle
+and cannot be used to create or execute a duty. A locally usable profile does not certify that
+a subsequent network request will be accepted by DingTalk.
