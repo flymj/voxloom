@@ -1,7 +1,7 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { makeShortTempDir } from "./support/temp.ts";
 
 import { createAgentClient } from "../sdk/agent-client/src/index.ts";
 import { createAdminPort } from "../src/accounts/personal-tools/admin-port.ts";
@@ -45,7 +45,7 @@ function removeTree(target: string): void {
 }
 
 function tempRoot(prefix = "vlhe-"): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const dir = makeShortTempDir(prefix);
   cleanups.push(() => removeTree(dir));
   return dir;
 }

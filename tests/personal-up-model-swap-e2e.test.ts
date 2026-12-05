@@ -8,8 +8,8 @@
 // the executor): bun test tests/personal-up-model-swap-e2e.test.ts
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { createAgentClient, run, supportsModelExecutorState, type AccountEventMessage } from "../sdk/agent-client/src/index.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -39,7 +39,7 @@ function scriptedModel() {
 }
 
 test("a run started the moment a model is added waits for the executor to read it: it completes, none fails, the executor is replaced once", async () => {
-  const root = mkdtempSync("/tmp/vlswap-");
+  const root = makeShortTempDir("vlswap-");
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   seedDefaultProviderSkills(root);

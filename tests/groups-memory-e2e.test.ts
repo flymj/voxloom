@@ -5,9 +5,10 @@
 // `forget_group` takes it away again. Run alone (it spawns an executor).
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { createAgentClient, run, supportsGroupMemory, type AgentRef, type DreamReport } from "../sdk/agent-client/src/index.ts";
@@ -73,7 +74,7 @@ function scriptedModel(log: ModelLog) {
 }
 
 async function boot(modelUrl: string) {
-  const root = mkdtempSync("/tmp/vlg3e2e-");
+  const root = makeShortTempDir("vlg3e2e-");
   cleanups.push(() => removeAccountTestRoot(root));
   seedDefaultProviderSkills(root);
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], defaultModel: { providerId: "fixture", model: "model" }, providers: [

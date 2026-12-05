@@ -63,3 +63,11 @@ export function testRoot(): string {
 export function makeTempDir(prefix = "t-"): string {
   return mkdtempSync(join(testRoot(), prefix));
 }
+
+/** A short, symlink-free directory for tests whose data directory holds a unix socket.
+ * macOS `tmpdir()` alone is ~56 bytes, which leaves no room for
+ * `control/local-link/executor.sock` inside the 103-byte limit, and `/tmp` is a symlink
+ * there, which the account path check refuses. */
+export function makeShortTempDir(prefix: string): string {
+  return realpathSync(mkdtempSync(join("/tmp", prefix)));
+}

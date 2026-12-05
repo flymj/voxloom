@@ -4,10 +4,10 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { AgentApiError, createAgentClient, supportsGroupInvitations, type AgentRef, type GroupEvent, type GroupView } from "../sdk/agent-client/src/index.ts";
@@ -47,9 +47,9 @@ function freePort(): number { const probe = Bun.serve({ hostname: "127.0.0.1", p
 
 interface Machine { name: string; root: string; port: number; certDir: string }
 function machine(name: string, modelUrl: string): Machine {
-  const root = mkdtempSync(join(tmpdir(), `vlg6e2e-${name}-`));
+  const root = makeShortTempDir(`vlg6e2e-${name}-`);
   cleanups.push(() => removeAccountTestRoot(root));
-  const certDir = mkdtempSync(join(tmpdir(), `vlg6e2e-cert-${name}-`));
+  const certDir = makeShortTempDir(`vlg6e2e-cert-${name}-`);
   cleanups.push(() => removeAccountTestRoot(certDir));
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "30", "-keyout", join(certDir, "key.pem"), "-out", join(certDir, "cert.pem")], { stdio: "ignore" });
   seedDefaultProviderSkills(root);

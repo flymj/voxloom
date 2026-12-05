@@ -4,10 +4,10 @@
 // directories is refused before anyone is asked. Run alone (it spawns an executor).
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { makeShortTempDir } from "./support/temp.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { createAgentClient, supportsGroupFiles, type AgentRef, type GroupEvent, type GroupView } from "../sdk/agent-client/src/index.ts";
@@ -59,7 +59,7 @@ function scriptedModel(log: ModelLog) {
 }
 
 async function boot(modelUrl: string) {
-  const root = mkdtempSync(join(tmpdir(), "vlg4share-"));
+  const root = makeShortTempDir("vlg4share-");
   cleanups.push(() => removeAccountTestRoot(root));
   seedDefaultProviderSkills(root);
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], defaultModel: { providerId: "fixture", model: "model" }, providers: [
