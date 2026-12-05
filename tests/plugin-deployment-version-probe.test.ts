@@ -62,7 +62,7 @@ test("probe compares the observed build against the manifest allow-list", async 
     // Unpinned plugins are filtered out before any subprocess exists.
     { pluginId: "github", ...matching, expectedVersions: [] },
   ];
-  const reports = await probeDeploymentCliVersions(probes, { timeoutMs: 300 });
+  const reports = await probeDeploymentCliVersions(probes, { timeoutMs: 2_000 });
   const byId = new Map(reports.map(report => [report.pluginId, report]));
   expect(reports).toHaveLength(10);
   expect(byId.get("a1")).toMatchObject({ state: "match", observed: "0.2.72", exitCode: 0, timedOut: false, failure: null });

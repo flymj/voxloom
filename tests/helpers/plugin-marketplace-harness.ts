@@ -57,6 +57,11 @@ export async function marketplaceHarness(binary?: string) {
       const event = { id: 'confirmation', object: 'chat.completion.chunk', model: 'model', choices: [{ index: 0, delta: message, finish_reason: null }] };
       return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
     }
+    // VoxLoom's own post-run fact extraction is not a scripted Agent turn: answer it with zero facts
+    // and never let it overwrite the recorded requests/results of the task under test.
+    if (body.tools === undefined && String(body.messages?.[0]?.content ?? "").startsWith("你是记忆整理器")) {
+      return Response.json({ id: "memory", object: "chat.completion", model: "model", choices: [{ index: 0, message: { role: "assistant", content: '{"facts":[]}' }, finish_reason: "stop" }] });
+    }
     const marker = [...scripts.keys()].find(key => JSON.stringify(body.messages).includes(key));
     const toolMessages = body.messages.filter(message => message.role === 'tool').map(message => JSON.stringify(message.content));
     if (marker) { results.set(marker, toolMessages); requests.set(marker, JSON.stringify(body)); }

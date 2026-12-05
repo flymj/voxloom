@@ -6,13 +6,24 @@ import { PersonalControlStore } from '../src/accounts/personal-tools/control-sto
 import * as builtins from '../src/plugins/builtin-packages.ts';
 import { buildPluginResourceTransfers } from '../src/executor/plugin-resources.ts';
 import { PluginRegistry } from '../src/plugins/registry.ts';
+/** discoverCliBinary probes PATH plus ~/.local/bin, /opt/homebrew/bin and /usr/local/bin, so a real host
+ * CLI would otherwise be bound. Pin every builtin to a missing path to keep the unconfigured expectations. */
+const noDiscoveredCli = {
+    VOXLOOM_A1_BINARY: '/nonexistent', VOXLOOM_A1_SHA256: '0'.repeat(64),
+    VOXLOOM_DWS_BINARY: '/nonexistent', VOXLOOM_DWS_SHA256: '0'.repeat(64),
+    VOXLOOM_GH_BINARY: '/nonexistent', VOXLOOM_GH_SHA256: '0'.repeat(64),
+    VOXLOOM_GERRIT_BINARY: '/nonexistent', VOXLOOM_GERRIT_SHA256: '0'.repeat(64),
+    VOXLOOM_GITLAB_BINARY: '/nonexistent', VOXLOOM_GITLAB_SHA256: '0'.repeat(64),
+};
+/** Same bypass for the tests that deliberately supply their own a1 fixture binary. */
+const { VOXLOOM_A1_BINARY: _a1, VOXLOOM_A1_SHA256: _a1Sha, ...noDiscoveredCliExceptA1 } = noDiscoveredCli;
 test('a1 and github work without dws configuration and builtin bootstrap preserves admin removal', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-builtins-')));
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     try {
-        builtins.bootstrapBuiltinPlugins(store, {});
+        builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli);
         const registry = new PluginRegistry(store.plugins());
-        const shippedVersions: Record<string, string> = { a1: '0.2.1', github: '0.2.0', dws: '0.2.1', gerrit: '0.2.0', gitlab: '0.2.0' };
+        const shippedVersions: Record<string, string> = { a1: '0.2.1', github: '0.2.0', dws: '0.2.2', gerrit: '0.2.0', gitlab: '0.2.0' };
         for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
             expect(captured?.selection.ref.version).toBe(shippedVersions[id]);
@@ -26,7 +37,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
         }
         const active = store.plugins().active('github')!;
         registry.remove('github', active.revision);
-        builtins.bootstrapBuiltinPlugins(store, {});
+        builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli);
         expect(registry.capture('github')).toBe(null);
     }
     finally {
@@ -50,10 +61,10 @@ test('history-suppressed bootstrap restores hidden cleanup resources even with n
         const registry = new PluginRegistry(store.plugins());
         registry.remove('dws', store.plugins().active('dws')!.revision);
         expect((await new PluginReferences(store.plugins()).collectUnreferencedPluginPackages()).some(r => r.pluginId === 'dws')).toBe(true);
-        builtins.bootstrapBuiltinPlugins(store, {});
+        builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli);
         expect(registry.capture('dws')).toBe(null);
         const capture = store.bindingPluginResources(user, 'dws', candidate.generation)!;
-        expect(capture.selection.ref.version).toBe('0.2.1');
+        expect(capture.selection.ref.version).toBe('0.2.2');
         expect(capture.selection.dependencyBindingRef).toBe(null);
         expect(capture.commandsReady).toBe(false);
         expect(await new PluginReferences(store.plugins()).collectUnreferencedPluginPackages()).toEqual([]);
@@ -116,7 +127,7 @@ test('a new builtin release starts beside immutable packages from the previous r
             registry.bootstrap(pkg);
             previous.push(pkg.ref);
         }
-        expect(() => builtins.bootstrapBuiltinPlugins(store, {})).not.toThrow();
+        expect(() => builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli)).not.toThrow();
         for (const ref of previous) {
             expect(registry.capture(ref.pluginId)!.selection.ref).toEqual(ref);
             expect((await registry.resolve(ref)).ref).toEqual(ref);
@@ -139,7 +150,7 @@ test('bootstrap preserves a different administrator version when builtin version
         await registry.admitDocuments(pkg.ref, 0);
         const binary = join(root, 'fixture'), script = '#!/bin/sh\nexit 0\n';
         writeFileSync(binary, script, { mode: 0o700 });
-        expect(() => builtins.bootstrapBuiltinPlugins(store, { VOXLOOM_A1_BINARY: binary, VOXLOOM_A1_SHA256: createHash('sha256').update(script).digest('hex') })).not.toThrow();
+        expect(() => builtins.bootstrapBuiltinPlugins(store, { ...noDiscoveredCliExceptA1, VOXLOOM_A1_BINARY: binary, VOXLOOM_A1_SHA256: createHash('sha256').update(script).digest('hex') })).not.toThrow();
         expect(registry.capture('a1')!.selection.ref).toEqual(pkg.ref);
     }
     finally {
@@ -161,7 +172,7 @@ test('builtin bootstrap exposes the manifest CLI build pin only where the manife
     writeFileSync(binary, script);
     chmodSync(binary, 0o755);
     try {
-        const results = builtins.bootstrapBuiltinPlugins(store, { VOXLOOM_A1_BINARY: binary, VOXLOOM_A1_SHA256: createHash('sha256').update(script).digest('hex') });
+        const results = builtins.bootstrapBuiltinPlugins(store, { ...noDiscoveredCliExceptA1, VOXLOOM_A1_BINARY: binary, VOXLOOM_A1_SHA256: createHash('sha256').update(script).digest('hex') });
         const byId = new Map(results.map(result => [result.pluginId, result]));
         expect(byId.get('a1')!.cliProbe).toEqual({ pluginId: 'a1', path: binary, sha256: createHash('sha256').update(script).digest('hex'), expectedVersions: ['0.2.72'] });
         // dws pins builds but has no configured binary here; github has neither.
@@ -170,7 +181,7 @@ test('builtin bootstrap exposes the manifest CLI build pin only where the manife
         const pinned = builtins.stageBuiltinPlugins(store.plugins().platformRoot)
             .filter(pkg => builtins.cliVersionPin(pkg).length > 0)
             .map(pkg => `${pkg.ref.pluginId}@${pkg.ref.version}`);
-        expect(pinned).toEqual(['a1@0.2.1', 'dws@0.2.1']);
+        expect(pinned).toEqual(['a1@0.2.1', 'dws@0.2.2']);
     }
     finally {
         store.close();
