@@ -407,18 +407,32 @@ export function advancedChangedCount(draft: Pick<AgentDraft, "limits" | "pzoneAc
 export const kindName = (kind: AgentDraft["kind"]): string => kind === "local" ? "本地" : kind === "a2a" ? "外部 A2A" : "QCA";
 /** Field labels where `draft` differs from the saved `original`, for the conflict bar's 「查看差异」. */
 export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | null): string[] {
+  return changedAgentFields(draft, original).map(field => field.label);
+}
+export interface AgentFieldChange { key: string; label: string; section: string; controlId: string }
+/** Keyed differences from the saved Agent. `section` is the studio panel that owns the field;
+ * `controlId` is empty for composite editors (Skill, MCP, workspaces…) that have no single input. */
+export function changedAgentFields(draft: AgentDraft, original: AgentDraft | null): AgentFieldChange[] {
   if (!original) return [];
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-  const checks: Array<[string, boolean]> = [
-    ["名称", draft.displayName !== original.displayName], ["模型", draft.modelId !== original.modelId || draft.kind !== original.kind], ["思考强度", draft.thinkingEffort !== original.thinkingEffort],
-    ["指令", draft.instructions !== original.instructions], ["Skill", !same(draft.skills, original.skills)],
-    ["备用模型", (draft.backupModelId ?? null) !== (original.backupModelId ?? null)],
-    ["持续任务", !same(draft.continuousTask ?? { enabled: false }, original.continuousTask ?? { enabled: false })],
-    ["MCP", !same(draft.mcpServers ?? [], original.mcpServers ?? [])], ["知识库", !same(draft.knowloomKbs, original.knowloomKbs)], ["工作目录", !same(draft.workspaceDirectories, original.workspaceDirectories)],
-    ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
-    ["对外发布", draft.a2aPublished !== original.a2aPublished], ["披露选项", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],
+  const checks: Array<[key: string, label: string, section: string, controlId: string, changed: boolean]> = [
+    ["displayName", "名称", "basic", "field-displayName", draft.displayName !== original.displayName],
+    ["kind", "执行位置", "platform", "field-kind", draft.kind !== original.kind],
+    ["modelId", "模型", "model", "field-modelId", draft.modelId !== original.modelId],
+    ["thinkingEffort", "思考强度", "model", "field-thinkingEffort", draft.thinkingEffort !== original.thinkingEffort],
+    ["backupModelId", "备用模型", "model", "field-backupModelId", (draft.backupModelId ?? null) !== (original.backupModelId ?? null)],
+    ["instructions", "指令", "instructions", "field-instructions", draft.instructions !== original.instructions],
+    ["skills", "Skill", "capabilities", "", !same(draft.skills, original.skills)],
+    ["continuousTask", "持续任务", "basic", "field-continuousTask", !same(draft.continuousTask ?? { enabled: false }, original.continuousTask ?? { enabled: false })],
+    ["mcpServers", "MCP", "capabilities", "", !same(draft.mcpServers ?? [], original.mcpServers ?? [])],
+    ["knowloomKbs", "知识库", "capabilities", "", !same(draft.knowloomKbs, original.knowloomKbs)],
+    ["workspaceDirectories", "工作目录", "workspaces", "", !same(draft.workspaceDirectories, original.workspaceDirectories)],
+    ["serviceProfile", "介绍", "intro", "", !same(draft.serviceProfile, original.serviceProfile)],
+    ["advanced", "高级", "limits", "", !same(draft.limits, original.limits) || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
+    ["a2aPublished", "对外发布", "platform", "field-a2aPublished", draft.a2aPublished !== original.a2aPublished],
+    ["disclose", "披露选项", "capabilities", "field-discloseKnowledgeSources", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],
   ];
-  return checks.filter(([, changed]) => changed).map(([label]) => label);
+  return checks.filter(([, , , , changed]) => changed).map(([key, label, section, controlId]) => ({ key, label, section, controlId }));
 }
 /** Active session bindings per Agent from GET /installations (participant side). Throws on a malformed payload. */
 export async function loadSessionCounts(request: AgentRequest): Promise<Map<string, number>> {

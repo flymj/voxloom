@@ -93,6 +93,24 @@ test("session, preview proxy and real Agent service complete one authenticated w
   await expect(session.request("/agents")).rejects.toHaveProperty("code", "session_not_ready");
 });
 
+test("changedAgentFields: keys, labels and owning sections; kind is its own platform change", async () => {
+  const m = await model();
+  const original = m.emptyAgentDraft();
+  expect(m.changedAgentFields(m.emptyAgentDraft(), original)).toEqual([]);
+  expect(m.changedAgentFields(m.emptyAgentDraft(), null)).toEqual([]);
+  const draft = { ...m.emptyAgentDraft(), displayName: "B", kind: "qca" as const, instructions: "x", pzoneAccess: "public" as const };
+  const byKey = Object.fromEntries(m.changedAgentFields(draft, original).map((field: any) => [field.key, field]));
+  expect(byKey.displayName).toMatchObject({ label: "名称", section: "basic", controlId: "field-displayName" });
+  expect(byKey.kind).toMatchObject({ label: "执行位置", section: "platform", controlId: "field-kind" });
+  expect(byKey.instructions).toMatchObject({ label: "指令", section: "instructions", controlId: "field-instructions" });
+  expect(byKey.advanced).toMatchObject({ label: "高级", section: "limits" });
+  expect(byKey.modelId).toBeUndefined();
+  expect(m.changedFieldLabels(draft, original)).toEqual(["名称", "执行位置", "指令", "高级"]);
+  const remote = { ...draft, modelId: "qca:remote" };
+  expect(m.changedFieldLabels(remote, original)).toEqual(["名称", "执行位置", "模型", "指令", "高级"]);
+  expect(Object.keys(byKey)).toEqual(Object.keys(Object.fromEntries(m.changedAgentFields(remote, original).filter((f: any) => f.key !== "modelId").map((f: any) => [f.key, f]))));
+});
+
 test("Agent edits send only changed fields and preserve old knowledge, skills and fractional metadata", async () => {
   const m = await model(); const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", revision: 9, enabled: true, instructions: "Original", displayName: "A", modelId: "fixture:model", skills: [{ name: "existing", digest: "a".repeat(64) }], knowloomKbs: ["kb-existing"], dreamTime: "03:47", limits: { ...m.emptyAgentDraft().limits, maxToolCallsPerTask: 7 } });
   const draft = m.agentDraft(original); draft.displayName = "New";
