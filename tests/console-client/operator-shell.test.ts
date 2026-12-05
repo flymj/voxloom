@@ -152,7 +152,7 @@ describe("operator shell", () => {
   });
   test("切换到个人账号 signs out through the logout path and opens the account login", async () => {
     const h = await operator("");
-    h.button("切换到个人账号").click(); await tick(); await tick(); await tick();
+    h.root.querySelectorAll("header").find((n: any) => n.className === "topbar")!.querySelectorAll("button").find((b: any) => b.textContent === "切换到个人账号")!.click(); await tick(); await tick(); await tick();
     expect(h.calls.some(c => c.path.endsWith("/logout"))).toBe(true);
     const login = h.root.querySelectorAll("button").find((b: any) => b.textContent === "帐号登录");
     expect(login!.getAttribute("aria-pressed")).toBe("true");

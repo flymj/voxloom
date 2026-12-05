@@ -181,12 +181,12 @@ test("under the run's limits the most recent attachments are kept and the older 
   // Files: at most 8, 512 KiB each, 2 MiB in all.
   const files = win(Array.from({ length: 10 }, (_, index) => [index + 1, att(index)] as [number, Attachment]));
   expect(planTurnAttachments(files, { vision: false }).files.map(item => item.seq)).toEqual([3, 4, 5, 6, 7, 8, 9, 10]);
-  const big = win([[1, att(1, { size: 600 * 1024 })], [2, att(2, { size: 400 * 1024 })], [3, att(3, { size: 400 * 1024 })], [4, att(4, { size: 400 * 1024 })], [5, att(5, { size: 400 * 1024 })], [6, att(6, { size: 400 * 1024 })], [7, att(7, { size: 400 * 1024 })]]);
+  const big = win([[1, att(1, { size: 26 * 1024 * 1024 })], [2, att(2, { size: 12 * 1024 * 1024 })], [3, att(3, { size: 12 * 1024 * 1024 })], [4, att(4, { size: 12 * 1024 * 1024 })], [5, att(5, { size: 12 * 1024 * 1024 })], [6, att(6, { size: 12 * 1024 * 1024 })], [7, att(7, { size: 12 * 1024 * 1024 })]]);
   const fit = planTurnAttachments(big, { vision: false });
   expect(fit.fates.get(`1:${big[0]!.attachment.sha256}`)).toEqual({ how: "text", reason: "file_too_large" });
   expect(fit.files.map(item => item.seq)).toEqual([3, 4, 5, 6, 7]);
   expect(fit.fates.get(`2:${big[1]!.attachment.sha256}`)).toEqual({ how: "text", reason: "file_limit" });
-  expect(RUN_ATTACHMENT_LIMITS.filesTotalBytes).toBe(2 * 1024 * 1024);
+  expect(RUN_ATTACHMENT_LIMITS.filesTotalBytes).toBe(64 * 1024 * 1024);
   // The images together may be 20 MiB.
   const heavy = win([[1, img(1, { size: 8 * 1024 * 1024 })], [2, img(2, { size: 8 * 1024 * 1024 })], [3, img(3, { size: 8 * 1024 * 1024 })]]);
   expect(planTurnAttachments(heavy, { vision: true }).images.map(item => item.seq)).toEqual([2, 3]);

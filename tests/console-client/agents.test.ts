@@ -348,7 +348,7 @@ test("missing model metadata preserves existing effort on rename and explicitly 
 // Legacy account-ui:128: provider-specific thinking APIs are not an effort enum.
 test("unsupported reasoning parameter formats cannot offer local effort choices", async () => {
   const h = await persistedEditor({ modelId: "anthropic:claude", thinkingEffort: null }, {
-    catalog: { "anthropic:claude": {} }, reasoningProfiles: { "anthropic:claude": { param_format: "anthropic_thinking", levels: ["low", "high"] } },
+    catalog: { "anthropic:claude": {} }, reasoningProfiles: { "anthropic:claude": { param_format: "anthropic_thinking_required", levels: ["low", "high"] } },
   });
   expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual(["", "auto"]);
   expect(h.draft().thinkingEffort).toBeNull(); expect(h.calls).toEqual([]);

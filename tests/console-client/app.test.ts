@@ -25,7 +25,7 @@ describe("real Console app bundle", () => {
     if (operator) {
       // The operator has no account of their own to manage: the top bar offers the switch instead.
       expect(h.root.querySelectorAll("button").some(node => node.textContent === "我的账号")).toBe(false);
-      expect(h.button("切换到个人账号").ancestors().some(node => node.className === "topbar")).toBe(true);
+      expect(h.root.querySelectorAll("header").some(node => node.className === "topbar" && node.querySelectorAll("button").some(b => b.textContent === "切换到个人账号"))).toBe(true);
       return;
     }
     // R9: 设置 sits under the account menu, not in the sidebar.

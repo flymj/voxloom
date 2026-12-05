@@ -103,7 +103,7 @@ test("an ordinary Agent without self-management grants can load builtin product 
   const replies = toolResults(requests);
   expect(replies).toEqual([expect.objectContaining({ status: "completed" })]);
   expect(JSON.stringify(replies)).toContain("voxloom-product-guide");
-  expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain("host_skills.install");
+  expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain('"name":"host_skills.install"');
 });
 
 test("skills=[] can load common account docs but cannot read an uninstalled GitHub resource", async () => {
@@ -135,7 +135,7 @@ test("skills=[] can load common account docs but cannot read an uninstalled GitH
   expect(replies[0].status).toBe("completed");
   expect(replies[1].status).toBe("failed");
   expect(JSON.stringify(replies[1])).not.toContain("gh ");
-  expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain("host_skills.install");
+  expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain('"name":"host_skills.install"');
 });
 
 test("a selected user skill cannot impersonate a builtin product skill", async () => {

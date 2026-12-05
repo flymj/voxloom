@@ -318,15 +318,15 @@ function modelImageHost(catalog: Record<string, Record<string, unknown>>) {
 
 test("image support follows explicit catalog declarations rather than a model name", async () => {
   const { host } = modelImageHost({
-    "Qwen3.8-Max": {
-      model: "Qwen3.8-Max-DogFooding",
+    "fixture-text-only": {
+      model: "fixture-text-only",
       capabilities: ["text_generation", "streaming", "tool_use"],
     },
     "fixture:vision": { capabilities: ["text_generation", "image_input"] },
     "fixture:legacy-vision": { capabilities: ["text_generation"], supports_vision: true },
     "fixture:vision-disabled": { capabilities: ["text_generation", "image_input"], supports_vision: false },
   });
-  expect(await host.supportsImageInput("Qwen3.8-Max")).toBe(false);
+  expect(await host.supportsImageInput("fixture-text-only")).toBe(false);
   expect(await host.supportsImageInput("fixture:vision")).toBe(true);
   expect(await host.supportsImageInput("fixture:legacy-vision")).toBe(true);
   expect(await host.supportsImageInput("fixture:vision-disabled")).toBe(false);
@@ -335,14 +335,14 @@ test("image support follows explicit catalog declarations rather than a model na
 
 test("image completion fails clearly before a text-only model request", async () => {
   const { host, methods } = modelImageHost({
-    "Qwen3.8-Max": {
-      model: "Qwen3.8-Max-DogFooding",
+    "fixture-text-only": {
+      model: "fixture-text-only",
       capabilities: ["text_generation", "streaming", "tool_use"],
     },
   });
   const request = {
     requestId: "image-intake",
-    modelId: "Qwen3.8-Max",
+    modelId: "fixture-text-only",
     systemPrompt: "判断消息类型",
     message: "看看图片",
     attachments: [{ mime: "image/png", filename: "image.png", dataBase64: "aW1hZ2U=" }],
