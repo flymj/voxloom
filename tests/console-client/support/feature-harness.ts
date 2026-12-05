@@ -114,7 +114,10 @@ export async function featureHarness(modulePath: string, exportName: string, req
   const page: any = window.testFeatureFactory(context, ...argumentsAfterContext); document.body.append(page.node);
   const byId = (id: string): TestNode => { const node = document.getElementById(id); if (!node) throw new Error("Missing #" + id); return node; };
   const button = (text: string): TestNode => { const node = document.body.querySelectorAll("button").find((item: TestNode) => item.textContent === text && !item.hidden && !item.ancestors().some(parent => parent.hidden)); if (!node) throw new Error("Missing button " + text); return node; };
-  return { page, context, document, window, byId, button, calls, notices, navigations,
+  // Studio editor navigation: activate a section / capability sub-tab (no-ops on pages without them).
+  const section = (id: string) => { document.body.querySelectorAll("button").find((item: TestNode) => item.dataset.target === id)?.click(); };
+  const tab = (id: string) => { document.body.querySelectorAll("button").find((item: TestNode) => item.dataset.tab === id)?.click(); };
+  return { page, context, document, window, byId, button, section, tab, calls, notices, navigations,
     input(id: string, value: string, event = "input") { const node = byId(id); node.value = value; node.dispatch(event); return node; },
     dispose() { alive = false; page.dispose(); context.dialogs.reset(); },
   };

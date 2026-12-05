@@ -131,6 +131,8 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   const input = (id: string, value: string, event = "input") => { const node = byId(id); node.value = value; node.dispatch(event); return node; };
   /** Studio editor: activate a section so its buttons are visible. No-op on the participant's stacked layout. */
   const section = (id: string) => { document.body.querySelectorAll("button").find((node: NodeStub) => node.dataset.target === id)?.click(); };
+  /** Studio capability sub-tab (skills / mcp / knowledge). No-op where there are no sub-tabs. */
+  const tab = (id: string) => { document.body.querySelectorAll("button").find((node: NodeStub) => node.dataset.tab === id)?.click(); };
   // A participant who logs in now lands on Home. Most suites exercise the Agent editor, so by default login() steps
   // onto the first Agent's editor by replacing the landing entry (no extra history entry; the Agents list no longer
   // redirects, this is only the test shortcut). Pass "agents" for the list, or "home" to keep the real landing.
@@ -142,5 +144,5 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
       history.replaceState(history.state, "", target); window.dispatch("popstate"); await tick();
     }
   };
-  return { root, document, window, location, history, calls, store, byId, button, menuButton, input, login, section };
+  return { root, document, window, location, history, calls, store, byId, button, menuButton, input, login, section, tab };
 }

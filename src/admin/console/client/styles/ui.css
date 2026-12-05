@@ -269,7 +269,7 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
 .va-page[data-layout="studio"] .as-item[aria-current="true"] { background: var(--tint); color: var(--accent); font-weight: 600; }
 .va-page[data-layout="studio"] .as-item.as-dirty::after { content: ""; margin-left: auto; width: 5px; height: 5px; border-radius: 50%; background: #c9902f; flex: 0 0 5px; }
 .va-page[data-layout="studio"] .as-tip { margin: 14px 0 0; padding: 10px; border: 1px dashed var(--line); border-radius: 6px; font-size: 10.5px; color: var(--muted); background: var(--surface); }
-.va-page[data-layout="studio"] .as-form { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; margin: 0; }
+.va-page[data-layout="studio"] .as-form { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; margin: 0; max-width: none; }
 .va-page[data-layout="studio"] .as-form fieldset { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; border: 0; margin: 0; padding: 0; }
 .va-page[data-layout="studio"] .as-panels { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .va-page[data-layout="studio"] .as-panel { flex: 1 1 auto; min-height: 0; margin: 14px 18px 16px; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
@@ -279,9 +279,29 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
 .va-page[data-layout="studio"] .as-titles p { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .va-page[data-layout="studio"] .as-acts { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; }
 .va-page[data-layout="studio"] .as-summary { font-size: 10px; color: var(--muted); }
+/* Studio density: quiet labels, 29px controls, short hints, borderless switches. */
+.va-page[data-layout="studio"] .as-pb .field { margin-bottom: 12px; }
+.va-page[data-layout="studio"] .as-pb .va-grid .field, .va-page[data-layout="studio"] .as-pb .va-grid3 .field { margin-bottom: 8px; }
+.va-page[data-layout="studio"] .as-pb .field-label, .va-page[data-layout="studio"] .as-pb .field > label { font-weight: 500; color: var(--muted); margin-bottom: 4px; }
+.va-page[data-layout="studio"] .as-pb .field input:not([type=checkbox]), .va-page[data-layout="studio"] .as-pb .field select { min-height: 29px; padding: 4px 9px; border-radius: 6px; }
+.va-page[data-layout="studio"] .as-pb .field textarea { border-radius: 6px; padding: 7px 10px; }
+.va-page[data-layout="studio"] .as-pb .field .hint { margin-top: 4px; line-height: 1.6; }
+.va-page[data-layout="studio"] .as-pb .check-row { border: 0; padding: 4px 0; margin-top: 8px; font-size: 12px; align-items: center; }
+.va-page[data-layout="studio"] .as-pb .check-row input { margin: 0; }
+.va-page[data-layout="studio"] .as-pb .check-grid .check-row { margin-top: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+/* Operator Agent list: the table gets the wider share, cells stay on one line. */
+.va-list-page[data-layout="studio"] .vl-grid td { white-space: nowrap; }
+.va-list-page[data-layout="studio"] .vl-grid td.vl-primary { white-space: normal; }
+.va-list-page[data-layout="studio"] .va-list-name > div { min-width: 0; }
+.va-list-page[data-layout="studio"] .va-list-name strong, .va-list-page[data-layout="studio"] .va-list-name span.muted { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.va-list-page[data-layout="studio"] .va-row-actions { display: flex; gap: 6px; flex-wrap: nowrap; white-space: nowrap; justify-content: flex-end; }
+.va-list-page[data-layout="studio"] .va-list-detail { gap: 8px; }
+.va-list-page[data-layout="studio"] .va-list-detail .properties { gap: 6px 12px; }
 .va-page[data-layout="studio"] .as-pb { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px 16px 16px; }
 .va-page[data-layout="studio"] .as-group-body > h3 { margin: 0 0 8px; font-size: 12px; }
 .va-page[data-layout="studio"] .as-group-body + .as-group-body { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.va-page[data-layout="studio"] #section-capabilities .as-group-body + .as-group-body { margin-top: 0; padding-top: 0; border-top: 0; }
+.va-page[data-layout="studio"] #section-capabilities .va-kb textarea { width: 100%; max-width: 640px; }
 .va-page[data-layout="studio"] .as-pf { display: flex; gap: 10px; padding: 8px 16px; border-top: 1px solid var(--line); background: var(--surface); font-size: 11px; color: var(--muted); flex: 0 0 auto; }
 .va-page[data-layout="studio"] .as-pf .as-rev { margin-left: auto; flex: 0 0 auto; }
 .va-page[data-layout="studio"] .as-tabs { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); }
