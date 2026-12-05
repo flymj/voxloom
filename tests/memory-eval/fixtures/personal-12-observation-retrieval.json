@@ -1,6 +1,6 @@
-{ "id": "PMEM-12", "title": "观察只在被问到时检索，不常驻", "line": "personal", "pending": [],
+{ "id": "PMEM-12", "title": "近期观察每轮常驻 profile，并从 retrieval 去重", "line": "personal", "pending": [],
   "steps": [
     { "op": "observe", "text": "用户的生日在十月，喜欢红茶 oolongtea。" },
-    { "op": "plan", "query": "你好", "absent": ["oolongtea"], "channels": { "profile": false } },
-    { "op": "plan", "query": "我喜欢什么茶？", "present": ["oolongtea"], "channels": { "retrieval": true } }
+    { "op": "plan", "query": "你好", "present": ["oolongtea"], "channels": { "profile": true, "retrieval": false } },
+    { "op": "plan", "query": "我喜欢什么茶？", "present": ["oolongtea"], "channels": { "profile": true, "retrieval": false } }
   ] }
