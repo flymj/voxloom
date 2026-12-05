@@ -22,6 +22,8 @@ export function createAgentList(filters: ListFilters, actions: {
   sessionCount?(agentId: string): number | null;
 }) {
   const node = el("section", "page vl-page va-list-page"); node.dataset.design = "v2";
+  // The operator gets the studio list: capability column and inline actions instead of a row menu.
+  const operator = !!actions.remove;
   let records: AgentRecord[] = [], selected: string | null = null, loading = false, busy = false, loaded = false, updatedAt: number | null = null, syncing = false;
   const shell = pageShell({
     title: actions.title ?? "Agents", subtitle: "配置助手的模型、指令与能力。保存配置不会运行 Agent 或发送消息。",
@@ -41,6 +43,7 @@ export function createAgentList(filters: ListFilters, actions: {
       && (filters.kind === "all" || agent.kind === filters.kind)
       && (filters.enabled === "all" || agent.enabled === (filters.enabled === "enabled")));
   };
+  const capability = (agent: AgentRecord): string => `Skill ${agent.skills.length} · MCP ${agent.mcpServers?.length ?? 0} · KB ${agent.knowloomKbs.length}`;
   const table = dataTable<AgentRecord>({
     columns: [
       { key: "name", label: "名称", render: agent => {
@@ -51,16 +54,24 @@ export function createAgentList(filters: ListFilters, actions: {
       { key: "state", label: "状态", render: agent => statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用") },
       { key: "model", label: "模型", render: agent => agent.kind === "local" ? agent.modelId : kindName(agent.kind) },
       { key: "kind", label: "类型", render: agent => kindText(agent) },
-      { key: "sessions", label: "用于会话", render: sessions },
+      ...(operator ? [
+        { key: "capability", label: "能力", render: (agent: AgentRecord) => capability(agent) },
+        { key: "actions", label: "操作", render: (agent: AgentRecord) => {
+          const row = el("div", "buttons va-row-actions");
+          row.addEventListener("click", event => event.stopPropagation());
+          row.append(button("编辑", () => actions.edit(agent.agentId), "button small text"), button("配置助手", () => actions.assistant(agent.agentId), "button small text"));
+          return row;
+        } },
+      ] : [{ key: "sessions", label: "用于会话", render: sessions }]),
     ],
     rows: [], rowId: agent => agent.agentId, empty: emptyBox,
     onSelect: id => detail.select(id),
-    rowMenu: agent => [
+    ...(operator ? {} : { rowMenu: (agent: AgentRecord) => [
       { label: "编辑", onClick: () => actions.edit(agent.agentId) },
       { label: "配置助手", onClick: () => actions.assistant(agent.agentId) },
       { label: agent.enabled ? "停用" : "启用", onClick: () => actions.toggle(structuredClone(agent)), disabled: busy },
       ...(actions.remove ? [{ label: "删除", onClick: () => actions.remove?.(structuredClone(agent)), danger: true, disabled: busy || agent.enabled }] : []),
-    ],
+    ] }),
     filterBar: {
       search: { placeholder: "搜索名称、模型", onChange: value => { filters.search = value; paintRows(); } },
       filters: [
@@ -97,7 +108,14 @@ export function createAgentList(filters: ListFilters, actions: {
     head.append(servicePortrait(agent.serviceProfile.portrait), titleBox, statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用"), ...(agent.readOnly ? [statusBadge("neutral", "只读")] : []));
     const props = el("dl", "properties");
     const count = actions.sessionCount?.(agent.agentId);
-    const rows: Array<[string, string]> = [
+    const rows: Array<[string, string]> = operator ? [
+      ["类型", kindText(agent)], ["主模型", agent.kind === "local" ? agent.modelId : kindName(agent.kind)],
+      ["备用模型", agent.backupModelId ?? "未设置"], ["思考强度", agent.thinkingEffort ?? "使用模型默认"],
+      ["Skill", agent.skills.length ? `${agent.skills.length} 个 · ${agent.skills.map(skill => skill.name).join("、")}` : "未启用"],
+      ["MCP", `${agent.mcpServers?.length ?? 0} 个`], ["知识库", agent.knowloomKbs.length ? `${agent.knowloomKbs.length} 个` : "未关联"],
+      ["工作目录", `${agent.workspaceDirectories?.length ?? 0} 个`],
+      ["修订", "v" + agent.revision], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"] as [string, string]] : []),
+    ] : [
       ["类型", kindText(agent)], ["Skill", agent.skills.length ? `${agent.skills.length} 个 · ${agent.skills.map(skill => skill.name).join("、")}` : "未启用"],
       ["持续任务", agent.continuousTask?.enabled ? "已开启" : "未开启"], ["MCP", `${agent.mcpServers?.length ?? 0} 个`], ["知识库", agent.knowloomKbs.length ? `${agent.knowloomKbs.length} 个` : "未关联"],
       ...(actions.sessionCount ? [["用于会话", count === null || count === undefined ? "—" : `${count} 个`] as [string, string]] : []),
@@ -105,7 +123,7 @@ export function createAgentList(filters: ListFilters, actions: {
     ];
     for (const [key, value] of rows) props.append(el("dt", "", key), el("dd", "", value));
     const buttons = el("div", "buttons");
-    const edit = button("编辑", () => actions.edit(agent.agentId), "button primary");
+    const edit = button(operator ? "编辑配置" : "编辑", () => actions.edit(agent.agentId), "button primary");
     const assist = button("配置助手", () => actions.assistant(agent.agentId));
     const toggle = button(agent.enabled ? "停用 Agent" : "启用 Agent", () => actions.toggle(structuredClone(agent)));
     edit.disabled = busy; assist.disabled = busy; toggle.disabled = busy; buttons.append(edit, assist, toggle);

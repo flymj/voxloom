@@ -7,8 +7,13 @@ const agentRow = (h: Awaited<ReturnType<typeof harness>>, id: string) => {
   const row = h.root.querySelectorAll("tr").find(node => node.dataset.rowId === id);
   expect(row, "missing Agent row " + id).toBeTruthy(); return row!;
 };
-/** Click a list row, then 编辑 in the summary pane. */
-const editAgent = async (h: Awaited<ReturnType<typeof harness>>, id: string) => { agentRow(h, id).dispatch("click"); await tick(); h.button("编辑").click(); await tick(); await tick(); };
+/** Click a list row, then 编辑 in the summary pane. The operator's rows have their own inline 编辑. */
+const editAgent = async (h: Awaited<ReturnType<typeof harness>>, id: string) => {
+  const row = agentRow(h, id);
+  const inline = row.querySelectorAll("button").find(node => node.textContent === "编辑");
+  if (inline) { inline.click(); await tick(); await tick(); return; }
+  row.dispatch("click"); await tick(); h.button("编辑").click(); await tick(); await tick();
+};
 const goEdit = async (h: Awaited<ReturnType<typeof harness>>) => { h.location.hash = agentHash; await tick(); await tick(); };
 
 describe("real Console app bundle", () => {
@@ -499,8 +504,8 @@ describe("real Console app bundle", () => {
     await h.login();
     h.input("field-displayName", "Remote draft"); h.input("field-kind", "qca", "change");
     h.input("field-qcaAgentId", "agent_fake_remote", "change"); h.input("field-qcaEnvironmentId", "env_fake_remote", "change");
-    // R9: the QCA controls live in the operator's collapsed 高级 fold.
-    h.root.querySelectorAll("button").find((node: NodeStub) => node.className.includes("vl-fold-head") && node.textContent.includes("高级"))!.click();
+    // R9/studio: the QCA controls live in the operator's 平台与发布 section.
+    h.section("platform");
     removed = true; h.button("重新读取 QCA 目录").click(); await tick();
     h.button("供给").click(); await tick(); h.button("保存并离开").click(); await tick();
     expect(h.calls.some(call => call.init.method === "PATCH")).toBe(false);

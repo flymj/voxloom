@@ -5,7 +5,8 @@ import { featureOn } from "../../core/features.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { conflictBar, describeError, errorBar, foldSection, statusBadge } from "../../ui/index.ts";
-import { advancedChangedCount, changedFieldLabels, emptyAgentDraft, emptyServiceProfile, parseListText, serviceProfileCardLimits, serviceProfileLimits, limitKeys, qcaReady, sandboxHint, validWorkspacePath, validateAgentSelection, validateAgentSkills, workspaceLabel, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory } from "./model.ts";
+import { advancedChangedCount, changedAgentFields, changedFieldLabels, emptyAgentDraft, emptyServiceProfile, parseListText, serviceProfileCardLimits, serviceProfileLimits, limitKeys, qcaReady, sandboxHint, validWorkspacePath, validateAgentSelection, validateAgentSkills, validateKnowledgeSelection, workspaceLabel, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory } from "./model.ts";
+import { createStudioLayout, type StudioLayout } from "./studio.ts";
 import { type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { sameRefs } from "../extensions/model.ts";
 import { createSkillEffectiveView, type SkillEffectiveView } from "../skills/effective-view.ts";
@@ -60,15 +61,18 @@ export interface AgentEditorActions {
 
 export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: ModelChoices, modelMessage: string, actions: AgentEditorActions, initialSection = "basic") {
   const node = el("section", "page editor-page vl-page va-page"); node.dataset.design = "v2";
+  const operator = actions.operator === true;
+  if (operator) node.dataset.layout = "studio";
   const header = el("header", "va-head");
   const identity = el("div", "va-title"); const titleLine = el("div", "title-line va-title-line");
   const title = el("h1", "", initial.objectId ? "" : "创建 Agent"); const revisionPill = el("span", "total-pill", initial.objectId ? "v" + initial.revision : "新建");
   const stateHost = el("span", "va-state"), modelLine = el("span", "muted va-model");
   const backButton = button("‹ Agents", actions.back, "button small text");
-  titleLine.append(backButton, title, revisionPill, stateHost, modelLine);
+  const headerPortrait = el("span", "va-head-avatar");
+  titleLine.append(backButton, ...(operator ? [headerPortrait] : []), title, revisionPill, stateHost, modelLine);
   const subLine = el("p", "va-sub"); const sessionText = el("span"), sessionManage = button("管理会话", () => actions.sessions?.manage(), "button small text");
   const schedulesLink = button("定时任务", () => actions.schedules?.(), "button small text"), toggleButton = button("停用 Agent", () => actions.toggle?.(), "button small text");
-  subLine.append(sessionText, sessionManage, schedulesLink, toggleButton);
+  subLine.append(sessionText, sessionManage, schedulesLink, ...(operator ? [] : [toggleButton]));
   identity.append(titleLine, subLine);
   const tools = el("div", "buttons va-tools"); const saveState = status();
   const tryButton = button("试一试", () => actions.tryIt?.());
@@ -76,7 +80,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const exportButton = button("导出给 operator", () => actions.exportToOperator?.());
   const cancel = button("取消修改", actions.reload); const save = button("保存配置", requestSave, "button primary");
   tools.append(saveState, ...(actions.history ? [actions.history] : []), tryButton, assistantButton, exportButton, cancel, save); header.append(identity, tools);
-  const layout = el("div", "va-body"), nav = el("nav", "va-nav"), form = el("form", "editor-form va-scroll vl-scroll");
+  const layout = el("div", operator ? "as-main" : "va-body"), nav = el("nav", "va-nav"), form = el("form", operator ? "editor-form as-form" : "editor-form va-scroll vl-scroll");
   nav.setAttribute("aria-label", "配置分类"); form.id = "agent-form";
   // Controller validation spans every section; native validation cannot focus a required control that is scrolled away.
   form.noValidate = true;
@@ -86,11 +90,24 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const sectionNodes = new Map<string, HTMLElement>(); const navButtons = new Map<string, HTMLButtonElement>();
   let draft = structuredClone(initial.draft!); let state = initial; let activeSection = sections.some(([id]) => id === initialSection) ? initialSection : "basic";
   let disposed = false, externalBusy = false, showDiff = false;
-  function selectionError() { return validateAgentSkills(draft, !state.objectId) ?? validateAgentSelection(draft, catalog, state.objectId ? state.original : null, !!actions.kbs && !operator); }
+  let studio: StudioLayout | null = null;
+  // Controls are built into logical groups once; the operator's studio panels and the
+  // participant's stacked sections assemble the same groups differently.
+  const group = () => el("div", "as-group-body");
+  const G = { basic: group(), model: group(), platform: group(), instructions: group(), skills: group(), mcp: group(), knowledge: group(), workspaces: group(), intro: group(), card: group(), limits: group(), record: group(), attention: group() };
+  function selectionIssue(): { message: string; section: string } | null {
+    const skillError = validateAgentSkills(draft, !state.objectId);
+    if (skillError) return { message: skillError, section: "capabilities" };
+    const original = state.objectId ? state.original : null, confirmKbs = !!actions.kbs && !operator;
+    const message = validateAgentSelection(draft, catalog, original, confirmKbs);
+    if (!message) return null;
+    return { message, section: validateKnowledgeSelection(draft, original, confirmKbs) ? "capabilities" : "model" };
+  }
+  function selectionError() { return selectionIssue()?.message ?? null; }
   function requestSave() {
     if (disposed || !node.isConnected || fields.disabled) return;
-    const message = selectionError();
-    if (message) { showMessage(message); return; }
+    const issue = selectionIssue();
+    if (issue) { studio?.activate(issue.section); showMessage(issue.message); return; }
     actions.save();
   }
   function showMessage(message: string) {
@@ -104,14 +121,26 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     if (proof) draft.knowledgeConfirmation = proof; else delete draft.knowledgeConfirmation;
     if (draft.pendingSkills === undefined) delete draft.pendingSkills;
     actions.change(draft); save.disabled = state.status === "conflict" || fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
-    introFold.refresh(); cardFold.refresh(); advancedFold.refresh();
+    refreshChrome();
+  }
+  function refreshChrome() {
+    if (!studio) { introFold?.refresh(); cardFold?.refresh(); advancedFold?.refresh(); return; }
+    studio.setDirty(changedAgentFields(draft, state.original));
+    const selected = draft.mcpServers ?? [], rows = mcpRows;
+    const total = rows === null ? null : rows.length + selected.filter(id => !rows.some(row => row.serverId === id)).length;
+    studio.setCounts({ skills: draft.skills.length, mcp: total === null ? "…" : `${selected.length}/${total}`, kbs: draft.knowloomKbs.length });
+    studio.setRevision(state.objectId === null ? null : state.revision);
+    const filled = [...introSummary(), ...cardSummary()];
+    studio.setSummary("intro", filled.length ? "已填 " + filled.join("、") : "未填写");
+    studio.setSummary("limits", `非默认 ${advancedChangedCount(operator ? draft : { ...draft, pzoneAccess: "off" })} 项`);
   }
   function switchSection(id: string) {
+    if (studio) { studio.activate(id === "advanced" ? "limits" : id); return; }
     activeSection = id;
     for (const [key, control] of navButtons) { control.className = key === id ? "active" : ""; control.setAttribute("aria-current", key === id ? "true" : "false"); }
     sectionNodes.get(id)?.scrollIntoView?.({ block: "start" });
   }
-  for (const [id, label] of sections) {
+  if (!operator) for (const [id, label] of sections) {
     const section = el("section", "config-section va-section"); section.id = "section-" + id; section.append(el("h2", "", label)); sectionNodes.set(id, section);
     // R9: 介绍 (the service profile) is edited by the platform operator only.
     if (id === "intro" && actions.operator !== true) { section.hidden = true; continue; }
@@ -119,18 +148,17 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     if (id === "attention" && (!actions.attention || !initial.objectId)) { section.hidden = true; continue; }
     const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control); contents.append(section);
   }
-  const basic = sectionNodes.get("basic")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("capabilities")!, workspaces = sectionNodes.get("workspaces")!;
-  const introSection = sectionNodes.get("intro")!, advanced = sectionNodes.get("advanced")!, recordSection = sectionNodes.get("record")!;
+  const basic = sectionNodes.get("basic"), advanced = sectionNodes.get("advanced");
   let recordLoaded = false;
   async function loadRecord() {
     const ctx = actions.record, agentId = state.objectId;
     if (!ctx || !agentId || recordLoaded || disposed || !node.isConnected) return;
     recordLoaded = true;
-    const body = el("div"); body.append(note("正在读取协作记录…")); recordSection.replaceChildren(el("h2", "", "协作记录"), body);
+    const body = el("div"); body.append(note("正在读取协作记录…")); G.record.replaceChildren(body);
     try {
       ctx.guard(); const payload = await ctx.request(`/api/auth/v1/agents/${encodeURIComponent(agentId)}/record`); ctx.guard();
       if (disposed || !ctx.isCurrent()) return;
-      recordSection.replaceChildren(el("h2", "", "协作记录"), renderAgentRecord(parseAgentRecord(payload), taskId => ctx.openTask(taskId)));
+      G.record.replaceChildren(renderAgentRecord(parseAgentRecord(payload), taskId => ctx.openTask(taskId)));
     } catch { if (!disposed && ctx.isCurrent()) { recordLoaded = false; body.replaceChildren(note("协作记录读取失败，稍后重试。")); } }
   }
   let attentionLoaded = false;
@@ -139,18 +167,19 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     if (!ctx || !agentId || attentionLoaded || disposed || !node.isConnected) return;
     attentionLoaded = true;
     const panel = createAttentionPanel(ctx, `/api/auth/v1/agents/${encodeURIComponent(agentId)}/attention`, "agent");
-    sectionNodes.get("attention")!.replaceChildren(el("h2", "", "通知节奏"), panel.node);
+    G.attention.replaceChildren(panel.node);
     await panel.load();
   }
-  const operator = actions.operator === true;
   // The platform-only controls are built either way (their state machine is shared) but only mounted for the operator,
   // or in 基本与模型 for a participant who opened an existing non-local Agent (so it is never a trap).
-  const operatorBlock = el("div", "va-operator");
-  operatorBlock.append(el("h3", "", "平台选项"), note("以下选项仅平台操作者可见；个人 Agent 固定为本地 Agent。"));
-  const grid = el("div", "va-grid");
+  const identityGrid = el("div", "va-grid"), modelGrid = el("div", "va-grid");
   const portraitPreview = el("div", "va-avatar-preview");
   const portrait = select("field-service-portrait", [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]], (draft.serviceProfile ?? emptyServiceProfile()).portrait);
-  const renderPortrait = () => portraitPreview.replaceChildren(servicePortrait((draft.serviceProfile ?? emptyServiceProfile()).portrait));
+  const renderPortrait = () => {
+    const portrait = (draft.serviceProfile ?? emptyServiceProfile()).portrait;
+    portraitPreview.replaceChildren(servicePortrait(portrait));
+    if (operator) headerPortrait.replaceChildren(servicePortrait(portrait));
+  };
   portrait.addEventListener("change", () => {
     if (!["engineering", "project", "research", "panda", "fox", "cat", "robot"].includes(portrait.value)) return;
     change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), portrait: portrait.value as "engineering" | "project" | "research" | "panda" | "fox" | "cat" | "robot" } }); renderPortrait();
@@ -158,21 +187,24 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   renderPortrait();
   const profileControls = new Map<keyof typeof serviceProfileLimits, HTMLInputElement | HTMLTextAreaElement>();
   const profileLabels = [["specialty", "擅长方向"], ["tagline", "一句话介绍"], ["example", "示例提问"], ["intro", "能力说明"]] as const;
-  const introFold = foldSection({ title: "介绍", summary: () => {
+  const introSummary = () => {
     const profile = draft.serviceProfile ?? emptyServiceProfile();
-    const filled = profileLabels.filter(([key]) => profile[key].trim() !== "").map(([, label]) => label);
-    return filled.length ? "已填 " + filled.join("、") : "未填写";
-  } });
-  introFold.body.append(note("介绍展示给可访问此 Agent 的使用者和团队；请勿填写内部指令或秘密。"));
+    return profileLabels.filter(([key]) => profile[key].trim() !== "").map(([, label]) => label) as string[];
+  };
+  const cardSummary = () => {
+    const profile = draft.serviceProfile ?? emptyServiceProfile();
+    return [["擅长标签", (profile.strengths ?? []).length > 0], ["何时交给它", (profile.whenToCall ?? "") !== ""], ["不适合", (profile.notFor ?? "") !== ""], ["示例任务", (profile.examples ?? []).length > 0]].filter(([, on]) => on).map(([label]) => String(label));
+  };
+  const introFold = operator ? null : foldSection({ title: "介绍", summary: () => { const filled = introSummary(); return filled.length ? "已填 " + filled.join("、") : "未填写"; } });
+  G.intro.append(note("介绍展示给可访问此 Agent 的使用者和团队；请勿填写内部指令或秘密。"));
   for (const [key, label] of profileLabels) {
     const control = key === "intro" ? el("textarea") : input("field-service-" + key, "");
     control.id = "field-service-" + key; control.value = (draft.serviceProfile ?? emptyServiceProfile())[key]; control.maxLength = serviceProfileLimits[key];
     if (key === "intro") (control as HTMLTextAreaElement).rows = 4;
     control.addEventListener("input", () => change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), [key]: control.value } }));
     profileControls.set(key, control);
-    introFold.body.append(field(label, control, key === "intro" ? `说明擅长什么、能完成什么、通常交付什么（最多 ${serviceProfileLimits[key]} 个字符，纯文本，可分段）。` : `最多 ${serviceProfileLimits[key]} 个字符，仅限纯文本，请保持单行。`));
+    G.intro.append(field(label, control, key === "intro" ? `说明擅长什么、能完成什么、通常交付什么（最多 ${serviceProfileLimits[key]} 个字符，纯文本，可分段）。` : `最多 ${serviceProfileLimits[key]} 个字符，仅限纯文本，请保持单行。`));
   }
-  introSection.append(introFold.el);
   // Collaboration card: what other Agents and teammates read when deciding whom to hand a task to. Empty values are not stored.
   const setCard = (patch: Partial<Record<"strengths" | "whenToCall" | "notFor" | "examples" | "cardFacts", string[] | string | undefined>>) => {
     const next: Record<string, unknown> = { ...(draft.serviceProfile ?? emptyServiceProfile()) };
@@ -192,18 +224,13 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const cardControls: Array<[HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, (profile: NonNullable<AgentDraft["serviceProfile"]>) => string]> = [
     [strengths, p => (p.strengths ?? []).join("、")], [whenToCall, p => p.whenToCall ?? ""], [notFor, p => p.notFor ?? ""], [examples, p => (p.examples ?? []).join("\n")], [cardFacts, p => p.cardFacts ?? "full"],
   ];
-  const cardFold = foldSection({ title: "协作名片", summary: () => {
-    const profile = draft.serviceProfile ?? emptyServiceProfile();
-    const filled = [["擅长标签", (profile.strengths ?? []).length > 0], ["何时交给它", (profile.whenToCall ?? "") !== ""], ["不适合", (profile.notFor ?? "") !== ""], ["示例任务", (profile.examples ?? []).length > 0]].filter(([, on]) => on).map(([label]) => label);
-    return filled.length ? "已填 " + filled.join("、") : "未填写";
-  } });
-  cardFold.body.append(note("其他 Agent 和成员据此判断要不要把任务交给它。请勿填写内部指令或秘密。"),
+  const cardFold = operator ? null : foldSection({ title: "协作名片", summary: () => { const filled = cardSummary(); return filled.length ? "已填 " + filled.join("、") : "未填写"; } });
+  G.card.append(note("其他 Agent 和成员据此判断要不要把任务交给它。请勿填写内部指令或秘密。"),
     field("擅长标签", strengths, `用顿号或逗号分隔，最多 ${serviceProfileCardLimits.strengths} 个，每个不超过 ${serviceProfileCardLimits.strengthChars} 字，例如：SQL 调优、合同审阅。`),
     field("何时交给它", whenToCall, `适合交给它的任务（最多 ${serviceProfileCardLimits.whenToCall} 个字符，纯文本）。`),
     field("不适合的任务", notFor, `不要交给它的任务（最多 ${serviceProfileCardLimits.notFor} 个字符，纯文本）。`),
     field("示例任务", examples, `每行一个，最多 ${serviceProfileCardLimits.examples} 个，每个不超过 ${serviceProfileCardLimits.exampleChars} 个字符；上面的“示例提问”会排在最前。`),
     field("向其他账号展示", cardFacts, "其他账号查看或调用此 Agent 时，能否看到它启用的技能、知识库和工具名称（只有名称，没有内容和地址）。你自己的账号始终可见。"));
-  introSection.append(cardFold.el);
   const name = input("field-displayName", draft.displayName); name.required = true; name.maxLength = 120;
   name.addEventListener("input", () => change({ displayName: name.value }));
   // Controls of features this build does not include stay out of the editor, unless the Agent already uses them.
@@ -358,10 +385,14 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const avatarRow = field("头像", portrait); avatarRow.append(portraitPreview);
   const wide = (node: HTMLElement) => { node.className += " va-span"; return node; };
   refreshBackup();
-  grid.append(field("Agent 名称", name), ...(operator ? [avatarRow] : []), field("使用的模型", model), backupField, effortHost, manualField);
-  basic.append(grid, wide(catalogNote), button("重新读取模型目录", actions.reloadModels, "button small"));
+  identityGrid.append(field("Agent 名称", name), ...(operator ? [avatarRow] : []));
+  modelGrid.append(field("使用的模型", model), backupField, effortHost, manualField);
+  const reloadModelsButton = button("重新读取模型目录", actions.reloadModels, "button small");
+  G.basic.append(identityGrid);
+  G.model.append(modelGrid, wide(catalogNote));
+  if (!operator) G.model.append(reloadModelsButton);
   // 「仅问答」 is a conversation setting (installation task mode answer_only), not an Agent role: the former read-only flag has no control here.
-  basic.append(note("只回答、不执行任务，是会话的设置：在「会话」详情的任务模式里选择「仅问答」。同一个 Agent 可以在一个群里改代码、在另一个群里只答问题。"));
+  G.basic.append(note("只回答、不执行任务，是会话的设置：在「会话」详情的任务模式里选择「仅问答」。同一个 Agent 可以在一个群里改代码、在另一个群里只答问题。"));
   const continuousRow = check("field-continuousTask", "允许持续任务", draft.continuousTask?.enabled === true, enabled => change({ continuousTask: { enabled } }));
   const continuousHint = note("Agent 可按你的目标持续检查、处理并等待下一轮；开启能力后，由你交给它具体任务。", "hint");
   function renderContinuous() {
@@ -371,9 +402,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     continuousRow.hidden = draft.kind !== "local";
     continuousHint.hidden = draft.kind !== "local";
   }
-  basic.append(continuousRow, continuousHint); renderContinuous();
+  G.basic.append(continuousRow, continuousHint); renderContinuous();
 
-  const platformHost = operator ? operatorBlock : draft.kind !== "local" ? basic : null;
+  // 平台选项：operator 有独立分区；参与者只在打开非本地 Agent 时挂进「基本与模型」。
+  const platformHost = operator || draft.kind !== "local" ? G.platform : null;
   if (qcaOn || a2aOn) platformHost?.append(field("执行位置", kind), wide(readiness), qcaReload, remote, a2a, conversion);
   if (featureOn("a2a") || draft.a2aPublished === true) platformHost?.append(publishRow, publishHint);
   renderPublish();
@@ -393,7 +425,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       instruction.value = BUILTIN_AGENT_INSTRUCTIONS; change({ instructions: BUILTIN_AGENT_INSTRUCTIONS });
     } finally { resetPending = false; resetInstructions.disabled = false; }
   }
-  instructions.append(field("Agent 指令", instruction, initial.objectId ? "编辑时指令不能为空。" : "创建时留空使用服务器默认指令。最多 64000 个字符。"), resetInstructions);
+  G.instructions.append(field("Agent 指令", instruction, initial.objectId ? "编辑时指令不能为空。" : "创建时留空使用服务器默认指令。最多 64000 个字符。"));
+  if (!operator) G.instructions.append(resetInstructions);
   const knowledge = el("textarea"); knowledge.id = "field-knowloomKbs"; knowledge.value = draft.knowloomKbs.join("\n"); knowledge.rows = 4;
   knowledge.addEventListener("input", () => change({ knowloomKbs: knowledge.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) }));
   const knowledgeHost = el("div", "va-kb"), knowledgeNote = note("", "hint warning");
@@ -544,7 +577,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     loadedEffective = target;
     await target.load();
   }
-  const advancedFold = foldSection({ title: "高级", summary: () => `已改 ${advancedChangedCount(operator ? draft : { ...draft, pzoneAccess: "off" })} 项` });
+  const advancedFold = operator ? null : foldSection({ title: "高级", summary: () => `已改 ${advancedChangedCount(operator ? draft : { ...draft, pzoneAccess: "off" })} 项` });
   const advGrid = el("div", "va-grid3");
   for (const key of limitKeys) {
     const control = input("field-" + key, draft.limits[key] === null ? "" : String(draft.limits[key]), "number"); control.min = "1"; control.step = "1";
@@ -562,18 +595,16 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   // R13/M3: the dream time belongs to the memory features (`group-memory`, or `personal-memory` whose default is 03:30); the stored value is kept but not offered without them.
   const dreamOffered = featureOn("group-memory") || featureOn("personal-memory");
   if (dreamOffered) advGrid.append(field("经验整理默认时间", dream));
-  if (operator && (featureOn("channel:pzone") || draft.pzoneAccess !== "off")) operatorBlock.append(field("聊天访问范围", access));
+  if (operator && (featureOn("channel:pzone") || draft.pzoneAccess !== "off")) G.limits.append(field("聊天访问范围", access));
   // Read-only: where this Agent is used. Teams are edited on their own page, so these are plain hash links.
   const teamLine = el("div", "field"), teamCtx = actions.skills ?? actions.kbs;
   teamLine.append(el("span", "field-label", "所属团队"));
   const teamList = el("span", "hint", teamCtx && state.objectId ? "读取中…" : "保存后显示");
-  teamLine.append(teamList); if (operator && featureOn("teams")) advGrid.append(teamLine);
-  advancedFold.body.append(advGrid);
-  if (operator) operatorBlock.append(note("聊天访问范围：仅自己所有者仍可调用；已登录用户可创建并调用单聊；匿名访客无需登录。均消耗所有者的模型额度，共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力，开放匿名调用须再次确认；QCA 不能接待会话。"));
+  teamLine.append(teamList); if (operator && featureOn("teams")) G.basic.append(teamLine);
+  G.limits.append(advGrid);
+  if (operator) G.limits.append(note("聊天访问范围：仅自己所有者仍可调用；已登录用户可创建并调用单聊；匿名访客无需登录。均消耗所有者的模型额度，共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力，开放匿名调用须再次确认；QCA 不能接待会话。"));
   // The other (limit) notes stay for everyone.
-  advancedFold.body.append(note((dreamOffered ? "经验整理时间格式 HH:mm；个人记忆留空时默认每天 03:30，不是定时运行 Agent。" : "") + "单任务执行上限留空表示不设整轮时限。"));
-  if (operator) advancedFold.body.append(operatorBlock);
-  advanced.append(advancedFold.el);
+  G.limits.append(note((dreamOffered ? "经验整理时间格式 HH:mm；个人记忆留空时默认每天 03:30，不是定时运行 Agent。" : "") + "单任务执行上限留空表示不设整轮时限。"));
   if (operator && featureOn("teams") && teamCtx && state.objectId) {
     const agentId = state.objectId;
     void (async () => {
@@ -632,13 +663,31 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   }
   wsError.hidden = true;
   wsPath.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); addWorkspace(); } });
-  workspaces.append(note("每个 Agent 默认有一个自动创建的读写工作目录，可再添加其他目录并指定访问权限与默认目录；不存在的目录会自动创建。"), wsHost, wsHint, field("添加目录", wsPath, "绝对路径，不得包含 ..。"), wsError, button("添加目录", addWorkspace, "button small"));
+  G.workspaces.append(note("每个 Agent 默认有一个自动创建的读写工作目录，可再添加其他目录并指定访问权限与默认目录；不存在的目录会自动创建。"), wsHost, wsHint, field("添加目录", wsPath, "绝对路径，不得包含 ..。"), wsError, button("添加目录", addWorkspace, "button small"));
   renderWorkspaces(true);
-  resources.append(el("h3", "", "Skill"), skills, mcpHost, knowledgeHost);
-  resources.append(check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"));
-  if (operator) operatorBlock.append(check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
-  renderRemote(); refreshModels(); renderSkills(); renderMcp(); switchSection(activeSection);
-  fields.append(contents); form.append(fields); layout.append(nav, form); node.append(header, notices, layout);
+  G.skills.append(el("h3", "", "Skill"), skills); G.mcp.append(mcpHost); G.knowledge.append(knowledgeHost);
+  G.knowledge.append(check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"));
+  if (operator) G.knowledge.append(check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
+  // 参与者端保持原有分区、折叠与锚点导航；operator 走单屏 studio 装配。
+  if (!operator) {
+    basic!.append(G.basic, G.model);
+    if (draft.kind !== "local") basic!.append(el("h3", "", "平台选项"), note("以下选项仅平台操作者可见；个人 Agent 固定为本地 Agent。"), G.platform);
+    sectionNodes.get("instructions")!.append(G.instructions);
+    sectionNodes.get("capabilities")!.append(G.skills, G.mcp, G.knowledge);
+    sectionNodes.get("workspaces")!.append(G.workspaces);
+    if (introFold) { introFold.body.append(G.intro); sectionNodes.get("intro")!.append(introFold.el); }
+    if (cardFold) { cardFold.body.append(G.card); sectionNodes.get("intro")!.append(cardFold.el); }
+    if (advancedFold) { advancedFold.body.append(G.limits); advanced!.append(advancedFold.el); }
+    sectionNodes.get("record")?.append(G.record);
+    sectionNodes.get("attention")?.append(G.attention);
+    fields.append(contents); layout.append(nav, form);
+  } else {
+    studio = createStudioLayout({ operator, record: false, attention: false, groups: G,
+      headActions: { basic: [toggleButton], model: [reloadModelsButton], instructions: [resetInstructions] } });
+    fields.append(studio.panelsHost); layout.append(studio.nav, form);
+  }
+  form.append(fields); node.append(header, notices, layout);
+  renderRemote(); refreshModels(); renderSkills(); renderMcp(); switchSection(activeSection); refreshChrome();
   function paintHeader() {
     const saved = state.objectId !== null;
     title.textContent = saved ? (state.draft?.displayName || draft.displayName || "Agent") : "创建 Agent";
@@ -661,7 +710,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   }
   return {
     node,
-    section: () => activeSection,
+    section: () => studio?.section() ?? activeSection,
     load: async () => { await Promise.all([loadSkills(), loadKbs(), loadRecord(), loadAttention()]); },
     dispose() { disposed = true; disposeEffective(); },
     updateModels(next: ModelChoices, message: string) {
@@ -682,7 +731,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       assistantButton.disabled = saving; toggleButton.disabled = saving || next.dirty;
       if (changedIdentity) {
         const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
-        for (const [key, control] of profileControls) control.value = profile[key]; for (const [control, read] of cardControls) control.value = read(profile); cardFold.refresh(); renderPortrait();
+        for (const [key, control] of profileControls) control.value = profile[key]; for (const [control, read] of cardControls) control.value = read(profile); cardFold?.refresh(); renderPortrait();
         renderSkills(); void loadSkills(); void loadKbs();
       }
       renderContinuous(); renderWorkspaces();
@@ -691,8 +740,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       syncKnowledgeConfirmation();
       if (effective && effectiveBusy !== saving) { effectiveBusy = saving; effective.setBusy(saving); } else effective?.render();
       for (const control of navButtons.values()) control.disabled = false;
-      saveState.textContent = saving ? "正在保存…" : next.dirty ? "有未保存更改" : "配置已同步";
-      introFold.refresh(); cardFold.refresh(); advancedFold.refresh(); paintHeader();
+      const unsaved = studio ? changedAgentFields(draft, next.original).length : 0;
+      saveState.textContent = saving ? "正在保存…" : next.dirty ? (unsaved ? `未保存 ${unsaved} 项` : "有未保存更改") : "配置已同步";
+      refreshChrome(); paintHeader();
       const message = next.error || selectionError() || "";
       if (next.status === "conflict") {
         showDiff = showDiff && next.dirty;

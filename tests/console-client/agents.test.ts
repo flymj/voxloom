@@ -998,29 +998,32 @@ test("启用… writes installed Skills into draft.skills with a retained select
 // --- Editor layout (V1, spec §6.1) ---
 const inFold = (node: TestNode) => node.ancestors().some(parent => parent.className.split(" ").includes("vl-fold"));
 const foldBody = (node: TestNode) => node.ancestors().find(parent => parent.className.split(" ").includes("vl-fold-body"));
-test("sections: anchor list in the left column and one scroll container; 指令 is a core field, not folded; 12 rows", async () => {
+test("operator studio: grouped nav, one visible panel, no folds; 指令 keeps 12 rows in its own panel", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
-  const nav = h.document.body.querySelectorAll("nav").find((node: TestNode) => node.className === "va-nav")!;
-  expect(nav.querySelectorAll("button").map((node: TestNode) => node.textContent)).toEqual(["基本与模型", "指令", "能力", "工作目录", "介绍", "高级"]);
+  const nav = h.document.body.querySelectorAll("nav").find((node: TestNode) => node.className.split(" ").includes("as-nav"))!;
+  expect(nav.querySelectorAll("button").map((node: TestNode) => node.dataset.target)).toEqual(["basic", "model", "platform", "instructions", "capabilities", "workspaces", "intro", "limits"]);
+  const visible = () => h.document.body.querySelectorAll("section").filter((node: TestNode) => node.className.split(" ").includes("as-panel") && !node.hidden).map((node: TestNode) => node.dataset.panel);
+  expect(visible()).toEqual(["basic"]);
+  nav.querySelectorAll("button").find((node: TestNode) => node.dataset.target === "instructions")!.click();
+  expect(visible()).toEqual(["instructions"]);
+  expect(h.byId("section-basic").hidden).toBe(true);
   const instruction = h.byId("field-instructions");
   expect(inFold(instruction)).toBe(false); expect((instruction as any).rows).toBe(12);
-  expect(instruction.ancestors().some((node: TestNode) => node.className.includes("vl-scroll"))).toBe(true);
-  // 介绍 and 高级 are folded closed.
-  expect(foldBody(h.byId("field-service-intro"))!.hidden).toBe(true);
-  expect(foldBody(h.byId("field-maxConcurrentTasks"))!.hidden).toBe(true);
+  expect(instruction.closest("#section-instructions")).toBeTruthy();
+  expect(h.document.body.querySelectorAll("*").some((node: TestNode) => node.className.split(" ").includes("vl-fold"))).toBe(false);
   expect(h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === "section-capabilities")).toBe(true);
 });
-test("基本与模型 holds name, avatar, model and effort; the platform options (执行位置, A2A publish, chat access…) live in the operator's 高级 fold", async () => {
+test("operator studio: platform options and chat access leave the advanced fold; model fields have their own panel", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
-  const basic = h.byId("section-basic");
-  for (const id of ["field-displayName", "field-service-portrait", "field-modelId", "field-thinkingEffort"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
-  for (const id of ["field-kind", "field-a2aPublished"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(false);
-  const advanced = h.byId("section-advanced");
-  for (const id of ["field-maxConcurrentTasks", "field-maxChildAgentsPerTask", "field-maxTaskRuntimeSeconds", "field-maxChildRuntimeSeconds", "field-maxToolCallsPerTask", "field-dreamTime",
-    "field-kind", "field-a2aPublished", "field-pzoneAccess", "field-discloseCodePaths"]) expect(advanced.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
-  expect(advanced.textContent).toContain("所属团队");
-  expect(advanced.querySelectorAll("div").some((node: TestNode) => node.className === "va-grid3")).toBe(true);
-  expect(advanced.querySelectorAll("*").some((node: TestNode) => node.className === "vl-fold" || node.className === "vl-fold open")).toBe(true);
+  const inSection = (section: string, id: string) => h.byId("section-" + section).querySelectorAll("*").some((node: TestNode) => node.id === id);
+  for (const id of ["field-displayName", "field-service-portrait", "field-continuousTask"]) expect(inSection("basic", id), id).toBe(true);
+  expect(h.byId("section-basic").textContent).toContain("所属团队");
+  for (const id of ["field-modelId", "field-backupModelId", "field-thinkingEffort"]) expect(inSection("model", id), id).toBe(true);
+  for (const id of ["field-kind", "field-a2aPublished"]) expect(inSection("platform", id), id).toBe(true);
+  for (const id of ["field-maxConcurrentTasks", "field-maxChildAgentsPerTask", "field-maxTaskRuntimeSeconds", "field-maxChildRuntimeSeconds", "field-maxToolCallsPerTask", "field-dreamTime", "field-pzoneAccess"]) expect(inSection("limits", id), id).toBe(true);
+  expect(h.byId("section-limits").querySelectorAll("div").some((node: TestNode) => node.className === "va-grid3")).toBe(true);
+  for (const id of ["field-kind", "field-a2aPublished", "field-pzoneAccess"]) expect(inSection("basic", id), id).toBe(false);
+  expect(inSection("capabilities", "field-discloseCodePaths")).toBe(true);
 });
 test("a participant's Agent is a local Agent: none of kind, QCA/A2A, publish, chat access, coding mode, code-path disclosure or the service profile is shown", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { operator: false });
@@ -1031,17 +1034,28 @@ test("a participant's Agent is a local Agent: none of kind, QCA/A2A, publish, ch
   expect(h.byId("section-advanced").textContent).not.toContain("所属团队");
   expect(h.document.body.querySelectorAll("nav")[0]!.querySelectorAll("button").map((node: TestNode) => node.textContent)).toEqual(["基本与模型", "指令", "能力", "工作目录", "高级"]);
 });
-test("高级 summary counts the settings that differ from the defaults; 介绍 summary names the filled fields", async () => {
+test("operator studio: panel summaries replace the fold summaries", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
-  const advancedHead = () => h.document.body.querySelectorAll("button").find((node: TestNode) => node.className === "vl-fold-head" && node.textContent.includes("高级"))!;
-  const introHead = () => h.document.body.querySelectorAll("button").find((node: TestNode) => node.className === "vl-fold-head" && node.textContent.includes("介绍"))!;
-  expect(advancedHead().textContent).toContain("已改 0 项"); expect(introHead().textContent).toContain("未填写");
+  const summary = (id: string) => h.byId("section-" + id).querySelector(".as-summary")!;
+  expect(summary("limits").textContent).toContain("非默认 0 项"); expect(summary("intro").textContent).toContain("未填写");
   h.input("field-maxConcurrentTasks", "3"); h.input("field-maxToolCallsPerTask", "9");
-  expect(advancedHead().textContent).toContain("已改 2 项");
-  h.input("field-maxConcurrentTasks", ""); expect(advancedHead().textContent).toContain("已改 1 项");
+  expect(summary("limits").textContent).toContain("非默认 2 项");
+  h.input("field-maxConcurrentTasks", ""); expect(summary("limits").textContent).toContain("非默认 1 项");
   h.input("field-service-specialty", "客服"); h.input("field-service-intro", "说明");
-  expect(introHead().textContent).toContain("擅长方向"); expect(introHead().textContent).toContain("能力说明"); expect(introHead().textContent).not.toContain("一句话介绍");
-  advancedHead().click(); expect(foldBody(h.byId("field-maxConcurrentTasks"))!.hidden).toBe(false);
+  expect(summary("intro").textContent).toContain("擅长方向"); expect(summary("intro").textContent).toContain("能力说明"); expect(summary("intro").textContent).not.toContain("一句话介绍");
+});
+test("operator studio: dirty fields mark their section and the save state counts them", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  const navClass = (id: string) => h.document.body.querySelectorAll("button").find((node: TestNode) => node.dataset.target === id)!.className;
+  expect(navClass("model")).not.toContain("as-dirty");
+  h.input("field-modelId-manual", "fixture:other");
+  expect(navClass("model")).toContain("as-dirty");
+  expect(h.ui.node.textContent).toContain("未保存 1 项");
+  h.input("field-displayName", "B");
+  expect(h.ui.node.textContent).toContain("未保存 2 项");
+  expect(navClass("basic")).toContain("as-dirty");
+  expect(h.byId("field-displayName").closest(".field")!.className).toContain("as-dirty");
+  expect(h.byId("field-displayName").closest(".field")!.className).not.toContain("as-dirty as-dirty");
 });
 test("header row: name, revision, state, model, session count, and the 试一试 / 配置助手 / 保存配置 buttons", async () => {
   const calls: string[] = [];

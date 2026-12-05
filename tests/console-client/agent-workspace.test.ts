@@ -112,6 +112,18 @@ test("the operator list keeps 删除 for a stopped Agent and the 平台 Agent ti
   rowOf(h, first.agentId).dispatch("click"); await tick(); expect(h.button("删除 Agent").disabled).toBe(true);
 });
 
+test("the operator list has 能力 and inline 编辑 / 配置助手 columns and no session column", async () => {
+  const h = await list({ operator: true });
+  const heads = h.root.querySelectorAll("th").map(node => node.textContent);
+  expect(heads).toEqual(["名称", "状态", "模型", "类型", "能力", "操作"]);
+  const row = rowOf(h, first.agentId);
+  expect(row.textContent).toContain("Skill 1 · MCP 1 · KB 1");
+  expect(row.textContent).not.toContain("个会话");
+  row.querySelectorAll("button").find(node => node.textContent === "编辑")!.click(); await tick(); await tick();
+  expect(h.location.hash).toBe(route + "/edit");
+  expect(h.byId("field-displayName").value).toBe("Fake Agent");
+});
+
 // ---- the 知识库问答 preset (S4: knowledge bases + template; 「仅问答」 is the conversation's task mode) ----
 const kbListing = { kbs: [
   { ref: "kb_alpha", source: "self", sourceId: "self", label: "本账号", kbId: "kb_alpha", name: "产品文档", queryable: true, docs: 4 },

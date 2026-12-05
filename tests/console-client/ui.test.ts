@@ -74,7 +74,7 @@ describe("dataTable", () => {
     t.el.querySelector(".vl-row-menu").click();
     const item = t.el.querySelector(".vl-menu-item"); expect(item.textContent).toBe("删除");
     item.click(); expect(ran).toBe(1); expect(t.el.querySelector(".vl-menu")).toBeNull();
-    expect(() => dataTable({ columns: Array.from({ length: 6 }, (_, i) => ({ key: String(i), label: "x" })), rows: [], rowId: () => "", empty: emptyState({ message: "m" }) })).toThrow();
+    expect(() => dataTable({ columns: Array.from({ length: 7 }, (_, i) => ({ key: String(i), label: "x" })), rows: [], rowId: () => "", empty: emptyState({ message: "m" }) })).toThrow();
   });
   test("filter bar wires search, filters and counts", () => {
     const seen: string[] = [];
