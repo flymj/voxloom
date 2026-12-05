@@ -169,3 +169,15 @@ operator 专属的展示层，不包含业务规则：
 ### 7.3 交付边界
 
 - 本轮只交付代码与验证证据；提交、双远端推送（`alibaba/master` 与 `origin/main` 需 cherry-pick 双推）、远端部署另行取得授权。
+
+## 8. 实施后的范围修正（2026-12-05，用户追加"完整实现 + 参与者对齐"）
+
+第 2 节"参与者端不动"被用户后续指令取代：同一编辑器已在两端共用 studio 布局，原第 4.1 节的"参与者保持不变"随之作废，改为下表。
+
+- 参与者分区：基本信息 / 模型与思考 / 指令 / 能力绑定 / 工作目录 / 协作记录 / 通知节奏 / 访问与限额（协作记录与通知节奏按 owner 数据源出现）。不出现平台与发布、介绍与名片；参与者打开非本地 Agent 时，执行位置仍挂在「基本信息」内（沿用原"平台选项"规则）。折叠与锚点导航在两端都不存在。
+- 参与者顶栏入口不变：试一试 / 导出给 operator / 管理会话 / 定时任务 / 历史 / 配置助手 / 取消修改 / 保存配置；「停用 Agent」在两端都位于基本信息面板头。
+- 参与者列表页本轮保持原样：保留「用于会话」列与 `rowMenu`，未加能力列（operator 列表已是 6 列，参与者再叠加会超过密度预算）。
+- `dataTable` 列数上限从 5 放宽到 6，注释说明行内操作列这一例外；行内操作单元格阻止行选中的冒泡。
+- 样式集中在 `styles/ui.css` 的 `[data-layout="studio"]` 作用域；studio 下显式解除 `.editor-form` 的 `max-width: 1000px`（layout.css:159），否则面板右侧留一条死空白。
+- 验收证据：console-client 2846 通过；真实 Chrome（1600×1000）下 operator 走临时真实后端、参与者走"真实 bundle + 页面内 fetch 桩"的只读 fixture，逐分区截图（含能力三个子页签、未保存态），页面 `scrollY = 0`、文档无溢出、保存入口在视口内、无 JS 异常、无写请求。截图在 `/tmp/vx-studio-*.png` 与 `/tmp/vx-participant-*.png`（桌面、fixture 数据）。
+- 测试基建：`tests/console-client/support/app-harness.ts` 与 `feature-harness.ts` 新增 `section(id)` / `tab(id)` 导航助手；studio 展示层只用 `className` 与 `parentNode` 走查，不依赖桩 DOM 没有的 `classList` / `closest`。

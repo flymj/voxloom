@@ -479,3 +479,22 @@ git commit -m "feat(console): align the participant agent editor with the studio
 - 规格覆盖：分区映射（Task 2/3）、单屏与滚动契约（Task 3/4/6）、脏标记与统一保存（Task 1/3）、校验定位（Task 3）、冲突（Task 3 复用现有 conflictBar，Task 6 视觉验收）、列表（Task 5）、bundle 约束（Task 4）、参与者对齐（Task 7）。
 - 类型一致性：`AgentFieldChange{key,label,section,controlId}` 在 Task 1 定义、Task 2/3 使用；`createStudioLayout` 返回 `{ node, nav, panels, tabPanels, activate, activateTab, setDirty, setCounts, setRevision, setSummary, section }`，Task 3 只使用这些名字。
 - 已知风险：Task 3 是对 717 行函数的装配重构，必须先让参与者测试原样通过，再做 Task 7 删除旧路径；`changedFieldLabels` 的 kind 拆分会影响冲突条文案，已在 Task 1 显式断言。
+
+## 执行结果（2026-12-05）
+
+| 提交 | 内容 |
+|---|---|
+| `c0fa1793` | 设计文档 |
+| `be863c9b` | 本实施计划 |
+| `f90a7b35` | `changedAgentFields`（key / label / section / controlId 单一数据源），Task 1 |
+| `e186e7a6` | `studio.ts` + view.ts 分流 + studio 样式 + operator 列表，Task 2-5 |
+| `faab4da8` | 参与者端共用 studio 布局，删除旧折叠/锚点装配路径，Task 7 |
+
+偏差与修正：
+
+- Task 2 的独立 DOM 单测改为"纯分区注册表测试（`agent-studio.test.ts`）+ 编辑器集成测试"：`featureHarness` 的工厂签名是 `(ctx, ...args)`，不适合直接驱动无上下文的 `createStudioLayout`。
+- Task 4 发现 `.editor-form { max-width: 1000px }`（layout.css:159）把面板右侧压出死空白，studio 下显式解除；并补齐字段密度（29px 控件、muted 标签、无边框开关行）。
+- Task 5 需要把 `dataTable` 的 5 列上限放宽到 6（`ui.test.ts` 的抛错用例同步改为 7 列）。
+- 桩 DOM 差异：`app-harness` 的节点没有 `classList` / `closest`，studio 改用 `className` 与 `parentNode`；两个 harness 都补了 `section(id)` / `tab(id)` 助手，既有用例改为先导航到目标分区再点按钮。
+- Task 6 的真实浏览器验收用两个临时脚本完成（`/tmp/vx-studio-gate.ts` operator 真实后端、`/tmp/vx-participant-gate.ts` + `/tmp/vx-visual-fixture.ts` 参与者只读 fixture），逐分区截图与几何断言全过；参与者端的"创建 Agent"在临时真实后端上因个人账号服务未启动而不可用，故参与者视觉走 fetch 桩，不声称覆盖真实个人后端写流程。
+
