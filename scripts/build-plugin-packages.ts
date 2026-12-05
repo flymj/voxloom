@@ -3,6 +3,32 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { stageEmbeddedPluginPackageSync, type EmbeddedPluginPackage } from '../src/plugins/package-store.ts';
 import type { PluginPackageRef } from '../src/plugins/model.ts';
+
+/** A plugin version is immutable once an installation stored it, so rebuilt bytes need a new version. */
+export function assertRebuiltAssetsBumpVersions(previous: readonly EmbeddedPluginPackage[], next: readonly EmbeddedPluginPackage[]): void {
+    const identity = (asset: EmbeddedPluginPackage): { id: string; version: string } | null => {
+        const raw = asset.files['plugin.json']?.text;
+        if (typeof raw !== 'string') return null;
+        try {
+            const parsed = JSON.parse(raw) as { id?: unknown; version?: unknown };
+            return typeof parsed.id === 'string' && typeof parsed.version === 'string' ? { id: parsed.id, version: parsed.version } : null;
+        } catch { return null; }
+    };
+    const stored = new Map<string, { version: string; files: EmbeddedPluginPackage['files'] }>();
+    for (const asset of previous) {
+        const id = identity(asset);
+        if (id) stored.set(id.id, { version: id.version, files: asset.files });
+    }
+    for (const asset of next) {
+        const id = identity(asset);
+        if (!id) continue;
+        const previousAsset = stored.get(id.id);
+        if (!previousAsset || previousAsset.version !== id.version) continue;
+        if (JSON.stringify(previousAsset.files) !== JSON.stringify(asset.files))
+            throw Error(`Plugin ${id.id} version ${id.version} already ships different bytes; bump plugins/${id.id}/plugin.json before regenerating.`);
+    }
+}
+
 /** Build package-local entrypoints into standalone Bun modules; no runtime source-tree imports. */
 export async function compileBuiltinAssets(sourceRoot: string): Promise<EmbeddedPluginPackage[]> {
     const assets: EmbeddedPluginPackage[] = [];
@@ -46,7 +72,11 @@ if (import.meta.main) {
         throw Error('Expected source and output directories');
     const assets = await compileBuiltinAssets(resolve(source));
     const refs = assets.map(asset => stageEmbeddedPluginPackageSync(asset, resolve(output)).ref);
-    if (embedded)
+    if (embedded) {
+        let committed: EmbeddedPluginPackage[] = [];
+        try { const parsed = JSON.parse(readFileSync(embedded, 'utf8')); if (Array.isArray(parsed)) committed = parsed as EmbeddedPluginPackage[]; } catch { /* first generation */ }
+        assertRebuiltAssetsBumpVersions(committed, assets);
         writeFileSync(embedded, JSON.stringify(assets) + '\n');
+    }
     console.log(JSON.stringify(refs));
 }

@@ -23,7 +23,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
     try {
         builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli);
         const registry = new PluginRegistry(store.plugins());
-        const shippedVersions: Record<string, string> = { a1: '0.2.2', github: '0.2.1', dws: '0.2.2', gerrit: '0.2.1', gitlab: '0.2.1' };
+        const shippedVersions: Record<string, string> = { a1: '0.2.2', github: '0.2.1', dws: '0.2.3', gerrit: '0.2.1', gitlab: '0.2.1' };
         for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
             expect(captured?.selection.ref.version).toBe(shippedVersions[id]);
@@ -64,7 +64,7 @@ test('history-suppressed bootstrap restores hidden cleanup resources even with n
         builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli);
         expect(registry.capture('dws')).toBe(null);
         const capture = store.bindingPluginResources(user, 'dws', candidate.generation)!;
-        expect(capture.selection.ref.version).toBe('0.2.2');
+        expect(capture.selection.ref.version).toBe('0.2.3');
         expect(capture.selection.dependencyBindingRef).toBe(null);
         expect(capture.commandsReady).toBe(false);
         expect(await new PluginReferences(store.plugins()).collectUnreferencedPluginPackages()).toEqual([]);

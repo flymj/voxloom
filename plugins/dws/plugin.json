@@ -1,6 +1,6 @@
 {
   "id": "dws",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "hostApiVersion": 1,
   "display": {
     "name": "DingTalk DWS",
