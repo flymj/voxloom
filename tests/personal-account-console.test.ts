@@ -16,10 +16,22 @@ import { bootstrapBuiltinPlugins } from "../src/plugins/builtin-packages.ts";
 import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+const pinnedEnv: Array<Record<string, string | undefined>> = [];
+afterEach(async () => {
+  for (const prior of pinnedEnv.splice(0)) {
+    for (const [key, value] of Object.entries(prior)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
 async function fixture(withPolicy = false, prepare?: (args: { root: string; owner: string }) => void) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-account-console-")));
   cleanups.push(() => removeAccountTestRoot(root));
+  // Builtin plugins bootstrap from process.env, so a real a1/dws/github on this machine would be
+  // discovered and make the unconfigured expectations unreachable. prepare() may still pin its own.
+  const absent = join(root, "absent");
+  const prior: Record<string, string | undefined> = {};
+  for (const key of ["VOXLOOM_A1_BINARY", "VOXLOOM_DWS_BINARY", "VOXLOOM_GH_BINARY"]) { prior[key] = process.env[key]; process.env[key] = absent; }
+  pinnedEnv.push(prior);
   const paths = resolvePaths(root, {}); const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const accounts = registry.accounts();
   const a = await accounts.register({ username: "alice", password: "Account-password-123" });

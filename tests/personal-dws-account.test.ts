@@ -15,6 +15,7 @@ const OTHER = "22222222-2222-4222-8222-222222222222";
 const CODE = "ABCD-EFGH";
 const roots: string[] = [];
 const services: PersonalToolsService[] = [];
+const pinnedEnv: Array<Record<string, string | undefined>> = [];
 
 /**
  * FAKE DWS binary. The script is fixed (its SHA-256 is computed in the test); behaviour comes from tiny mode files
@@ -82,6 +83,14 @@ function setup(options: { configured?: boolean; lifetimeMs?: number; mutate?: (s
   const binary = join(fake, "dws"); writeFileSync(binary, body); chmodSync(binary, 0o755);
   const sha = createHash("sha256").update(fakeScript(fake)).digest("hex");
   const env: Record<string, string> = options.configured === false ? {} : { VOXLOOM_DWS_BINARY: binary, VOXLOOM_DWS_SHA256: sha };
+  // The service bootstraps builtin plugins from process.env, so a real a1/github/dws on this
+  // machine would be discovered and make the unconfigured expectations unreachable.
+  const absent = join(root, "absent");
+  const pinned: Record<string, string> = { VOXLOOM_A1_BINARY: absent, VOXLOOM_GH_BINARY: absent };
+  if (options.configured === false || options.mutate !== undefined) pinned.VOXLOOM_DWS_BINARY = absent;
+  const prior: Record<string, string | undefined> = {};
+  for (const key of Object.keys(pinned)) { prior[key] = process.env[key]; process.env[key] = pinned[key]; }
+  pinnedEnv.push(prior);
   const outcomes: Array<Record<string, unknown>> = [];
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true, resolveAgent: () => null,
@@ -129,6 +138,9 @@ async function denied(promise: Promise<unknown>, code: PersonalControlError["cod
   expect((error as PersonalControlError).code).toBe(code);
 }
 afterEach(async () => {
+  for (const prior of pinnedEnv.splice(0)) {
+    for (const [key, value] of Object.entries(prior)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
   for (const service of services.splice(0)) { await service.drain(); service.close(); }
   for (const root of roots.splice(0)) removeBuiltinFixture(root);
 });
