@@ -255,3 +255,50 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
 .vm-placeholder { padding: 24px 16px; }
 .skill-hosts-panel { margin-bottom: 10px; }
 .skill-host-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; }
+
+/* Agent studio (operator): one screen, grouped sections, panel-local scrolling. */
+.va-page[data-layout="studio"] { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.va-page[data-layout="studio"] .va-head { padding-top: 4px; }
+.va-head-avatar { display: inline-flex; width: 30px; height: 30px; flex: 0 0 30px; }
+.va-head-avatar svg { width: 30px; height: 30px; }
+.va-page[data-layout="studio"] .as-main { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 176px minmax(0, 1fr); }
+.va-page[data-layout="studio"] .as-nav { display: flex; flex-direction: column; gap: 1px; padding: 12px 10px; border-right: 1px solid var(--line); background: #f6f9fa; overflow: auto; }
+.va-page[data-layout="studio"] .as-group { font-size: 10px; color: var(--muted); letter-spacing: .4px; padding: 10px 10px 5px; }
+.va-page[data-layout="studio"] .as-item { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; padding: 6px 10px; border-radius: 6px; font-size: 12px; color: var(--ink); border: 0; background: none; }
+.va-page[data-layout="studio"] .as-item:hover { background: #edf3f5; }
+.va-page[data-layout="studio"] .as-item[aria-current="true"] { background: var(--tint); color: var(--accent); font-weight: 600; }
+.va-page[data-layout="studio"] .as-item.as-dirty::after { content: ""; margin-left: auto; width: 5px; height: 5px; border-radius: 50%; background: #c9902f; flex: 0 0 5px; }
+.va-page[data-layout="studio"] .as-tip { margin: 14px 0 0; padding: 10px; border: 1px dashed var(--line); border-radius: 6px; font-size: 10.5px; color: var(--muted); background: var(--surface); }
+.va-page[data-layout="studio"] .as-form { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; margin: 0; }
+.va-page[data-layout="studio"] .as-form fieldset { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; border: 0; margin: 0; padding: 0; }
+.va-page[data-layout="studio"] .as-panels { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.va-page[data-layout="studio"] .as-panel { flex: 1 1 auto; min-height: 0; margin: 14px 18px 16px; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.va-page[data-layout="studio"] .as-ph { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex: 0 0 auto; }
+.va-page[data-layout="studio"] .as-titles { min-width: 0; }
+.va-page[data-layout="studio"] .as-titles h2 { font-size: 13px; }
+.va-page[data-layout="studio"] .as-titles p { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.va-page[data-layout="studio"] .as-acts { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; }
+.va-page[data-layout="studio"] .as-summary { font-size: 10px; color: var(--muted); }
+.va-page[data-layout="studio"] .as-pb { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px 16px 16px; }
+.va-page[data-layout="studio"] .as-group-body > h3 { margin: 0 0 8px; font-size: 12px; }
+.va-page[data-layout="studio"] .as-group-body + .as-group-body { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.va-page[data-layout="studio"] .as-pf { display: flex; gap: 10px; padding: 8px 16px; border-top: 1px solid var(--line); background: var(--surface); font-size: 11px; color: var(--muted); flex: 0 0 auto; }
+.va-page[data-layout="studio"] .as-pf .as-rev { margin-left: auto; flex: 0 0 auto; }
+.va-page[data-layout="studio"] .as-tabs { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); }
+.va-page[data-layout="studio"] .as-tabs button { padding: 3px 11px; font-size: 11px; border-radius: 4px; color: var(--muted); border: 0; background: none; }
+.va-page[data-layout="studio"] .as-tabs button.as-on { background: var(--surface); color: var(--accent); font-weight: 600; }
+.va-page[data-layout="studio"] .field.as-dirty > .field-label::after { content: "已修改"; font-size: 9px; color: var(--warning); background: var(--amber-bg); border-radius: 3px; padding: 0 4px; margin-left: 6px; }
+.va-page[data-layout="studio"] .field.as-dirty > input, .va-page[data-layout="studio"] .field.as-dirty > select, .va-page[data-layout="studio"] .field.as-dirty > textarea { border-color: #dfc08a; background: #fffdf6; }
+.va-page[data-layout="studio"] #section-intro .as-pb { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 26px; align-items: start; }
+.va-page[data-layout="studio"] #section-intro .as-group-body + .as-group-body { margin-top: 0; padding-top: 0; border-top: 0; }
+.va-page[data-layout="studio"] #section-instructions .as-pb { display: flex; flex-direction: column; }
+.va-page[data-layout="studio"] #section-instructions .as-group-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.va-page[data-layout="studio"] #section-instructions .field { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.va-page[data-layout="studio"] #section-instructions textarea { flex: 1 1 auto; min-height: 220px; resize: none; font-family: var(--mono); font-size: 12px; line-height: 1.8; }
+@media (max-width: 1100px) {
+  .va-page[data-layout="studio"] .as-main { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .va-page[data-layout="studio"] .as-nav { flex-direction: row; align-items: center; border-right: 0; border-bottom: 1px solid var(--line); padding: 8px 10px; }
+  .va-page[data-layout="studio"] .as-group, .va-page[data-layout="studio"] .as-tip { display: none; }
+  .va-page[data-layout="studio"] .as-item { width: auto; white-space: nowrap; }
+  .va-page[data-layout="studio"] #section-intro .as-pb { grid-template-columns: minmax(0, 1fr); }
+}

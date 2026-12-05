@@ -29,7 +29,10 @@ async function open(transport?: NonNullable<Parameters<typeof harness>[0]>["tran
   await h.login(); await tick();
   // The list no longer redirects: step onto the editor like a click on 编辑 would.
   h.location.hash = "#agents/agent_fake_one/edit"; await tick(); await tick();
-  expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); return h;
+  expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
+  // The studio editor shows one section at a time; the Skill view lives in 能力绑定.
+  h.section("capabilities");
+  return h;
 }
 /** Open 「启用…」 and tick one installed Skill. */
 function enable(h: Harness, name = "search", checked = true) {

@@ -6,7 +6,9 @@ import { emptyState } from "./feedback.ts";
  *  attributes (status badge + at most 3 more, so <=5 columns). Header is sticky
  *  inside the `.vl-scroll` container, the page itself does not scroll. Rows are
  *  never given inline button rows: actions go through `rowMenu(row)` which
- *  renders a trailing 「…」 menu cell. Keyboard (container focused): ArrowUp/Down
+ *  renders a trailing 「…」 menu cell. The one exception is a page's own action
+ *  column (the operator's Agent list), whose cell stops row-selection clicks.
+ *  Keyboard (container focused): ArrowUp/Down
  *  moves the selection (calls onSelect), Enter calls onOpen ?? onSelect. An empty
  *  `rows` shows the `empty` EmptyState instead of a bare header.
  *  Returns {el, setRows, select, selectedId, setCounts}. */
@@ -24,7 +26,7 @@ export interface DataTableOptions<R> {
   empty: ReturnType<typeof emptyState> | HTMLElement; filterBar?: FilterBar;
 }
 export function dataTable<R>(options: DataTableOptions<R>) {
-  if (options.columns.length > 5) throw new Error("dataTable: one primary column plus at most 4 attribute/status columns");
+  if (options.columns.length > 6) throw new Error("dataTable: one primary column plus at most 5 attribute/status/action columns");
   let rows = options.rows;
   let selected: string | null = null;
   const root = el("div", "vl-table");
