@@ -23,7 +23,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
     try {
         builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli);
         const registry = new PluginRegistry(store.plugins());
-        const shippedVersions: Record<string, string> = { a1: '0.2.1', github: '0.2.0', dws: '0.2.2', gerrit: '0.2.0', gitlab: '0.2.0' };
+        const shippedVersions: Record<string, string> = { a1: '0.2.2', github: '0.2.1', dws: '0.2.2', gerrit: '0.2.1', gitlab: '0.2.1' };
         for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
             expect(captured?.selection.ref.version).toBe(shippedVersions[id]);
@@ -95,13 +95,13 @@ test('supplement import requires an explicit new version and verified source dig
     mkdirSync(join(bundle, 'a1'), { recursive: true });
     writeFileSync(join(bundle, 'a1', 'SKILL.md'), '# Synthetic pinned A1 usage\n');
     try {
-        // The embedded builtin a1 ships at 0.2.1, so only an explicitly newer version may be imported.
+        // The embedded builtin a1 ships at 0.2.2, so a supplemental package must declare a different version.
         const digest = supplements.supplementalSourceDigest(bundle, ['a1']);
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.1', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.2', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
-        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.2', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.2', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.3', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
+        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.3', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
         expect(pkg.definition.skills.map(s => s.name)).toEqual(['usage', 'a1']);
-        expect(pkg.ref.version).toBe('0.2.2');
+        expect(pkg.ref.version).toBe('0.2.3');
     }
     finally {
         removeBuiltinFixture(root);
