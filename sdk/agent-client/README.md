@@ -260,3 +260,14 @@ For clients that render a private Agent conversation, use `steerDelivery` when
 the settled previous run and the newly admitted run in the same conversation.
 Render the previous result before the new user message, then follow the new
 run's events. Reusing the input ID with the same message replays the receipt.
+
+### DingTalk group duties
+
+When `supportsDingTalkDuties(await client.meta())` is true, a management key can call
+`client.dingTalkDuties(agent, action)` for its owner's local Agent. List returns the digital twins
+assigned to that Agent and each twin's DingTalk group settings. Search returns expiring candidates.
+Bind the candidate the owner selected, then configure its role. A mutation returns
+`{kind: "changed"}` after the host applies it. Read the list again for the authoritative revision.
+To pause a group, configure just `{enabled: false}` with its current revision. This preserves
+its instructions, permissions and reply policy. The account's DWS identity and credentials remain
+in VoxLoom.

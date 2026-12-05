@@ -2470,6 +2470,7 @@ export async function startAdminConsole(options: {
       const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
       const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;
       accountContext.agentApi = new AgentApiHttp({
+        ...(twinHost ? { dingTalkDuties: twinHost.instanceHttp.agentDuties } : {}),
         publicDraft: createPublicDraft({
           load: (ownerAccountId, agentId) => {
             if (!agentResolver?.ownsAgent(ownerAccountId, agentId)) return null;

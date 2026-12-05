@@ -1,3 +1,5 @@
+import {mayReadTwinContext} from './passive-observation.ts';
+import {makeAgentDuties,type AgentDuties} from './agent-duties.ts';
 import type {PersonalControlStore} from '../control-store.ts';
 import {fail} from '../control-validation.ts';
 import {TwinInstanceService} from './instance-service.ts';
@@ -13,7 +15,7 @@ import {ManagedTwinDwsPort,twinContractFailure,isTwinContractUnavailable} from '
 import {createManagedDwsContractHost} from './managed-contract.ts';
 import type {TwinProbeFailure} from './managed-contract.ts';
 import type {TwinHttpPort} from './http.ts';
-export type TwinInstanceHttpHost=TwinInstancesHttpPort&{stop():Promise<void>};
+export type TwinInstanceHttpHost=TwinInstancesHttpPort&{agentDuties:AgentDuties;stop():Promise<void>};
 export type TwinInstanceKnowledgeReader=(owner:string,ref:{ownerAccountId:string;agentId:string})=>Promise<TwinKnowledgeContextFact>;
 type Agents={list(owner:string):Array<{ownerAccountId:string;agentId:string;revision:number;kind?:string}>;knowledge?(owner:string,ref:{ownerAccountId:string;agentId:string}):readonly string[]|null};
 type TransportStatus={state:'stopped'|'connecting'|'ready'|'degraded'|'held';reason:string|null;coverage:'uncertain'|null;lastEventAt:number|null};
@@ -71,7 +73,7 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  const checkFactAgent=(owner:string,agentId:string,fact:TwinKnowledgeContextFact):void=>{if(agentCurrent(owner,agentId)?.revision!==fact.agentRevision)fail('CONFLICT');};
  const instances=control.twinInstances(instance=>{
   if(!agentExists(instance.ownerAccountId,instance.agentId)||!same(instance.identity,identity(control,instance.ownerAccountId)))return false;
-  return instances.listGroups(instance.ownerAccountId,instance.id).filter(g=>g.enabled).every(g=>g.hostExecutionAuthorized&&host.resourcesCurrent(instance.ownerAccountId,g));
+  return instances.listGroups(instance.ownerAccountId,instance.id).filter(g=>g.enabled).every(g=>mayReadTwinContext(g)&&host.resourcesCurrent(instance.ownerAccountId,g));
  },(instance,_group,scope)=>agentExists(instance.ownerAccountId,instance.agentId)&&resources?.current(instance.ownerAccountId,scope)===true&&scopeProofs.has(scope.fingerprint));
  const planners=new Map<string,TwinSharePlanner<TwinInstanceGroup>>();
  const binding=(owner:string,twinId:string,id:string)=>{const instance=instances.get(owner,twinId),group=instances.listGroups(owner,twinId).find(g=>g.id===id);if(!instance||instance.archivedAt!==null||!group||group.twinId!==twinId||!same(instance.identity,group.identity)||!same(instance.identity,identity(control,owner)))fail('CONFLICT');return {instance,group};};
@@ -170,7 +172,9 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  };
  let stopping=false,stopPromise:Promise<void>|null=null;const jobs=new Set<Promise<unknown>>();
  const track=<T>(work:()=>Promise<T>):Promise<T>=>{if(stopping)return Promise.reject(Error('twin_instance_host_stopped'));const job=Promise.resolve().then(work);jobs.add(job);void job.then(()=>jobs.delete(job),()=>jobs.delete(job));return job;};
+ const agentDuties=makeAgentDuties(instances,service,owner=>identity(control,owner),authorizeUpdateGroup,authorizeSaveConfig);
  return {
+  agentDuties:(...args)=>track(()=>agentDuties(...args)),
   list:owner=>track(()=>service.list(owner)),create:(owner,input)=>track(()=>service.create(owner,input)),config:(owner,id)=>track(()=>service.config(owner,id)),
   saveConfig:(owner,id,input)=>track(()=>saveConfig(owner,id,input)),
   saveConfiguration:(owner,id,input)=>track(async()=>{const before=instances.get(owner,id);if(!before||before.revision!==input.expectedRevision)fail('CONFLICT');const instanceInput={expectedRevision:input.expectedRevision,...(input.name===undefined?{}:{name:input.name}),...(input.agentId===undefined?{}:{agentId:input.agentId}),...(input.enabled===undefined?{}:{enabled:input.enabled}),...(input.defaultAliases===undefined?{}:{defaultAliases:input.defaultAliases}),...(input.additionalInstructions===undefined?{}:{additionalInstructions:input.additionalInstructions})};await authorizeSaveConfig(owner,id,instanceInput,async()=>{if(!(input.enabled??before.enabled))return;const patches=new Map(input.groups.map(group=>[group.id,group]));for(const group of instances.listGroups(owner,id)){const patch=patches.get(group.id);if(patch?.enabled??group.enabled)await authorizeUpdateGroup(owner,id,group.id,{expectedRevision:patch?.expectedRevision??group.revision,enabled:true});}});return service.saveConfiguration(owner,id,input);}),

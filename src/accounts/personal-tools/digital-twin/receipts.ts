@@ -1,3 +1,4 @@
+import {twinContextReadSql} from './passive-observation.ts';
 import type {Database} from 'bun:sqlite';
 import {randomUUID,createHash} from 'node:crypto';
 import type {TwinIdentity} from './model.ts';
@@ -41,9 +42,10 @@ const BATCH_SETTLE_MS=2000,MAX_BATCH_MESSAGES=32,MAX_BATCH_BYTES=4*1024*1024;
 export const OWNER_CONTEXT_MAX_BYTES=48*1024;
 export interface TwinOwnerContext {twins:Array<{twinId:string;name:string;enabled:boolean;groups:Array<{groupId:string;name:string;enabled:boolean;messages:number}>}>;messages:Array<{twinId:string;groupId:string;groupName:string;messageId:string;senderId:string;senderName:string|null;text:string;at:number|null}>;truncated:boolean}
 export class TwinReceipts {
+ readonly #contextReadSql: string;
  readonly #knowledgePreparing=new Set<string>();
  readonly #legacyKnowledge=new Set<string>();
- constructor(private readonly db:Database,private readonly isUserEnabled:(owner:string)=>boolean,private readonly agentRevision:(owner:string,agentId:string)=>number|null,private readonly prepareKnowledge?:TwinInstanceKnowledgePreparer) {}
+ constructor(private readonly db:Database,private readonly isUserEnabled:(owner:string)=>boolean,private readonly agentRevision:(owner:string,agentId:string)=>number|null,private readonly prepareKnowledge?:TwinInstanceKnowledgePreparer) { this.#contextReadSql=twinContextReadSql(db); }
  /** Start async catalog work outside SQLite. The next consumer tick claims the frozen composite or the proven-legacy row. */
  #prepareInstanceKnowledge(owner:string,twinId:string,now:number):boolean {
   if(!this.prepareKnowledge)return false;
@@ -157,7 +159,7 @@ export class TwinReceipts {
   const store=new TwinStore(this.db,()=>true);if(store.knownTwinSent(identity,event.conversationId,event.messageId)||store.knownTwinReplyEcho(identity,event,self))return;
   let prior=this.db.query<Receipt,[string,string,string]>('SELECT * FROM twin_route_receipts WHERE identity_json=? AND conversation_id=? AND message_id=?').get(ident,event.conversationId,event.messageId);
   if(prior && prior.state!=='history_routed')return;
-  const row=this.db.query<{alias_override_json:string|null;default_aliases_json:string;config_revision:number;group_revision:number;agent_id:string;scope_json:string;context_epoch:string},[string,string,string,string]>(`SELECT g.alias_override_json,i.default_aliases_json,i.revision AS config_revision,g.revision AS group_revision,i.agent_id,g.scope_json,g.context_epoch FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id WHERE i.owner=? AND i.id=? AND g.id=? AND g.identity_json=? AND i.enabled=1 AND i.archived_at IS NULL AND g.enabled=1 AND g.host_execution_authorized=1`).get(owner,window.twinId,window.groupId,ident);
+  const row=this.db.query<{host_execution_authorized:number;alias_override_json:string|null;default_aliases_json:string;config_revision:number;group_revision:number;agent_id:string;scope_json:string;context_epoch:string},[string,string,string,string]>(`SELECT g.host_execution_authorized,g.alias_override_json,i.default_aliases_json,i.revision AS config_revision,g.revision AS group_revision,i.agent_id,g.scope_json,g.context_epoch FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id WHERE i.owner=? AND i.id=? AND g.id=? AND g.identity_json=? AND i.enabled=1 AND i.archived_at IS NULL AND g.enabled=1 AND ${this.#contextReadSql}`).get(owner,window.twinId,window.groupId,ident);
   if(!row || row.config_revision!==window.configRevision || row.group_revision!==window.groupRevision)throw Error('twin_catchup_member_invalid');
   const digest=createHash('sha256').update(JSON.stringify([event.senderId,event.text])).digest('hex');
   if(!prior){
@@ -173,7 +175,7 @@ export class TwinReceipts {
   this.db.query('INSERT OR IGNORE INTO twin_events(identity_json,conversation_id,message_id,sender_id) VALUES(?,?,?,?)').run(ident,event.conversationId,event.messageId,'');
   this.db.query('INSERT OR IGNORE INTO twin_instance_context(twin_id,identity_json,conversation_id,message_id,message_json,context_epoch) VALUES(?,?,?,?,?,?)').run(window.twinId,ident,event.conversationId,event.messageId,JSON.stringify(event),row.context_epoch);
   this.db.query('DELETE FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND id NOT IN (SELECT id FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? ORDER BY id DESC LIMIT 500)').run(window.twinId,ident,event.conversationId,window.twinId,ident,event.conversationId);
-  if((event.senderId===self && !captured.selfEligible) || !matchesTwinAlias(event.text,captured.aliases))return;
+  if(!row.host_execution_authorized || (event.senderId===self && !captured.selfEligible) || !matchesTwinAlias(event.text,captured.aliases))return;
   const revision=this.agentRevision(owner,row.agent_id);if(!Number.isSafeInteger(revision)||revision===null||revision<1)return;
   if(this.db.query<{n:number},[string]>('SELECT count(*) AS n FROM twin_instance_triggers WHERE twin_id=?').get(window.twinId)!.n>=500){this.db.query('INSERT OR IGNORE INTO twin_instance_trigger_history VALUES(?,?,?,?,?,?)').run(window.twinId,ident,event.conversationId,event.messageId,'overflow',now);return;}
   this.db.query("INSERT OR IGNORE INTO twin_instance_triggers(twin_id,group_id,identity_json,conversation_id,message_id,message_json,expires_at,config_revision,group_revision,agent_id,agent_revision,scope_fingerprint,trigger_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'text_alias')").run(window.twinId,window.groupId,ident,event.conversationId,event.messageId,JSON.stringify(event),prior.expires_at,row.config_revision,row.group_revision,row.agent_id,revision,JSON.parse(row.scope_json).fingerprint);

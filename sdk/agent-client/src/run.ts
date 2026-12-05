@@ -264,3 +264,8 @@ export function conversation(backend: AgentBackend, agent: AgentRef, id: string 
 export function supportsMarketplaceSkills(meta: Meta): boolean {
   return meta?.capabilities?.marketplaceSkills === true;
 }
+
+/** External DingTalk groups managed through the owner's DWS digital twins. */
+export function supportsDingTalkDuties(meta: Meta): boolean {
+  return meta?.capabilities?.dingTalkDuties === true;
+}
