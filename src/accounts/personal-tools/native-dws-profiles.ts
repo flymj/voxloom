@@ -1,9 +1,11 @@
 // The host owns both the executable and its credentials. Nothing supplied by an Agent or HTTP
 // caller selects a filesystem location, a profile selector or a discovery command.
-import { parseDwsGetSelf } from "../../../plugins/dws/auth/protocol.ts";
 
 export interface NativeDwsProfileFact { corpId: string; userId: string; organizationName?: string; userName?: string }
-export interface NativeDwsInventory { verified: readonly NativeDwsProfileFact[]; unverified: readonly Pick<NativeDwsProfileFact,"corpId"|"userId">[] }
+export type { DwsDirectoryIssue as NativeDwsUnavailableReason } from "./native-dws-directory-issues.ts";
+import type { DwsDirectoryIssue as NativeDwsUnavailableReason } from "./native-dws-directory-issues.ts";
+export interface NativeDwsUnavailableProfile extends Pick<NativeDwsProfileFact,"corpId"|"userId"|"organizationName"> { reason?:NativeDwsUnavailableReason }
+export interface NativeDwsInventory { verified: readonly NativeDwsProfileFact[]; unverified: readonly NativeDwsUnavailableProfile[] }
 export interface NativeDwsProfileHost { readonly ownerAccountId: string; listProfiles(): Promise<NativeDwsInventory | readonly NativeDwsProfileFact[]> }
 export type NativeDwsDiscoveryCommand = (argv:readonly string[], signal?:AbortSignal) => Promise<string>;
 const part = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/;
@@ -24,36 +26,86 @@ export function verifiedNativeDwsFacts(input:readonly NativeDwsProfileFact[]):Na
     return {corpId,userId,...(organizationName?{organizationName}:{}),...(userName?{userName}:{})};
   });
 }
-/** The global current profile marker is irrelevant. Each exact corpId:userId is checked using its own one-shot selector. */
+function object(value:unknown):value is Record<string,unknown> {return typeof value==="object" && value!==null && !Array.isArray(value);}
+function output(raw:string):Record<string,unknown> {
+  if(typeof raw!=="string" || Buffer.byteLength(raw)>512*1024)invalid();
+  const parsed:unknown=JSON.parse(raw);
+  if(!object(parsed))invalid();
+  return parsed;
+}
+// DWS emits RFC3339 / RFC3339Nano. A missing/invalid timestamp is never proof of validity.
+function expiry(value:unknown):number|null {
+  if(typeof value!=="string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value))return null;
+  const t=Date.parse(value);return Number.isFinite(t)?t:null;
+}
+function future(value:unknown,now:number):boolean {const end=expiry(value);return end!==null && end>now;}
+function errorKind(e:unknown,signal:AbortSignal):NativeDwsUnavailableReason {
+  if(signal.aborted || e instanceof Error && e.message==="native_dws_discovery_timeout")return "timeout";
+  if(e instanceof Error && e.message==="native_dws_discovery_network")return "network";
+  return "unknown";
+}
+function statusReason(status:Record<string,unknown>,p:NativeDwsProfileFact,now:number): NativeDwsUnavailableReason|null {
+  if(status.success!==true || typeof status.authenticated!=="boolean"){
+    const issue=status.error;
+    return object(issue) && (issue.category==="network" || issue.category==="transport") ? "network" : "unexpected_response";
+  }
+  if(!status.authenticated)return "session_expired";
+  if(typeof status.corp_id!=="string" || typeof status.user_id!=="string")return "unexpected_response";
+  if(status.corp_id!==p.corpId || status.user_id!==p.userId)return "identity_mismatch";
+  const access=status.token_valid,refresh=status.refresh_token_valid;
+  if(access!==undefined && typeof access!=="boolean" || refresh!==undefined && typeof refresh!=="boolean")return "unexpected_response";
+  // An affirmative local authentication response must name the exact selector. Explicit
+  // time or token-validity evidence may narrow that response, never widen it.
+  const live=(flag:unknown,end:unknown)=>flag!==false && (end===undefined ? flag===true : future(end,now));
+  if(live(access,status.expires_at) || live(refresh,status.refresh_expires_at))return null;
+  if(access===undefined && refresh===undefined && status.expires_at===undefined && status.refresh_expires_at===undefined)return null;
+  return "session_expired";
+}
+/** Profile list reads the local token slots. It does not make a contact/directory request.
+ * DWS can refresh only the selected session during the optional auth-status call.
+ * Neither result attests permission to search, listen or write; the operation itself still checks its grant and exact selector. */
 export async function discoverNativeDwsProfiles(run:NativeDwsDiscoveryCommand):Promise<NativeDwsInventory> {
   const signal=AbortSignal.timeout(12_000);
-  let list;
+  let rows:Record<string,unknown>[],profiles:NativeDwsProfileFact[];
   try {
-    const raw=await run(["profile","list","--format","json"],signal);
-    if(typeof raw!=="string" || Buffer.byteLength(raw)>512*1024)invalid();
-    const parsed=JSON.parse(raw);
-    if(parsed?.success!==true || !Array.isArray(parsed.profiles) || parsed.profiles.length>256)invalid();
-    list=verifiedNativeDwsFacts(parsed.profiles.map((p:Record<string,unknown>)=>({corpId:p.corpId,userId:p.userId,organizationName:p.corpName,userName:p.userName})));
-  } catch {return invalid();}
-  let index=0;
-  const verified:Array<NativeDwsProfileFact|undefined>=new Array(list.length);
-  const profiles=list;
+    const doc=output(await run(["profile","list","--format","json"],signal));
+    if(doc.success!==true || !Array.isArray(doc.profiles) || doc.profiles.length>256 || !doc.profiles.every(object))invalid();
+    rows=doc.profiles;
+    profiles=verifiedNativeDwsFacts(rows.map(p=>({corpId:p.corpId as string,userId:p.userId as string,
+      organizationName:p.corpName as string,userName:p.userName as string})));
+  }catch{return invalid();}
+  const reasons:Array<NativeDwsUnavailableReason|null>=profiles.map(()=>"timeout");
+  const now=Date.now(),pending:number[]=[];
+  for(const [i,p] of profiles.entries()){
+    const row=rows[i]!,selector=p.corpId+":"+p.userId;
+    if(row.profile!==undefined && row.profile!==selector){reasons[i]="identity_mismatch";continue;}
+    if(row.status==="revoked"){reasons[i]="session_expired";continue;}
+    // No remote round trip for a canonical, active locally signed-in row. An expired
+    // access token still permits using the exact profile when its refresh token is usable.
+    if(row.profile===selector) {
+      const access=expiry(row.expiresAt),refresh=future(row.refreshExpAt,now);
+      const active=row.status==="active" && ((access!==null && access>now) || refresh);
+      // 0.58 reports expired for an expired access token even when this exact
+      // row still has a usable refresh token. A contradictory or absent date
+      // needs the selector-bound status check below.
+      const renewable=row.status==="expired" && access!==null && access<=now && refresh;
+      if(active || renewable){reasons[i]=null;continue;}
+    }
+    pending.push(i);
+  }
+  let next=0;
   const check=async()=>{
-    while(!signal.aborted && index<profiles.length) {
-      const at=index++,p=profiles[at]!;
-      try {
-        const raw=await run(["--profile",p.corpId+":"+p.userId,"contact","user","get-self","--format","json"],signal);
-        if(typeof raw!=="string" || Buffer.byteLength(raw)>512*1024)continue;
-        const self=parseDwsGetSelf(raw,p);
-        if(!self.ok || self.identity.organizationId!==p.corpId || self.identity.subjectId!==p.userId)continue;
-        const userName=label(self.identity.displayName,p.corpId,p.userId)??p.userName;
-        verified[at]={...p,...(userName?{userName}:{})};
-      } catch { /* Only this native profile loses its authority. No fallback. */ }
+    while(!signal.aborted && next<pending.length) {
+      const i=pending[next++]!,p=profiles[i]!;
+      let raw;
+      try {raw=await run(["auth","status","--profile",p.corpId+":"+p.userId,"--format","json"],signal);}
+      catch(error){reasons[i]=errorKind(error,signal);continue;}
+      try {reasons[i]=statusReason(output(raw),p,Date.now());}catch{reasons[i]="unexpected_response";}
     }
   };
-  await Promise.all(Array.from({length:Math.min(profiles.length,3)},check));
-  return {verified:verified.filter((p):p is NativeDwsProfileFact=>!!p),
-    unverified:profiles.flatMap(({corpId,userId},i)=>verified[i]?[]:[{corpId,userId}])};
+  await Promise.all(Array.from({length:Math.min(pending.length,3)},check));
+  return {verified:profiles.filter((_,i)=>reasons[i]===null),
+    unverified:profiles.flatMap(({corpId,userId,organizationName},i)=>reasons[i]===null?[]:[{corpId,userId,...(organizationName?{organizationName}:{}),reason:reasons[i]!}])};
 }
 export const NATIVE_DWS_SCHEMA=`CREATE TABLE IF NOT EXISTS personal_native_dws_profiles(
   user_id TEXT NOT NULL, provider TEXT NOT NULL UNIQUE, corp_id TEXT NOT NULL, subject_id TEXT NOT NULL,

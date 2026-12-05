@@ -190,9 +190,14 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  return {
   agentDuties:(...args)=>track(async()=>{
    args[3](); // Ownership is checked before touching the OS profile list, and checked again after discovery.
-   await control.refreshNativeDwsProfiles(args[0],30_000);
+   // A user returning from DWS login must be able to refresh a previously incomplete
+   // directory immediately. Successful listings keep the ordinary shared, short cache.
+   const retryDirectory = args[2].kind === "list" && control.nativeDwsCatalogIncomplete(args[0]);
+   await control.refreshNativeDwsProfiles(args[0],retryDirectory ? 0 : 30_000);
    const result=await agentDuties(...args);
-   return result.kind==="list" && control.nativeDwsCatalogIncomplete(args[0]) ? {...result,organizationCatalogIncomplete:true as const} : result;
+   if(result.kind!=="list" || !control.nativeDwsCatalogIncomplete(args[0]))return result;
+   const unavailable=control.nativeDwsUnavailableOrganizations(args[0]);
+   return {...result,organizationCatalogIncomplete:true as const,...(unavailable.length?{unavailableOrganizations:unavailable}:{})};
   }),
   list:owner=>track(()=>service.list(owner)),create:(owner,input)=>track(()=>service.create(owner,input)),config:(owner,id)=>track(()=>service.config(owner,id)),
   saveConfig:(owner,id,input)=>track(()=>saveConfig(owner,id,input)),

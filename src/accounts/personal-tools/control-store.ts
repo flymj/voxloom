@@ -1,3 +1,4 @@
+import { type DwsDirectoryIssue, dwsDirectoryIssue } from "./native-dws-directory-issues.ts";
 import { NATIVE_DWS_SCHEMA, verifiedNativeDwsFacts, type NativeDwsInventory, type NativeDwsProfileHost, type NativeDwsProfileFact } from "./native-dws-profiles.ts";
 import { dwsSlotForTaskSource } from "./twin-source-dws.ts";
 import { dwsSlotForIdentity, isDwsSlot, packageForSlot, resolveDwsSlot } from "./dws-connections.ts";
@@ -873,6 +874,11 @@ export class PersonalControlStore {
     return age>=0 && age<120_000 && this.#nativeDwsVerified.has(slot+":"+generation);
   }
   #nativeDwsPartial = false;
+  // These display-only summaries never carry a CLI selector, user/organization ID or credential.
+  #nativeDwsUnavailable: { label:string; reason:DwsDirectoryIssue }[] = [];
+  nativeDwsUnavailableOrganizations(owner:string):{label:string;reason:DwsDirectoryIssue}[] {
+    return this.#nativeDwsHost?.ownerAccountId === owner ? this.#nativeDwsUnavailable.map(row=>({...row})) : [];
+  }
   #nativeDwsChanges=new Set<string>();
   nativeDwsChangedSlots(owner:string):string[] {
     if(this.nativeDwsOwner()!==owner)return [];
@@ -931,19 +937,21 @@ export class PersonalControlStore {
     if(this.#nativeDwsRefresh)return this.#nativeDwsRefresh;
     if(maxAge>0 && Date.now()-this.#nativeDwsRefreshed<maxAge)return Promise.resolve();
     const refresh=async()=>{
-      let facts:NativeDwsProfileFact[], pending:NativeDwsProfileFact[];
+      let facts:NativeDwsProfileFact[], pending:NativeDwsProfileFact[], unavailable:{label:string;reason:DwsDirectoryIssue}[];
       try {
         const raw=await host.listProfiles();
         const inventory=Array.isArray(raw)?{verified:raw,unverified:[]}:raw as NativeDwsInventory;
         facts=verifiedNativeDwsFacts(inventory.verified);pending=verifiedNativeDwsFacts(inventory.unverified);
+        unavailable=pending.map((p,i)=>({label:p.organizationName??"组织名待确认",reason:dwsDirectoryIssue((inventory.unverified[i] as {reason?:unknown})?.reason)}));
         verifiedNativeDwsFacts([...facts,...pending]); // overlaps or duplicate rows cannot attest a slot
       } catch {
         this.#decision(owner,undefined,()=>this.#publishNativeDwsProfiles(owner,[],null));
-        this.#nativeDwsRefreshed=0;this.#nativeDwsPartial=true;this.#nativeDwsVerified.clear();
+        this.#nativeDwsRefreshed=0;this.#nativeDwsPartial=true;this.#nativeDwsVerified.clear();this.#nativeDwsUnavailable=[];
         fail("twin_native_dws_profiles_unavailable");
       }
       this.#nativeDwsVerified=this.#decision(owner,undefined,()=>this.#publishNativeDwsProfiles(owner,facts,pending));
       this.#nativeDwsPartial=pending.length>0;
+      this.#nativeDwsUnavailable=unavailable;
       this.#nativeDwsRefreshed=Date.now();
     };
     const job=Promise.resolve().then(refresh).finally(()=>{if(this.#nativeDwsRefresh===job)this.#nativeDwsRefresh=null;});

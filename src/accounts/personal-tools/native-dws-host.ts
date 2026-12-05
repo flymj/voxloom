@@ -17,8 +17,8 @@ function selector(corp:string, user:string) {
 }
 function discoveryAllowed(argv:readonly string[]):boolean {
   if (same(argv,["profile","list","--format","json"])) return true;
-  if (argv.length!==7 || argv[0]!=="--profile" || !same(argv.slice(2),["contact","user","get-self","--format","json"])) return false;
-  const parts=argv[1]?.split(":");
+  if (argv.length!==6 || !same(argv.slice(0,3),["auth","status","--profile"]) || !same(argv.slice(4),["--format","json"])) return false;
+  const parts=argv[3]?.split(":");
   return !!parts && parts.length===2 && parts.every(v=>part.test(v));
 }
 
@@ -52,9 +52,18 @@ export function createNativeDwsHost(options:{path:string;sha256:string;home?:str
     verifyPin();
     const {cwd,environment:env}=plan(argv);
     return await new Promise<string>((resolve,reject)=>{
-      const child=execFile(path,argv,{env,cwd,timeout:8_000,maxBuffer:262144,killSignal:"SIGKILL",encoding:"utf8"},(error,stdout)=>{
+      const child=execFile(path,argv,{env,cwd,timeout:8_000,maxBuffer:262144,killSignal:"SIGKILL",encoding:"utf8"},(error,stdout,stderr)=>{
         signal?.removeEventListener("abort",cancel);
-        if (error || signal?.aborted) reject(Error("native_dws_discovery_unavailable")); else resolve(stdout);
+        if (signal?.aborted || error?.killed) reject(Error("native_dws_discovery_timeout"));
+        else if(error){
+          // Provider output can contain identifiers and paths. Only classify named transport failures.
+          let code="native_dws_discovery_unavailable";
+          for(const stream of [stdout,stderr])try {
+            const body=JSON.parse(stream);
+            if(body?.error?.category==="network" || body?.error?.category==="transport"){code="native_dws_discovery_network";break;}
+          }catch { /* Not structured CLI output. Never retain raw text. */ }
+          reject(Error(code));
+        } else resolve(stdout);
       });
       const cancel=()=>{child.kill("SIGKILL");};
       if(signal?.aborted) cancel(); else signal?.addEventListener("abort",cancel,{once:true});

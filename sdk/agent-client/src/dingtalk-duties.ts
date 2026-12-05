@@ -17,6 +17,10 @@ export interface DutyGroup {
   hostExecutionAuthorized: boolean;
 }
 
+export interface UnavailableDutyOrganization {
+  label: string;
+  reason: "network" | "session_expired" | "unexpected_response" | "identity_mismatch" | "timeout" | "unknown";
+}
 export interface DutyProfile { id: string; label: string; aliases?: string[] }
 
 export interface DutyTwin {
@@ -43,7 +47,7 @@ export type DutyAction =
   | { kind: "configure"; twinId: string; groupId: string; expectedRevision: number; patch: DutyPatch };
 
 export type DutyResult =
-  | { kind: "list"; twins: DutyTwin[]; profiles?: DutyProfile[]; organizationCatalogIncomplete?: true }
+  | { kind: "list"; twins: DutyTwin[]; profiles?: DutyProfile[]; organizationCatalogIncomplete?: true; unavailableOrganizations?: UnavailableDutyOrganization[] }
   | { kind: "search"; candidates: { id: string; name: string; hint: string; expiresAt: number }[]; complete: boolean }
   | { kind: "changed" };
 
@@ -102,12 +106,17 @@ export function decodeDutyResult(action: DutyAction, value: unknown): DutyResult
   if (action.kind === "list") {
     if (r.kind !== "list") return invalid();
     if (r.organizationCatalogIncomplete !== undefined && (r.organizationCatalogIncomplete !== true || r.profiles === undefined)) return invalid();
+    if (r.unavailableOrganizations !== undefined && r.organizationCatalogIncomplete !== true) return invalid();
+    const unavailableOrganizations = r.unavailableOrganizations === undefined ? undefined : list(r.unavailableOrganizations,256, value=>{
+      const u=row(value);
+      return {label:str(u.label,256,1),reason:oneOf(u.reason,["network","session_expired","unexpected_response","identity_mismatch","timeout","unknown"] as const)};
+    });
     const twins = rows(r.twins, twin);
     if (r.profiles === undefined) return twins.every(t => !t.profileId) ? {kind:"list",twins} : invalid();
     const profiles = rows(r.profiles, v => { const p = row(v); return {id:profileId(p.id),label:str(p.label,256,1),...(p.aliases === undefined ? {} : {aliases:list(p.aliases,8,a=>str(a,256,1))})}; });
     const labels = new Map(profiles.map(p => [p.id,p.label]));
     if (twins.some(t => !t.profileId || !labels.has(t.profileId) || labels.get(t.profileId) !== t.profileLabel)) return invalid();
-    return {kind:"list",profiles,twins,...(r.organizationCatalogIncomplete === true ? { organizationCatalogIncomplete:true as const } : {})};
+    return {kind:"list",profiles,twins,...(unavailableOrganizations?.length ? {unavailableOrganizations} : {}),...(r.organizationCatalogIncomplete === true ? { organizationCatalogIncomplete:true as const } : {})};
   }
   if (action.kind === "search") {
     if (r.kind !== "search") return invalid();

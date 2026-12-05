@@ -1,3 +1,5 @@
+import { fail } from "../control-validation.ts";
+import { classifyDwsSearchFailure } from "./group-search-failure.ts";
 import {twinReplyArgv} from "./reply-dialect.ts";
 import { dwsSlotForIdentity } from "../dws-connections.ts";
 import {groupSearchArgv,readGroupSearchPages} from "./group-search-page.ts";
@@ -96,9 +98,12 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
         const capture=this.store.claimPluginResources(claim); if(!capture?.commandsReady) throw Error("twin_contract_unavailable");
         const launch=await this.managed.host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_search",signal,deadline,argv:groupSearchArgv(query,cursor)});
         const result=await this.managed.host.runPrepared(launch,()=>this.store.armTwinSearch(claim,identity.generation),undefined,1_048_576);
-        if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.returncode===null || !["completed","failed"].includes(result.processStatus)) throw Error("twin_search_unavailable");
+        // Uncertain cleanup/authority, cancellation and truncation never return partial rows or provider diagnostics.
+        if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || signal.aborted)throw Error("twin_search_unavailable");
         proof.assertCurrent();
-        return {stdout:result.stdout,returncode:result.returncode};
+        if(result.processStatus==="timeout")return {stdout:"",returncode:1,failure:"twin_dws_search_network_unavailable" as const};
+        if(result.returncode===null || !["completed","failed"].includes(result.processStatus))throw Error("twin_search_unavailable");
+        return {stdout:result.stdout,returncode:result.returncode,failure:classifyDwsSearchFailure(result.stdout,result.stderr,result.returncode!==0)};
       } finally {try {this.store.releaseClaim(claim);} catch {throw Error("cleanup_pending");}}
     };
     try {
@@ -106,8 +111,13 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
       const result=await read();
       // A process that failed without the shortcut's structured partial projection did not finish the search.
       if(result.returncode!==0) {
-        try{return parseDwsGroupSearch(result.stdout,result.returncode);}catch{throw new TwinContractFailure("twin_probe_execution_failed");}
+        // A valid partial result from a later page remains usable even if stderr explains that failure.
+        let partial;
+        try{partial=parseDwsGroupSearch(result.stdout,result.returncode);}catch{fail(result.failure??"twin_dws_command_failed");}
+        if(!partial.candidates.length && result.failure && result.failure!=="twin_dws_command_failed")fail(result.failure);
+        return partial;
       }
+      if(result.failure)fail(result.failure);
       return parseDwsGroupSearch(result.stdout,result.returncode);
     } catch(error) {
       if(error instanceof Error && error.message==="dws_search_unsupported")throw new TwinContractFailure("twin_probe_schema_mismatch");
