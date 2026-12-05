@@ -130,7 +130,7 @@ export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readon
                     store.retainBindingPluginResources(g.userId, g.pluginId, g.generation, { selection: { ref: pkg.ref, dependencyBindingRef: binding }, commandsReady: binding !== null, grantGeneration: null, config: {}, capabilities: [...pkg.definition.capabilities] });
         }
         let reason = mapping.reason;
-        if (mapping.bindings && store.plugins().bootstrapState(pkg.ref.pluginId)) {
+        if (mapping.bindings && store.plugins().bootstrapState(pkg.ref.pluginId) === "introduced") {
             let hasVersion = store.plugins().versions().some(v => v.pkg.ref.pluginId === pkg.ref.pluginId && v.pkg.ref.version === pkg.ref.version && v.pkg.ref.digest === pkg.ref.digest);
             if (!hasVersion) {
                 store.plugins().save(pkg);
