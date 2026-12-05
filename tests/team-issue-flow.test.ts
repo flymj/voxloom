@@ -11,6 +11,9 @@ import type { inProcess, llmGateway } from "@aerie/agent-core";
 import { narrowCallables } from "../src/accounts/agent-teams.ts";
 import { PersonalControlError, PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
+import { AGENT_CALL_NAMESPACE } from "../src/accounts/personal-tools/agent-call-protocol.ts";
+import { AGENT_ARTIFACT_NAMESPACE } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
+import { IMAGEGEN_NAMESPACE } from "../src/accounts/personal-tools/imagegen-protocol.ts";
 import { buildTeamSnapshot } from "../src/accounts/personal-tools/team-snapshot.ts";
 import type { AgentTeam } from "../src/domain.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -166,7 +169,9 @@ async function fixture() {
   });
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
-  expect(inner.hostCapabilities).toHaveLength(4);
+  expect(inner.hostCapabilities?.map((provider) => provider.namespace)).toEqual([
+    AGENT_CALL_NAMESPACE, AGENT_ARTIFACT_NAMESPACE, IMAGEGEN_NAMESPACE, tracker.namespace, repoProvider.namespace,
+  ]);
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => host!.close());
