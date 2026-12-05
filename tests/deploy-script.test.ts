@@ -388,8 +388,8 @@ test("the runtime pin is resolved from the declared dependency, not the installe
 });
 
 test("the remote Aerie build runs on the Bun version Aerie declares, not VoxLoom's pin", () => {
-  // aerie/cli/package.json declares packageManager bun@1.4.2 and its unified
-  // build throws "Unified builds require Bun 1.4.2" unless the compiling process
+  // aerie/cli-tui/package.json declares packageManager bun@1.4.2 and its unified
+  // build throws "TUI build requires Bun 1.4.2" unless the compiling process
   // matches, so compiling Aerie with VoxLoom's BUN_VERSION produces no candidate
   // at all. Read the requirement from the pulled manifest rather than
   // duplicating a number that Aerie can bump at any time.
@@ -411,7 +411,15 @@ test("the remote Aerie build runs on the Bun version Aerie declares, not VoxLoom
   // because Bun 1.4.2's installer rejects its nested file: links).
   expect(script).toContain("bunx bun@${BUN_VERSION} run typecheck");
   expect(script).toContain("bunx bun@${BUN_VERSION} run compile");
-  expect(script.match(/bunx bun@\$\{BUN_VERSION\} install --frozen-lockfile/g)).toHaveLength(3);
+  expect(script.match(/bunx bun@\$\{BUN_VERSION\} install --frozen-lockfile/g)).toHaveLength(2);
+  // Aerie ships one unified distribution under cli-tui; the removed cli/ tree must
+  // not come back into the deploy, and the candidate is installed without an OTA
+  // publish the target cannot write.
+  expect(script).toContain("build-tui-unified.mjs");
+  expect(script).toContain("npm exec --yes --package=bun@\\$aerie_bun_version");
+  expect(script).toContain("--no-publish");
+  expect(script).not.toContain('${REMOTE_AERIE_DIR}/cli/package.json');
+  expect(script).not.toContain('cd "${REMOTE_AERIE_DIR}/cli"');
 });
 
 test("the remote side rebuilds nothing but the pinned revisions and the gates compare against them", () => {
