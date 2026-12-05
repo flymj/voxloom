@@ -9,14 +9,14 @@ import { PluginRegistry } from '../src/plugins/registry.ts';
 /** discoverCliBinary probes PATH plus ~/.local/bin, /opt/homebrew/bin and /usr/local/bin, so a real host
  * CLI would otherwise be bound. Pin every builtin to a missing path to keep the unconfigured expectations. */
 const noDiscoveredCli = {
-    VOXLOOM_A1_BINARY: '/nonexistent', VOXLOOM_A1_SHA256: '0'.repeat(64),
-    VOXLOOM_DWS_BINARY: '/nonexistent', VOXLOOM_DWS_SHA256: '0'.repeat(64),
-    VOXLOOM_GH_BINARY: '/nonexistent', VOXLOOM_GH_SHA256: '0'.repeat(64),
-    VOXLOOM_GERRIT_BINARY: '/nonexistent', VOXLOOM_GERRIT_SHA256: '0'.repeat(64),
-    VOXLOOM_GITLAB_BINARY: '/nonexistent', VOXLOOM_GITLAB_SHA256: '0'.repeat(64),
+    VOXLOOM_A1_BINARY: '/nonexistent',
+    VOXLOOM_DWS_BINARY: '/nonexistent',
+    VOXLOOM_GH_BINARY: '/nonexistent',
+    VOXLOOM_GERRIT_BINARY: '/nonexistent',
+    VOXLOOM_GITLAB_BINARY: '/nonexistent',
 };
 /** Same bypass for the tests that deliberately supply their own a1 fixture binary. */
-const { VOXLOOM_A1_BINARY: _a1, VOXLOOM_A1_SHA256: _a1Sha, ...noDiscoveredCliExceptA1 } = noDiscoveredCli;
+const { VOXLOOM_A1_BINARY: _a1, ...noDiscoveredCliExceptA1 } = noDiscoveredCli;
 test('a1 and github work without dws configuration and builtin bootstrap preserves admin removal', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-builtins-')));
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
@@ -45,7 +45,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
     }
 });
 import { writeFileSync, mkdirSync, chmodSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { installBuiltinFixture, removeBuiltinFixture } from './helpers/plugin-builtins.ts';
 import { PluginReferences } from '../src/plugins/references.ts';
 import * as supplements from '../src/plugins/supplemental-package.ts';
@@ -150,7 +150,7 @@ test('bootstrap preserves a different administrator version when builtin version
         await registry.admitDocuments(pkg.ref, 0);
         const binary = join(root, 'fixture'), script = '#!/bin/sh\nexit 0\n';
         writeFileSync(binary, script, { mode: 0o700 });
-        expect(() => builtins.bootstrapBuiltinPlugins(store, { ...noDiscoveredCliExceptA1, VOXLOOM_A1_BINARY: binary, VOXLOOM_A1_SHA256: createHash('sha256').update(script).digest('hex') })).not.toThrow();
+        expect(() => builtins.bootstrapBuiltinPlugins(store, { ...noDiscoveredCliExceptA1, VOXLOOM_A1_BINARY: binary })).not.toThrow();
         expect(registry.capture('a1')!.selection.ref).toEqual(pkg.ref);
     }
     finally {
@@ -164,24 +164,24 @@ test('every builtin package yields a transferable plugin resource set', async ()
     for (const pkg of packages) expect((await buildPluginResourceTransfers([pkg])).map(transfer => transfer.ref.pluginId)).toEqual([pkg.ref.pluginId]);
     expect((await buildPluginResourceTransfers(packages)).map(transfer => transfer.ref.pluginId)).toEqual(packages.map(pkg => pkg.ref.pluginId));
 });
-test('builtin bootstrap exposes the manifest CLI build pin only where the manifest declares one', async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-version-pin-')));
+test('a builtin CLI whose bytes change after the binding stays bound and command-ready', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-cli-drift-')));
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     const binary = join(root, 'cli');
-    const script = '#!/bin/sh\necho "a1 version 0.2.72 (2026-09-22)"\n';
-    writeFileSync(binary, script);
+    writeFileSync(binary, '#!/bin/sh\necho "a1 version 0.2.72"\n');
     chmodSync(binary, 0o755);
     try {
-        const results = builtins.bootstrapBuiltinPlugins(store, { ...noDiscoveredCliExceptA1, VOXLOOM_A1_BINARY: binary, VOXLOOM_A1_SHA256: createHash('sha256').update(script).digest('hex') });
-        const byId = new Map(results.map(result => [result.pluginId, result]));
-        expect(byId.get('a1')!.cliProbe).toEqual({ pluginId: 'a1', path: binary, sha256: createHash('sha256').update(script).digest('hex'), expectedVersions: ['0.2.72'] });
-        // dws pins builds but has no configured binary here; github has neither.
-        expect(byId.get('dws')!.cliProbe).toBe(null);
-        expect(byId.get('github')!.cliProbe).toBe(null);
-        const pinned = builtins.stageBuiltinPlugins(store.plugins().platformRoot)
-            .filter(pkg => builtins.cliVersionPin(pkg).length > 0)
-            .map(pkg => `${pkg.ref.pluginId}@${pkg.ref.version}`);
-        expect(pinned).toEqual(['a1@0.2.1', 'dws@0.2.2']);
+        const registry = new PluginRegistry(store.plugins());
+        const env = { ...noDiscoveredCliExceptA1, VOXLOOM_A1_BINARY: binary };
+        expect(builtins.bootstrapBuiltinPlugins(store, env).find(r => r.pluginId === 'a1')!.reason).toBe(null);
+        expect(registry.capture('a1')!.commandsReady).toBe(true);
+        // No version pin and no digest gate: a replaced binary is still a usable binary.
+        writeFileSync(binary, '#!/bin/sh\necho "a1 version 9.9.9"\n');
+        chmodSync(binary, 0o755);
+        expect(() => builtins.bootstrapBuiltinPlugins(store, env)).not.toThrow();
+        expect(registry.capture('a1')!.commandsReady).toBe(true);
+        // Sealed builtins stay unconfigured.
+        expect(builtins.bootstrapBuiltinPlugins(store, noDiscoveredCli).find(r => r.pluginId === 'a1')!.reason).toBe('a1_binary_unconfigured');
     }
     finally {
         store.close();

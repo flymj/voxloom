@@ -71,7 +71,7 @@ sudo deploy/agent-executor/macos/install.sh \
   --dws-binary "$DWS_BIN" --dws-sha256 "$DWS_SHA"
 ```
 
-它会：创建隐藏账号 `voxloom-agent` 与链接组 `voxloom-link`；把代码复制到 root 拥有的 `/usr/local/lib/voxloom-agent/voxloom`；安装并启动 LaunchDaemon `com.voxloom.agent-executor`；以你的身份备份并修改 `~/Library/LaunchAgents/com.voxloom.console.plist`（`com.voxloom.console.plist.bak.<时间>`），写入 `VOXLOOM_EXECUTOR_LINK_DIR`、`VOXLOOM_EXECUTOR_LINK_GROUP`、`VOXLOOM_EXECUTOR_SECRET_FILE`、`VOXLOOM_DWS_BINARY`、`VOXLOOM_DWS_SHA256`。plist 里只有路径和哈希，没有密钥。重复运行相同参数不会再改动。
+它会：创建隐藏账号 `voxloom-agent` 与链接组 `voxloom-link`；把代码复制到 root 拥有的 `/usr/local/lib/voxloom-agent/voxloom`；安装并启动 LaunchDaemon `com.voxloom.agent-executor`；以你的身份备份并修改 `~/Library/LaunchAgents/com.voxloom.console.plist`（`com.voxloom.console.plist.bak.<时间>`），写入 `VOXLOOM_EXECUTOR_LINK_DIR`、`VOXLOOM_EXECUTOR_LINK_GROUP`、`VOXLOOM_EXECUTOR_SECRET_FILE`、`VOXLOOM_DWS_BINARY`。plist 里只有路径，没有密钥。重复运行相同参数不会再改动。
 
 退出码：64 参数错误，77 没有 root（或不是 macOS），70 隔离边界不成立（见 2.4），1 其他失败。
 
@@ -106,7 +106,7 @@ scripts/verify-agent-boundary.sh --admin-root "$HOME/.voxloom" --console-pid <�
 
 ## 3. 固定 DWS 二进制
 
-要求版本 v1.0.62、commit 70323e14（`dws version` 输出 `Version: v1.0.62` 和 `Commit: …`）。官方发布页：github.com/DingTalk-Real-AI/dingtalk-workspace-cli 的 v1.0.62 release，下载与你机器架构匹配的包。
+只要求可执行的 dws CLI：`dws version` 能正常返回并输出 `Version:`（预检不再比对版本号或 commit）。官方发布页：github.com/DingTalk-Real-AI/dingtalk-workspace-cli，下载与你机器架构匹配的包。
 
 3.1 放置位置：放在只有你能写的目录，例如：
 
@@ -124,10 +124,10 @@ export DWS_BIN="$HOME/voxloom-tools/dws/dws"
 ```bash
 export DWS_SHA="$(shasum -a 256 "$DWS_BIN" | awk '{print $1}')"
 echo "$DWS_SHA"            # 64 位小写十六进制
-"$DWS_BIN" version         # 确认 v1.0.62 / 70323e14；不要给它任何真实凭据目录
+"$DWS_BIN" version         # 确认能正常返回版本号；不要给它任何真实凭据目录
 ```
 
-3.4 配置：通过第 2 节的 `--dws-binary` / `--dws-sha256` 写入 console plist（对应环境变量 `VOXLOOM_DWS_BINARY`、`VOXLOOM_DWS_SHA256`），重载 Console。文件被替换后哈希会不一致（`dws_binary_mismatch`），重新计算并再运行 `--wire-console-only`。
+3.4 配置：通过第 2 节的 `--dws-binary` 写入 console plist（对应环境变量 `VOXLOOM_DWS_BINARY`），重载 Console。文件被替换后无需重新计算哈希；`VOXLOOM_DWS_SHA256` 不再参与就绪判定，设置它不会影响可用性。
 
 默认不加沙箱，不需要任何设置。
 
@@ -176,8 +176,8 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 ⚠️ 执行服务会话在线：无法从命令行确认会话在线（…）。
     修复：在 Console 检查执行服务状态…
 ✅ 隔离边界报告：边界报告有效。报告生成于 …
-✅ DWS 二进制：… 已配置，哈希与 VOXLOOM_DWS_SHA256 一致。
-✅ DWS 版本：DWS 1.0.62（commit 70323e14），与已验证版本一致。
+✅ DWS 二进制：… 已配置且可执行。
+✅ DWS 版本：DWS 1.0.62（commit 70323e14）。
 ✅ DWS 运行方式：未沙箱（默认）：DWS 以你的用户权限运行，只适合单用户试用。
 ✅ 共享模型：已下发 N 个共享模型（M 个提供方），…
 ⚠️ DWS 账号连接：还没有用户连接 DWS。
@@ -209,7 +209,7 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 | `executor_session` | 服务在运行、socket 可连接 | 服务没运行：`sudo launchctl kickstart -k system/com.voxloom.agent-executor`；socket 不存在或拒绝：确认 Console 已带环境启动、你在 `voxloom-link` 组且已重新登录，必要时重启 Console |
 | `boundary_report` 隔离边界报告 | 报告存在、文件安全、全部探测通过、与当前代码和 plist 匹配、未过期 | 按提示重新运行 `scripts/verify-agent-boundary.sh`；输出里有原因码 |
 | `dws_binary` | 路径、权限、祖先目录、哈希 | 见第 3 节 |
-| `dws_version` | `dws version` 是 1.0.62；commit 不同则 ⚠️ | 换成 v1.0.62 并更新哈希 |
+| `dws_version` | `dws version` 能正常返回且输出可解析 | 确认该二进制是 DWS CLI |
 | `dws_run_mode` | 沙箱设置合法、平台支持、凭据根目录安全 | 去掉 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`，或先启动一次 Console |
 | `workspace_write` Agent 工作目录写入 | 沙箱启用为 ✅；已用 `voxloom config set --workspace-write-without-sandbox true` 确认无沙箱写入为 ⚠️（Agent 命令以当前系统账号权限运行）；两者都没有则 ➖，工作目录只读 | 不会 ❌；多人使用请启用账号沙箱，或用 `--workspace-write-without-sandbox false` 关闭 |
 | `model_provisions` 共享模型 | 平台已下发至少一个模型 | 见第 4 节 |
@@ -260,7 +260,7 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 
 | 原因 | 代码 | 怎么办 |
 |---|---|---|
-| DWS 程序尚未配置、文件不可用或校验不一致 | `dws_binary_unconfigured`、`dws_binary_invalid`、`dws_binary_mismatch` | 检查第 3 节的路径、权限和哈希，并核对插件依赖绑定 |
+| DWS 程序尚未配置或文件不可用 | `dws_binary_unconfigured`、`dws_binary_invalid` | 检查第 3 节的路径和权限，并核对插件依赖绑定 |
 | 平台不支持沙箱或设置无效 | `dws_sandbox_unavailable`、`dws_sandbox_setting_invalid` | 检查 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`；只接受空或 `required`，Linux 没有该沙箱后端 |
 | 授权根目录不可用 | `dws_credential_root_invalid` | 检查数据目录属主、写权限和符号链接 |
 | 授权码重新签发或登录失败 | `dws_device_code_renewed`、`dws_login_failed` | 主动重新连接，并及时完成授权 |

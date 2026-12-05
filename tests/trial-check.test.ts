@@ -278,7 +278,7 @@ describe("boundary report", () => {
 });
 
 describe("DWS", () => {
-  test("binary: unconfigured, invalid and mismatch map to Chinese reasons with fixes; version/mode skip when unconfigured", async () => {
+  test("binary: unconfigured and invalid map to Chinese reasons with fixes; a stale digest no longer gates; version/mode skip when unconfigured", async () => {
     const r = rig();
     const none = { ...r.env }; delete none.VOXLOOM_DWS_BINARY; delete none.VOXLOOM_DWS_SHA256;
     const report = await runTrialCheck(r.root, { ...r.deps, env: none });
@@ -287,9 +287,8 @@ describe("DWS", () => {
     expect(binary.fix).toContain("VOXLOOM_DWS_BINARY");
     expect(item(report, "dws_version").status).toBe("skip");
     expect(r.calls.some((c) => c.command === r.dws)).toBe(false);
-    const mismatch = item(await runTrialCheck(r.root, { ...r.deps, env: { ...r.env, VOXLOOM_DWS_SHA256: "c".repeat(64) } }), "dws_binary");
-    expect(mismatch.status).toBe("fail");
-    expect(mismatch.detail).toContain("哈希");
+    const drifted = item(await runTrialCheck(r.root, { ...r.deps, env: { ...r.env, VOXLOOM_DWS_SHA256: "c".repeat(64) } }), "dws_binary");
+    expect(drifted.status).toBe("ok");
     const invalid = item(await runTrialCheck(r.root, { ...r.deps, env: { ...r.env, VOXLOOM_DWS_BINARY: "relative/dws" } }), "dws_binary");
     expect(invalid.status).toBe("fail");
     expect(invalid.fix).toContain("绝对路径");
@@ -301,7 +300,7 @@ describe("DWS", () => {
     expect(parseDwsVersion("Version: v1.0.63\n")).toEqual({ version: "1.0.63", commit: null });
     expect(parseDwsVersion("garbage")).toBeNull();
   });
-  test("version: real capture passes; other version fails; commit mismatch only warns; timeout and crash fail", async () => {
+  test("version: any build that answers with a parseable version passes; timeout, crash and unparseable output fail", async () => {
     const r = rig();
     const ok = item(await runTrialCheck(r.root, r.deps), "dws_version");
     expect(ok.status).toBe("ok");
@@ -309,18 +308,14 @@ describe("DWS", () => {
     const withRun = (out: Partial<TrialRunResult>) => ({ ...r.deps, run: async (c: string, a: readonly string[], o: TrialRunOptions) =>
       c === r.dws ? { status: 0, stdout: "", timedOut: false, ...out } as TrialRunResult : r.deps.run!(c, a, o) });
     const other = item(await runTrialCheck(r.root, withRun({ stdout: "Version:        v1.0.70\nCommit:         70323e14\n" })), "dws_version");
-    expect(other.status).toBe("fail");
+    expect(other.status).toBe("ok");
     expect(other.detail).toContain("1.0.70");
-    expect(other.fix).toContain("1.0.62");
     const commit = item(await runTrialCheck(r.root, withRun({ stdout: "Version:        v1.0.62\nCommit:         deadbeef\n" })), "dws_version");
-    expect(commit.status).toBe("warn");
+    expect(commit.status).toBe("ok");
     expect(commit.detail).toContain("deadbeef");
-    expect(commit.detail).toContain("70323e14");
     expect(item(await runTrialCheck(r.root, withRun({ timedOut: true, status: null })), "dws_version").status).toBe("fail");
     expect(item(await runTrialCheck(r.root, withRun({ status: 1 })), "dws_version").status).toBe("fail");
     expect(item(await runTrialCheck(r.root, withRun({ stdout: "hello" })), "dws_version").status).toBe("fail");
-    const warnOnly = await runTrialCheck(r.root, withRun({ stdout: "Version:        v1.0.62\nCommit:         deadbeef\n" }));
-    expect(warnOnly.ready).toBe(true);
   });
   test("the dws child gets argv [version], a replaced minimal env and a short timeout", async () => {
     const r = rig();
@@ -390,7 +385,7 @@ describe("personal gate and account", () => {
   test("gate lists every blocking reason when the executor, boundary and DWS are all broken", async () => {
     const r = rig();
     rmSync(join(r.root, "control", "executor-boundary-report.json"));
-    const report = await runTrialCheck(r.root, { ...r.deps, probeSocket: async () => "missing", env: { ...r.env, VOXLOOM_DWS_SHA256: "d".repeat(64) } });
+    const report = await runTrialCheck(r.root, { ...r.deps, probeSocket: async () => "missing", env: { ...r.env, VOXLOOM_DWS_BINARY: "relative/dws" } });
     const gate = item(report, "personal_gate");
     expect(gate.status).toBe("fail");
     expect(gate.detail).toContain("unavailable");
@@ -556,7 +551,7 @@ describe("rehearsal mode (T5)", () => {
   test("on, boundary and DWS broken: they become warnings, the gate warns, and the summary says rehearsal only", async () => {
     const r = rig();
     rmSync(join(r.root, "control", "executor-boundary-report.json"));
-    const report = await runTrialCheck(r.root, withRehearsal(r, "1", { VOXLOOM_DWS_SHA256: "d".repeat(64) }));
+    const report = await runTrialCheck(r.root, withRehearsal(r, "1", { VOXLOOM_DWS_BINARY: "relative/dws" }));
     for (const id of ["boundary_report", "dws_binary"]) {
       expect(item(report, id).status).toBe("warn");
       expect(item(report, id).detail).toContain("演练");

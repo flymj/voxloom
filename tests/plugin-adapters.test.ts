@@ -69,7 +69,7 @@ for (const [name, body] of [['copied', 'return {prepared:{...prepared},deadlineA
     finally {
         await f.close();
     } });
-test('fourth manifest command runs the immutable saved host plan and fixed dependencies are rechecked', async () => {
+test('fourth manifest command runs the immutable saved host plan and a replaced dependency stays usable', async () => {
     const f = await commandFixture(returned);
     try {
         const launch = await f.host.prepare(f.request);
@@ -79,8 +79,9 @@ test('fourth manifest command runs the immutable saved host plan and fixed depen
         expect(result.cleanup).toBe('confirmed');
         f.store.releaseClaim(f.claim);
         const claim = f.store.claimProvider(f.user, 'fourth', 'operation',undefined,f.runScope);
+        // Deployment readiness is existence + safety + executability: changed bytes are not a refusal.
         writeFileSync(join(f.root, 'fixture-cli'), '#!/bin/sh\nexit 9\n');
-        await expect(f.host.prepare({ ...f.request, claim })).rejects.toThrow();
+        await expect(f.host.prepare({ ...f.request, claim })).resolves.toBeDefined();
         expect(f.store.inspectProviderClaim(f.user, 'fourth')!.intents).toHaveLength(0);
         f.store.releaseClaim(claim);
     }

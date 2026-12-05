@@ -1,17 +1,16 @@
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
-import { dirname, isAbsolute, normalize } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, normalize } from "node:path";
 
-export type DwsBinaryFailure = "dws_binary_unconfigured" | "dws_binary_invalid" | "dws_binary_mismatch";
+export type DwsBinaryFailure = "dws_binary_unconfigured" | "dws_binary_invalid";
 export type DwsBinaryResult = { ok: true; path: string; sha256: string } | { ok: false; reason: DwsBinaryFailure };
 export interface DwsBinaryOptions {
   /** Explicit values win over the environment. */
   path?: string;
-  sha256?: string;
   env?: Readonly<Record<string, string | undefined>>;
 }
 
-const SHA256 = /^[0-9a-fA-F]{64}$/;
 const UNSAFE_PATH = /[\u0000-\u001f\u007f-\u009f]/;
 /**
  * Every ancestor directory must be owned by root or this uid and not group/other-writable, so nobody else can swap the
@@ -30,16 +29,25 @@ function ancestorsSafe(path: string): boolean {
   }
 }
 
-export type FixedFileResult = { ok: true; path: string; sha256: string } | { ok: false; reason: "unconfigured" | "invalid" | "mismatch" };
+export type FixedFileResult = { ok: true; path: string; sha256: string } | { ok: false; reason: "unconfigured" | "invalid" };
 
-/** Fixed-byte verification shared by legacy binaries and deployment assets. No PATH lookup.
+/**
+ * Existence, safety and executability verification shared by legacy binaries and deployment assets. No PATH lookup.
+ * The observed sha256 is reported for callers that record it; it never decides the result.
  * Path execution still has the documented same-UID race; this does not provide FD-bound exec. */
-export function verifyFixedFile(options: {path?: string | undefined; sha256?: string | undefined; executable: boolean; canonical?: boolean}): FixedFileResult {
-  const {path, sha256:expected} = options;
-  if (!path || !expected) return {ok:false,reason:"unconfigured"};
-  if (!SHA256.test(expected) || path.length > 4096 || UNSAFE_PATH.test(path) || !isAbsolute(path) || normalize(path) !== path) return {ok:false,reason:"invalid"};
+export function verifyFixedFile(options: {path?: string | undefined; executable: boolean; canonical?: boolean}): FixedFileResult {
+  const {path} = options;
+  if (!path) return {ok:false,reason:"unconfigured"};
+  if (path.length > 4096 || UNSAFE_PATH.test(path) || !isAbsolute(path) || normalize(path) !== path) return {ok:false,reason:"invalid"};
+  let before: Stats;
+  try { before = lstatSync(path); }
+  catch (error) {
+    // Nothing at that path is a configuration problem, not an integrity one.
+    const code = (error as NodeJS.ErrnoException).code;
+    return {ok:false, reason: code === "ENOENT" || code === "ENOTDIR" ? "unconfigured" : "invalid"};
+  }
   try {
-    const before = lstatSync(path); const uid = process.getuid?.();
+    const uid = process.getuid?.();
     const safe = (stat: Stats): boolean => stat.isFile() && !stat.isSymbolicLink()
       && (!options.canonical || stat.nlink === 1) && (!options.executable || (Number(stat.mode) & 0o111) !== 0)
       && (Number(stat.mode) & 0o6022) === 0 && (uid === undefined || stat.uid === uid || stat.uid === 0);
@@ -53,15 +61,39 @@ export function verifyFixedFile(options: {path?: string | undefined; sha256?: st
       const bytes = readFileSync(fd); const after = fstatSync(fd); const current = lstatSync(path);
       if (bytes.length !== opened.size || key(after) !== key(opened) || key(current) !== key(opened)
         || !ancestorsSafe(path) || (options.canonical && realpathSync(path) !== path)) return {ok:false,reason:"invalid"};
-      const actual = createHash("sha256").update(bytes).digest("hex");
-      return actual === expected.toLowerCase() ? {ok:true,path,sha256:actual} : {ok:false,reason:"mismatch"};
+      return {ok:true, path, sha256: createHash("sha256").update(bytes).digest("hex")};
     } finally {closeSync(fd);}
   } catch {return {ok:false,reason:"invalid"};}
+}
+
+/**
+ * PATH-style lookup of an external CLI, verified with the same rules as an explicit path. Returns null when no
+ * candidate exists; a candidate that exists but is unsafe yields its failure rather than silently skipping ahead.
+ */
+export function discoverFixedFile(name: string, options: { env?: Readonly<Record<string, string | undefined>>; home?: string } = {}): FixedFileResult | null {
+  const env = options.env ?? process.env;
+  const dirs = [
+    ...(env.PATH ?? "").split(delimiter).filter(Boolean),
+    join(options.home ?? homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ];
+  for (const dir of dirs) {
+    const candidate = join(dir, name);
+    try {
+      const real = realpathSync(candidate);
+      accessSync(real, constants.X_OK);
+      return verifyFixedFile({ path: real, executable: true, canonical: true });
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 /** Compatibility boundary: existing environment keys and failure codes are unchanged. */
 export function verifyDwsBinary(options: DwsBinaryOptions = {}): DwsBinaryResult {
   const env = options.env ?? process.env;
-  const result = verifyFixedFile({path:options.path ?? env.VOXLOOM_DWS_BINARY,sha256:options.sha256 ?? env.VOXLOOM_DWS_SHA256,executable:true});
+  const result = verifyFixedFile({path:options.path ?? env.VOXLOOM_DWS_BINARY,executable:true});
   return result.ok ? result : {ok:false,reason:`dws_binary_${result.reason}`};
 }

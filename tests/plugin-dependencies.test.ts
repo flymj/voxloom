@@ -42,21 +42,22 @@ test("documents admit without dependencies; null capture never borrows a later b
 });
 test("invalid bindings and failed binding CAS keep the exact old selection",async()=>{
   const {root,registry}=fixture();const pkg=await registry.installDirectory(source(root));const valid=bindings(root);const first=registry.bind(pkg.ref,valid,0);
-  const invalid=[{...valid,cli:{...valid.cli,sha256:"0".repeat(64)}},{...valid,cli:{...valid.cli,path:"relative"}},{...valid,extra:valid.support},{cli:valid.cli},{...valid,cli:{...valid.cli,arch:"wrong"}},{...valid,cli:{...valid.cli,executable:false}}];
+  const invalid=[{...valid,cli:{...valid.cli,path:"relative"}},{...valid,extra:valid.support},{cli:valid.cli},{...valid,cli:{...valid.cli,arch:"wrong"}},{...valid,cli:{...valid.cli,executable:false}}];
   for(const input of invalid)expect(()=>registry.bind(pkg.ref,input,1)).toThrow();
   expect(()=>registry.bind(pkg.ref,bindings(root,"2"),0)).toThrow(/revision/);
   expect(registry.store.selectedDependencyBinding(pkg.ref)).toEqual(first);
   const second=await registry.installDirectory(source(root,"other"));
   expect(()=>registry.store.selectDependencyBinding(second.ref,first.dependencyBindingRef!,0)).toThrow(/package/);
 });
-test("old resources survive restart and global maintenance, but changed external bytes fail closed",async()=>{
+test("old resources survive restart and global maintenance, and changed external bytes stay usable",async()=>{
   const {root,registry,references}=fixture();const pkg=await registry.installDirectory(source(root));const old=bindings(root);registry.bind(pkg.ref,old,0);await registry.activate(pkg.ref,0);
   const selection=registry.capture("fourth")!.selection;references.retainResourceSelection({kind:"run",id:"old"},selection);
   registry.bind(pkg.ref,bindings(root,"new"),1);registry.disable("fourth",1);registry.remove("fourth",2);
   const other=openPluginAdminStore(root);handles.push(other);
   expect(other.registry.resolveDependencies(selection).cli?.path).toBe(old.cli.path);
   expect(await other.references.collectUnreferencedPluginPackages()).toEqual([]);
-  writeFileSync(old.cli.path,"modified");expect(()=>other.registry.resolveDependencies(selection)).toThrow(/dependency/);
+  // The recorded digest identifies the binding; it never re-gates a still safe, executable binary.
+  writeFileSync(old.cli.path,"modified");expect(()=>other.registry.resolveDependencies(selection)).not.toThrow();
   other.references.releasePluginRefs({kind:"run",id:"old"});expect(await references.collectUnreferencedPluginPackages()).toEqual([pkg.ref]);
   expect(existsSync(old.cli.path)).toBe(true);expect(registry.store.dependencyBinding(selection.dependencyBindingRef!)).toBeDefined();
 });
@@ -137,7 +138,7 @@ test("binding identity ignores key order and rejects a valid foreign target at s
 });
 test("explicit invalid bootstrap bindings roll back everything while missing bindings allow documents",async()=>{
   const {root,registry}=fixture();const pkg=await stagePluginPackage(source(root),registry.store.packagesRoot);const input=bindings(root);
-  expect(()=>registry.bootstrap(pkg,{bindings:{...input,cli:{...input.cli,sha256:"0".repeat(64)}}})).toThrow(/dependency/);
+  expect(()=>registry.bootstrap(pkg,{bindings:{...input,cli:{...input.cli,platform:process.platform==="linux"?"darwin":"linux"}}})).toThrow(/dependency/);
   expect(registry.list()).toEqual([]);expect(registry.store.bootstrapState("fourth")).toBeNull();expect(registry.store.hasLifecycleHistory("fourth")).toBe(false);
   expect(registry.bootstrap(pkg)).toBe("introduced");expect(registry.capture("fourth")).toMatchObject({commandsReady:false,selection:{dependencyBindingRef:null}});
 });

@@ -23,7 +23,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { PersonalControlStore, PersonalRecoveryError } from "../accounts/personal-tools/control-store.ts";
 import { createPersonalCredentialDirs } from "../accounts/personal-tools/credential-dirs.ts";
-import { verifyDwsBinary } from "../accounts/personal-tools/dws-binary.ts";
+import { discoverFixedFile, verifyDwsBinary } from "../accounts/personal-tools/dws-binary.ts";
 import { getPersonalIsolationCapabilities } from "../accounts/personal-tools/isolation.ts";
 import { resolveProviderRunMode } from "../accounts/personal-tools/provider-runner.ts";
 import { REHEARSAL_ENV, resolvePersonalRehearsal } from "../accounts/personal-tools/rehearsal-driver.ts";
@@ -80,8 +80,6 @@ export interface TrialOptions {
   dataDirExplicit?: boolean;
 }
 
-export const EXPECTED_DWS_VERSION = "1.0.62";
-export const EXPECTED_DWS_COMMIT = "70323e14";
 const SERVICE_NAME = "voxloom-agent-executor";
 const LAUNCHD_LABEL = "com.voxloom.agent-executor";
 const SOCKET_NAME = "executor.sock";
@@ -680,38 +678,32 @@ function checkBoundary(root: string, deps: TrialDeps): TrialItem {
 
 // ------------------------------------------------------------------ DWS
 
-function checkDwsBinary(env: TrialDeps["env"]): { item: TrialItem; path: string | null } {
+function checkDwsBinary(deps: TrialDeps): { item: TrialItem; path: string | null } {
   const title = "DWS 二进制";
-  const result = verifyDwsBinary({ env });
-  if (result.ok) return { item: item("dws_binary", title, "ok", `${result.path} 已配置，哈希与 VOXLOOM_DWS_SHA256 一致。`), path: result.path };
-  switch (result.reason) {
-    case "dws_binary_unconfigured":
-      return { path: null, item: item("dws_binary", title, "fail", "没有配置 DWS 二进制：需要 VOXLOOM_DWS_BINARY 和 VOXLOOM_DWS_SHA256。",
-        "把 dws 1.0.62 放到只有你可写的目录，设置 VOXLOOM_DWS_BINARY=<绝对路径>，并用 shasum -a 256 <路径> 算出哈希设置 VOXLOOM_DWS_SHA256，然后重启 Console（macOS：执行服务安装脚本的 --wire-console 加 --dws-binary/--dws-sha256，或给 deploy/launchd/install.sh 设置这两个变量）。") };
-    case "dws_binary_invalid":
-      return { path: null, item: item("dws_binary", title, "fail", "DWS 二进制路径无效或不安全（路径必须是绝对路径、非符号链接、可执行、他人不可写，且各级上层目录只归 root 或你所有）。",
-        "改用位于你自己目录下的绝对路径，去掉符号链接，chmod go-w 该文件及上层目录，确认哈希值是 64 位十六进制。") };
-    case "dws_binary_mismatch":
-      return { path: null, item: item("dws_binary", title, "fail", "DWS 二进制的哈希与 VOXLOOM_DWS_SHA256 不一致。",
-        "确认二进制是要用的 1.0.62 版本，重新计算 shasum -a 256 并更新 VOXLOOM_DWS_SHA256（不要信任来源不明的文件），然后重启 Console。") };
+  const env = deps.env;
+  // An explicit path wins and is never silently replaced; only an absent one falls back to discovery.
+  const explicit = verifyDwsBinary({ env });
+  const found = explicit.ok ? explicit
+    : explicit.reason === "dws_binary_unconfigured" ? discoverFixedFile("dws", { env, home: consoleHome(deps) })
+    : explicit;
+  if (found?.ok) return { item: item("dws_binary", title, "ok", `${found.path} 存在、可执行且只有你可写${explicit.ok ? "（按 VOXLOOM_DWS_BINARY）" : "（自动发现）"}。`), path: found.path };
+  if (found === null) {
+    return { path: null, item: item("dws_binary", title, "fail", "没有找到可用的 DWS 二进制：既没有设置 VOXLOOM_DWS_BINARY，PATH 与常见安装目录里也没有 dws。",
+      "把 dws 放到只有你可写的目录，设置 VOXLOOM_DWS_BINARY=<绝对路径>，然后重启 Console（macOS：执行服务安装脚本的 --wire-console 加 --dws-binary，或给 deploy/launchd/install.sh 设置该变量）；也可以把 dws 装到 PATH、~/.local/bin、/opt/homebrew/bin 或 /usr/local/bin。") };
   }
+  return { path: null, item: item("dws_binary", title, "fail", "DWS 二进制路径无效或不安全（路径必须是绝对路径、非符号链接、可执行、他人不可写，且各级上层目录只归 root 或你所有）。",
+    "改用位于你自己目录下的绝对路径，去掉符号链接，chmod go-w 该文件及上层目录。") };
 }
 
 async function checkDwsVersion(path: string | null, deps: TrialDeps): Promise<TrialItem> {
   const title = "DWS 版本";
   if (path === null) return item("dws_version", title, "skip", "依赖 DWS 二进制校验，通过后再检查版本。");
-  const fix = `换成 DWS ${EXPECTED_DWS_VERSION}（commit ${EXPECTED_DWS_COMMIT}）并更新 VOXLOOM_DWS_SHA256；本次试用只验证过这一版的输出格式。`;
   const result = await deps.run(path, ["version"], { env: minimalEnv(), timeoutMs: CHILD_TIMEOUT_MS });
   if (result.timedOut) return item("dws_version", title, "fail", "运行 dws version 超时。", "手工运行 dws version 看是否卡住（例如在等待网络或钥匙串）。");
   if (result.missing || result.status !== 0) return item("dws_version", title, "fail", `dws version 运行失败（退出码 ${result.status ?? "无"}）。`, "手工运行 dws version 查看错误；确认二进制与本机架构匹配。");
   const parsed = parseDwsVersion(result.stdout);
-  if (parsed === null) return item("dws_version", title, "fail", "dws version 的输出无法识别。", fix);
-  if (parsed.version !== EXPECTED_DWS_VERSION) return item("dws_version", title, "fail", `DWS 版本是 ${parsed.version}，需要 ${EXPECTED_DWS_VERSION}。`, fix);
-  if (parsed.commit !== null && parsed.commit !== EXPECTED_DWS_COMMIT) {
-    return item("dws_version", title, "warn", `版本 ${parsed.version} 正确，但 commit ${parsed.commit} 与已验证的 ${EXPECTED_DWS_COMMIT} 不同。`,
-      "可以继续，但这不是验证过的构建；遇到解析异常时请先换回已验证的构建。");
-  }
-  return item("dws_version", title, "ok", `DWS ${parsed.version}${parsed.commit ? `（commit ${parsed.commit}）` : ""}，与已验证版本一致。`);
+  if (parsed === null) return item("dws_version", title, "fail", "dws version 的输出无法识别。", "确认该二进制是 DWS CLI；预检只依赖 version 子命令的输出格式。");
+  return item("dws_version", title, "ok", `DWS ${parsed.version}${parsed.commit ? `（commit ${parsed.commit}）` : ""}。`);
 }
 
 function checkRunMode(root: string, deps: TrialDeps): TrialItem {
@@ -917,7 +909,7 @@ export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> 
     items.push(await checkSession(config, deps));
     items.push(local ? item("boundary_report", "隔离边界报告", "skip", "Console 已明确配置 local 模式：执行服务使用同一系统帐号及该帐号的权限，不声称跨帐号隔离，无需隔离边界报告。") : checkBoundary(root, deps));
   }
-  const binary = checkDwsBinary(deps.env);
+  const binary = checkDwsBinary(deps);
   items.push(binary.item);
   items.push(await checkDwsVersion(binary.path, deps));
   items.push(checkRunMode(root, deps));

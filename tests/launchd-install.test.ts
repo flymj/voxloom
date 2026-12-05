@@ -315,8 +315,6 @@ test("T4: invalid values are refused before anything is written or loaded", () =
     [{ VOXLOOM_EXECUTOR_CODE_DIR: "/opt/x\"y" }, /VOXLOOM_EXECUTOR_CODE_DIR/u],
     [{ VOXLOOM_EXECUTOR_LINK_GROUP: "Bad Group" }, /VOXLOOM_EXECUTOR_LINK_GROUP/u],
     [{ VOXLOOM_DWS_BINARY: "dws" }, /VOXLOOM_DWS_BINARY/u],
-    [{ VOXLOOM_DWS_SHA256: "abc123" }, /VOXLOOM_DWS_SHA256/u],
-    [{ VOXLOOM_DWS_SHA256: "A".repeat(64) }, /VOXLOOM_DWS_SHA256/u],
     [{ VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "optional" }, /VOXLOOM_PERSONAL_PROVIDER_SANDBOX/u],
   ];
   for (const [env, message] of cases) {
@@ -327,6 +325,11 @@ test("T4: invalid values are refused before anything is written or loaded", () =
     expect(existsSync(join(f.agents, "com.voxloom.console.plist"))).toBe(false);
     expect(f.calls()).toBe("");
   }
+  // The DWS digest is accepted and carried through, never enforced: readiness no longer reads it.
+  const relaxed = fixture();
+  const carried = relaxed.run([], { VOXLOOM_DWS_SHA256: "abc123" });
+  expect(carried.status, carried.stderr).toBe(0);
+  expect(relaxed.plist("com.voxloom.console")).toContain("<key>VOXLOOM_DWS_SHA256</key>\n        <string>abc123</string>");
   // An empty sandbox value means "unset", which is valid and writes nothing.
   const f = fixture();
   expect(f.run([], { VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "" }).status).toBe(0);

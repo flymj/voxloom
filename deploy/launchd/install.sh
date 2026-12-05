@@ -37,7 +37,7 @@
 #   VOXLOOM_A1_BINARY / VOXLOOM_A1_SHA256  pinned native a1 CLI
 #   VOXLOOM_GH_BINARY / VOXLOOM_GH_SHA256  pinned native GitHub CLI
 #   VOXLOOM_DWS_BINARY            absolute path of the pinned dws binary
-#   VOXLOOM_DWS_SHA256            its 64 hex sha256
+#   VOXLOOM_DWS_SHA256            accepted for compatibility only; readiness no longer reads it
 #   VOXLOOM_PERSONAL_PROVIDER_SANDBOX  empty or "required"
 #   VOXLOOM_PERSONAL_REHEARSAL    empty or exactly "1" (rehearsal mode: sample data, no DWS, no credentials)
 #   Re-running over an existing console plist KEEPS these managed keys: any of them the environment does not supply
@@ -242,10 +242,7 @@ validate_console_env() {
       exit 64
     fi
   done
-  if [[ -n "$DWS_SHA256" && ! "$DWS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "VOXLOOM_DWS_SHA256 must be 64 lowercase hex characters" >&2
-    exit 64
-  fi
+  # VOXLOOM_DWS_SHA256 is carried through untouched: nothing gates DWS readiness on it any more.
   if [[ -n "$PROVIDER_SANDBOX" && "$PROVIDER_SANDBOX" != required ]]; then
     echo "VOXLOOM_PERSONAL_PROVIDER_SANDBOX must be empty or 'required', got: $PROVIDER_SANDBOX" >&2
     exit 64
