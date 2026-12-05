@@ -1,6 +1,6 @@
 import { PluginRegistry } from "../src/plugins/registry.ts";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -15,11 +15,11 @@ function open(root:string){const s=PersonalControlStore.open(root,{isUserEnabled
 function fixture(documentOnly=false){
  const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-retention-")));roots.push(root);let enabled=true;const store=PersonalControlStore.open(root,{isUserEnabled:()=>enabled});stores.push(store);installBuiltinFixture(store,A,"a1");
  const auth=store.claimProvider(A,"a1","auth"),candidate=store.beginCandidate(auth,"auth");store.activateCandidate(auth,"auth",candidate.generation,{subjectId:"alice",organizationId:null,displayName:"Alice"},[{id:"a1",ready:true,reason:null},{id:"acode",ready:true,reason:null}]);store.releaseClaim(auth);
- if(documentOnly)writeFileSync(join(root,"synthetic-plugin-cli"),"changed bytes");
+ if(documentOnly)chmodSync(join(root,"synthetic-plugin-cli"),0o600);
  const request=store.admitRequest(A,{source:{provider:"web",connectionScope:"web",conversationId:"c",messageId:randomUUID()},agent:{ownerAccountId:A,agentId:"a",revision:1},input:"task",policy:{revision:1,catalogRevision:1,actionIds:["a1.workitem.get"]},idempotencyKey:randomUUID()});
  const runtimeClaim=store.reserveRuntimeStart(A,request.requestId,request.revision),connection={};store.startReservedRuntime(runtimeClaim,randomUUID);store.bindReservedRuntime(runtimeClaim,connection,{runtimeRunId:randomUUID(),executionRunId:randomUUID()});
  const scope={runtimeClaim,connection};
- if(documentOnly)writeFileSync(join(root,"synthetic-plugin-cli"),"#!/bin/sh\nexit 0\n");
+ if(documentOnly)chmodSync(join(root,"synthetic-plugin-cli"),0o700);
  const claim=documentOnly?store.claimProvider(A,"a1","operation"):store.claimProvider(A,"a1","operation",undefined,scope);
  const fence=()=>store.beginRuntimeRecovery(A,request.requestId,1,store.readRequest(A,request.requestId).revision);
  return {root,store,request,scope,claim,fence,generation:candidate.generation,disable:()=>{enabled=false;}};
@@ -90,11 +90,11 @@ test("legacy operation claim binds once to exact request/runtime and keeps the o
 });
 
 
-test("repairing exact external bytes cannot grant commands absent at admission",()=>{
+test("repairing an unusable external binary cannot grant commands absent at admission",()=>{
  const f=fixture(true),snapshot=f.store.snapshots().get(f.request.requestId)!,entry=snapshot.entries.find(e=>e.ref.pluginId==="a1")!;
  expect(entry.commandBindings).toEqual([]);
  const selection={ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef};
- writeFileSync(join(f.root,"synthetic-plugin-cli"),"#!/bin/sh\nexit 0\n");
+ chmodSync(join(f.root,"synthetic-plugin-cli"),0o700);
  expect(new PluginRegistry(f.store.plugins()).capture("a1")).toMatchObject({selection,commandsReady:true});
  expect(f.store.claimPluginResources(f.claim)?.selection).toEqual(selection);
  const assignment=f.store.assertRuntimeConnection(f.scope.runtimeClaim,f.scope.connection).assignment;

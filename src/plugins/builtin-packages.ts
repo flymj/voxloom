@@ -1,14 +1,11 @@
-import { createHash } from 'node:crypto';
-import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { lstatSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import assets from './builtin-assets.json';
 import { stageEmbeddedPluginPackageSync } from './package-store.ts';
 import { PluginRegistry } from './registry.ts';
 import type { PersonalControlStore } from '../accounts/personal-tools/control-store.ts';
-import { verifyFixedFile, type DwsBinaryResult, type FixedFileResult } from '../accounts/personal-tools/dws-binary.ts';
+import { discoverFixedFile, verifyFixedFile, type DwsBinaryResult } from '../accounts/personal-tools/dws-binary.ts';
 import { createDependencyBinding, verifyDeploymentDependencies } from './dependencies.ts';
-import type { DeploymentCliVersionProbe } from './deployment-version-probe.ts';
 import type { PluginPackageRef, StoredPluginPackage } from './model.ts';
 export function stageBuiltinPlugins(platformRoot: string): StoredPluginPackage[] { return assets.map(asset => stageEmbeddedPluginPackageSync(asset, join(platformRoot, 'plugins', 'packages'))); }
 export async function materializeBuiltinPlugins(platformRoot: string): Promise<PluginPackageRef[]> { return stageBuiltinPlugins(platformRoot).map(pkg => pkg.ref); }
@@ -16,69 +13,42 @@ export interface BuiltinBootstrapResult {
     pluginId: string;
     state: 'introduced' | 'suppressed';
     reason: string | null;
-    /** Null unless the manifest pins CLI builds and the operator-provided binary verified. The startup probe is its only consumer. */
-    cliProbe: DeploymentCliVersionProbe | null;
-}
-/** The builtin bootstrap binds exactly one deployment slot named `cli`; its pin is the release's CLI build contract. */
-export function cliVersionPin(pkg: StoredPluginPackage): string[] {
-    const slot = pkg.definition.dependencies.find(dependency => dependency.source === 'deployment' && dependency.id === 'cli');
-    return slot?.source === 'deployment' ? slot.versions ?? [] : [];
 }
 const CLI_NAMES: Readonly<Record<string, string>> = { a1: 'a1', github: 'gh', dws: 'dws', gerrit: 'gerrit', gitlab: 'glab' };
 
-function discoverCliBinary(pluginId: string, env: Readonly<Record<string, string | undefined>>): FixedFileResult | null {
+function discoverCliBinary(pluginId: string, env: Readonly<Record<string, string | undefined>>) {
     const name = CLI_NAMES[pluginId];
-    if (!name) return null;
-    const dirs = [
-        ...(env.PATH ?? '').split(delimiter).filter(Boolean),
-        join(homedir(), '.local', 'bin'),
-        '/opt/homebrew/bin',
-        '/usr/local/bin',
-    ];
-    for (const dir of dirs) {
-        const candidate = join(dir, name);
-        try {
-            const real = realpathSync(candidate);
-            accessSync(real, constants.X_OK);
-            const sha256 = createHash('sha256').update(readFileSync(real)).digest('hex');
-            return verifyFixedFile({ path: real, sha256, executable: true, canonical: true });
-        } catch {
-            continue;
-        }
-    }
-    return null;
+    return name ? discoverFixedFile(name, { env }) : null;
 }
 
 /** All package bytes are materialized before the one shared transaction and before lifecycle construction.
- * Pins are copied only on first introduction. Later environment drift is reported, never selected. */
+ * Bindings are copied only on first introduction. Later environment drift is reported, never selected. */
 export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readonly<Record<string, string | undefined>> = process.env, verified: Readonly<Record<string, DwsBinaryResult>> = {}): BuiltinBootstrapResult[] {
     const packages = stageBuiltinPlugins(store.plugins().platformRoot), registry = new PluginRegistry(store.plugins());
     const mappings = new Map<string, {
         bindings?: unknown;
         reason: string | null;
-        cliProbe: DeploymentCliVersionProbe | null;
     }>();
     for (const pkg of packages) {
         const prefix = ({ a1: 'A1', github: 'GH', dws: 'DWS', gerrit: 'GERRIT', gitlab: 'GITLAB' } as Record<string, string>)[pkg.ref.pluginId]!;
         const previous = verified[pkg.ref.pluginId];
         const explicitPath = env[`VOXLOOM_${prefix}_BINARY`];
         const result = previous?.ok
-            ? verifyFixedFile({ path: previous.path, sha256: previous.sha256, executable: true, canonical: true })
+            ? verifyFixedFile({ path: previous.path, executable: true, canonical: true })
             : explicitPath !== undefined
-                ? verifyFixedFile({ path: explicitPath, sha256: env[`VOXLOOM_${prefix}_SHA256`], executable: true, canonical: true })
+                ? verifyFixedFile({ path: explicitPath, executable: true, canonical: true })
                 : (discoverCliBinary(pkg.ref.pluginId, env) ?? { ok: false as const, reason: 'missing' as const });
         if (!result.ok) {
-            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_${result.reason}`, cliProbe: null });
+            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_${result.reason}` });
             continue;
         }
         const bindings = { cli: { source: 'external', path: result.path, sha256: result.sha256, executable: true, platform: process.platform, arch: process.arch } };
-        const expectedVersions = cliVersionPin(pkg);
         try {
             verifyDeploymentDependencies(pkg, createDependencyBinding(pkg, bindings), store.plugins().managedRoot);
-            mappings.set(pkg.ref.pluginId, { bindings, reason: null, cliProbe: expectedVersions.length ? { pluginId: pkg.ref.pluginId, path: result.path, sha256: result.sha256, expectedVersions } : null });
+            mappings.set(pkg.ref.pluginId, { bindings, reason: null });
         }
         catch {
-            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_invalid`, cliProbe: null });
+            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_invalid` });
         }
     }
     const generations = store.legacyPluginGenerations();
@@ -149,6 +119,6 @@ export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readon
             if (selected !== desired)
                 reason = 'plugin_binding_selection_required';
         }
-        return { pluginId: pkg.ref.pluginId, state, reason, cliProbe: mapping.cliProbe };
+        return { pluginId: pkg.ref.pluginId, state, reason };
     }));
 }

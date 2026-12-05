@@ -12,7 +12,7 @@ export function createNativeAccountRuntime(options: { platformRoot: string; stor
   const env = {...(options.env ?? process.env)};
   const prefix = options.provider === "a1" ? "A1" : "GH";
   const dirs = createPersonalCredentialDirs(options.platformRoot);
-  const binary = () => verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: env[`VOXLOOM_${prefix}_BINARY`], VOXLOOM_DWS_SHA256: env[`VOXLOOM_${prefix}_SHA256`] } });
+  const binary = () => verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: env[`VOXLOOM_${prefix}_BINARY`] } });
   const readiness = () => {
     if (env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX === "required") return { ready: false, runMode: "sandboxed" as const, reason: `${options.provider}_sandbox_unavailable` };
     const result = binary();

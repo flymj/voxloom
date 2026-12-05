@@ -301,7 +301,7 @@ describe("DWS flow over the executor link (fake DWS binary, real executor child)
     expect(JSON.stringify(after)).not.toContain(MARKER);
   }, 240_000);
 
-  test("a binary whose hash no longer matches makes DWS not ready and spawns nothing", async () => {
+  test("a binary whose bytes changed since it was pinned stays ready and still runs", async () => {
     const f = await fixture({ "MARK-HASH": [ASK, SEARCH] });
     expect((await f.connect()).done.status).toBe("connected");
     const created = await f.service.createTask(A, f.input("MARK-HASH"));
@@ -310,13 +310,11 @@ describe("DWS flow over the executor link (fake DWS binary, real executor child)
     const before = f.dws.calls().length;
     appendFileSync(f.dws.binary, "\n# tampered\n");
     await f.service.replyTask(A, id, parked.request.revision, "go");
-    const after = await f.waitTask(id, ended);
-    expect(f.dws.calls().length).toBe(before);
-    // Captured dependency verification refuses the call before an operation can be created.
-    expect(after.operations).toEqual([]);
-    expect(JSON.stringify(await f.service.trace(A, id, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
-    expect((await f.account()).runtime).toMatchObject({ ready: false });
-    expect(JSON.stringify(after)).not.toContain(MARKER);
+    const after = await f.waitTask(id, (v) => v.status === "completed");
+    expect(f.dws.calls().length).toBeGreaterThan(before);
+    // No digest gates the captured dependency: it is still a safe, executable binary, so the read runs.
+    expect(after.operations!.map((o) => [o.actionId, o.outcome])).toEqual([["dws.doc.search", "completed"]]);
+    expect((await f.account()).runtime).toMatchObject({ ready: true });
   }, 240_000);
 });
 

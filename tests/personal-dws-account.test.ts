@@ -1,7 +1,6 @@
 import {removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 import {PersonalControlStore} from '../src/accounts/personal-tools/control-store.ts';
 import { afterEach, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +17,7 @@ const services: PersonalToolsService[] = [];
 const pinnedEnv: Array<Record<string, string | undefined>> = [];
 
 /**
- * FAKE DWS binary. The script is fixed (its SHA-256 is computed in the test); behaviour comes from tiny mode files
+ * FAKE DWS binary. The script is fixed; behaviour comes from tiny mode files
  * next to it: login / self / status / profile. Every call is appended to calls.log as "<argv>|<DWS_CONFIG_DIR>".
  */
 function fakeScript(dir: string): string {
@@ -81,8 +80,7 @@ function setup(options: { configured?: boolean; lifetimeMs?: number; mutate?: (s
   const fake = join(root, "fake"); mkdirSync(fake, { mode: 0o755 });
   const body = (options.mutate ?? ((s) => s))(fakeScript(fake));
   const binary = join(fake, "dws"); writeFileSync(binary, body); chmodSync(binary, 0o755);
-  const sha = createHash("sha256").update(fakeScript(fake)).digest("hex");
-  const env: Record<string, string> = options.configured === false ? {} : { VOXLOOM_DWS_BINARY: binary, VOXLOOM_DWS_SHA256: sha };
+  const env: Record<string, string> = options.configured === false ? {} : { VOXLOOM_DWS_BINARY: binary };
   // The service bootstraps builtin plugins from process.env, so a real a1/github/dws on this
   // machine would be discovered and make the unconfigured expectations unreachable.
   const absent = join(root, "absent");
@@ -287,10 +285,10 @@ describe("DWS readiness", () => {
     expect(existsSync(join(t.root, "personal-auth"))).toBe(false);
   });
 
-  test("a binary that no longer matches its pinned hash makes DWS not ready", async () => {
+  test("a binary whose bytes changed since it was pinned leaves DWS ready", async () => {
     const t = setup({ mutate: (s) => s + "# tampered\n" });
-    expect((await dws(t.service)).runtime).toEqual({ runMode: "unsandboxed", ready: false, reason: "dws_binary_mismatch" });
-    await denied(t.service.authorize(USER, "dws"), "UNAVAILABLE");
+    // No digest gates readiness any more: only existence, safety and executability do.
+    expect((await dws(t.service)).runtime).toEqual({ runMode: "unsandboxed", ready: true, reason: null });
   });
 
   test("all providers expose their own capabilities and configured runtime readiness", async () => {

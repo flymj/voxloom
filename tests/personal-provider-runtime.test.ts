@@ -34,54 +34,47 @@ describe("DWS binary verification", () => {
   test("unconfigured, relative and malformed configuration", () => {
     expect(verifyDwsBinary({ env: {} })).toEqual({ ok: false, reason: "dws_binary_unconfigured" });
     const root = tmp(); const path = script(root);
-    expect(verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: path } })).toEqual({ ok: false, reason: "dws_binary_unconfigured" });
-    expect(verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: "dws", VOXLOOM_DWS_SHA256: sha("x") } }))
-      .toEqual({ ok: false, reason: "dws_binary_invalid" });
-    expect(verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: path, VOXLOOM_DWS_SHA256: "abc" } }))
-      .toEqual({ ok: false, reason: "dws_binary_invalid" });
+    expect(verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: path } })).toEqual({ ok: true, path, sha256: sha("#!/bin/sh\necho hi\n") });
+    expect(verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: "dws" } })).toEqual({ ok: false, reason: "dws_binary_invalid" });
+    expect(verifyDwsBinary({ path: join(root, "absent") })).toEqual({ ok: false, reason: "dws_binary_unconfigured" });
   });
-  test("missing, directory, symlink, non-executable and writable files are invalid", () => {
+  test("missing, directory, symlink, non-executable and writable files are refused", () => {
     const root = tmp(); const body = "#!/bin/sh\necho hi\n"; const path = script(root, body);
-    const expected = sha(body);
     const invalid = { ok: false as const, reason: "dws_binary_invalid" as const };
-    expect(verifyDwsBinary({ path: join(root, "absent"), sha256: expected })).toEqual(invalid);
-    expect(verifyDwsBinary({ path: root, sha256: expected })).toEqual(invalid);
+    expect(verifyDwsBinary({ path: root })).toEqual(invalid);
     const link = join(root, "link"); symlinkSync(path, link);
-    expect(verifyDwsBinary({ path: link, sha256: expected })).toEqual(invalid);
-    expect(verifyDwsBinary({ path: script(root, body, 0o644, "noexec"), sha256: expected })).toEqual(invalid);
-    expect(verifyDwsBinary({ path: script(root, body, 0o775, "gw"), sha256: expected })).toEqual(invalid);
-    expect(verifyDwsBinary({ path: script(root, body, 0o757, "ow"), sha256: expected })).toEqual(invalid);
+    expect(verifyDwsBinary({ path: link })).toEqual(invalid);
+    expect(verifyDwsBinary({ path: script(root, body, 0o644, "noexec") })).toEqual(invalid);
+    expect(verifyDwsBinary({ path: script(root, body, 0o775, "gw") })).toEqual(invalid);
+    expect(verifyDwsBinary({ path: script(root, body, 0o757, "ow") })).toEqual(invalid);
   });
   test("a group/other-writable ancestor directory is refused; a private one is accepted", () => {
     const root = tmp(); const body = "#!/bin/sh\necho hi\n"; const path = script(root, body);
-    expect(verifyDwsBinary({ path, sha256: sha(body) }).ok).toBe(true);
+    expect(verifyDwsBinary({ path }).ok).toBe(true);
     chmodSync(root, 0o775);
-    expect(verifyDwsBinary({ path, sha256: sha(body) })).toEqual({ ok: false, reason: "dws_binary_invalid" });
+    expect(verifyDwsBinary({ path })).toEqual({ ok: false, reason: "dws_binary_invalid" });
     chmodSync(root, 0o757);
-    expect(verifyDwsBinary({ path, sha256: sha(body) })).toEqual({ ok: false, reason: "dws_binary_invalid" });
+    expect(verifyDwsBinary({ path })).toEqual({ ok: false, reason: "dws_binary_invalid" });
     chmodSync(root, 0o755);
     const nested = join(root, "bin"); mkdirSync(nested, { mode: 0o755 });
     const inner = script(nested, body);
-    expect(verifyDwsBinary({ path: inner, sha256: sha(body) }).ok).toBe(true);
+    expect(verifyDwsBinary({ path: inner }).ok).toBe(true);
     chmodSync(nested, 0o777);
-    expect(verifyDwsBinary({ path: inner, sha256: sha(body) })).toEqual({ ok: false, reason: "dws_binary_invalid" });
+    expect(verifyDwsBinary({ path: inner })).toEqual({ ok: false, reason: "dws_binary_invalid" });
   });
-  test("hash mismatch and success", () => {
+  test("the observed digest is reported and never decides the result", () => {
     const root = tmp(); const body = "#!/bin/sh\necho hi\n"; const path = script(root, body);
-    expect(verifyDwsBinary({ path, sha256: sha("other") })).toEqual({ ok: false, reason: "dws_binary_mismatch" });
-    expect(verifyDwsBinary({ path, sha256: sha(body).toUpperCase() })).toEqual({ ok: true, path, sha256: sha(body) });
-    expect(verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: path, VOXLOOM_DWS_SHA256: sha(body) } }))
-      .toEqual({ ok: true, path, sha256: sha(body) });
+    expect(verifyDwsBinary({ path })).toEqual({ ok: true, path, sha256: sha(body) });
+    expect(verifyDwsBinary({ env: { VOXLOOM_DWS_BINARY: path, VOXLOOM_DWS_SHA256: sha("other") } })).toEqual({ ok: true, path, sha256: sha(body) });
   });
-  test("cache is keyed by file identity and invalidated when the file changes", () => {
+  test("a replaced file is still a usable binary", () => {
     const root = tmp(); const body = "#!/bin/sh\necho hi\n"; const path = script(root, body);
-    expect(verifyDwsBinary({ path, sha256: sha(body) }).ok).toBe(true);
-    // Same size, content swapped, mtime/ctime move forward: must be re-hashed.
+    expect(verifyDwsBinary({ path }).ok).toBe(true);
+    // Same size, content swapped, mtime/ctime move forward: the bytes no longer match, and that is fine.
     const swapped = "#!/bin/sh\necho ho\n";
     writeFileSync(path, swapped);
     utimesSync(path, new Date(Date.now() + 5_000), new Date(Date.now() + 5_000));
-    expect(verifyDwsBinary({ path, sha256: sha(body) })).toEqual({ ok: false, reason: "dws_binary_mismatch" });
-    expect(verifyDwsBinary({ path, sha256: sha(swapped) }).ok).toBe(true);
+    expect(verifyDwsBinary({ path })).toEqual({ ok: true, path, sha256: sha(swapped) });
   });
 });
 
@@ -276,7 +269,7 @@ describe("buildDwsLaunch", () => {
 describe("DWS readiness and assertReady", () => {
   function configured() {
     const root = tmp(); const body = "#!/bin/sh\necho hi\n"; const path = script(root, body);
-    return { root, path, env: { VOXLOOM_DWS_BINARY: path, VOXLOOM_DWS_SHA256: sha(body) } as Record<string, string | undefined> };
+    return { root, path, env: { VOXLOOM_DWS_BINARY: path } as Record<string, string | undefined> };
   }
   function runtime(root: string, env: Record<string, string | undefined>, platform = process.platform) {
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true }); stores.push(store);
@@ -291,7 +284,7 @@ describe("DWS readiness and assertReady", () => {
     const { root, path, env } = configured();
     const reason = (e: Record<string, string | undefined>, platform = "linux", platformRoot = root) => dwsReadiness({ platformRoot, env: e, platform });
     expect(reason({})).toEqual({ ready: false, runMode: "unsandboxed", reason: "dws_binary_unconfigured" });
-    expect(reason({ ...env, VOXLOOM_DWS_SHA256: sha("zzz") })).toMatchObject({ ready: false, reason: "dws_binary_mismatch" });
+    expect(reason({ ...env, VOXLOOM_DWS_BINARY: join(root, "absent") })).toMatchObject({ ready: false, reason: "dws_binary_unconfigured" });
     expect(reason({ ...env, VOXLOOM_DWS_BINARY: "rel" })).toMatchObject({ ready: false, reason: "dws_binary_invalid" });
     expect(reason({ ...env, VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "required" })).toEqual({ ready: false, runMode: "sandboxed", reason: "dws_sandbox_unavailable" });
     expect(reason({ ...env, VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "bogus" })).toMatchObject({ ready: false, reason: "dws_sandbox_setting_invalid" });
@@ -303,17 +296,18 @@ describe("DWS readiness and assertReady", () => {
   test("assertReady throws synchronously with the reason code for each failure", () => {
     const { root, env } = configured();
     expect(() => runtime(root, {}).assertReady()).toThrow("dws_binary_unconfigured");
-    expect(() => runtime(root, { ...env, VOXLOOM_DWS_SHA256: sha("zzz") }).assertReady()).toThrow("dws_binary_mismatch");
+    expect(() => runtime(root, { ...env, VOXLOOM_DWS_BINARY: join(root, "absent") }).assertReady()).toThrow("dws_binary_unconfigured");
     expect(() => runtime(root, { ...env, VOXLOOM_PERSONAL_PROVIDER_SANDBOX: "required" }, "linux").assertReady()).toThrow("dws_sandbox_unavailable");
     const r = runtime(root, env); rmSync(join(root, "dws"));
-    expect(() => r.assertReady()).toThrow("dws_binary_invalid");
+    expect(() => r.assertReady()).toThrow("dws_binary_unconfigured");
   });
-  test("a changed binary flips readiness on the next call", () => {
+  test("a changed binary keeps readiness on the next call", () => {
     const { root, path, env } = configured();
     const r = runtime(root, env); r.assertReady();
     writeFileSync(path, "#!/bin/sh\necho evil\n");
     utimesSync(path, new Date(Date.now() + 9_000), new Date(Date.now() + 9_000));
-    expect(() => r.assertReady()).toThrow("dws_binary_mismatch");
+    expect(() => r.assertReady()).not.toThrow();
+    expect(r.readiness()).toEqual({ ready: true, runMode: "unsandboxed", reason: null });
   });
 });
 

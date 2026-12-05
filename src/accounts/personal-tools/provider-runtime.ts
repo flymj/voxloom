@@ -10,7 +10,7 @@ import { resolveProviderRunMode, type ProviderRunMode } from "./provider-runner.
 /** 16 MiB of document content plus JSON envelope and escaping slack. */
 export const DWS_EXPORT_OUTPUT_BYTES = 24 * 1024 * 1024;
 export type DwsNotReadyReason =
-  | "dws_binary_unconfigured" | "dws_binary_invalid" | "dws_binary_mismatch"
+  | "dws_binary_unconfigured" | "dws_binary_invalid"
   | "dws_sandbox_unavailable" | "dws_sandbox_setting_invalid" | "dws_credential_root_invalid";
 export interface DwsReadiness { ready: boolean; runMode: ProviderRunMode; reason: DwsNotReadyReason | null }
 export interface DwsReadinessOptions {

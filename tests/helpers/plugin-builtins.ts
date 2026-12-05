@@ -10,7 +10,7 @@ export function installBuiltinFixture(store: PersonalControlStore, user: string,
     if (!existsSync(path))
         writeFileSync(path, text, { mode: 0o700 });
     const sha256 = createHash('sha256').update(text).digest('hex');
-    bootstrapBuiltinPlugins(store, { VOXLOOM_A1_BINARY: path, VOXLOOM_A1_SHA256: sha256, VOXLOOM_GH_BINARY: path, VOXLOOM_GH_SHA256: sha256, VOXLOOM_DWS_BINARY: path, VOXLOOM_DWS_SHA256: sha256 });
+    bootstrapBuiltinPlugins(store, { VOXLOOM_A1_BINARY: path, VOXLOOM_GH_BINARY: path, VOXLOOM_DWS_BINARY: path });
     const registry = new PluginRegistry(store.plugins()), active = store.plugins().active(provider)!;
     if (!registry.capture(provider)?.commandsReady) {
         const ref = { pluginId: provider, version: active.version!, digest: active.digest! };

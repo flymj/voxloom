@@ -134,11 +134,9 @@ describe("single-user trial runbook stays in sync with the code", () => {
       expect(runbook.includes(text)).toBe(true);
       expect(check.includes(text)).toBe(true);
     }
-    // Pinned DWS version and commit.
-    expect(check.includes('EXPECTED_DWS_VERSION = "1.0.62"')).toBe(true);
-    expect(check.includes('EXPECTED_DWS_COMMIT = "70323e14"')).toBe(true);
-    expect(runbook.includes("v1.0.62")).toBe(true);
-    expect(runbook.includes("70323e14")).toBe(true);
+    // No pinned DWS build: the preflight only needs a usable binary whose version output parses.
+    expect(check.includes("EXPECTED_DWS_VERSION")).toBe(false);
+    expect(check.includes("EXPECTED_DWS_COMMIT")).toBe(false);
   });
 
   test("the linked runbook pointers exist", () => {

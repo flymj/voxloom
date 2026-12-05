@@ -8,13 +8,11 @@
 
 1. **DWS 二进制**：官方 1.0.62 发布包，对应本机平台。解压后得到 `dws`，确认版本：
    `./dws version`（只用于确认，不要传入真实凭据目录）。
-2. **计算并配置哈希**（管理员侧，写入 Vox 服务环境）：
+2. **配置二进制路径**（管理员侧，写入 Vox 服务环境）：
    ```bash
-   shasum -a 256 /opt/voxloom/dws/dws        # macOS；Linux 用 sha256sum
    export VOXLOOM_DWS_BINARY=/opt/voxloom/dws/dws
-   export VOXLOOM_DWS_SHA256=<上一步输出的 64 位十六进制>
    ```
-   `VOXLOOM_DWS_BINARY` 必须是规范的绝对路径（不含 `..`、不是符号链接），普通可执行文件，属主为运行 Vox 的用户或 root，不可被组/其他用户写入，无 setuid/setgid；`VOXLOOM_DWS_SHA256` 为 64 位十六进制。哈希不匹配时 DWS 保持未就绪。
+   `VOXLOOM_DWS_BINARY` 必须是规范的绝对路径（不含 `..`、不是符号链接），普通可执行文件，属主为运行 Vox 的用户或 root，不可被组/其他用户写入，无 setuid/setgid。就绪判定只看这个二进制可执行且能力探测通过，不比对哈希或版本。
 3. **沙箱设置**：默认**不加沙箱**（Linux、macOS 相同），无需设置。macOS 若要求沙箱：`export VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required`（使用 Seatbelt）。Linux 设置 `required` 时 DWS 会显示未就绪（`dws_sandbox_unavailable`），不会静默降级。请在结果表里记下本次使用的平台和运行方式。
 4. **Agent 执行器**已安装并通过边界校验：按 `deploy/agent-executor/README.md` 安装，并运行其中的 `scripts/verify-agent-boundary.sh --admin-root <数据目录>`，输出通过后再继续 Part C。
 
@@ -128,9 +126,8 @@ Part A 步骤 1-4（设备码登录、profile list、get-self、auth status）�
 
 | 错误码 | 可能原因 |
 |---|---|
-| `dws_binary_unconfigured` | 未设置 `VOXLOOM_DWS_BINARY` / `VOXLOOM_DWS_SHA256` |
-| `dws_binary_invalid` | 路径非绝对/不规范、是符号链接、不可执行、可被组/其他用户写、属主不对、有 setuid，或哈希格式不对 |
-| `dws_binary_mismatch` / `dws_binary_unavailable` | 二进制 SHA-256 与配置不符（换了版本或文件被改）；重新计算哈希 |
+| `dws_binary_unconfigured` | 未设置 `VOXLOOM_DWS_BINARY` |
+| `dws_binary_invalid` | 路径非绝对/不规范、是符号链接、不可执行、可被组/其他用户写、属主不对，或有 setuid |
 | `dws_sandbox_setting_invalid` | `VOXLOOM_PERSONAL_PROVIDER_SANDBOX` 只接受空或 `required` |
 | `dws_sandbox_unavailable` | 设置了 `required` 但平台无沙箱后端（Linux）；去掉该设置或改用 macOS |
 | `dws_credential_root_invalid` | 平台根目录下的授权目录属主/权限不对或含符号链接 |

@@ -50,8 +50,9 @@ export function verifyDeploymentDependencies(pkg: StoredPluginPackage, binding: 
     if (!asset) throw new Error(`Unconfigured deployment dependency: ${slot.id}`);
     if (asset.platform !== process.platform || asset.arch !== process.arch) throw new Error(`Incompatible deployment dependency target: ${slot.id}`);
     const path = asset.source === "external" ? asset.path : join(managedRoot, asset.path);
-    const result = verifyFixedFile({path, sha256:asset.sha256, executable:asset.executable, canonical:true});
-    if (!result.ok) throw new Error(`Missing or changed deployment dependency: ${slot.id} (${result.reason})`);
+    // Existence, safety and executability only: the recorded sha256 identifies the binding, it never gates readiness.
+    const result = verifyFixedFile({path, executable:asset.executable, canonical:true});
+    if (!result.ok) throw new Error(`Missing or unusable deployment dependency: ${slot.id} (${result.reason})`);
     resolved[slot.id] = {...asset, path};
   }
   return resolved;
