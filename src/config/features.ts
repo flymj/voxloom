@@ -31,7 +31,9 @@ export type Feature = (typeof FEATURES)[number];
 
 // DingTalk and Workbench are always on. The personal memory stores ship with
 // them, so `personal-memory` is part of the main line rather than an opt-in.
-export const MAIN_LINE: readonly Feature[] = ["personal-memory", "outcome-memory", "group-memory-basic"];
+// `a2a` and `qca` are main line too: every deployment is expected to offer A2A
+// publication and QCA delegation; an unconfigured QCA endpoint stays "unused".
+export const MAIN_LINE: readonly Feature[] = ["a2a", "group-memory-basic", "outcome-memory", "personal-memory", "qca"];
 export const ALL: readonly Feature[] = FEATURES;
 
 export const FEATURE_DISABLED_MESSAGE = "该功能未在本构建中启用（VOXLOOM_FEATURES）";

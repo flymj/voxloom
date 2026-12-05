@@ -54,14 +54,15 @@ describe("feature registry", () => {
     expect(describeFeatures()).toContain("test-default");
   });
 
-  test("outside a test run the default is the main line, personal memory included", () => {
+  test("outside a test run the default is the main line: personal memory plus a2a and qca", () => {
     delete process.env["VOXLOOM_FEATURES"];
     process.env["NODE_ENV"] = "production";
-    expect(enabledFeatures()).toEqual(["group-memory-basic", "outcome-memory", "personal-memory"]);
+    expect(enabledFeatures()).toEqual(["a2a", "group-memory-basic", "outcome-memory", "personal-memory", "qca"]);
     expect(featureEnabled("personal-memory")).toBe(true);
     expect(featureEnabled("group-memory")).toBe(false);
-    expect(featureEnabled("a2a")).toBe(false);
-    expect(describeFeatures()).toBe("group-memory-basic, outcome-memory, personal-memory (source: default)");
+    expect(featureEnabled("a2a")).toBe(true);
+    expect(featureEnabled("qca")).toBe(true);
+    expect(describeFeatures()).toBe("a2a, group-memory-basic, outcome-memory, personal-memory, qca (source: default)");
   });
 
   test("full group-memory implies group-memory-basic", () => {

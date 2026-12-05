@@ -498,3 +498,11 @@ git commit -m "feat(console): align the participant agent editor with the studio
 - 桩 DOM 差异：`app-harness` 的节点没有 `classList` / `closest`，studio 改用 `className` 与 `parentNode`；两个 harness 都补了 `section(id)` / `tab(id)` 助手，既有用例改为先导航到目标分区再点按钮。
 - Task 6 的真实浏览器验收用两个临时脚本完成（`/tmp/vx-studio-gate.ts` operator 真实后端、`/tmp/vx-participant-gate.ts` + `/tmp/vx-visual-fixture.ts` 参与者只读 fixture），逐分区截图与几何断言全过；参与者端的"创建 Agent"在临时真实后端上因个人账号服务未启动而不可用，故参与者视觉走 fetch 桩，不声称覆盖真实个人后端写流程。
 
+## 追加：a2a / qca 进入默认主线 + 本地部署（2026-12-05 晚）
+
+- 本地更新时发现默认构建不含 `a2a`，会让本地已有的 A2A 数据（连接、会话、Agent）被标记为"本构建未启用"。用户明确"a2a 都默认开"、"qca 也默认开"，故 `src/config/features.ts` 的 `MAIN_LINE` 改为 `a2a / group-memory-basic / outcome-memory / personal-memory / qca`，README 特性表与 `tests/features.test.ts` 同步。
+- 本地部署：`~/.local/lib/voxloom/releases/<new>` 下的新二进制被执行时 SIGKILL（EDR），改用已知可运行的 `~/.local/bin/voxloom` 承载两个 launchd 服务。期间 install.sh 的 console 重渲染会丢弃非托管环境键，已从改动前的 plist 备份恢复全部 8 个（含 A2A 凭据路径、QCA endpoint、provider skills 目录等），并逐一与改动前进程环境比对一致；另一个坑是 launchd 里**已加载的作业定义不会随磁盘 plist 更新**，必须 `bootout` 后再 `bootstrap`，否则一直跑旧二进制。
+- 重启前查过 `personal_runtime_slots` 活跃 phase（reserved/starting/bound）为 0；`com.voxloom.local-executor` 未动，仍跑原 release。
+- 验收：`http://127.0.0.1:47821` 真实本地实例截图（桌面 1600×1000、真实后端）显示新列表与新配置页，`scrollY=0`、无文档溢出、无 JS 异常；`/api/admin/v1/session` 的 features 为 `a2a, group-memory-basic, outcome-memory, personal-memory, qca`。
+- 最终定向验证：`bun test tests/console-client tests/features.test.ts tests/features-gating.test.ts tests/deploy-script.test.ts` = 2898 通过 / 0 失败。
+

@@ -96,8 +96,8 @@ configuration selects the features to enable.
 | feature | what it turns on |
 |---|---|
 | `channel:feishu`, `channel:pzone`, `channel:chat`, `channel:board` | the Feishu / PZone / chat / board channel adapters (connections of a disabled provider stay in storage, are marked `provider_disabled` and are never connected) |
-| `a2a` | `kind: a2a` Agents, A2A publication, the inbound A2A server and the outbound A2A client |
-| `qca` | `kind: qca` Agents, the QCA executor, remote delegation and the QCA catalog |
+| `a2a` (default on) | `kind: a2a` Agents, A2A publication, the inbound A2A server and the outbound A2A client |
+| `qca` (default on) | `kind: qca` Agents, the QCA executor, remote delegation and the QCA catalog |
 | `teams` | 协作团队 (Console page, API, `voxloom my team`, team-run admission) |
 | `announcements` | 主动广播 (Console page, API, `voxloom announcement`, scheduler) |
 | `routines` | 会话推送计划 (Console page, API, `routine`, `tick`, scheduler; `job`, `lease`, `node` and `workspace-pool` also need `coding-pipeline`) |
