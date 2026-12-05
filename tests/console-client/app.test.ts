@@ -330,6 +330,7 @@ describe("real Console app bundle", () => {
       return undefined;
     } });
     await h.login(); await tick();
+    h.section("capabilities"); h.tab("knowledge");
     const added = h.root.querySelectorAll("input").find(node => node.name === "kb-ref" && node.value === "kb-new")!;
     expect(added).toBeTruthy(); added.checked = true; added.dispatch("change");
     deferCatalog = true; h.button("刷新知识库").click(); await tick();
@@ -482,6 +483,7 @@ describe("real Console app bundle", () => {
 
   test("instruction reset uses the scoped dialog and only changes the current draft", async () => {
     const h = await harness(); await h.login();
+    h.section("instructions");
     h.input("field-instructions", "Keep this instruction draft");
     h.button("恢复内置指令").click(); await tick(); h.button("保留当前指令").click(); await tick();
     expect(h.byId("field-instructions").value).toBe("Keep this instruction draft");

@@ -998,6 +998,19 @@ test("启用… writes installed Skills into draft.skills with a retained select
 // --- Editor layout (V1, spec §6.1) ---
 const inFold = (node: TestNode) => node.ancestors().some(parent => parent.className.split(" ").includes("vl-fold"));
 const foldBody = (node: TestNode) => node.ancestors().find(parent => parent.className.split(" ").includes("vl-fold-body"));
+test("studio: the participant editor is the same single-screen layout without platform or intro", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { operator: false, enabled: () => true, toggle() {} });
+  const nav = h.document.body.querySelectorAll("nav").find((node: TestNode) => node.className.split(" ").includes("as-nav"))!;
+  expect(nav.querySelectorAll("button").map((node: TestNode) => node.dataset.target)).toEqual(["basic", "model", "instructions", "capabilities", "workspaces", "limits"]);
+  const visible = () => h.document.body.querySelectorAll("section").filter((node: TestNode) => node.className.split(" ").includes("as-panel") && !node.hidden).map((node: TestNode) => node.dataset.panel);
+  expect(visible()).toEqual(["basic"]);
+  nav.querySelectorAll("button").find((node: TestNode) => node.dataset.target === "limits")!.click();
+  expect(visible()).toEqual(["limits"]);
+  expect(h.byId("section-basic").hidden).toBe(true);
+  expect(h.document.body.querySelectorAll("*").some((node: TestNode) => node.className.split(" ").includes("vl-fold"))).toBe(false);
+  expect(h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === "section-platform" || node.id === "section-intro")).toBe(false);
+  for (const label of ["试一试", "停用 Agent"]) expect(h.document.body.querySelectorAll("button").some((node: TestNode) => node.textContent === label), label).toBe(true);
+});
 test("operator studio: grouped nav, one visible panel, no folds; 指令 keeps 12 rows in its own panel", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
   const nav = h.document.body.querySelectorAll("nav").find((node: TestNode) => node.className.split(" ").includes("as-nav"))!;
@@ -1031,8 +1044,8 @@ test("a participant's Agent is a local Agent: none of kind, QCA/A2A, publish, ch
   for (const id of ["field-kind", "field-qcaAgentId", "field-qcaEnvironmentId", "field-a2aCardUrl", "field-a2aAuth", "field-a2aPublished", "field-pzoneAccess", "field-codingExecutionMode", "field-discloseCodePaths", "field-service-portrait"]) expect(present(id), id).toBe(false);
   // The personal Agent keeps its name, model, limits and dream time; 介绍 is not a section.
   for (const id of ["field-displayName", "field-modelId", "field-maxConcurrentTasks", "field-dreamTime", "field-discloseKnowledgeSources"]) expect(present(id), id).toBe(true);
-  expect(h.byId("section-advanced").textContent).not.toContain("所属团队");
-  expect(h.document.body.querySelectorAll("nav")[0]!.querySelectorAll("button").map((node: TestNode) => node.textContent)).toEqual(["基本与模型", "指令", "能力", "工作目录", "高级"]);
+  expect(h.byId("section-limits").textContent).not.toContain("所属团队");
+  expect(h.document.body.querySelectorAll("nav")[0]!.querySelectorAll("button").map((node: TestNode) => node.dataset.target)).toEqual(["basic", "model", "instructions", "capabilities", "workspaces", "limits"]);
 });
 test("operator studio: panel summaries replace the fold summaries", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);

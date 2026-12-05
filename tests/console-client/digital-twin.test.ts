@@ -205,7 +205,7 @@ test("missing existing Agent on reload keeps its save target and disables input 
   if(path==='/api/auth/v1/agents')return [{agentId:agent.agentId,ownerAccountId:'user_test',name:'Owner Agent',kind:'local'}];if(path==='/agents'&&!options?.method)return ++reads<=1?[agent]:wait.promise;
   if(path==='/models')return fakeCatalog;if(path===base+'/groups'||path===base+'/drafts')return [];
   if(path===base+'/config')return {agentId:agent.agentId,enabled:true,revision:2};if(path===base+'/status')return {state:'ready',reason:null,coverage:null,history:[],resourceIssues:[]};throw Error(path);
- });await h.page.refresh();h.button('编辑 Agent').click();await flush();h.button('重新读取模型目录').click();await flush();
+ });await h.page.refresh();h.button('编辑 Agent').click();await flush();h.section('model');h.button('重新读取模型目录').click();await flush();
  expect(h.byId('field-displayName').disabled||h.byId('field-displayName').ancestors().some(n=>n.tagName==='FIELDSET'&&n.disabled)).toBe(true);expect(h.button('完成配置').disabled).toBe(true);
  wait.resolve([]);await flush();h.input('field-displayName','Rename missing');h.button('保存配置').click();await flush();
  expect(h.calls.some(c=>c.path==='/agents'&&c.options?.method==='POST')).toBe(false);

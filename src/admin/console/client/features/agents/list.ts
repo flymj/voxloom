@@ -24,6 +24,7 @@ export function createAgentList(filters: ListFilters, actions: {
   const node = el("section", "page vl-page va-list-page"); node.dataset.design = "v2";
   // The operator gets the studio list: capability column and inline actions instead of a row menu.
   const operator = !!actions.remove;
+  if (operator) node.dataset.layout = "studio";
   let records: AgentRecord[] = [], selected: string | null = null, loading = false, busy = false, loaded = false, updatedAt: number | null = null, syncing = false;
   const shell = pageShell({
     title: actions.title ?? "Agents", subtitle: "配置助手的模型、指令与能力。保存配置不会运行 Agent 或发送消息。",
@@ -51,12 +52,12 @@ export function createAgentList(filters: ListFilters, actions: {
         text.append(el("strong", "", agent.displayName), el("span", "muted", agent.serviceProfile.tagline || agent.serviceProfile.specialty || ""));
         cell.append(servicePortrait(agent.serviceProfile.portrait), text); return cell;
       } },
-      { key: "state", label: "状态", render: agent => statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用") },
-      { key: "model", label: "模型", render: agent => agent.kind === "local" ? agent.modelId : kindName(agent.kind) },
-      { key: "kind", label: "类型", render: agent => kindText(agent) },
+      { key: "state", label: "状态", ...(operator ? { width: "74px" } : {}), render: agent => statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用") },
+      { key: "model", label: "模型", ...(operator ? { width: "150px" } : {}), render: agent => agent.kind === "local" ? agent.modelId : kindName(agent.kind) },
+      { key: "kind", label: "类型", ...(operator ? { width: "74px" } : {}), render: agent => kindText(agent) },
       ...(operator ? [
-        { key: "capability", label: "能力", render: (agent: AgentRecord) => capability(agent) },
-        { key: "actions", label: "操作", render: (agent: AgentRecord) => {
+        { key: "capability", label: "能力", width: "178px", render: (agent: AgentRecord) => capability(agent) },
+        { key: "actions", label: "操作", width: "124px", render: (agent: AgentRecord) => {
           const row = el("div", "buttons va-row-actions");
           row.addEventListener("click", event => event.stopPropagation());
           row.append(button("编辑", () => actions.edit(agent.agentId), "button small text"), button("配置助手", () => actions.assistant(agent.agentId), "button small text"));
@@ -82,7 +83,9 @@ export function createAgentList(filters: ListFilters, actions: {
     },
   });
   const detailHost = el("div", "va-list-detail");
-  const detail = masterDetail({ list: table.el, detail: detailHost, minListWidth: 480, drawerTitle: "Agent 概要" });
+  const detail = masterDetail({ list: table.el, detail: detailHost, minListWidth: operator ? 620 : 480, drawerTitle: "Agent 概要" });
+  // Six-column operator table: the list takes the wider share of the split.
+  if (operator) detail.el.style.gridTemplateColumns = "minmax(620px, 3fr) minmax(0, 2fr)";
   node.append(shell.el, message, detail.el);
   detail.onSelect(id => { if (!syncing) actions.select(id); });
 

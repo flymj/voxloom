@@ -110,6 +110,7 @@ test("new Agent: identity is created first, then Skills can be enabled and a fai
   h.input("create-displayName", "New Agent"); h.input("create-modelId", "fake-model", "change");
   h.root.ownerDocument.body.querySelectorAll("button").filter((n: NodeStub) => n.textContent === "创建 Agent").at(-1)!.click(); await tick(); await tick();
   expect(h.location.hash).toBe("#agents/agent_fake_created/edit"); expect(h.byId("field-displayName").value).toBe("New Agent");
+  h.section("capabilities");
   enable(h); h.button("保存配置").click(); await tick();
   expect(writes(h).map(c => c.path)).toEqual(["/api/admin/v1/agents", "/api/admin/v1/agents/agent_fake_created/skills/apply"]);
   expect(h.root.textContent).toContain("Agent 已存在"); expect(h.root.textContent).toContain("Agent 专属（已启用）：search");
@@ -169,6 +170,7 @@ test("QCA to local conversion is saved before the Skill view mounts", async () =
   h.input("field-kind", "local", "change"); h.input("field-modelId", "fake-model", "change"); await tick();
   expect(h.calls.some(c => /\/(skills|skill-sources|skill-library)/.test(c.path))).toBe(false);
   expect(h.root.textContent).toContain("先保存切换为本地，再启用 Skill");
+  h.section("capabilities");
   h.button("保存并继续配置").click(); await tick();
   expect(writes(h)).toHaveLength(1); expect(writes(h)[0]!.init.method).toBe("PATCH");
   expect(h.root.textContent).toContain("Skill · 本 Agent 运行可见");

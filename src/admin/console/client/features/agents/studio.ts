@@ -27,9 +27,9 @@ function setClass(node: HTMLElement, name: string, on: boolean) {
   node.className = parts.join(" ");
 }
 function fieldOf(node: HTMLElement | null): HTMLElement | null {
-  let current = node?.parentNode ?? null;
+  let current: any = node?.parentNode ?? null;
   while (current) {
-    if (String(current.className).split(/\s+/).includes("field")) return current as HTMLElement;
+    if (String(current.className ?? "").split(/\s+/).includes("field")) return current as HTMLElement;
     current = current.parentNode;
   }
   return null;

@@ -163,6 +163,7 @@ test.each([false,true])('twin Agent setup blocks conflict retry after the catalo
   return[];
  });
  await h.page.refresh();h.button('编辑 Agent').click();await flush();
+ h.section('capabilities');h.tab('knowledge');
  const added=h.page.node.querySelectorAll('input').find((node:any)=>node.name==='kb-ref'&&node.value==='kb_new');expect(added).not.toBeUndefined();added.checked=true;added.dispatch('change');
  h.button('刷新知识库').click();await flush();h.button('保存配置').click();await flush();
  expect(writes).toHaveLength(1);expect(writes[0].body.expectedRevision).toBe(3);
