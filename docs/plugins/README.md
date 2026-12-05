@@ -147,7 +147,7 @@ ID 和 Skill 名使用小写字母开头、后接小写字母/数字/连字符�
 
 Gerrit 包随 VoxLoom 内置，使用现有插件市场、个人安装与群共享账号机制。它通过用户名和 HTTP token / HTTP password 连接任意配置的 HTTPS Gerrit 实例，支持部署路径；连接时调用 `accounts/self/detail` 校验真实账号。普通配置只保存 `baseUrl` 和 `username`，token 经密码框写入该账号代次的私有凭据目录。配置修改后重新连接才会切换实例；进行中的任务仍使用捕获的连接。
 
-管理员为 Gerrit 的 `cli` 依赖绑定独立 Bun 可执行文件（建议与构建使用的 Bun 版本一致，当前验证为 1.3.14）。插件自带编译后的 `scripts/cli.js`，运行不需要源码或 node_modules。首次引入内置包时可以配置：
+管理员为 Gerrit 的 `cli` 依赖绑定独立 Bun 可执行文件（建议与构建使用的 Bun 版本一致，当前验证为 1.4.2）。插件自带编译后的 `scripts/cli.js`，运行不需要源码或 node_modules。首次引入内置包时可以配置：
 
 ```text
 VOXLOOM_GERRIT_BINARY=<独立 Bun 可执行文件的规范绝对路径>
