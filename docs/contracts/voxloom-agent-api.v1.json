@@ -464,6 +464,7 @@
     ],
     "capability": "dingTalkDuties",
     "profileCapability": "dingTalkDutyProfiles",
+    "organizationCapability": "dingTalkDutyOrganizations",
     "scope": "management"
   },
   "errorBody": {

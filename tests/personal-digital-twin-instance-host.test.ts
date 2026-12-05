@@ -263,3 +263,22 @@ test('an Agent selects exact DWS identities, with isolated candidates and stale 
   expect((await list()).twins.map(t=>t.id)).toEqual([a.id]);
  }finally{await f.close();}
 });
+
+test('native-only owner notification cannot be enabled, and observing the same group remains available',async()=>{
+ const f=fixture();
+ try{
+  f.control.setNativeDwsHost({ownerAccountId:owner,listProfiles:async()=>[{corpId:"native-org",userId:"native-self"}]});
+  await f.control.refreshNativeDwsProfiles(owner);
+  const account=f.control.accounts(owner).find(a=>a.identity?.organizationId==="native-org")!;
+  const identity={ownerAccountId:owner,organizationId:"native-org",subjectId:"native-self",generation:account.generation};
+  const instances=f.control.twinInstances(),instance=instances.create(owner,{name:"native",agentId:"agent",identity,defaultAliases:[]});
+  const [candidate]=instances.saveCandidates(owner,instance.id,[{conversationId:"room",name:"群"}],Date.now());
+  const [group]=instances.selectGroups(owner,instance.id,[candidate!.id],Date.now());
+  await expect(f.port.updateGroup(owner,instance.id,group!.id,{expectedRevision:group!.revision,monitorAction:"owner",monitorEnabled:true})).rejects.toMatchObject({code:"twin_native_owner_notify_unavailable"});
+  const bulk={id:group!.id,expectedRevision:group!.revision,monitorAction:"owner" as const,monitorEnabled:true,enabled:true,replyMode:"approval" as const,hostExecutionAuthorized:false,selfTriggerEnabled:false,aliasOverride:null,defaultReceiver:false,instructions:""};
+  await expect(f.port.saveConfiguration(owner,instance.id,{expectedRevision:instance.revision,groups:[bulk]})).rejects.toMatchObject({code:"twin_native_owner_notify_unavailable"});
+  expect(instances.listGroups(owner,instance.id)[0]!.revision).toBe(group!.revision);
+  const observed=await f.port.updateGroup(owner,instance.id,group!.id,{expectedRevision:group!.revision,monitorEnabled:false});
+  expect(observed.monitorEnabled).toBe(false);
+ }finally{await f.close();}
+});

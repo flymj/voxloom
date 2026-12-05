@@ -14,6 +14,8 @@ const ERRORS = {
   UNAVAILABLE: { status: 503, message: "Personal control operation unavailable." },
   twin_group_limit: { status: 409, message: "Personal digital twin group limit reached." },
   twin_contract_unavailable: { status: 503, message: "Personal digital twin DWS contract is unavailable." },
+  twin_native_owner_notify_unavailable: { status: 409, message: "Private owner notifications have no verified delivery receipt for this local DWS login. Choose observation or a group reply." },
+  twin_native_dws_profiles_unavailable: { status: 503, message: "Unable to verify local DWS organization profiles." },
   twin_dws_not_connected: { status: 409, message: "Personal digital twin DWS account is not connected." },
   twin_dws_not_ready: { status: 503, message: "Personal digital twin DWS commands are not ready." },
   twin_dws_busy: { status: 409, message: "Personal digital twin DWS is running another operation." },

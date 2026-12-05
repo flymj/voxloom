@@ -274,3 +274,8 @@ export function supportsDingTalkDuties(meta: Meta): boolean {
 export function supportsDingTalkDutyProfiles(meta: Meta): boolean {
   return supportsDingTalkDuties(meta) && meta.capabilities?.dingTalkDutyProfiles === true;
 }
+
+/** Duty labels describe DWS organizations and contain no personal account display name. */
+export function supportsDingTalkDutyOrganizations(meta: Meta): boolean {
+  return supportsDingTalkDutyProfiles(meta) && meta.capabilities?.dingTalkDutyOrganizations === true;
+}

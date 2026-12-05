@@ -525,7 +525,8 @@ export class TwinHost implements TwinHttpPort {
     const instances = this.control.twinInstances();
     const ownerInstances=()=>{try{return instances.list(owner);}catch{return [];}};
     const connected = dwsConnections(this.control,owner).find(connection => connection.profileId === slot)?.identity;
-    if (connected && !this.control.installations().get(owner,"dws").installed) {
+    const grant=connected?this.control.installations().get(owner,"dws"):null;
+    if (connected && grant && !grant.installed && !(grant.revision===0 && this.control.nativeDwsProfile(owner,slot,connected.generation,true))) {
       this.startupFailures.set(key,"twin_dws_not_installed");return;
     }
     // Historical default work can still be settled after disconnect. Never claim an
@@ -596,9 +597,15 @@ export class TwinHost implements TwinHttpPort {
       catchup.start();
     }
   }
+  private nativeDwsRefreshDue=0;
+  private nativeDwsRefreshing=false;
   async start(): Promise<void> {
     if (this.started || this.stopping) return;
     this.started = true;
+    const nativeOwner=this.control.nativeDwsOwner?.();
+    // Recover native lanes in the background after their first fresh attestation.
+    // A local network login must not delay desktop startup or a managed peer's recovery.
+    const nativeWork=nativeOwner ? new Set(this.control.nativeDwsListeningSlots(nativeOwner)) : new Set<string>();
     const recoveries: Promise<void>[] = [];
     for (const owner of this.control.twinRecoveryOwners()) {
       this.retentionDue.set(owner,0);
@@ -609,6 +616,7 @@ export class TwinHost implements TwinHttpPort {
       try { for (const c of dwsConnections(this.control,owner))slots.add(c.profileId); }
       catch { this.startupFailures.set(owner,"twin_dws_not_connected"); }
       for (const slot of slots) {
+        if(owner===nativeOwner && nativeWork.has(slot))continue;
         const key=laneKey(owner,slot);
         recoveries.push(this.serialize(key,async()=>{
           if (this.control.hasTwinStreamOwner(owner,slot)) {
@@ -678,7 +686,31 @@ export class TwinHost implements TwinHttpPort {
 
   private tick(): Promise<void> {
     if (this.stopping) return Promise.resolve();
-    const now=Date.now();
+    const now=Date.now(),nativeOwner=this.control.nativeDwsOwner?.();
+    if(nativeOwner){
+      const changes=this.control.nativeDwsChangedSlots(nativeOwner);
+      const due=now>=this.nativeDwsRefreshDue && !this.nativeDwsRefreshing;
+      const active=changes.length || due ? new Set(this.control.nativeDwsListeningSlots(nativeOwner)) : new Set<string>();
+      if(due)this.nativeDwsRefreshDue=now+60_000;
+      if(due && active.size) {
+        this.nativeDwsRefreshing=true;
+        const refresh=Promise.resolve().then(()=>this.control.refreshNativeDwsProfiles(nativeOwner,30_000)).catch(()=>{}).finally(()=>{this.nativeDwsRefreshing=false;});
+        this.jobs.add(refresh);void refresh.finally(()=>this.jobs.delete(refresh));
+      }
+      for(const slot of changes) {
+        const key=laneKey(nativeOwner,slot);
+        if(!this.owners.has(key) && !active.has(slot))continue;
+        const job=this.serialize(key,async()=>{
+          if(this.stopping)return;
+          if(!this.owners.has(key) && this.control.hasTwinStreamOwner(nativeOwner,slot)){
+            const result=await this.managed.recoverOwner(nativeOwner,new AbortController().signal,slot);
+            if(result.state!=="recovered"){this.held.add(key);return;}
+          }
+          await this.reconfigure(nativeOwner,slot);
+        }).catch(()=>{this.startupFailures.set(key,"listener_error");});
+        this.jobs.add(job);void job.finally(()=>this.jobs.delete(job));
+      }
+    }
     for(const [owner,due] of this.retentionDue)if(due<=now) {
       try {
         const store=this.control.digitalTwins();store.expirePending(owner,now);

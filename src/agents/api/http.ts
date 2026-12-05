@@ -237,6 +237,8 @@ export function toAgentApiError(error: unknown): AgentApiError {
   }
   if (error instanceof PersonalControlError) {
     switch (error.code) {
+      case "twin_native_owner_notify_unavailable": return new AgentApiError("invalid_request", error.message, error.code);
+      case "twin_native_dws_profiles_unavailable": return new AgentApiError("unavailable", "Could not verify the local DWS organization list. Check dws profile list on this machine, then refresh.", error.code);
       case "twin_dws_not_connected": return new AgentApiError("unavailable", "Connect your managed DingTalk (DWS) account in VoxLoom Console, then retry.", error.code);
       case "twin_configuration_committed_unrefreshed": return new AgentApiError("unavailable", "The configuration was saved. Refresh duties and check the digital twin runtime in Console.", error.code);
       case "twin_group_limit": return new AgentApiError("invalid_request", "The active DWS identity has reached its group limit. Review existing digital twin bindings in Console.", error.code);
@@ -379,7 +381,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),

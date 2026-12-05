@@ -162,8 +162,18 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  const saveConfig=async(owner:string,id:string,input:Parameters<TwinInstancesHttpPort['saveConfig']>[2])=>{
   await authorizeSaveConfig(owner,id,input);return service.saveConfig(owner,id,input);
  };
+ // A local-only profile has no verified private-message receipt. Check both single and bulk
+ // changes before saving. Pausing a group never needs a functioning private-message route.
+ const assertMonitorMode=(owner:string,group:TwinInstanceGroup,input:{enabled?:boolean|undefined;monitorEnabled?:boolean|undefined;monitorAction?:string|undefined})=>{
+  const selected=(input.monitorEnabled??group.monitorEnabled) && (input.monitorAction??group.monitorAction)==="owner";
+  if(selected && input.enabled!==false && (input.monitorEnabled===true || input.monitorAction==="owner" || (input.enabled===true&&!group.enabled))) {
+    const slot=dwsSlotForIdentity(control,group.identity);
+    if(control.nativeDwsProfile(owner,slot,group.identity.generation)) fail("twin_native_owner_notify_unavailable");
+  }
+ };
  const authorizeUpdateGroup=async(owner:string,id:string,gid:string,input:Parameters<TwinInstancesHttpPort['updateGroup']>[3])=>{
   const {instance,group}=binding(owner,id,gid);if(group.revision!==input.expectedRevision)fail('CONFLICT');const enabling=input.enabled===true&&!group.enabled,initialGroupSetEvidence=groupSetEvidence([group]),knowledgeEnable=enabling&&needsKnowledge([group]);
+  assertMonitorMode(owner,group,input);
   const initialFact=knowledgeEnable?await knowledgeFacts(owner,instance,false):null,initialEvidence=initialFact?enableEvidence(initialFact,instance.knowledge,[group]):null;
   if(input.enabled===true&&!await host.prepareForAdmission(owner,group))fail('CONFLICT');
   const finalFact=knowledgeEnable?await knowledgeFacts(owner,instance,false):null;
@@ -178,10 +188,15 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  const track=<T>(work:()=>Promise<T>):Promise<T>=>{if(stopping)return Promise.reject(Error('twin_instance_host_stopped'));const job=Promise.resolve().then(work);jobs.add(job);void job.then(()=>jobs.delete(job),()=>jobs.delete(job));return job;};
  const agentDuties=makeAgentDuties(instances,service,owner=>dwsConnections(control,owner),authorizeUpdateGroup,authorizeSaveConfig);
  return {
-  agentDuties:(...args)=>track(()=>agentDuties(...args)),
+  agentDuties:(...args)=>track(async()=>{
+   args[3](); // Ownership is checked before touching the OS profile list, and checked again after discovery.
+   await control.refreshNativeDwsProfiles(args[0],30_000);
+   const result=await agentDuties(...args);
+   return result.kind==="list" && control.nativeDwsCatalogIncomplete(args[0]) ? {...result,organizationCatalogIncomplete:true as const} : result;
+  }),
   list:owner=>track(()=>service.list(owner)),create:(owner,input)=>track(()=>service.create(owner,input)),config:(owner,id)=>track(()=>service.config(owner,id)),
   saveConfig:(owner,id,input)=>track(()=>saveConfig(owner,id,input)),
-  saveConfiguration:(owner,id,input)=>track(async()=>{const before=instances.get(owner,id);if(!before||before.revision!==input.expectedRevision)fail('CONFLICT');const instanceInput={expectedRevision:input.expectedRevision,...(input.name===undefined?{}:{name:input.name}),...(input.agentId===undefined?{}:{agentId:input.agentId}),...(input.enabled===undefined?{}:{enabled:input.enabled}),...(input.defaultAliases===undefined?{}:{defaultAliases:input.defaultAliases}),...(input.additionalInstructions===undefined?{}:{additionalInstructions:input.additionalInstructions})};await authorizeSaveConfig(owner,id,instanceInput,async()=>{if(!(input.enabled??before.enabled))return;const patches=new Map(input.groups.map(group=>[group.id,group]));for(const group of instances.listGroups(owner,id)){const patch=patches.get(group.id);if(patch?.enabled??group.enabled)await authorizeUpdateGroup(owner,id,group.id,{expectedRevision:patch?.expectedRevision??group.revision,enabled:true});}});return service.saveConfiguration(owner,id,input);}),
+  saveConfiguration:(owner,id,input)=>track(async()=>{const before=instances.get(owner,id);if(!before||before.revision!==input.expectedRevision)fail('CONFLICT');const instanceInput={expectedRevision:input.expectedRevision,...(input.name===undefined?{}:{name:input.name}),...(input.agentId===undefined?{}:{agentId:input.agentId}),...(input.enabled===undefined?{}:{enabled:input.enabled}),...(input.defaultAliases===undefined?{}:{defaultAliases:input.defaultAliases}),...(input.additionalInstructions===undefined?{}:{additionalInstructions:input.additionalInstructions})};await authorizeSaveConfig(owner,id,instanceInput,async()=>{const patches=new Map(input.groups.map(group=>[group.id,group]));for(const group of instances.listGroups(owner,id)){const patch=patches.get(group.id);if(patch)assertMonitorMode(owner,group,patch);if((input.enabled??before.enabled)&&(patch?.enabled??group.enabled))await authorizeUpdateGroup(owner,id,group.id,{expectedRevision:patch?.expectedRevision??group.revision,enabled:true,...(patch?{monitorEnabled:patch.monitorEnabled,monitorAction:patch.monitorAction}:{})});}});return service.saveConfiguration(owner,id,input);}),
   archive:(owner,id,input)=>track(()=>service.archive(owner,id,input)),delete:(owner,id,input)=>track(()=>service.delete(owner,id,input)),search:(owner,id,q)=>track(()=>service.search(owner,id,q)),selectGroups:(owner,id,ids)=>track(()=>service.selectGroups(owner,id,ids)),groups:(owner,id)=>track(()=>service.groups(owner,id)),updateGroup:(owner,id,gid,input)=>track(()=>updateGroup(owner,id,gid,input)),catalog:(owner,id)=>track(()=>service.catalog(owner,id)),status:(owner,id)=>track(()=>service.status(owner,id)),drafts:(owner,id)=>track(()=>service.drafts(owner,id)),telemetry:(owner,id)=>track(()=>service.telemetry(owner,id)),monitorRetry:(owner,id,eid,input)=>track(()=>service.monitorRetry(owner,id,eid,input)),decide:(owner,id,did,input)=>track(()=>service.decide(owner,id,did,input)),sharePlan:(owner,id,gid,input)=>track(()=>service.sharePlan(owner,id,gid,input)),confirmShare:(owner,id,gid,input)=>track(()=>service.confirmShare(owner,id,gid,input)),
   stop:()=>{if(stopPromise)return stopPromise;stopping=true;service.stop();planners.clear();return stopPromise=Promise.allSettled([...jobs]).then(()=>{});},
  };

@@ -19,11 +19,11 @@ import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provide
 import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-host.ts";
 import { pluginRunScope } from "./helpers/plugin-run.ts";
 
-test.each(["normal", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "revoked", "live-revoke", "startup-drain", "unsupported", "transient-stop"] as const)("managed verifier and recovery: %s", async mode => {
-  const newer=mode.startsWith("v1.0.67");
-  const supported=mode!=="unsupported" && mode!=="v1.0.67-wrong-commit" && mode!=="v1.0.67-bad-schema";
-  const version=newer ? "v1.0.67" : "v1.0.62";
-  const commit=mode==="unsupported" ? "0000000" : mode==="v1.0.67-wrong-commit" ? "70323e1" : newer ? "63a7c4906c7dee10750011ea309b9eb78abb7eb0" : "70323e1";
+test.each(["normal", "v1.0.58", "v1.0.58-bad-schema", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "revoked", "live-revoke", "startup-drain", "unsupported", "transient-stop"] as const)("managed verifier and recovery: %s", async mode => {
+  const newer=mode.startsWith("v1.0.67"),classic=mode.startsWith("v1.0.58");
+  const supported=mode!=="unsupported" && mode!=="v1.0.67-wrong-commit" && !mode.endsWith("-bad-schema");
+  const version=classic ? "v1.0.58" : newer ? "v1.0.67" : "v1.0.62";
+  const commit=mode==="unsupported" ? "0000000" : mode==="v1.0.67-wrong-commit" ? "70323e1" : classic ? "1b06d010" : newer ? "63a7c4906c7dee10750011ea309b9eb78abb7eb0" : "70323e1";
   const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-contract-"))), binary=join(root,"dws");
   const fields={type:{type:"string"},conversation_id:{type:"string",format:"open_conversation_id"},message_id:{type:"string",format:"open_message_id"},sender_open_dingtalk_id:{type:"string",format:"open_dingtalk_id"},content:{type:"string"}};
   const event=(key:string,rule:string,required:string[])=>JSON.stringify({event_key:key,rule_type:rule,required_params:required,schema:{type:"object",properties:fields}});
@@ -41,7 +41,11 @@ test.each(["normal", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "r
     "*' version') printf 'Version: v1.0.62\\nCommit: "+(supported?"70323e1":"0000000"),
     "*' version') printf 'Version: "+version+"\\nCommit: "+commit,
   );
-  const fixture=mode==="v1.0.67-bad-schema" ? scriptForVersion.replace('"page-limit":{"type":"integer"}','"page-limit":{"type":"string"}') : scriptForVersion;
+  const classicSchema={cli_path:"chat +messages-reply",canonical_path:"chat.shortcut_messages_reply",availability:"available",effect:"write",confirmation:"user_required",parameters:{
+    "conversation-id":{type:"string",required:true},"message-id":{type:"string"},text:{type:"string",required:true},"idempotency-key":{type:"string"}}};
+  const fixture=classic ? scriptForVersion.replace(reply,mode==="v1.0.58-bad-schema"?reply:JSON.stringify(classicSchema))
+    .replaceAll("+messages-reply --group room --message-id go --content hello","+messages-reply --conversation-id room --message-id go --text hello")
+    : mode==="v1.0.67-bad-schema" ? scriptForVersion.replace('"page-limit":{"type":"integer"}','"page-limit":{"type":"string"}') : scriptForVersion;
   writeFileSync(binary,fixture); chmodSync(binary,0o700);
   const store=PersonalControlStore.open(root,{isUserEnabled:()=>true}), user="11111111-1111-4111-8111-111111111111";
   const managed=createManagedDwsContractHost(store);
@@ -65,7 +69,7 @@ test.each(["normal", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "r
       const claim=store.claimProvider(user,"dws","operation");store.releaseClaim(claim);return;
     }
     const result=await managed.probeDetailed(identity,new AbortController().signal);
-    expect(result).toEqual(supported?{ok:true}:{ok:false,failure:mode==="v1.0.67-bad-schema"?"twin_probe_schema_mismatch":"twin_probe_version_mismatch"});
+    expect(result).toEqual(supported?{ok:true}:{ok:false,failure:mode.endsWith("-bad-schema")?"twin_probe_schema_mismatch":"twin_probe_version_mismatch"});
     const claim=store.claimTwinSearch(user,generation,"test"), capture=store.claimPluginResources(claim)!;
     try {
       const promise=managed.host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:{subjectId:"person",organizationId:"org",displayName:"Alice"},purpose:"twin_search",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["chat","+chat-search","--query","test","--page-all","--page-limit","10","-f","json"]});
@@ -87,6 +91,11 @@ test.each(["normal", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "r
       const selectionClaim=store.claimTwinSelf(user,generation), selection=store.claimPluginResources(selectionClaim)!.selection;store.releaseClaim(selectionClaim);
       expect(managed.selfMatchesSelection(identity,selection,"D-person")).toBe(true);
       expect(managed.selfMatchesSelection(identity,{...selection,dependencyBindingRef:null},"D-person")).toBe(false);
+      if(classic){
+        expect(managed.replyDialect(identity,selection)).toBe("classic58");
+        expect(managed.replyDialect({...identity,subjectId:"other"},selection)).toBeNull();
+        expect(managed.replyDialect(identity,{...selection,dependencyBindingRef:null})).toBeNull();
+      }
       if(mode==="v1.0.67")return;
       if(mode==="live-revoke") {
         const current=store.digitalTwins().listGroups(user).find(item=>item.id===group!.id)!;
@@ -156,7 +165,7 @@ test.each(["normal", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "r
         finally {await attempt.host.shutdown();competing.close();}
         expect((await new ManagedTwinDwsPort(store,managed).searchGroups(identity,"test",new AbortController().signal)).complete).toBe(false);
         expect(await sending.send(identity,input,new AbortController().signal)).toEqual({status:"accepted"});
-        const runtime=createDwsProviderRuntime({platformRoot:root,store,env:{VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:createHash("sha256").update(scriptWithEvents).digest("hex")}});
+        const runtime=createDwsProviderRuntime({platformRoot:root,store,env:{VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:createHash("sha256").update(fixture).digest("hex")}});
         try {
           const native=await createNativeCliHost({store,runtime}).execute({userId:user,cli:"dws",argv:["chat","thread","get"],signal:new AbortController().signal,deadlineAt:Date.now()+5000,runTag:`native-${randomUUID()}`,runScope:pluginRunScope(store,user)});
           expect(native.status).toBe("completed");expect(native.stdout).toContain('"success":true');

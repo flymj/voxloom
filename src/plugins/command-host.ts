@@ -1,3 +1,5 @@
+import { isDwsTwinContractProbe } from '../accounts/personal-tools/digital-twin/contract-probes.ts';
+import { nativeDwsTwinFingerprint, prepareBoundNativeDwsLaunch } from '../accounts/personal-tools/native-dws-host.ts';
 import { packageForSlot } from '../accounts/personal-tools/dws-connections.ts';
 import { validNativeCliStdin } from "../executor/native-cli-stdin.ts";
 import { randomUUID } from 'node:crypto';
@@ -16,7 +18,7 @@ import { joinedArgvBytes, nativeCliArgTooLong, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE
 import type { ResolvedPluginDependency } from './dependencies.ts';
 import type { PluginResourceSelection } from './model.ts';
 import { PluginRegistry } from './registry.ts';
-export type PluginLaunchPurpose = 'auth' | 'health' | 'disconnect' | 'command' | 'owner_message' | 'twin_stream' | 'twin_history' | 'twin_search' | 'twin_self' | 'twin_send' | 'twin_card' | 'twin_stop' | 'twin_cleanup_probe';
+export type PluginLaunchPurpose = 'auth' | 'health' | 'disconnect' | 'command' | 'owner_message' | 'twin_probe' | 'twin_stream' | 'twin_history' | 'twin_search' | 'twin_self' | 'twin_send' | 'twin_card' | 'twin_stop' | 'twin_cleanup_probe';
 export type PluginIsolationPolicy = 'unsandboxed' | 'seatbelt';
 export interface PluginLaunchScope {
     readonly purpose: PluginLaunchPurpose;
@@ -79,6 +81,7 @@ interface PrivateLaunch {
     cleanup(): Promise<void>;
     armed: boolean;
     consumed: boolean;
+    verifyNative?: () => void;
     saturated?: boolean;
     intent?: PersonalProcessIntent;
     result?: PersonalProcessOutcome;
@@ -121,7 +124,10 @@ export class PluginCommandHost {
         this.#registry = new PluginRegistry(store.plugins());
     }
     #assert(request: PluginCommandRequest) { if (request.signal.aborted || Date.now() >= request.deadline)
-        throw Error('plugin_launch_cancelled'); if(request.purpose==='owner_message') {if(request.pluginId!=='dws')throw Error('plugin_launch_refused');this.store.assertOwnerMessageLaunch(request.claim,request.userId,request.generation,request.identity,request.argv);} else if(request.purpose==='twin_history' || request.purpose==='twin_stream' || request.purpose==='twin_search' || request.purpose==='twin_self' || request.purpose==='twin_send' || request.purpose==='twin_card' || request.purpose==='twin_stop' || request.purpose==='twin_cleanup_probe') { if(request.pluginId!=='dws') throw Error('plugin_launch_refused'); if(request.purpose!=='twin_cleanup_probe' && this.options.verifyTwinContract?.(request.selection,request)!==true) throw Error('twin_contract_unavailable'); if(request.purpose==='twin_stream') this.store.assertTwinStreamLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_history') this.store.assertTwinHistoryLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_search' || request.purpose==='twin_self' || request.purpose==='twin_card') this.store.assertTwinSearchLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_send') this.store.assertTwinSendLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_cleanup_probe') this.store.assertTwinCleanupProbeLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else this.store.assertTwinStopLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); } else this.store.assertPluginLaunch(request.claim, request.userId, request.pluginId, request.generation, request.purpose); const capture = this.store.claimPluginResources(request.claim); if (!capture?.commandsReady || JSON.stringify(capture.selection) !== JSON.stringify(request.selection))
+        throw Error('plugin_launch_cancelled'); if(request.purpose==='twin_probe') {
+            if(request.pluginId!=='dws' || !isDwsTwinContractProbe(request.argv)) throw Error('plugin_launch_refused');
+            this.store.assertTwinProbeLaunch(request.claim, request.userId, request.generation);
+        } else if(request.purpose==='owner_message') {if(request.pluginId!=='dws')throw Error('plugin_launch_refused');this.store.assertOwnerMessageLaunch(request.claim,request.userId,request.generation,request.identity,request.argv);} else if(request.purpose==='twin_history' || request.purpose==='twin_stream' || request.purpose==='twin_search' || request.purpose==='twin_self' || request.purpose==='twin_send' || request.purpose==='twin_card' || request.purpose==='twin_stop' || request.purpose==='twin_cleanup_probe') { if(request.pluginId!=='dws') throw Error('plugin_launch_refused'); if(request.purpose!=='twin_cleanup_probe' && this.options.verifyTwinContract?.(request.selection,request)!==true) throw Error('twin_contract_unavailable'); if(request.purpose==='twin_stream') this.store.assertTwinStreamLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_history') this.store.assertTwinHistoryLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_search' || request.purpose==='twin_self' || request.purpose==='twin_card') this.store.assertTwinSearchLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_send') this.store.assertTwinSendLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_cleanup_probe') this.store.assertTwinCleanupProbeLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else this.store.assertTwinStopLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); } else this.store.assertPluginLaunch(request.claim, request.userId, request.pluginId, request.generation, request.purpose); const capture = this.store.claimPluginResources(request.claim); if (!capture?.commandsReady || JSON.stringify(capture.selection) !== JSON.stringify(request.selection))
         throw Error('plugin_launch_refused'); }
     #host(policy: PluginIsolationPolicy) {
         const override = this.options.processHosts?.[policy] ?? this.options.processHost;
@@ -165,10 +171,20 @@ export class PluginCommandHost {
         const provider=this.store.providerOfClaim(request.claim);
         if (packageForSlot(provider) !== request.pluginId || request.selection.ref.pluginId !== request.pluginId)
             throw Error('plugin_launch_refused');
-        if (request.pluginId === 'dws' && request.generation !== null && (request.purpose === 'command' || request.purpose === 'health')) {
+        if (request.pluginId === 'dws' && request.generation !== null && (request.purpose === 'command' || request.purpose === 'health' || request.purpose === 'twin_probe')) {
             const principal=this.store.currentBinding(request.userId,provider,request.generation).identity;
             if (!principal || !request.identity || principal.organizationId !== request.identity.organizationId || principal.subjectId !== request.identity.subjectId)
                 throw Error('plugin_launch_refused');
+        }
+        const native=prepareBoundNativeDwsLaunch(this.store,request,provider,policy);
+        if (native) {
+            // Only a private, claim-bound execution ticket leaves preparation. Native HOME and
+            // executable never enter plugin adapters, runtime command previews or credential scans.
+            const cleanup=async()=>{};
+            const issued:IssuedLaunch={get prepared():never {throw Error('native_dws_private_launch');},
+                deadlineAt:request.deadline,credentialMasks:[],refreshCredentialMasks:()=>[],cleanup};
+            this.#issued.set(issued,{request,policy,prepared:native.prepared,deadline:request.deadline,cleanup,verifyNative:native.verifyCurrent,armed:false,consumed:false});
+            return issued;
         }
         const credentialRoot=authless?null:join(this.dirs.root,request.userId,provider,`generation-${request.generation}`);
         if(credentialRoot!==null) {try {privatePath(credentialRoot,credentialRoot);}catch{throw Error('plugin_credentials_missing');}}
@@ -179,7 +195,7 @@ export class PluginCommandHost {
             serialized: string;
         }>();
         let open = true;
-        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose === 'owner_message' || request.purpose === 'twin_self' || request.purpose === 'twin_send' ? 'command' : request.purpose === 'twin_history' || request.purpose === 'twin_stream' || request.purpose === 'twin_search' || request.purpose === 'twin_card' || request.purpose === 'twin_stop' || request.purpose === 'twin_cleanup_probe' ? 'health' : request.purpose, isolation: policy, credentialRoot, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
+        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose === 'owner_message' || request.purpose === 'twin_self' || request.purpose === 'twin_send' ? 'command' : request.purpose === 'twin_probe' || request.purpose === 'twin_history' || request.purpose === 'twin_stream' || request.purpose === 'twin_search' || request.purpose === 'twin_card' || request.purpose === 'twin_stop' || request.purpose === 'twin_cleanup_probe' ? 'health' : request.purpose, isolation: policy, credentialRoot, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
                 if (!open)
                     throw Error('plugin_scope_closed');
                 this.#assert(request);
@@ -250,7 +266,10 @@ export class PluginCommandHost {
                 rmSync(temporaryRoot, { recursive: true, force: true }); cleaned = true; };
             const issued = { prepared: plan.snapshot, deadlineAt: launch.deadlineAt, credentialMasks: Object.freeze([...launch.credentialMasks]), refreshCredentialMasks: () => refresh?.() ?? [], cleanup: async () => { const state = this.#issued.get(issued)!; if (state.armed)
                     throw Error('plugin_cleanup_requires_closure'); await cleanup(); } };
-            this.#issued.set(issued, { request, policy, prepared: structuredClone(plan.snapshot), deadline: launch.deadlineAt, cleanup, armed: false, consumed: false });
+            const checkManagedSource=request.pluginId==="dws" && request.purpose.startsWith("twin_") && request.generation!==null
+                ? ()=>{if(nativeDwsTwinFingerprint(this.store,request.userId,provider,request.generation!)!=="managed") throw Error("plugin_launch_refused");}
+                : undefined;
+            this.#issued.set(issued, { request, policy, prepared: structuredClone(plan.snapshot), deadline: launch.deadlineAt, cleanup, ...(checkManagedSource?{verifyNative:checkManagedSource}:{}), armed: false, consumed: false });
             return issued;
         }
         catch (e) {
@@ -271,6 +290,7 @@ export class PluginCommandHost {
         try {
             this.#assert(state.request);
             this.#registry.resolveDependencies(state.request.selection);
+            state.verifyNative?.();
             intent = arm();
             state.intent = intent;
             state.armed = true;

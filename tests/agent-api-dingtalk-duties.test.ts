@@ -24,7 +24,8 @@ test("only the owning management key can access a local Agent's DingTalk duty ho
   };
   for(const [service,capability] of [[host,true],[noHost,undefined]] as const){
     const res=await service.handle(new Request("http://localhost/api/agent/v1/meta"));
-    expect((await res!.json() as {capabilities:{dingTalkDuties?:true}}).capabilities.dingTalkDuties).toBe(capability);
+    const caps = (await res!.json() as {capabilities:Record<string,unknown>}).capabilities;
+    for (const key of ["dingTalkDuties", "dingTalkDutyProfiles", "dingTalkDutyOrganizations"]) expect(caps[key]).toBe(capability);
   }
   expect((await api(null,{kind:"list"})).status).toBe(401);
   expect((await api("usage",{kind:"create"})).status).toBe(403);
