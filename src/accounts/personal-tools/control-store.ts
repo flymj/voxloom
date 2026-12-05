@@ -1,3 +1,5 @@
+import { dwsSlotForTaskSource } from "./twin-source-dws.ts";
+import { dwsSlotForIdentity, isDwsSlot, packageForSlot, resolveDwsSlot } from "./dws-connections.ts";
 import { QcaOutboundAdapter, type QcaOutboundOptions } from "./qca-outbound.ts";
 import { log } from "../../observability/logger.ts";
 import {TwinReceipts, type TwinInstanceKnowledgePreparer} from './digital-twin/receipts.ts';
@@ -692,6 +694,9 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "
       }
       // No adoption: a session still marked active belongs to a previous parent process. Its claim
       // stays occupied (nothing proves its processes closed); only the presentable state is fenced.
+      database.exec(`CREATE TABLE IF NOT EXISTS personal_dws_connection_names (
+        user_id TEXT NOT NULL, provider TEXT NOT NULL, generation INTEGER NOT NULL, organization_name TEXT NOT NULL,
+        PRIMARY KEY(user_id,provider), FOREIGN KEY(user_id,provider) REFERENCES personal_accounts(user_id,provider))`);
       if (expireAuth) database.exec("UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE status='active'");
       if (expireAuth) database.exec(`CREATE TABLE IF NOT EXISTS personal_shared_instructions (
         user_id TEXT PRIMARY KEY NOT NULL,
@@ -944,24 +949,34 @@ export class PersonalControlStore {
       return new PluginReferences(this.plugins()).recoverPluginReferences(facts);
     }).immediate();
   }
-  snapshots(): PluginSnapshotStore { return new PluginSnapshotStore(this.#db,this.plugins(),this.installations()); }
+  /** A plugin package stays canonical. Only the host-persisted task source can select a different credential. */
+  pluginCredentialProvider(userId:string,requestId:string,pluginId:string):string {
+    if(pluginId!=="dws")return pluginId;
+    const source=JSON.parse(this.#request(userId,requestId).source_json) as PersonalRequestSource;
+    return dwsSlotForTaskSource(this,userId,source);
+  }
+  snapshots(): PluginSnapshotStore { return new PluginSnapshotStore(this.#db,this.plugins(),this.installations(),(user,request,p)=>this.pluginCredentialProvider(user,request,p)); }
   installations(): PluginInstallationStore {
     return new PluginInstallationStore(this.#db, this.plugins(), this.#isUserEnabled);
   }
   #captureClaim(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, maintenance=false): PluginClaimCapture | null {
-    const installation = this.installations().get(userId,p);
-    const captured = new PluginRegistry(this.plugins()).capture(p);
+    const packageId = packageForSlot(p);
+    const installation = this.installations().get(userId,packageId);
+    const captured = new PluginRegistry(this.plugins()).capture(packageId);
     if (purpose === "health" && (maintenance || !installation.installed || !captured?.commandsReady)) {
       const account = this.#account(userId,p);
       const cleanup = account && this.bindingPluginResources(userId,p,account.generation);
       if (!cleanup) fail("UNAVAILABLE");
       return { ...cleanup, grantGeneration: null };
     }
-    this.installations().assertGrant(userId,p,installation.grantGeneration);
+    this.installations().assertGrant(userId,packageId,installation.grantGeneration);
     if (!captured?.commandsReady) fail("UNAVAILABLE");
     const pkg = this.plugins().version(captured.selection.ref).pkg;
     return { selection: captured.selection, commandsReady: captured.commandsReady,
       grantGeneration: installation.grantGeneration, config: installation.config, capabilities: [...pkg.definition.capabilities] };
+  }
+  providerOfClaim(handle: PersonalProviderClaim): string {
+    const owner = this.#claimOwner(handle); this.#claim(owner); return owner.provider;
   }
   claimPluginResources(handle: PersonalProviderClaim): PluginClaimCapture | null {
     const owner = this.#claimOwner(handle); this.#claim(owner);
@@ -976,7 +991,7 @@ export class PersonalControlStore {
     const capture = this.#captured(owner);
     if (!capture) fail("CONFLICT");
     if (!capture.commandsReady) fail("CONFLICT");
-    if (capture.grantGeneration !== null) this.installations().assertGrant(owner.userId,owner.provider,capture.grantGeneration);
+    if (capture.grantGeneration !== null) this.installations().assertGrant(owner.userId,packageForSlot(owner.provider),capture.grantGeneration);
     else if (owner.purpose !== "health") fail("CONFLICT");
   }
   assertPluginClaim(handle: PersonalProviderClaim): void {
@@ -987,10 +1002,10 @@ export class PersonalControlStore {
   assertPluginLaunch(handle:PersonalProviderClaim,userId:string,pluginId:string,generation:number|null,purpose:'auth'|'health'|'disconnect'|'command'):void {
     const owner=this.#claimOwner(handle);
     this.#decision(owner.userId,undefined,()=>{
-      if(owner.kind||owner.userId!==userId||owner.provider!==pluginId||purpose==='disconnect'||owner.purpose!==(purpose==='command'?'operation':purpose))fail('CONFLICT');
+      if(owner.kind||owner.userId!==userId||packageForSlot(owner.provider)!==pluginId||purpose==='disconnect'||owner.purpose!==(purpose==='command'?'operation':purpose))fail('CONFLICT');
       this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());
       if(purpose==='auth'){const claim=this.#claim(owner);if(!claim.attempt_id)fail('CONFLICT');if(generation===null)fail('CONFLICT');this.#candidate(owner,claim.attempt_id,generation);}
-      else {if(generation===null){if(purpose!=='command'||this.plugins().version(this.#captured(owner)!.selection.ref).pkg.definition.auth!==null)fail('CONFLICT');}else this.#binding(userId,pluginId,generation);if(purpose==='command'){
+      else {if(generation===null){if(purpose!=='command'||this.plugins().version(this.#captured(owner)!.selection.ref).pkg.definition.auth!==null)fail('CONFLICT');}else this.#binding(userId,owner.provider,generation);if(purpose==='command'){
         const claim=this.#claim(owner);if(!claim.consumer_request_id || !claim.consumer_runtime_ticket)fail('CONFLICT');
         this.#consumer(owner,claim.consumer_request_id,claim.consumer_runtime_ticket);if(claim.generation!==generation)fail('CONFLICT');
       }}
@@ -1000,9 +1015,9 @@ export class PersonalControlStore {
   assertTwinStreamLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle);
     this.#decision(userId,undefined,()=>{
-      if(!owner.kind || owner.cleanupOnly || owner.userId!==userId || owner.provider!=="dws" || generation===null) fail("CONFLICT");
-      const claim=this.#grantClaim(owner,"health"); this.#capturedAuthority(owner); this.#binding(userId,"dws",generation);
-      const account=this.#account(userId,"dws")!, authority=this.#db.query<{owner_nonce:string;config_hash:string;generation:number},[string]>("SELECT owner_nonce,config_hash,generation FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(userId);
+      if(!owner.kind || owner.cleanupOnly || owner.userId!==userId || !isDwsSlot(owner.provider) || generation===null) fail("CONFLICT");
+      const claim=this.#grantClaim(owner,"health"); this.#capturedAuthority(owner); this.#binding(userId,owner.provider,generation);
+      const account=this.#account(userId,owner.provider)!, authority=this.#db.query<{owner_nonce:string;config_hash:string;generation:number},[string,string]>("SELECT owner_nonce,config_hash,generation FROM personal_twin_stream_owners WHERE user_id=? AND provider=?").get(userId,owner.provider);
       const selected=this.#twinStreamConfiguration(userId,generation);
       if(claim.generation!==generation || !account.identity_json || !identity || JSON.stringify(validateIdentity(identity))!==account.identity_json || !authority || authority.owner_nonce!==this.#ownerNonce || authority.generation!==generation || authority.config_hash!==selected.hash) fail("CONFLICT");
       const expected=owner.streamSlot==="mention" ? ["event","consume","user_im_message_receive_at","--flatten"] : (()=>{
@@ -1015,16 +1030,16 @@ export class PersonalControlStore {
   assertTwinHistoryLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle),history=owner.twinHistory;
     this.#decision(userId,undefined,()=>{
-      if(!history || owner.userId!==userId || owner.provider!=="dws" || owner.kind || owner.purpose!=="operation" || generation!==history.window.identity.generation || !identity || JSON.stringify(validateIdentity(identity))!==history.identityJson || JSON.stringify(argv)!==JSON.stringify(history.argv)) fail("CONFLICT");
-      const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",generation);
+      if(!history || owner.userId!==userId || !isDwsSlot(owner.provider) || owner.kind || owner.purpose!=="operation" || generation!==history.window.identity.generation || !identity || JSON.stringify(validateIdentity(identity))!==history.identityJson || JSON.stringify(argv)!==JSON.stringify(history.argv)) fail("CONFLICT");
+      const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,owner.provider,generation);
       if(claim.generation!==generation) fail("CONFLICT");if(history.instance)this.twinInstanceCatchup().assertCurrent(history.window);else this.digitalTwins().selfCatchup().assertCurrent(history.window);
     });
   }
   assertTwinSearchLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle), search=this.#twinSearches.get(handle);
     this.#decision(userId,undefined,()=>{
-      if(!search || owner.userId!==userId || owner.provider!=="dws" || owner.kind || owner.purpose!=="operation" || generation!==search.generation || !identity || JSON.stringify(validateIdentity(identity))!==search.identityJson || JSON.stringify(argv)!==JSON.stringify(search.argv)) fail("CONFLICT");
-      const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",generation);
+      if(!search || owner.userId!==userId || !isDwsSlot(owner.provider) || owner.kind || owner.purpose!=="operation" || generation!==search.generation || !identity || JSON.stringify(validateIdentity(identity))!==search.identityJson || JSON.stringify(argv)!==JSON.stringify(search.argv)) fail("CONFLICT");
+      const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,owner.provider,generation);
       if(claim.generation!==generation || (search.kind==="self"?this.#twinSelfConfiguration(userId,generation):this.#twinSearchConfiguration(userId,generation,search.twinId)).hash!==search.configHash) fail("CONFLICT");
     });
   }
@@ -1034,12 +1049,13 @@ export class PersonalControlStore {
       const run=this.#scope(scope), request=this.#request(userId,run.requestId);
       const agent=JSON.parse(request.agent_json), source=JSON.parse(request.source_json);
       if(run.userId!==userId || agent.ownerAccountId!==userId || ["agent","a2a"].includes(source.provider) || authorize()!==true) fail("CONFLICT");
-      this.#binding(userId,"dws",generation);
-      const identityJson=this.#account(userId,"dws")!.identity_json;
+      const slot=dwsSlotForTaskSource(this,userId,source);
+      this.#binding(userId,slot,generation);
+      const identityJson=this.#account(userId,slot)!.identity_json;
       if(!identityJson) fail("CONFLICT");
       const identity=JSON.parse(identityJson);
       if(argv.length!==9 || argv[0]!=="chat" || argv[1]!=="+messages-send" || argv[2]!=="--user" || argv[3]!==identity.subjectId || argv[4]!=="--text" || typeof argv[5]!=="string" || !argv[5].trim() || argv[6]!=="--idempotency-key" || !argv[7] || argv[8]!=="--format=json")fail("INVALID_INPUT");
-      const claim=this.claimProvider(userId,"dws","operation");
+      const claim=this.claimProvider(userId,slot,"operation");
       const owner=this.#claimOwner(claim);
       this.#db.query("UPDATE personal_provider_claims SET consumer_request_id=?,consumer_runtime_ticket=? WHERE ticket=?").run(run.requestId,run.ticket,owner.ticket);
       owner.ownerMessage={generation,identityJson,argv:[...argv],scope,requestId:run.requestId,authorize};
@@ -1049,12 +1065,12 @@ export class PersonalControlStore {
   assertOwnerMessageLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle),send=owner.ownerMessage;
     this.#decision(userId,undefined,()=>{
-      if(!send || owner.userId!==userId || owner.provider!=="dws" || send.generation!==generation || !identity || JSON.stringify(validateIdentity(identity))!==send.identityJson || JSON.stringify(argv)!==JSON.stringify(send.argv) || send.authorize()!==true)fail("CONFLICT");
+      if(!send || owner.userId!==userId || !isDwsSlot(owner.provider) || send.generation!==generation || !identity || JSON.stringify(validateIdentity(identity))!==send.identityJson || JSON.stringify(argv)!==JSON.stringify(send.argv) || send.authorize()!==true)fail("CONFLICT");
       const run=this.#scope(send.scope),request=this.#request(userId,send.requestId);
       this.#boundRuntime(request);
       if(run.requestId!==send.requestId || JSON.parse(request.agent_json).ownerAccountId!==userId)fail("CONFLICT");
-      this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",send.generation);
-      if(this.#account(userId,"dws")!.identity_json!==send.identityJson)fail("CONFLICT");
+      this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,owner.provider,send.generation);
+      if(this.#account(userId,owner.provider)!.identity_json!==send.identityJson)fail("CONFLICT");
     });
   }
   armOwnerMessage(handle:PersonalProviderClaim,generation:number):PersonalProcessIntent {
@@ -1067,8 +1083,8 @@ export class PersonalControlStore {
   assertTwinSendLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle),send=owner.twinSend;
     this.#decision(userId,undefined,()=>{
-      if(!send || owner.userId!==userId || owner.provider!=="dws" || owner.kind || owner.purpose!=="operation" || generation!==send.generation || !identity || JSON.stringify(validateIdentity(identity))!==send.identityJson || JSON.stringify(argv)!==JSON.stringify(send.argv)) fail("CONFLICT");
-      const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",generation);
+      if(!send || owner.userId!==userId || !isDwsSlot(owner.provider) || owner.kind || owner.purpose!=="operation" || generation!==send.generation || !identity || JSON.stringify(validateIdentity(identity))!==send.identityJson || JSON.stringify(argv)!==JSON.stringify(send.argv)) fail("CONFLICT");
+      const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,owner.provider,generation);
       const current=this.#twinSendConfiguration(userId,generation,send.conversationId,send.twinId,send.groupId);
       if(claim.generation!==generation || current.configHash!==send.configHash || current.groupHash!==send.groupHash || send.authorize()!==true) fail("CONFLICT");
     });
@@ -1076,16 +1092,16 @@ export class PersonalControlStore {
   assertTwinStopLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle);
     this.#cleanupDecision(userId,undefined,()=>{
-      const claim=this.#claim(owner), account=this.#account(userId,"dws");
+      const claim=this.#claim(owner), account=this.#account(userId,owner.provider);
       const sub=this.#db.query<{subscription_id:string;stopped_at:number|null},[string]>("SELECT subscription_id,stopped_at FROM personal_twin_stream_subscriptions WHERE ticket=?").get(owner.ticket);
-      if(!owner.kind || owner.userId!==userId || owner.provider!=="dws" || generation!==claim.generation || !account?.identity_json || !identity || JSON.stringify(validateIdentity(identity))!==account.identity_json || !sub || sub.stopped_at!==null || JSON.stringify(argv)!==JSON.stringify(["event","stop",sub.subscription_id])) fail("CONFLICT");
+      if(!owner.kind || owner.userId!==userId || !isDwsSlot(owner.provider) || generation!==claim.generation || !account?.identity_json || !identity || JSON.stringify(validateIdentity(identity))!==account.identity_json || !sub || sub.stopped_at!==null || JSON.stringify(argv)!==JSON.stringify(["event","stop",sub.subscription_id])) fail("CONFLICT");
       this.#allClosed(owner.ticket);
     });
   }
   assertTwinCleanupProbeLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle);
     this.#cleanupDecision(userId,undefined,()=>{
-      const claim=this.#claim(owner),account=this.#account(userId,"dws");
+      const claim=this.#claim(owner),account=this.#account(userId,owner.provider);
       const sub=this.#db.query<{subscription_id:string;stopped_at:number|null},[string]>("SELECT subscription_id,stopped_at FROM personal_twin_stream_subscriptions WHERE ticket=?").get(owner.ticket);
       if(!owner.kind || !owner.cleanupOnly || owner.userId!==userId || generation!==claim.generation || !account?.identity_json || !identity || JSON.stringify(validateIdentity(identity))!==account.identity_json || !sub || sub.stopped_at!==null || !DWS_CONTRACT_PROBES.some(item=>JSON.stringify(item)===JSON.stringify(argv))) fail("CONFLICT");
       this.#allClosed(owner.ticket);
@@ -1111,7 +1127,7 @@ export class PersonalControlStore {
   /** Trusted bootstrap seam; exact legacy resource selection must be supplied, never inferred. */
   retainBindingPluginResources(userId:string,p:PersonalProvider,generation:number,capture:PluginClaimCapture):void {
     this.#cleanupDecision(userId,undefined,()=>{
-      provider(p);integer(generation,1);if(capture.selection.ref.pluginId!==p)fail("INVALID_INPUT");
+      provider(p);integer(generation,1);if(capture.selection.ref.pluginId!==packageForSlot(p))fail("INVALID_INPUT");
       const existing=this.bindingPluginResources(userId,p,generation);
       if(existing && JSON.stringify(existing)!==JSON.stringify(capture))fail("CONFLICT");
       new PluginReferences(this.plugins()).retainResourceSelection({kind:"account_cleanup",id:`${userId}:${p}:${generation}`},capture.selection);
@@ -1281,7 +1297,7 @@ export class PersonalControlStore {
     const row = this.#db.query<AuthSessionRow, [string]>("SELECT * FROM personal_auth_sessions WHERE ticket=?").get(ticket);
     if(row) {
       const resource=this.#db.query<{capture_json:string},[string]>("SELECT capture_json FROM personal_plugin_claim_resources WHERE ticket=?").get(ticket);
-      if(resource){const c=JSON.parse(resource.capture_json) as PluginClaimCapture;if(c.grantGeneration===null)fail("CONFLICT");this.installations().assertGrant(row.user_id,row.provider,c.grantGeneration);}
+      if(resource){const c=JSON.parse(resource.capture_json) as PluginClaimCapture;if(c.grantGeneration===null)fail("CONFLICT");this.installations().assertGrant(row.user_id,packageForSlot(row.provider),c.grantGeneration);}
     }
     if (row && (row.status !== "active" || (time !== undefined && time >= row.deadline))) fail("CONFLICT");
     return row;
@@ -1389,12 +1405,19 @@ export class PersonalControlStore {
       this.#runActionGrant(row,descriptor);
     });
   }
+  /** The catalog, policies and plugin snapshots name a package. The immutable action/account/operation FK chain names its physical credential. */
+  #actionSlot(row: RequestRow, provider: PersonalProvider): PersonalProvider {
+    const pkg = packageForSlot(provider);
+    const slot = this.pluginCredentialProvider(row.user_id, row.request_id, pkg);
+    if (provider !== pkg && provider !== slot) fail("CONFLICT");
+    return slot;
+  }
   #runActionGrant(row:RequestRow,descriptor:FrozenAction):void {
     const entry=this.snapshots().assertGrant(row.request_id,descriptor.provider);
     if(entry.accountGeneration===null || this.plugins().version(entry.ref).pkg.definition.auth===null)fail("CONFLICT");
-    const pin=this.#pin(row.request_id,descriptor.provider);
+    const pin=this.#pin(row.request_id,this.#actionSlot(row,descriptor.provider));
     if(pin.generation!==entry.accountGeneration)fail("CONFLICT");
-    const account=this.#binding(row.user_id,descriptor.provider,entry.accountGeneration);
+    const account=this.#binding(row.user_id,pin.provider,entry.accountGeneration);
     if(!samePrincipal(pin.identity_json,JSON.stringify(account.identity)))fail("CONFLICT");
     new PluginRegistry(this.plugins()).resolveDependencies({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef});
   }
@@ -1405,7 +1428,7 @@ export class PersonalControlStore {
     if (isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) fail("CONFLICT");
     this.#runActionGrant(row,descriptor);
     if (pin.generation === null) fail("CONFLICT");
-    const account = this.#binding(row.user_id, descriptor.provider, pin.generation);
+    const account = this.#binding(row.user_id, pin.provider, pin.generation);
     if (!samePrincipal(pin.identity_json, JSON.stringify(account.identity))
       || !account.capabilities.some((c) => c.id === descriptor.requiredCapability && c.ready)) fail("CONFLICT");
   }
@@ -1421,14 +1444,14 @@ export class PersonalControlStore {
   #activeOperation(row: RequestRow, operation: OperationRow, parked = false): void {
     if (parked) this.#live(row); else this.#boundRuntime(row);
     const descriptor = this.#operationDescriptor(row, operation);
-    const pin = this.#pin(row.request_id, descriptor.provider);
+    const pin = this.#pin(row.request_id, this.#actionSlot(row, descriptor.provider));
     this.#usable(row, descriptor, pin);
     if (operation.runtime_json !== row.runtime_json || operation.binding_generation !== pin.generation
       || operation.identity_json !== pin.identity_json) fail("CONFLICT");
   }
   #operationDescriptor(row: RequestRow, operation: OperationRow): FrozenAction {
     const descriptor = this.#descriptor(row, operation.action_id);
-    if (operation.provider !== descriptor.provider || operation.catalog_revision !== row.catalog_revision
+    if (operation.provider !== this.#actionSlot(row, descriptor.provider) || operation.catalog_revision !== row.catalog_revision
       || operation.descriptor_json !== JSON.stringify(descriptor) || operation.approval_class !== descriptor.approvalClass) fail("CONFLICT");
     // Re-derive every business tuple field from the catalog, never trust a persisted/caller effect.
     let prepared;
@@ -1503,7 +1526,9 @@ export class PersonalControlStore {
     const assignment=this.#boundRuntime(request), runtime=this.#runtimeResource(request).claim;
     if(runtimeTicket!==undefined && runtime.ticket!==runtimeTicket || processGeneration!==undefined && assignment.processGeneration!==processGeneration)fail("CONFLICT");
     if(claim.consumer_request_id!==null && (claim.consumer_request_id!==requestId || claim.consumer_runtime_ticket!==runtime.ticket))fail("CONFLICT");
-    const entry=this.snapshots().assertGrant(requestId,owner.provider), capture=this.#captured(owner);
+    const plugin=packageForSlot(owner.provider);
+    if(this.pluginCredentialProvider(owner.userId,requestId,plugin)!==owner.provider)fail("CONFLICT");
+    const entry=this.snapshots().assertGrant(requestId,plugin), capture=this.#captured(owner);
     if(entry.commandBindings.length===0 || entry.accountGeneration!==claim.generation || !capture || capture.grantGeneration!==entry.installationGrantGeneration
       || JSON.stringify(capture.selection)!==JSON.stringify({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef})
       || JSON.stringify(capture.config)!==JSON.stringify(entry.config))fail("CONFLICT");
@@ -1536,7 +1561,9 @@ export class PersonalControlStore {
       provider(p);
       const scope=runScope===undefined?null:this.#scope(runScope);
       if(scope && (scope.userId!==userId || purpose!=="operation"))fail("CONFLICT");
-      const entry=scope?this.snapshots().assertGrant(scope.requestId,p):null;
+      const plugin=packageForSlot(p);
+      if(scope){const bound=this.pluginCredentialProvider(userId,scope.requestId,plugin);if(p!==plugin && p!==bound)fail("CONFLICT");p=bound;}
+      const entry=scope?this.snapshots().assertGrant(scope.requestId,plugin):null;
       const authless=entry!==null&&this.plugins().version(entry.ref).pkg.definition.auth===null;
       if(entry && ((!authless && entry.accountGeneration===null) || (authless && entry.accountGeneration!==null) || entry.commandBindings.length===0))fail("CONFLICT");
       const capture:PluginClaimCapture|null=entry?{selection:{ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef},commandsReady:true,grantGeneration:entry.installationGrantGeneration,config:entry.config,capabilities:[...this.plugins().version(entry.ref).pkg.definition.capabilities]}:this.#captureClaim(userId,p,purpose,maintenance);
@@ -1578,7 +1605,7 @@ export class PersonalControlStore {
     }
   }
   #twinSearchConfiguration(userId:string,generation:number,twinId?:string) {
-    const config=twinId===undefined?this.digitalTwins().getConfig(userId):new TwinInstances(this.#db,this.#isUserEnabled).get(userId,twinId), account=this.#account(userId,"dws");
+    const config=twinId===undefined?this.digitalTwins().getConfig(userId):new TwinInstances(this.#db,this.#isUserEnabled).get(userId,twinId), account=this.#account(userId,this.#dwsSlot(userId,generation));
     if(twinId===undefined) {const id=this.digitalTwins().legacyDefaultId(userId);const legacy=id?new TwinInstances(this.#db,this.#isUserEnabled).get(userId,id):null;if(!legacy || legacy.archivedAt!==null)fail("CONFLICT");}
     if(!config || ("archivedAt" in config && config.archivedAt!==null) || !account?.identity_json) fail("CONFLICT");
     const principal=JSON.parse(account.identity_json) as PersonalExternalIdentity;
@@ -1586,15 +1613,15 @@ export class PersonalControlStore {
     return {hash:snapshotHash(config),identityJson:account.identity_json};
   }
   #twinSelfConfiguration(userId:string,generation:number) {
-    const selected=this.#twinStreamConfiguration(userId,generation),account=this.#account(userId,"dws");
+    const selected=this.#twinStreamConfiguration(userId,generation),account=this.#account(userId,this.#dwsSlot(userId,generation));
     if(!account?.identity_json)fail("CONFLICT");return {hash:selected.hash,identityJson:account.identity_json};
   }
   claimTwinHistory(window:TwinCatchupWindow,mode:"messages"|"schema"="messages"):PersonalProviderClaim {
     if(mode!=="messages"&&mode!=="schema")fail("INVALID_INPUT");
     const frozen=JSON.parse(JSON.stringify(window)) as TwinCatchupWindow,userId=frozen.identity.ownerAccountId,generation=frozen.identity.generation;
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation);this.digitalTwins().selfCatchup().assertCurrent(frozen);
-      const config=this.#twinSearchConfiguration(userId,generation),claim=this.claimProvider(userId,"dws","operation");
+      const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation);this.digitalTwins().selfCatchup().assertCurrent(frozen);
+      const config=this.#twinSearchConfiguration(userId,generation),claim=this.claimProvider(userId,providerSlot,"operation");
       this.#claimOwner(claim).twinHistory={window:frozen,argv:mode==="schema"?["schema","--cli-path","chat +chat-messages","--compact"]:historyArgv(frozen),identityJson:config.identityJson};return claim;
     });
   }
@@ -1603,8 +1630,8 @@ export class PersonalControlStore {
     const frozen=JSON.parse(JSON.stringify(window)) as import('./digital-twin/instance-catchup-store.ts').TwinInstanceCatchupWindow,userId=frozen.identity.ownerAccountId,generation=frozen.identity.generation;
     if(from<frozen.from||to>frozen.to||to<=from||to-from>300000)fail('CONFLICT');
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,'dws',generation);this.twinInstanceCatchup().assertCurrent(frozen);
-      const config=this.#twinSearchConfiguration(userId,generation,frozen.twinId),claim=this.claimProvider(userId,'dws','operation');
+      const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation);this.twinInstanceCatchup().assertCurrent(frozen);
+      const config=this.#twinSearchConfiguration(userId,generation,frozen.twinId),claim=this.claimProvider(userId,providerSlot,'operation');
       this.#claimOwner(claim).twinHistory={window:frozen,argv:mode==='schema'?['schema','--cli-path','chat +chat-messages','--compact']:historyArgv({...frozen,from,to}),identityJson:config.identityJson,instance:true};return claim;
     });
   }
@@ -1618,8 +1645,8 @@ export class PersonalControlStore {
   claimTwinSearch(userId:string,generation:number,query:string,twinId?:string):PersonalProviderClaim {
     if(typeof query!=="string" || !query.trim() || query.length>512 || /[\x00-\x1f\x7f]/.test(query)) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
-      const claim=this.claimProvider(userId,"dws","operation");
+      const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
+      const claim=this.claimProvider(userId,providerSlot,"operation");
       const argv=["chat","+chat-search","--query",query,"--page-all","--page-limit","10","-f","json"];
       this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);this.#claimOwner(claim).twinSearchKind="search";if(twinId!==undefined)this.#claimOwner(claim).twinSearchTwinId=twinId;
       this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv,kind:"search",...(twinId===undefined?{}:{twinId})});
@@ -1630,8 +1657,8 @@ export class PersonalControlStore {
   claimTwinCard(userId:string,generation:number,twinId:string,argv:readonly string[]):PersonalProviderClaim {
     if(typeof twinId!=="string" || !twinId || twinId.length>128 || !Array.isArray(argv) || argv.length<2 || argv.some(value=>typeof value!=="string" || value.length>32768 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) || argv[0]!=="chat" || (argv[1]!=="+messages-send-card" && argv[1]!=="+messages-update-card")) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
-      const claim=this.claimProvider(userId,"dws","operation");
+      const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
+      const claim=this.claimProvider(userId,providerSlot,"operation");
       const frozen=[...argv];this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(frozen);this.#claimOwner(claim).twinSearchKind="card";this.#claimOwner(claim).twinSearchTwinId=twinId;
       this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv:frozen,kind:"card",twinId});
       return claim;
@@ -1640,17 +1667,17 @@ export class PersonalControlStore {
   /** Report only a locally observed ordinary-claim conflict before the probe is armed. */
   claimTwinSendProbe(userId:string,generation:number):PersonalProviderClaim {
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation);
-      if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND claim_kind='ordinary'").get(userId)) throw new TwinSendBusyError();
-      return this.claimProvider(userId,"dws","health");
+      const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation);
+      if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL AND claim_kind='ordinary'").get(userId,providerSlot)) throw new TwinSendBusyError();
+      return this.claimProvider(userId,providerSlot,"health");
     });
   }
   /** Exact current-principal lookup only; this is an operation claim, not health authority. */
   claimTwinSelf(userId:string,generation:number):PersonalProviderClaim {
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation); const config=this.#twinSelfConfiguration(userId,generation);
+      const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation); const config=this.#twinSelfConfiguration(userId,generation);
       const principal=JSON.parse(config.identityJson) as PersonalExternalIdentity;
-      const claim=this.claimProvider(userId,"dws","operation");
+      const claim=this.claimProvider(userId,providerSlot,"operation");
       const argv=["contact","user","search","--query",principal.subjectId,"--format","json"];
       this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);this.#claimOwner(claim).twinSearchKind="self";
       this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv,kind:"self"});
@@ -1672,13 +1699,13 @@ export class PersonalControlStore {
     for(const value of [input.conversationId,input.replyToMessageId,input.expectedSenderId,input.idempotencyKey]) if(typeof value!=="string" || !value || value.length>512 || /[\x00-\x1f\x7f]/.test(value)) fail("INVALID_INPUT");
     if(typeof input.text!=="string" || !input.text.trim() || input.text.length>32768 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(input.text)) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation);
+      const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId,providerSlot,generation);
       const draft=twinId===undefined?null:this.digitalTwins().deliveryDraft(input.idempotencyKey);
       if(twinId!==undefined && (!draft || draft.authority.version!==2 || draft.authority.twinId!==twinId || draft.authority.identity.ownerAccountId!==userId || draft.authority.conversationId!==input.conversationId || draft.authority.triggerMessageId!==input.replyToMessageId || draft.authority.senderId!==input.expectedSenderId))fail("CONFLICT");
       const groupId=draft?.authority.groupId;const config=this.#twinSendConfiguration(userId,generation,input.conversationId,twinId,groupId);
       if(authorize()!==true) fail("CONFLICT");
-      if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND claim_kind='ordinary'").get(userId)) throw new TwinSendBusyError();
-      const claim=this.claimProvider(userId,"dws","operation");
+      if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL AND claim_kind='ordinary'").get(userId,providerSlot)) throw new TwinSendBusyError();
+      const claim=this.claimProvider(userId,providerSlot,"operation");
       const argv=["chat","+messages-reply","--group",input.conversationId,"--message-id",input.replyToMessageId,"--content",input.text,"--idempotency-key",input.idempotencyKey];
       this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,senderHash:snapshotHash(input.expectedSenderId),argv,authorize,...(twinId===undefined?{}:{twinId}),...(groupId===undefined?{}:{groupId})};
       return claim;
@@ -1699,7 +1726,7 @@ export class PersonalControlStore {
     });
   }
   #twinStreamConfiguration(userId: string, generation: number) {
-    const account=this.#account(userId,"dws");if(!account?.identity_json || account.generation!==generation || account.state!=="connected")fail("CONFLICT");
+    const account=this.#account(userId,this.#dwsSlot(userId,generation));if(!account?.identity_json || account.generation!==generation || account.state!=="connected")fail("CONFLICT");
     const principal=JSON.parse(account.identity_json) as PersonalExternalIdentity;
     const ident=JSON.stringify({ownerAccountId:userId,organizationId:principal.organizationId,subjectId:principal.subjectId,generation});
     const groups=this.#db.query<{conversationId:string},[string,string]>(`SELECT DISTINCT g.conversation_id AS conversationId FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id WHERE g.owner=? AND i.owner=g.owner AND g.identity_json=? AND g.enabled=1 AND i.enabled=1 AND i.archived_at IS NULL AND i.identity_json=g.identity_json ORDER BY g.conversation_id LIMIT 501`).all(userId,ident);
@@ -1709,27 +1736,27 @@ export class PersonalControlStore {
   /** One private owner with one child per selected group and one at-me child. */
   claimTwinStream(userId: string, generation: number): { readonly groups: readonly {readonly conversationId:string;readonly claim:PersonalProviderClaim}[]; readonly mention: PersonalProviderClaim } {
     return this.#decision(userId, undefined, (time) => {
-      integer(generation, 1); this.#binding(userId, "dws", generation);
-      const account = this.#account(userId, "dws")!;
-      if (account.attempt_id !== null || this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND (claim_kind<>'ordinary' OR purpose<>'operation') AND NOT (claim_kind='ordinary' AND purpose='health')").get(userId)) fail("CONFLICT");
-      if(this.#db.query("SELECT 1 FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(userId)) fail("CONFLICT");
+      integer(generation, 1); const providerSlot=this.#dwsSlot(userId,generation); this.#binding(userId, providerSlot, generation);
+      const account = this.#account(userId, providerSlot)!;
+      if (account.attempt_id !== null || this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL AND (claim_kind<>'ordinary' OR purpose<>'operation') AND NOT (claim_kind='ordinary' AND purpose='health')").get(userId,providerSlot)) fail("CONFLICT");
+      if(this.#db.query("SELECT 1 FROM personal_twin_stream_owners WHERE user_id=? AND provider=?").get(userId,providerSlot)) fail("CONFLICT");
       const selected=this.#twinStreamConfiguration(userId,generation);
-      this.#db.query("INSERT INTO personal_twin_stream_owners VALUES(?,'dws',?,?,?)").run(userId,this.#ownerNonce,generation,selected.hash);
-      const capture = this.#captureClaim(userId, "dws", "operation");
+      this.#db.query("INSERT INTO personal_twin_stream_owners VALUES(?,?,?,?,?)").run(userId,providerSlot,this.#ownerNonce,generation,selected.hash);
+      const capture = this.#captureClaim(userId, providerSlot, "operation");
       if (!capture || capture.grantGeneration === null) fail("CONFLICT");
-      const previous = this.#db.query<{counter:number},[string]>("SELECT counter FROM personal_twin_stream_fences WHERE user_id=? AND provider='dws'").get(userId);
+      const previous = this.#db.query<{counter:number},[string,string]>("SELECT counter FROM personal_twin_stream_fences WHERE user_id=? AND provider=?").get(userId,providerSlot);
       let counter = previous?.counter ?? 0;
       const handles: PersonalProviderClaim[] = [];
       const slots=[...selected.groups.map(group=>({conversationId:group.conversationId,slot:`group:${snapshotHash(group.conversationId)}`})),{conversationId:null,slot:"mention"}];
       for (const {slot} of slots) {
         counter = next(counter); if(counter > 4503599627370495) fail("CONFLICT"); const ticket = randomUUID();
-        this.#db.query("INSERT INTO personal_twin_stream_fences(user_id,provider,counter) VALUES(?,'dws',?) ON CONFLICT(user_id,provider) DO UPDATE SET counter=excluded.counter").run(userId,counter);
-        this.#db.query("INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,generation,created_at,claim_kind,stream_slot) VALUES(?,?,?,'dws',?,'health','reserved',?,?,'twin_stream',?)")
-          .run(ticket,this.#ownerNonce,userId,9007199254740991-counter,generation,time,slot);
+        this.#db.query("INSERT INTO personal_twin_stream_fences(user_id,provider,counter) VALUES(?,?,?) ON CONFLICT(user_id,provider) DO UPDATE SET counter=excluded.counter").run(userId,providerSlot,counter);
+        this.#db.query("INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,generation,created_at,claim_kind,stream_slot) VALUES(?,?,?,?,?,'health','reserved',?,?,'twin_stream',?)")
+          .run(ticket,this.#ownerNonce,userId,providerSlot,9007199254740991-counter,generation,time,slot);
         this.#db.query("INSERT INTO personal_plugin_claim_resources VALUES(?,?)").run(ticket,JSON.stringify(capture));
         new PluginReferences(this.plugins()).retainResourceSelection({kind:"run",id:ticket},capture.selection);
         const handle = Object.freeze({}) as PersonalProviderClaim;
-        this.#claims.set(handle,{ticket,userId,provider:"dws",fence:9007199254740991-counter,purpose:"health",kind:"twin_stream",streamSlot:slot}); handles.push(handle);
+        this.#claims.set(handle,{ticket,userId,provider:providerSlot,fence:9007199254740991-counter,purpose:"health",kind:"twin_stream",streamSlot:slot}); handles.push(handle);
       }
       const pair = Object.freeze({groups:Object.freeze(selected.groups.map((group,index)=>Object.freeze({conversationId:group.conversationId,claim:handles[index]!}))),mention:handles[handles.length-1]!});
       this.#twinStreams.set(pair,handles); return pair;
@@ -1739,12 +1766,12 @@ export class PersonalControlStore {
     const owner = this.#claimOwner(handle);
     if (!owner.kind || owner.cleanupOnly) fail("INVALID_INPUT");
     return this.#decision(owner.userId, undefined, (time) => {
-      const claim=this.#grantClaim(owner,"health"); this.#capturedAuthority(owner); this.#binding(owner.userId,"dws",generation);
+      const claim=this.#grantClaim(owner,"health"); this.#capturedAuthority(owner); this.#binding(owner.userId,owner.provider,generation);
       if(claim.generation!==generation) fail("CONFLICT");
       // Subscription proof belongs to this single consume intent, never to a later child on the same ticket.
       if(this.#db.query("SELECT 1 FROM personal_process_intents WHERE ticket=? AND json_extract(snapshot_json,'$.kind')='twin_stream'").get(owner.ticket)) fail("CONFLICT");
-      const identityJson=this.#account(owner.userId,"dws")!.identity_json!;
-      const authority=this.#db.query<{owner_nonce:string;config_hash:string},[string]>("SELECT owner_nonce,config_hash FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(owner.userId);
+      const identityJson=this.#account(owner.userId,owner.provider)!.identity_json!;
+      const authority=this.#db.query<{owner_nonce:string;config_hash:string},[string,string]>("SELECT owner_nonce,config_hash FROM personal_twin_stream_owners WHERE user_id=? AND provider=?").get(owner.userId,owner.provider);
       if(!authority || authority.owner_nonce!==this.#ownerNonce || authority.config_hash!==this.#twinStreamConfiguration(owner.userId,generation).hash || !owner.streamSlot) fail("CONFLICT");
       return this.#arm(owner,{kind:"twin_stream",generation,identityJson,slot:owner.streamSlot,configHash:authority.config_hash},time);
     });
@@ -1801,23 +1828,31 @@ export class PersonalControlStore {
         this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='released',released_at=? WHERE ticket=? AND released_at IS NULL").run(time,owner.ticket).changes);
         new PluginReferences(this.plugins()).releasePluginRefs({kind:"run",id:owner.ticket});
       }
-      this.#changed(this.#db.query("DELETE FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws' AND owner_nonce=?").run(owners[0]!.userId,this.#ownerNonce).changes);
+      this.#changed(this.#db.query("DELETE FROM personal_twin_stream_owners WHERE user_id=? AND provider=? AND owner_nonce=?").run(owners[0]!.userId,owners[0]!.provider,this.#ownerNonce).changes);
     });
-    this.#twinRecoveryOwners.delete(owners[0]!.userId);
+    this.#twinRecoveryOwners.delete(JSON.stringify([owners[0]!.userId,owners[0]!.provider]));
   }
   /** Restore only cleanup authority after every prior consumer/helper is independently closed. */
   twinRecoveryOwners(): string[] {
-    return this.#db.query<{owner:string}, []>("SELECT user_id AS owner FROM personal_twin_stream_owners WHERE provider='dws' UNION SELECT owner FROM twin_instances UNION SELECT json_extract(identity_json,'$.ownerAccountId') AS owner FROM twin_active_tasks UNION SELECT owner FROM twin_drafts ORDER BY owner").all().map(row => row.owner).filter(owner => typeof owner === "string" && owner.length > 0);
+    return this.#db.query<{owner:string}, []>("SELECT user_id AS owner FROM personal_twin_stream_owners UNION SELECT c.user_id AS owner FROM personal_provider_claims c JOIN personal_process_intents i ON i.ticket=c.ticket WHERE c.released_at IS NULL AND json_extract(i.snapshot_json,'$.kind')='twin_send' UNION SELECT owner FROM twin_instances UNION SELECT json_extract(identity_json,'$.ownerAccountId') AS owner FROM twin_active_tasks UNION SELECT owner FROM twin_drafts ORDER BY owner").all().map(row => row.owner).filter(owner => typeof owner === "string" && owner.length > 0);
   }
-  hasTwinStreamOwner(userId: string): boolean {
-    return !!this.#db.query("SELECT 1 FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(userId);
+  twinStreamProviders(userId:string):string[] {
+    return this.#db.query<{provider:string},[string]>("SELECT provider FROM personal_twin_stream_owners WHERE user_id=? ORDER BY provider").all(userId).map(row=>row.provider).filter(isDwsSlot);
   }
-  restoreTwinCleanup(userId:string):{pair:object;generation:number;identity:PersonalExternalIdentity;claims:Array<{claim:PersonalProviderClaim;subscriptionId:string}>} {
+  twinRecoverySlots(userId:string):string[] {
+    const send=this.#db.query<{provider:string},[string]>("SELECT DISTINCT c.provider FROM personal_provider_claims c JOIN personal_process_intents i ON i.ticket=c.ticket WHERE c.user_id=? AND c.released_at IS NULL AND json_extract(i.snapshot_json,'$.kind')='twin_send'").all(userId);
+    return [...new Set([...this.twinStreamProviders(userId),...send.map(r=>r.provider).filter(isDwsSlot)])].sort();
+  }
+  hasTwinStreamOwner(userId: string,providerSlot="dws"): boolean {
+    return !!this.#db.query("SELECT 1 FROM personal_twin_stream_owners WHERE user_id=? AND provider=?").get(userId,providerSlot);
+  }
+  restoreTwinCleanup(userId:string,providerSlot="dws"):{pair:object;generation:number;identity:PersonalExternalIdentity;claims:Array<{claim:PersonalProviderClaim;subscriptionId:string}>} {
+    if (!isDwsSlot(providerSlot)) fail("INVALID_INPUT");
     const restored=this.#cleanupDecision(userId,undefined,time=>{
-      const owner=this.#db.query<{owner_nonce:string;generation:number},[string]>("SELECT owner_nonce,generation FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(userId);
-      if(!owner || (owner.owner_nonce===this.#ownerNonce && !this.#twinRecoveryOwners.has(userId))) fail("CONFLICT");
-      const account=this.#account(userId,"dws");if(!account?.identity_json || !(account.generation===owner.generation || (account.state==="revoking" && account.generation>owner.generation))) fail("CONFLICT");
-      const rows=this.#db.query<ClaimRow,[string]>("SELECT * FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND claim_kind='twin_stream' AND released_at IS NULL ORDER BY stream_slot").all(userId);
+      const owner=this.#db.query<{owner_nonce:string;generation:number},[string,string]>("SELECT owner_nonce,generation FROM personal_twin_stream_owners WHERE user_id=? AND provider=?").get(userId,providerSlot);
+      if(!owner || (owner.owner_nonce===this.#ownerNonce && !this.#twinRecoveryOwners.has(JSON.stringify([userId,providerSlot])))) fail("CONFLICT");
+      const account=this.#account(userId,providerSlot);if(!account?.identity_json || !(account.generation===owner.generation || (account.state==="revoking" && account.generation>owner.generation))) fail("CONFLICT");
+      const rows=this.#db.query<ClaimRow,[string,string]>("SELECT * FROM personal_provider_claims WHERE user_id=? AND provider=? AND claim_kind='twin_stream' AND released_at IS NULL ORDER BY stream_slot").all(userId,providerSlot);
       if(!rows.length || rows.some(row=>row.owner_nonce!==rows[0]!.owner_nonce || row.generation!==owner.generation || !row.stream_slot)) fail("CONFLICT");
       const open:IntentRow[]=[];let sawConsumer=false, sawIntent=false;
       for(const row of rows) {
@@ -1844,10 +1879,10 @@ export class PersonalControlStore {
       }
       for(const intent of open) this.#changed(this.#db.query("UPDATE personal_process_intents SET phase='closed',closed_at=? WHERE nonce=? AND closed_at IS NULL").run(time,intent.nonce).changes);
       for(const row of rows) this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='reserved' WHERE ticket=? AND owner_nonce=? AND released_at IS NULL").run(row.ticket,row.owner_nonce).changes);
-      this.#changed(this.#db.query("UPDATE personal_twin_stream_owners SET owner_nonce=? WHERE user_id=? AND provider='dws' AND owner_nonce=?").run(this.#ownerNonce,userId,owner.owner_nonce).changes);
+      this.#changed(this.#db.query("UPDATE personal_twin_stream_owners SET owner_nonce=? WHERE user_id=? AND provider=? AND owner_nonce=?").run(this.#ownerNonce,userId,providerSlot,owner.owner_nonce).changes);
       const handles=rows.map(row=>{
         const handle=Object.freeze({}) as PersonalProviderClaim;
-        this.#claims.set(handle,{ticket:row.ticket,userId,provider:"dws",fence:row.fence,purpose:"health",kind:"twin_stream",streamSlot:row.stream_slot!,cleanupOnly:true,recoveredOwnerNonce:row.owner_nonce});return handle;
+        this.#claims.set(handle,{ticket:row.ticket,userId,provider:providerSlot,fence:row.fence,purpose:"health",kind:"twin_stream",streamSlot:row.stream_slot!,cleanupOnly:true,recoveredOwnerNonce:row.owner_nonce});return handle;
       });
       const pair=Object.freeze({});this.#twinStreams.set(pair,handles);
       const claims=rows.flatMap((row,index)=>{
@@ -1856,7 +1891,7 @@ export class PersonalControlStore {
       });
       return {pair,generation:owner.generation,identity:JSON.parse(account.identity_json) as PersonalExternalIdentity,claims};
     });
-    this.#twinRecoveryOwners.add(userId);return restored;
+    this.#twinRecoveryOwners.add(JSON.stringify([userId,providerSlot]));return restored;
   }
   armCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number, now?: number): PersonalProcessIntent {
     const owner = this.#claimOwner(handle);
@@ -1950,8 +1985,8 @@ export class PersonalControlStore {
       const send=owner.claim.ownerMessage;
       if(!send || snapshotHash(send.argv)!==snapshot.argvHash || send.requestId!==snapshot.requestId || send.identityJson!==snapshot.identityJson)fail("CONFLICT");
       this.#scope(send.scope);this.#boundRuntime(this.#request(owner.claim.userId,send.requestId));
-      this.#binding(owner.claim.userId,"dws",snapshot.generation);
-      if(this.#account(owner.claim.userId,"dws")!.identity_json!==snapshot.identityJson || send.authorize()!==true)fail("CONFLICT");
+      this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);
+      if(this.#account(owner.claim.userId,owner.claim.provider)!.identity_json!==snapshot.identityJson || send.authorize()!==true)fail("CONFLICT");
     } else if(snapshot.kind==="twin_history") {
       const history=owner.claim.twinHistory,account=this.#account(owner.claim.userId,owner.claim.provider);
       if(!history || owner.claim.kind || !account || account.identity_json!==snapshot.identityJson || snapshotHash(history.argv)!==snapshot.argvHash || snapshotHash(history.window)!==snapshotHash(snapshot.window))fail("CONFLICT");
@@ -1967,7 +2002,7 @@ export class PersonalControlStore {
       this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);
     } else if(snapshot.kind==="twin_stream") {
       const account=this.#account(owner.claim.userId,owner.claim.provider);
-      const stream=this.#db.query<{owner_nonce:string;config_hash:string;generation:number},[string]>("SELECT owner_nonce,config_hash,generation FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(owner.claim.userId);
+      const stream=this.#db.query<{owner_nonce:string;config_hash:string;generation:number},[string,string]>("SELECT owner_nonce,config_hash,generation FROM personal_twin_stream_owners WHERE user_id=? AND provider=?").get(owner.claim.userId,owner.claim.provider);
       const selected=this.#twinStreamConfiguration(owner.claim.userId,snapshot.generation);
       if(!owner.claim.kind || snapshot.slot !== owner.claim.streamSlot || !account || account.identity_json!==snapshot.identityJson || !stream || stream.owner_nonce!==this.#ownerNonce || stream.generation!==snapshot.generation || stream.config_hash!==snapshot.configHash || selected.hash!==snapshot.configHash || (snapshot.slot!=="mention" && !selected.groups.some(g=>`group:${snapshotHash(g.conversationId)}`===snapshot.slot))) fail("CONFLICT");
       this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);
@@ -2091,6 +2126,15 @@ export class PersonalControlStore {
       provider(p);
       if (typeof lifetimeMs !== "number" || !Number.isSafeInteger(lifetimeMs) || lifetimeMs < 1 || lifetimeMs > AUTH_SESSION_MAX_MS) fail("INVALID_INPUT");
       this.#expireDue(userId, time);
+      if (p!=="dws" && isDwsSlot(p) && !this.#account(userId,p)?.identity_json) {
+        // Only one unbound additional enrollment per owner, including cross-process starts.
+        const pending=this.#db.query<{provider:string},[string]>("SELECT s.provider FROM personal_auth_sessions s JOIN personal_accounts a ON a.user_id=s.user_id AND a.provider=s.provider WHERE s.user_id=? AND s.status='active' AND a.identity_json IS NULL").all(userId);
+        if (pending.some(row=>row.provider!=="dws" && isDwsSlot(row.provider))) fail("CONFLICT");
+        const ids=new Set(this.plugins().versions().filter(v=>v.visible).map(v=>v.pkg.ref.pluginId));
+        for (const i of this.installations().listInstalled(userId)) ids.add(i.pluginId);
+        for (const a of this.accounts(userId)) if (a.identity || this.liveAuthSession(userId,a.provider,time)) ids.add(a.provider);
+        if (!ids.has(p) && ids.size>=256) fail("CONFLICT"); // public plugin catalog maximum
+      }
       const claim = this.claimProvider(userId, p, "auth", time);
       const attemptId = randomUUID(); const sessionId = randomUUID();
       const { generation } = this.beginCandidate(claim, attemptId, time);
@@ -2248,6 +2292,25 @@ export class PersonalControlStore {
   currentBinding(userId: string, p: PersonalProvider, expectedGeneration: number): PersonalAccountView {
     return this.#decision(userId, undefined, () => this.#binding(userId, provider(p), integer(expectedGeneration, 1)));
   }
+  dwsOrganizationName(userId:string,slot:string,generation:number):string | null {
+    return this.#decision(userId,undefined,()=>{
+      if (!isDwsSlot(slot)) fail("INVALID_INPUT");
+      this.#binding(userId,slot,integer(generation,1));
+      return this.#db.query<{name:string},[string,string,number]>("SELECT organization_name AS name FROM personal_dws_connection_names WHERE user_id=? AND provider=? AND generation=?").get(userId,slot,generation)?.name ?? null;
+    });
+  }
+  #nextAccountGeneration(userId:string,p:PersonalProvider,row:AccountRow):number {
+    if (!isDwsSlot(p)) return next(row.counter);
+    // The transaction reserves a single monotonic generation space for all DWS slots of this owner.
+    const counters=this.#db.query<{provider:string;counter:number},[string]>("SELECT provider,counter FROM personal_accounts WHERE user_id=?").all(userId);
+    return next(counters.reduce((highest,account)=>isDwsSlot(account.provider)?Math.max(highest,account.counter):highest,0));
+  }
+  #dwsSlot(userId:string,generation:number):string {
+    const rows=this.accounts(userId), row=rows.find(r=>isDwsSlot(r.provider) && r.state==="connected" && r.generation===generation);
+    if (!row?.identity?.organizationId) fail("CONFLICT");
+    if (rows.filter(r=>isDwsSlot(r.provider) && r.state==="connected" && r.generation===generation).length!==1) fail("CONFLICT");
+    return resolveDwsSlot(rows,{ownerAccountId:userId,subjectId:row.identity.subjectId,organizationId:row.identity.organizationId,generation}) ?? fail("CONFLICT");
+  }
   /** Claim-owned candidate only; never silently supersedes an unresolved attempt. */
   beginCandidate(handle: PersonalProviderClaim, attemptId: string, now?: number): PersonalCandidate {
     const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
@@ -2255,7 +2318,7 @@ export class PersonalControlStore {
       text(attemptId); const claim = this.#grantClaim(owner, "auth"); this.#capturedAuthority(owner); this.#allClosed(owner.ticket);
       const row = this.#account(userId, p);
       if (!row || row.attempt_id !== null || claim.attempt_id !== null) fail("CONFLICT");
-      const generation = next(row.counter);
+      const generation = this.#nextAccountGeneration(userId,p,row);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET counter=?,revision=?,attempt_id=?,candidate_generation=?
         WHERE user_id=? AND provider=? AND revision=?`).run(generation, next(row.revision), attemptId, generation, userId, p, row.revision).changes);
       this.#changed(this.#db.query("UPDATE personal_provider_claims SET attempt_id=?,generation=? WHERE ticket=?")
@@ -2265,15 +2328,28 @@ export class PersonalControlStore {
   }
   /** Publish only after all intents are positively closed. Consumed approvals are retained intact. */
   activateCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number,
-    identity: PersonalExternalIdentity, capabilities: PersonalCapability[], now?: number): PersonalAccountView {
+    identity: PersonalExternalIdentity & {organizationName?:string}, capabilities: PersonalCapability[], now?: number): PersonalAccountView {
     const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
     return this.#decision(userId, now, (time) => {
       const row = this.#candidate(owner, attemptId, generation); this.#allClosed(owner.ticket);
       const linked = this.#sessionFence(owner.ticket, time);
       this.#capturedAuthority(owner);
-      const id = validateIdentity(identity); const caps = validateCapabilities(capabilities, this.#capabilityIds(owner));
+      let verifiedName:string|null=null,principal=identity;
+      if (isDwsSlot(p) && identity && typeof identity==="object" && !isProxy(identity) && Object.hasOwn(identity,"organizationName")) {
+        const {organizationName,...raw}=fields(identity,["organizationName","organizationId","subjectId","displayName"]);
+        principal=validateIdentity(raw);
+        const name=text(organizationName).replace(/\p{Cf}/gu,"").trim();
+        if (name && principal.organizationId && name!==principal.organizationId && name!==principal.subjectId) verifiedName=name;
+      }
+      const id = validateIdentity(principal); const caps = validateCapabilities(capabilities, this.#capabilityIds(owner));
+      if (isDwsSlot(p) && id.organizationId && this.accounts(userId).some(a=>a.provider!==p && isDwsSlot(a.provider) && a.state==="connected" &&
+        a.identity?.organizationId===id.organizationId && a.identity.subjectId===id.subjectId)) fail("CONFLICT");
       const capture=this.#captured(owner);
       if(capture)this.retainBindingPluginResources(userId,p,generation,capture);
+      if(isDwsSlot(p)) {
+        this.#db.query("DELETE FROM personal_dws_connection_names WHERE user_id=? AND provider=?").run(userId,p);
+        if(verifiedName)this.#db.query("INSERT INTO personal_dws_connection_names VALUES(?,?,?,?)").run(userId,p,generation,verifiedName);
+      }
       // Completion is consumed exactly once, in the same decision that publishes the candidate.
       if (linked) this.#changed(this.#db.query("UPDATE personal_auth_sessions SET status='completed',revision=revision+1 WHERE session_id=? AND status='active'").run(linked.session_id).changes);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET generation=?,state='connected',identity_json=?,capabilities_json=?,
@@ -2312,7 +2388,7 @@ export class PersonalControlStore {
       let caps: PersonalCapability[];
       if (value.status === "unavailable" && !Object.hasOwn(value, "identity")) {
         const reason = Object.hasOwn(value, "reason") ? text(value.reason, 64) : "unavailable";
-        if (reason !== "unavailable" && !new RegExp(`^${p}_[a-z0-9_]{1,48}$`).test(reason)) fail("INVALID_INPUT");
+        if (reason !== "unavailable" && !new RegExp(`^${packageForSlot(p)}_[a-z0-9_]{1,48}$`).test(reason)) fail("INVALID_INPUT");
         caps = unavailableCapabilities(this.#capabilityIds(owner), reason);
       }
       else if (value.status === "identity_mismatch" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(this.#capabilityIds(owner), "identity_mismatch");
@@ -2329,7 +2405,7 @@ export class PersonalControlStore {
   /** Immediate authorization fence, not a claim of process or filesystem cleanup. */
   beginRevoke(userId: string, p: PersonalProvider, now?: number): PersonalRevoke {
     return this.#decision(userId, now, () => {
-      provider(p); const row = this.#ensureAccount(userId, p); const generation = next(row.counter);
+      provider(p); const row = this.#ensureAccount(userId, p); const generation = this.#nextAccountGeneration(userId,p,row);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET counter=?,generation=?,revision=?,state='revoking',
         attempt_id=NULL,candidate_generation=NULL WHERE user_id=? AND provider=? AND revision=?`)
         .run(generation, generation, next(row.revision), userId, p, row.revision).changes);
@@ -2364,6 +2440,7 @@ export class PersonalControlStore {
         || this.#db.query("SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL").get(userId, p)) fail("CONFLICT");
       this.#changed(this.#db.query(`UPDATE personal_accounts SET state='not_connected',identity_json=NULL,capabilities_json=NULL,
         checked_at=?,revision=? WHERE user_id=? AND provider=? AND revision=?`).run(time, next(row.revision), userId, p, row.revision).changes);
+      if(isDwsSlot(p))this.#db.query("DELETE FROM personal_dws_connection_names WHERE user_id=? AND provider=?").run(userId,p);
       for(const old of this.#db.query<{generation:number},[string,string]>("SELECT generation FROM personal_plugin_binding_resources WHERE user_id=? AND plugin_id=?").all(userId,p)) this.releaseBindingPluginResources(userId,p,old.generation);
       return accountView(p, this.#account(userId, p));
     });
@@ -2420,7 +2497,7 @@ export class PersonalControlStore {
     if (value.source.connectionScope !== `twin:${createHash("sha256").update(ident).digest("hex")}`) fail("CONFLICT");
     const config = this.#db.query<{agent_id:string;identity_json:string;enabled:number;revision:number}, [string]>("SELECT agent_id,identity_json,enabled,revision FROM twin_configs WHERE owner=?").get(userId);
     const group = this.#db.query<{identity_json:string;conversation_id:string;enabled:number;scope_json:string;revision:number;reply_mode:string;host_execution_authorized:number}, [string,string]>("SELECT identity_json,conversation_id,enabled,scope_json,revision,reply_mode,host_execution_authorized FROM twin_groups WHERE owner=? AND id=?").get(userId,twin.groupId);
-    const account = this.#account(userId,"dws");
+    const account = this.#account(userId,dwsSlotForIdentity(this,twin.identity));
     const external = account?.identity_json ? JSON.parse(account.identity_json) as PersonalExternalIdentity : null;
     if (!config?.enabled || config.revision !== twin.configRevision || config.agent_id !== twin.agentId || config.identity_json !== ident || !group?.enabled || group.identity_json !== ident
       || group.host_execution_authorized !== 1 || group.conversation_id !== value.source.conversationId || group.revision !== twin.groupRevision || group.reply_mode !== twin.replyMode || JSON.parse(group.scope_json).fingerprint !== twin.scopeFingerprint
@@ -2453,8 +2530,6 @@ export class PersonalControlStore {
       const teamContext = (typeof teamContextOption === "function" ? teamContextOption() : teamContextOption) ?? NO_TEAM_ENVELOPE;
       const descriptors = value.policy.actionIds.map(catalogAction);
       const providers = [...new Set(descriptors.map((d) => d.provider))].sort();
-      const accounts = providers.map((p) => this.#ensureAccount(userId, p));
-      if (!this.#rehearsal && accounts.some((account) => account.state === "revoking")) fail("CONFLICT");
       // A pre-assigned id lets a caller write grants for the request before it exists (agent_call input hand-over).
       const requestId = options?.requestId === undefined ? randomUUID() : options.requestId;
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) fail("INVALID_INPUT");
@@ -2464,13 +2539,16 @@ export class PersonalControlStore {
         .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.digitalTwin === undefined ? {} : { digitalTwin: options.digitalTwin }), ...(options?.publicConversation === undefined ? {} : { publicConversation: publicConversationSchema.parse(options.publicConversation) }), ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.watch === undefined ? {} : { watch: options.watch }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
       if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, requestId, time,options?.twinInstanceClaim);
+      const slots = new Map(providers.map(p => [p, this.pluginCredentialProvider(userId, requestId, p)]));
+      const accounts = [...slots.values()].map(slot => this.#ensureAccount(userId, slot));
+      if (!this.#rehearsal && accounts.some(account => account.state === "revoking")) fail("CONFLICT");
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
         this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")
           .run(requestId, userId, account.provider, connected ? account.generation : null, connected ? account.identity_json : null);
       }
       for (const descriptor of descriptors) this.#db.query("INSERT INTO personal_request_actions(request_id,action_id,provider,descriptor_json) VALUES(?,?,?,?)")
-        .run(requestId, descriptor.actionId, descriptor.provider, JSON.stringify(descriptor));
+        .run(requestId, descriptor.actionId, slots.get(descriptor.provider)!, JSON.stringify(descriptor));
       this.snapshots().capture(requestId,userId,options?.pluginIds);
       return this.#requestView(this.#request(userId, requestId));
     });
@@ -2792,6 +2870,7 @@ export class PersonalControlStore {
     const row = this.#request(userId, requestId); this.#live(row);
     // A rehearsal row never holds a real account pin, whatever mode this store is in: pinning would make it a live row.
     if (isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) fail("CONFLICT");
+    p = this.#actionSlot(row, p);
     const pin = this.#pin(requestId, p);
     if (row.revision !== expectedRevision || (revalidate ? pin.generation === null : pin.generation !== null)) fail("CONFLICT");
     const account = this.#binding(userId, p, generation);
@@ -2837,9 +2916,9 @@ export class PersonalControlStore {
       let entry: ReturnType<PluginSnapshotStore["assertGrant"]>;
       try { entry = this.snapshots().assertGrant(row.request_id, descriptor.provider); } catch { return "denied"; }
       if (entry.accountGeneration === null || this.plugins().version(entry.ref).pkg.definition.auth === null) return "denied";
-      const pin = this.#pin(row.request_id, descriptor.provider);
+      const pin = this.#pin(row.request_id, this.#actionSlot(row, descriptor.provider));
       if (pin.generation === null || pin.identity_json === null || pin.generation !== entry.accountGeneration) return "denied";
-      const account = this.#account(userId, descriptor.provider);
+      const account = this.#account(userId, pin.provider);
       if (!account) return "denied";
       if (account.state === "connected") {
         if (account.generation === pin.generation) return "denied"; // the account is the pinned one: the refusal is something else
@@ -2860,12 +2939,13 @@ export class PersonalControlStore {
       integer(expectedRequestRevision); provider(p);
       const row = this.#request(userId, requestId); this.#live(row);
       if (isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) fail("CONFLICT");
+      p = this.#actionSlot(row, p);
       const pin = this.#pin(requestId, p);
       if (row.revision !== expectedRequestRevision || pin.generation === null || pin.identity_json === null) fail("CONFLICT");
       const account = this.#account(userId, p);
       if (!account || account.state !== "connected" || !account.identity_json || account.generation === pin.generation) return { status: "not_ready" };
       if (!samePrincipal(pin.identity_json, account.identity_json)) return { status: "identity_changed" };
-      this.snapshots().repinAccount(requestId, p, pin.generation, account.generation, now);
+      this.snapshots().repinAccount(requestId, packageForSlot(p), pin.generation, account.generation, now);
       return { status: "repinned", request: this.#updatePin(userId, requestId, expectedRequestRevision, p, account.generation, true) };
     });
   }
@@ -2881,14 +2961,14 @@ export class PersonalControlStore {
         // Metadata replay after pin changes or release is not new spawn permission.
         return operationView(existing);
       }
-      const pin = this.#pin(requestId, descriptor.provider);
-      if (!this.#rehearsalRow(row) && this.#account(userId, descriptor.provider)?.state === "revoking") fail("CONFLICT");
+      const pin = this.#pin(requestId, this.#actionSlot(row, descriptor.provider));
+      if (!this.#rehearsalRow(row) && this.#account(userId, pin.provider)?.state === "revoking") fail("CONFLICT");
       if (pin.generation !== null) this.#usable(row, descriptor, pin);
       const operationId = randomUUID();
       this.#db.query(`INSERT INTO personal_operations(operation_id,request_id,call_id,admission_json,action_id,provider,
         catalog_revision,descriptor_json,runtime_json,arguments_json,digest,binding_generation,identity_json,approval_class,
         target_summary,effect_summary,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(operationId, requestId, value.callId, value.admission, descriptor.actionId, descriptor.provider,
+        .run(operationId, requestId, value.callId, value.admission, descriptor.actionId, pin.provider,
           row.catalog_revision, JSON.stringify(descriptor), row.runtime_json!, value.args, value.prepared.argumentsDigest,
           pin.generation, pin.identity_json, descriptor.approvalClass, value.prepared.targetSummary, value.prepared.effectSummary, time);
       return operationView(this.#operation(row, operationId));
@@ -2939,7 +3019,7 @@ export class PersonalControlStore {
       if (operation.released_at === null || operation.binding_generation === null) fail("CONFLICT");
       const historical = validateRuntime(JSON.parse(operation.runtime_json));
       if (historical.runtimeRunId !== scope.assignment.runtimeRunId || historical.executionRunId !== scope.assignment.executionRunId) fail("CONFLICT");
-      const descriptor = this.#operationDescriptor(row, operation); const pin = this.#pin(requestId, descriptor.provider);
+      const descriptor = this.#operationDescriptor(row, operation); const pin = this.#pin(requestId, this.#actionSlot(row, descriptor.provider));
       this.#usable(row, descriptor, pin);
       if (!samePrincipal(operation.identity_json, pin.identity_json)) fail("CONFLICT");
       return Object.freeze(authoritativeOperation(operation));

@@ -463,6 +463,7 @@
       "configure"
     ],
     "capability": "dingTalkDuties",
+    "profileCapability": "dingTalkDutyProfiles",
     "scope": "management"
   },
   "errorBody": {

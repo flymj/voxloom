@@ -21,7 +21,7 @@ import { createManagedDwsContractHost } from "../src/accounts/personal-tools/dig
 test("a busy-shaped error after arm is unknown and never classified as unstarted", async () => {
   const identity={ownerAccountId:"owner",organizationId:"org",subjectId:"person",generation:1};
   const input={conversationId:"room",replyToMessageId:"message",expectedSenderId:"sender",text:"answer",idempotencyKey:"key"};
-  const control={currentBinding:()=>({identity:{organizationId:"org",subjectId:"person"}}),digitalTwins:()=>({deliveryDraft:()=>null}),claimTwinSend:()=>({}),claimPluginResources:()=>({commandsReady:true,selection:{},config:{}}),armTwinSend:()=>({}),releaseClaim:()=>{}} as unknown as PersonalControlStore;
+  const control={accounts:()=>[{provider:"dws",state:"connected",generation:1,identity:{organizationId:"org",subjectId:"person"}}],currentBinding:()=>({identity:{organizationId:"org",subjectId:"person"}}),digitalTwins:()=>({deliveryDraft:()=>null}),claimTwinSend:()=>({}),claimPluginResources:()=>({commandsReady:true,selection:{},config:{}}),armTwinSend:()=>({}),releaseClaim:()=>{}} as unknown as PersonalControlStore;
   const managed={probe:async()=>true,host:{prepare:async()=>({}),runPrepared:async(_launch:unknown,arm:()=>unknown)=>{arm();throw new TwinSendBusyError();}}} as unknown as ReturnType<typeof createManagedDwsContractHost>;
   const port=new ManagedTwinDwsPort(control,managed,{acquire:()=>({isCurrent:()=>true})});
   expect(await port.send(identity,input,new AbortController().signal)).toEqual({status:"unknown",reason:"delivery_unconfirmed"});

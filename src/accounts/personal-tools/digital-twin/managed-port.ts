@@ -1,3 +1,4 @@
+import { dwsSlotForIdentity } from "../dws-connections.ts";
 import {historyArgv,parseTwinHistory,acceptsHistorySchema} from './history-parser.ts';
 import type {TwinCatchupWindow} from './catchup-store.ts';
 import { log } from "../../../observability/logger.ts";
@@ -44,7 +45,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
     cursors.assertCurrent(window);if(signal.aborted)throw Error("catchup_cancelled");stage="self";
     const self=await this.managed.resolveSelf(identity,signal);if(!self)throw Error("self_identity_unverified");
     cursors.assertCurrent(window);if(signal.aborted)throw Error("catchup_cancelled");
-    const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+    const account=this.store.currentBinding(identity.ownerAccountId,dwsSlotForIdentity(this.store,identity),identity.generation);
     if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId)throw Error("twin_identity_invalid");
     stage="schema";
     const schemaClaim=instanceWindow?this.store.claimTwinInstanceHistory(instanceWindow,queryWindow.from,queryWindow.to,'schema'):this.store.claimTwinHistory(window,"schema");
@@ -82,7 +83,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
   async searchGroups(identity:TwinIdentity,query:string,signal:AbortSignal,twinId?:string) {
     const outcome=await this.managed.probeDetailed(identity,signal);
     if(!outcome.ok) throw new TwinContractFailure(outcome.failure);
-    const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+    const account=this.store.currentBinding(identity.ownerAccountId,dwsSlotForIdentity(this.store,identity),identity.generation);
     if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) throw Error("twin_identity_invalid");
     const claim=this.store.claimTwinSearch(identity.ownerAccountId,identity.generation,query,twinId);
     try {
@@ -96,7 +97,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
   }
   async *listen(identity:TwinIdentity,groupIds:string[],signal:AbortSignal):AsyncIterable<TwinTransportRecord> {
     if(!await this.managed.probe(identity,signal)) {yield {type:"error",reason:"twin_contract_unavailable",retryable:false};return;}
-    const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+    const account=this.store.currentBinding(identity.ownerAccountId,dwsSlotForIdentity(this.store,identity),identity.generation);
     if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) throw Error("twin_identity_invalid");
     const principal=account.identity, pair=this.store.claimTwinStream(identity.ownerAccountId,identity.generation);
     const expected=pair.groups.map(g=>g.conversationId).sort();
@@ -183,7 +184,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
     let stage="binding";
     const failed=(reason:string,stdout=""):{ok:false;stdout:string;reason:string}=>{log("warn","digital-twin","card_unavailable",{stage,reason,code:"returned"});return {ok:false,stdout,reason};};
     try {
-      const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+      const account=this.store.currentBinding(identity.ownerAccountId,dwsSlotForIdentity(this.store,identity),identity.generation);
       if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) return failed("twin_identity_invalid");
       const group=this.store.twinInstances().listGroups(identity.ownerAccountId,twinId).find(item=>item.enabled && item.conversationId===conversationId && JSON.stringify(item.identity)===JSON.stringify(identity));
       if(!group) return failed("twin_card_group_unavailable");
@@ -224,7 +225,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
     }
     let claim:ReturnType<PersonalControlStore["claimProvider"]>|undefined, armed=false;
     try {
-      const account=this.store.currentBinding(frozen.identity.ownerAccountId,"dws",frozen.identity.generation);
+      const account=this.store.currentBinding(frozen.identity.ownerAccountId,dwsSlotForIdentity(this.store,frozen.identity),frozen.identity.generation);
       if(!account.identity || account.identity.organizationId!==frozen.identity.organizationId || account.identity.subjectId!==frozen.identity.subjectId) return {status:"failed",reason:"twin_identity_invalid"};
       try {const draft=this.store.digitalTwins().deliveryDraft(frozen.input.idempotencyKey);claim=this.store.claimTwinSend(frozen.identity.ownerAccountId,frozen.identity.generation,frozen.input,authorized,draft?.authority.version===2?draft.authority.twinId:undefined);}
       catch(error) {if(error instanceof TwinSendBusyError) return {status:"not_started_busy"};throw error;}

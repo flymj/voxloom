@@ -1,3 +1,4 @@
+import { isExtraDwsSlot } from "./account-slot.ts";
 import { z } from "zod";
 import { builtinSkillIndex } from "../skills/host-skills.ts";
 
@@ -49,7 +50,7 @@ const authorizationOrigin = z.string().refine(value => {
 }, "Expected an HTTPS authorization origin");
 
 export const pluginDefinitionSchema = z.object({
-  id: pluginIdSchema, version: semver, hostApiVersion: z.literal(1),
+  id: pluginIdSchema.refine(value=>!isExtraDwsSlot(value),"Reserved DWS account slot"), version: semver, hostApiVersion: z.literal(1),
   display: z.object({ name: text, description: text, icon: z.enum(["package", "code", "office"]) }).strict(),
   configFields: z.array(pluginConfigFieldSchema),
   auth: z.object({

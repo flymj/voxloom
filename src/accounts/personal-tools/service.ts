@@ -1,3 +1,4 @@
+import { dwsSlotForIdentity } from "./dws-connections.ts";
 import type { QcaOutboundAdapter, QcaOutboundOptions } from "./qca-outbound.ts";
 import { renderRunInput, stripRenderedContext } from "../../agents/api/context.ts";
 import { OwnerMessageHost } from "./owner-message.ts";
@@ -1233,6 +1234,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#executor = this.#execution?.executor ?? null;
     if (this.#inProcess !== null && this.#executor !== null) fail("INVALID_INPUT"); // exactly one execution path
     this.#plugins = new PersonalPluginService(this.#store, {
+      beginDwsGrantChange: async (user,slot)=>this.#twinHost?.beginAccountChange(user,slot,"check") ?? (()=>{}),
       accountHostFor: pluginId => {
         const host = this.#nativeAccounts.get(pluginId)?.host ?? this.#dws?.host;
         if (host === undefined) fail("UNAVAILABLE");
@@ -1488,7 +1490,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #implementedSelfOperations(tracked?: Tracked, ownerId?: string): ReadonlySet<string> {
     if (tracked?.managedCloudChild === true) return new Set(["describe"]);
     const ops = new Set<string>(["describe", "twin_context", ...SCHEDULE_OPERATIONS, ...(this.#rehearsal ? [] : WATCH_OPERATIONS)]);
-    if (!this.#rehearsal && (tracked !== undefined || ownerId !== undefined) && this.#ownerMessages?.available(tracked ? principalAccountId(tracked.authority) : ownerId!)) ops.add("send_owner_message");
+    if (!this.#rehearsal && (tracked !== undefined || ownerId !== undefined) && this.#ownerMessages?.available(tracked ? principalAccountId(tracked.authority) : ownerId!,tracked?.requestId)) ops.add("send_owner_message");
     if (this.#channelPublisher?.sendDingTalkMessage && this.#channelPublisher?.dingTalkMessageStatus && !this.#rehearsal) for (const op of DINGTALK_MESSAGE_OPERATIONS) ops.add(op);
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
@@ -1699,8 +1701,13 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.sharedPlugins !== null) return this.#sharedAllows(tracked, actionId)
       ? { state: "connected", capabilityReady: true, reason: null }
       : { state: "unknown", capabilityReady: false, reason: "personal_shared_scope_required" };
-    try{this.#store.assertRunActionGrant(principalAccountId(tracked.authority),tracked.requestId,action.actionId);}catch{return {state:"unknown",capabilityReady:false,reason:"personal_authority_changed"};}
-    const account = this.#store.accounts(principalAccountId(tracked.authority)).find((a) => a.provider === action.provider);
+    const owner = principalAccountId(tracked.authority);
+    let slot: string;
+    try {
+      this.#store.assertRunActionGrant(owner,tracked.requestId,action.actionId);
+      slot=this.#store.pluginCredentialProvider(owner,tracked.requestId,action.provider);
+    } catch {return {state:"unknown",capabilityReady:false,reason:"personal_authority_changed"};}
+    const account = this.#store.accounts(owner).find((a) => a.provider === slot);
     if (!account) return { state: "unknown", capabilityReady: false, reason: null };
     const capability = account.capabilities.find((c) => c.id === action.requiredCapability);
     return { state: account.state, capabilityReady: account.state === "connected" && capability?.ready === true,
@@ -3071,7 +3078,7 @@ export class PersonalToolsService implements PersonalHttpService {
       isNoticeCurrent: draft => {
         try {
           const a = draft.authority;
-          if (a.identity.ownerAccountId !== owner || !this.#store.digitalTwins().noticeCurrent(draft) || !this.#twinIdentityLive(a.identity) || this.#twinHost?.noticeTransportCurrent(owner) !== true) return false;
+          if (a.identity.ownerAccountId !== owner || !this.#store.digitalTwins().noticeCurrent(draft) || !this.#twinIdentityLive(a.identity) || this.#twinHost?.noticeTransportCurrent(owner, a.identity) !== true) return false;
           const selected = agents.list(owner).find(agent => agent.ownerAccountId === owner && agent.agentId === a.agentId && agent.revision === a.agentRevision);
           return !!selected && this.#resolveAgent(owner, { ownerAccountId: owner, agentId: a.agentId, revision: a.agentRevision }) !== null;
         } catch { return false; }
@@ -5411,7 +5418,7 @@ export class PersonalToolsService implements PersonalHttpService {
           packages,
           snapshot:[
             ...capturedEntries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,
-              commandBindings:!hostEnvRun && input.chatIsolation!==true && (nativeBridge || (sharedScope!==null && tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok)) && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || continuedRound || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
+              commandBindings:!hostEnvRun && input.chatIsolation!==true && (nativeBridge || (sharedScope!==null && tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok)) && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || continuedRound || e.accountGeneration!==null && accounts.some(a=>a.provider===this.#store.pluginCredentialProvider(pluginUserId,pluginRequestId,e.ref.pluginId)&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
             ...hostEnvSnapshotEntries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,commandBindings:e.commandBindings})),
           ],
           prepared:fact=>{
@@ -6399,9 +6406,9 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   #twinIdentityLive(identity: import("./digital-twin/model.ts").TwinIdentity): boolean {
     try {
-      const account = this.#store.accounts(identity.ownerAccountId).find(item => item.provider === "dws");
-      return this.#isUserEnabled(identity.ownerAccountId) && account?.state === "connected" && account.generation === identity.generation
-        && account.identity?.organizationId === identity.organizationId && account.identity.subjectId === identity.subjectId;
+      if (!this.#isUserEnabled(identity.ownerAccountId)) return false;
+      dwsSlotForIdentity(this.#store, identity);
+      return true;
     } catch { return false; }
   }
   /**
@@ -8202,7 +8209,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!twin || !this.#twinAuthorityLive(request)) throw new Error("digital_twin_authority_changed");
       const group = this.#resolveTwinGroup(twin);
       if (!group) throw new Error("digital_twin_authority_changed");
-      return createTwinSharedPluginLayer({ group, ownerAccountId: twin.identity.ownerAccountId, isLive: () => this.#twinAuthorityLive(request) });
+      return createTwinSharedPluginLayer({ group, dwsSlot: dwsSlotForIdentity(this.#store,twin.identity), ownerAccountId: twin.identity.ownerAccountId, isLive: () => this.#twinAuthorityLive(request) });
     }
     const port = this.#sharedPlugins;
     const ref = tracked.installationRef;
@@ -8232,7 +8239,8 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const provider = catalogAction(actionId).provider;
       if (!layer.plugins.has(provider) || !layer.check(provider, shareLevelOfAction(actionId)).ok) return false;
-      const account = this.#store.accounts(layer.sourceAccountId).find(item => item.provider === provider);
+      const slot=provider==="dws" ? layer.dwsSlot??provider : provider;
+      const account = this.#store.accounts(layer.sourceAccountId).find(item => item.provider === slot);
       const capability = catalogAction(actionId).requiredCapability;
       return account !== undefined && account.state === "connected" && account.capabilities.some(item => item.id === capability && item.ready);
     } catch { return false; }

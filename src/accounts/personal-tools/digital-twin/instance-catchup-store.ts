@@ -1,3 +1,4 @@
+import { liveTwinIdentities } from "./dws-authority.ts";
 import {twinContextReadSql} from './passive-observation.ts';
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
@@ -17,10 +18,8 @@ export class TwinInstanceCatchupStore {
  constructor(private readonly db:Database,private readonly isUserEnabled:(owner:string)=>boolean,private readonly ingestMember?:(window:TwinInstanceCatchupWindow,event:TwinCatchupMessage,self:string,now:number)=>void,private readonly observeMember?:(window:TwinInstanceCatchupWindow,event:TwinCatchupMessage,routed:TwinRouteResult,self:string,now:number)=>void) { this.contextReadSql=twinContextReadSql(db); }
  eligible(owner:string):Binding[] {
   if(!this.isUserEnabled(owner))return [];
-  const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);
-  if(account?.state!=='connected'||!account.identity_json)return [];
-  let pin:{organizationId:string;subjectId:string};try{pin=JSON.parse(account.identity_json);}catch{return [];}if(!pin||typeof pin.organizationId!=='string'||typeof pin.subjectId!=='string')return [];
-  return this.db.query<Binding,[string]>(`SELECT g.*,i.revision AS config_revision FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND i.owner=g.owner AND i.identity_json=g.identity_json WHERE g.owner=? AND i.enabled=1 AND i.archived_at IS NULL AND g.enabled=1 AND ${this.contextReadSql}`).all(owner).filter(g=>{const id=JSON.parse(g.identity_json) as TwinIdentity;return id.ownerAccountId===owner&&id.generation===account.generation&&id.organizationId===pin.organizationId&&id.subjectId===pin.subjectId;});
+  const current=liveTwinIdentities(this.db,owner);
+  return this.db.query<Binding,[string]>(`SELECT g.*,i.revision AS config_revision FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND i.owner=g.owner AND i.identity_json=g.identity_json WHERE g.owner=? AND i.enabled=1 AND i.archived_at IS NULL AND g.enabled=1 AND ${this.contextReadSql}`).all(owner).filter(g=>current(JSON.parse(g.identity_json) as TwinIdentity));
  }
  private row(groupId: string) { return this.db.query<Row, [string]>('SELECT * FROM twin_instance_catchup WHERE group_id=?').get(groupId); }
  /** Ordinary revisions preserve the epoch; actual disable or identity replacement destroys it. */

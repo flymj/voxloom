@@ -1,3 +1,4 @@
+import { twinIdentityCurrent } from "./dws-authority.ts";
 import {normalizeTwinShareScope as scope} from "./share-scope.ts";
 import {TwinInstances} from "./instances.ts";
 import {TwinCatchupStore} from "./catchup-store.ts";
@@ -174,11 +175,13 @@ export class TwinStore {
   recordAnswerContext(taskId:string,authority:TwinDeliveryAuthority,text:string,now:number):void {
     if(authority.version!==2 || !authority.twinId) return;
     const body=text.trim(); if(!body) return;
-    const group=this.db.query<{identity_json:string;context_epoch:string},[string,string,string]>('SELECT identity_json,context_epoch FROM twin_groups WHERE owner=? AND twin_id=? AND conversation_id=? ORDER BY rowid LIMIT 1').get(authority.identity.ownerAccountId,authority.twinId,authority.conversationId);
-    if(!group) return;
     const messageId=`assistant:${taskId}`;
     const message={type:"message",conversationId:authority.conversationId,messageId,senderId:"assistant",senderName:"数字分身",text:body.slice(0,32_768),assistant:true,replyToMessageId:authority.triggerMessageId,at:now};
     this.db.transaction(() => {
+      const owner=authority.identity.ownerAccountId;
+      if (!twinIdentityCurrent(this.db,owner,authority.identity)) return;
+      const group=this.db.query<{identity_json:string;context_epoch:string},[string,string,string,string,string,number,number]>(`SELECT g.identity_json,g.context_epoch FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND i.owner=g.owner AND i.identity_json=g.identity_json WHERE g.owner=? AND g.twin_id=? AND g.id=? AND g.identity_json=? AND g.conversation_id=? AND g.enabled=1 AND g.revision=? AND i.enabled=1 AND i.revision=? AND i.archived_at IS NULL`).get(owner,authority.twinId!,authority.groupId,identity(authority.identity),authority.conversationId,authority.groupRevision,authority.configRevision);
+      if (!group) return;
       this.db.query('INSERT OR IGNORE INTO twin_instance_context(twin_id,identity_json,conversation_id,message_id,message_json,context_epoch) VALUES(?,?,?,?,?,?)').run(authority.twinId!,group.identity_json,authority.conversationId,messageId,JSON.stringify(message),group.context_epoch);
       this.db.query('DELETE FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND id NOT IN (SELECT id FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? ORDER BY id DESC LIMIT 500)').run(authority.twinId!,group.identity_json,authority.conversationId,authority.twinId!,group.identity_json,authority.conversationId);
     }).immediate();
@@ -399,9 +402,7 @@ export class TwinStore {
       const row = this.db.query<{conversation_id:string;message_id:string;message_json:string;agent_revision:number}, [string,string,number]>("SELECT conversation_id,message_id,message_json,agent_revision FROM twin_triggers WHERE identity_json=? AND claim_token=? AND claim_until>?").get(ident,token,now);
       if (!row) fail("CONFLICT");
       const config = this.getConfig(i.ownerAccountId), group = this.listGroups(i.ownerAccountId).find(item => item.enabled && item.conversationId === row.conversation_id && identity(item.identity) === ident);
-      const account = this.db.query<{state:string;generation:number;identity_json:string|null}, [string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(i.ownerAccountId);
-      const principal = account?.identity_json ? JSON.parse(account.identity_json) : null;
-      if (!config?.enabled || identity(config.identity) !== ident || !group || account?.state !== "connected" || account.generation !== i.generation || principal?.subjectId !== i.subjectId || principal?.organizationId !== i.organizationId) fail("CONFLICT");
+      if (!config?.enabled || identity(config.identity) !== ident || !group || !twinIdentityCurrent(this.db, i.ownerAccountId, i)) fail("CONFLICT");
       const sender = text(JSON.parse(row.message_json).senderId), noticeId = randomUUID(), draftId = randomUUID(), textBody = noticeText(reason, "trigger");
       const authority = { ...(this.isMulti()?{version:2 as const,twinId:this.legacyDefaultId(i.ownerAccountId)!}:{}), identity: i, conversationId: row.conversation_id, triggerMessageId: row.message_id, senderId: sender, groupId: group.id, configRevision: config.revision, groupRevision: group.revision, replyMode: group.replyMode, agentId: config.agentId, agentRevision: row.agent_revision, scopeFingerprint: group.shareScope.fingerprint };
       const replied = this.db.query("SELECT 1 FROM twin_owner_replies WHERE identity_json=? AND conversation_id=? AND trigger_message_id=? AND ambiguous=0 LIMIT 1").get(ident,row.conversation_id,row.message_id);
@@ -430,9 +431,7 @@ export class TwinStore {
       if (existing) return this.deliveryDraft(existing.draft_id);
       const probe: TwinDraft = { id: "probe", taskId, authority, text: "", digest: "", revision: 1, status: "pending", createdAt: now, updatedAt: now, expiresAt: now + 1, idempotencyKey: "probe" };
       if (!this.deliveryCurrent(probe)) return null;
-      const account = this.db.query<{state:string;generation:number;identity_json:string|null}, [string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(authority.identity.ownerAccountId);
-      const principal = account?.identity_json ? JSON.parse(account.identity_json) : null;
-      if (account?.state !== "connected" || account.generation !== authority.identity.generation || principal?.subjectId !== authority.identity.subjectId || principal?.organizationId !== authority.identity.organizationId) return null;
+      if (!twinIdentityCurrent(this.db, authority.identity.ownerAccountId, authority.identity)) return null;
       const noticeId = randomUUID(), draftId = randomUUID(), body = noticeText(reason, "task");
       const replied = this.db.query("SELECT 1 FROM twin_owner_replies WHERE identity_json=? AND conversation_id=? AND trigger_message_id=? AND ambiguous=0 LIMIT 1").get(ident, authority.conversationId, authority.triggerMessageId);
       const draft: TwinDraft = { kind: "resource_notice", id: draftId, taskId: noticeId, authority, text: body, digest: createHash("sha256").update(body).digest("hex"), revision: 1, status: replied ? "cancelled" : authority.replyMode === "approval" ? "awaiting_approval" : "pending", createdAt: now, updatedAt: now, expiresAt: now + 86_400_000, idempotencyKey: draftId };

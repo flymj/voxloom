@@ -190,7 +190,7 @@ const entry = (over: Record<string, unknown> = {}) => ({
 describe("DWS profile list", () => {
   test("a single profile", () => {
     const result = parseDwsProfileList(JSON.stringify({ success: true, profiles: [entry()] }));
-    expect(result).toEqual({ ok: true, profiles: [{ corpId: "ding1", userId: "u1", selector: "ding1:u1" }], selected: { corpId: "ding1", userId: "u1", selector: "ding1:u1" } });
+    expect(result).toEqual({ ok: true, profiles: [{ corpId: "ding1", userId: "u1", selector: "ding1:u1", organizationName: "Org", userName: "Ann" }], selected: { corpId: "ding1", userId: "u1", selector: "ding1:u1", organizationName: "Org", userName: "Ann" } });
   });
   test("multiple with a current marker", () => {
     const result = parseDwsProfileList(JSON.stringify({ success: true, profiles: [entry(), entry({ profile: "q", corpId: "ding2", userId: "u2", isCurrent: true })] }));

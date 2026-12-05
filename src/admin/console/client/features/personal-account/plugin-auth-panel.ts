@@ -1,3 +1,4 @@
+import { isExtraDwsSlot } from "./plugin-contract.ts";
 import { newCommandId } from "../../core/command-id.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, field, input, note, select, status } from "../../ui/dom.ts";
@@ -10,7 +11,7 @@ const catalogPath = "/api/auth/v1/plugins";
 const sessionPath = (id: string) => "/api/auth/v1/plugin-auth-sessions/" + id;
 const running = (session: PluginAuthSession) => ["starting", "awaiting_user", "verifying"].includes(session.status);
 export type PluginAuthPanel = FeaturePage & {act(action: "auth" | "disconnect" | "uninstall"): void};
-export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalogItem, options: {pollMs?: number; onChange?: () => void} = {}): PluginAuthPanel {
+export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalogItem, options: {pollMs?: number; onChange?: () => void; onProfileSelected?: (id: string) => void} = {}): PluginAuthPanel {
   const node = el("section", "plugin-management"), message = status(), content = el("div", "plugin-management-content");
   const authContent = el("div"), configContent = el("div"), removalContent = el("div");
   content.append(authContent, configContent, removalContent); node.append(content, message); let item = plugin, active: PluginAuthSession | null = null, busy = false, dirty = false, refreshed = false;
@@ -28,7 +29,7 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
     schemaChanged = configNeedsReload = configConflict = false;
   }
   const life = pluginLifecycle(ctx, node, () => { active = null; discardConfig(); });
-  const path = catalogPath + "/" + item.id;
+
   function notice(value: string) { if (life.live()) message.textContent = value; }
   async function catalog(epoch: number): Promise<boolean> { const rows = parsePluginCatalog(await ctx.request(catalogPath, {signal: life.signal()})); if (!life.valid(epoch)) return false; const found = rows.find(row => row.id === item.id); if (!found) { active = null; discardConfig(); scrub(authContent); scrub(configContent); scrub(removalContent); notice("此插件暂不可用，请返回工作帐号列表。"); return false; } item = found; return true; }
   const expired = (session: PluginAuthSession) => Date.now() >= session.expiresAt || (!!session.step && Date.now() >= session.step.expiresAt);
@@ -36,13 +37,25 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
   function adopt(session: PluginAuthSession) { const changed = JSON.stringify(active) !== JSON.stringify(session); if (changed) { life.stop(); active = session; render(); } schedule(); }
   async function poll() { if (!life.live() || !active || busy) return; if (expired(active)) { life.stop(); render(); return; } const epoch = life.epoch(), id = active.sessionId; try { const result = await ctx.request(sessionPath(id), {signal: life.signal()}); if (!life.valid(epoch)) return; const session = parsePluginSession(result, item.id, id); adopt(session); if (!running(session)) { const after = life.epoch(); if (await catalog(after)) { render(); options.onChange?.(); } } } catch { if (!life.valid(epoch)) return; life.stop(); notice("暂时无法确认授权状态，请重新读取。"); } }
   async function recover(epoch: number, sessionId: string | null) { if (!life.valid(epoch)) return; try { if (!await catalog(epoch)) return; const discovered = item.activeAuthSessionId; if (discovered && (!sessionId || discovered === sessionId)) { const result = await ctx.request(sessionPath(discovered), {signal: life.signal()}); if (!life.valid(epoch)) return; active = parsePluginSession(result, item.id, discovered); } else active = null; render(); schedule(); } catch { if (life.valid(epoch)) { active = null; render(); notice("暂时无法确认结果，请重新读取；请勿重复提交。"); } } }
-  async function command(action: "auth" | "input" | "cancel" | "config" | "check" | "disconnect" | "uninstall", config?: Record<string, string | boolean>, value?: string) {
+  async function command(action: "extra" | "auth" | "input" | "cancel" | "config" | "check" | "disconnect" | "uninstall", config?: Record<string, string | boolean>, value?: string) {
     if (!life.live() || busy || (action === "config" && draftRevision === null)) return; const expectedConfigRevision = draftRevision; busy = true; const epoch = life.begin(), previous = active, id = previous?.sessionId ?? item.activeAuthSessionId;
     // The input must be copied before scrubbing the old step. A held poll cannot restore it.
     const step = previous?.step; render();
     try {
+      const path = catalogPath + "/" + item.id;
       let response: unknown;
-      if (action === "auth") response = await ctx.request(path + "/auth", {method: "POST", body: {}, signal: life.signal()});
+      if (action === "extra") {
+        response=await ctx.request(catalogPath+"/dws/connections",{method:"POST",body:{},signal:life.signal()});
+        if (!life.valid(epoch)) return;
+        const id=typeof response==="object" && response && "pluginId" in response ? response.pluginId : null;
+        if(typeof id!=="string" || !isExtraDwsSlot(id))throw Error("Invalid DWS connection");
+        const session=parsePluginSession(response,id);
+        const rows=parsePluginCatalog(await ctx.request(catalogPath,{signal:life.signal()}));
+        if (!life.valid(epoch)) return;
+        const slot=rows.find(row=>row.id===id);
+        if(!slot)throw Error("DWS connection unavailable");
+        item=slot; active=session; discardConfig(); options.onProfileSelected?.(id);
+      } else if (action === "auth") response = await ctx.request(path + "/auth", {method: "POST", body: {}, signal: life.signal()});
       else if (action === "input" && previous && step) response = await ctx.request(sessionPath(previous.sessionId) + "/input", {method: "POST", body: {stepId: step.id, expectedRevision: step.revision, value}, signal: life.signal()});
       else if (action === "cancel" && id) response = await ctx.request(sessionPath(id), {method: "DELETE", signal: life.signal()});
       else if (action === "config") response = await ctx.request(path + "/config", {method: "PUT", body: {config, expectedRevision: expectedConfigRevision}, signal: life.signal()});
@@ -53,7 +66,7 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
       if (action === "auth" || action === "input") active = parsePluginSession(response, item.id, action === "input" ? id ?? undefined : undefined);
       else if (action === "cancel" || action === "uninstall") active = null;
       else if (action === "check" || action === "disconnect") item = {...item, account: parsePluginAccount(response, item.id)};
-      if (action !== "input" && action !== "auth" && !await catalog(epoch)) return;
+      if (action !== "extra" && action !== "input" && action !== "auth" && !await catalog(epoch)) return;
       if (action === "config" || action === "uninstall") discardConfig(); notice(action === "uninstall" ? "已卸载；账号授权仍保留，可单独断开。" : "已更新。"); options.onChange?.();
     } catch (error) { if (life.valid(epoch)) {
       if (action === "config") { configNeedsReload = true; configConflict = typeof error === "object" && error !== null && "status" in error && error.status === 409; }
@@ -150,11 +163,14 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
     if (!item.availability.execution.supported) authContent.append(note("当前环境暂不支持执行；账号连接可在宿主中完成。"));
     const account = el("div", "plugin-account-summary"); account.append(el("h3", "", "账号连接"));
     const labels = {not_connected: "尚未连接", connected: "已连接", expired: "账号已过期", revoking: "正在断开", unsupported: "暂不支持"};
-    account.append(note(item.account ? labels[item.account.state] : "尚未连接")); if (item.account?.identity) account.append(el("p", "plugin-account-identity", item.account.identity.displayName + " · " + item.account.identity.subjectId));
+    account.append(note(item.account ? labels[item.account.state] : "尚未连接")); if (item.account?.identity) account.append(el("p", "plugin-account-identity", (item.id==="dws" || isExtraDwsSlot(item.id)) ? (item.account.identity.displayName===item.account.identity.subjectId?"钉钉身份":item.account.identity.displayName) : item.account.identity.displayName + " · " + item.account.identity.subjectId));
     if (item.account?.rehearsal) account.append(note("演练模式"));
     const actions = el("div", "plugin-actions");
     if (item.account && item.account.state !== "not_connected") { const check = button("检查连接", () => void command("check")); check.disabled = busy; const disconnect = button("断开账号", () => void command("disconnect"), "button danger"); disconnect.disabled = busy; actions.append(check, disconnect); }
     if (canConnect(item) && (!active || !running(active) || expired(active))) { const connect = button(item.account?.state === "connected" ? "重新连接" : "连接账号", () => void command("auth"), "button primary"); connect.disabled = busy; actions.append(connect); }
+    if (item.id==="dws" && canConnect(item) && (!active || !running(active))) {
+      const extra=button("连接另一个 DWS 身份",()=>void command("extra")); extra.disabled=busy; actions.append(extra);
+    }
     if (!item.authKinds.length) account.append(note("此插件无需账号授权。")); account.append(actions); authContent.append(account);
     if (active) {
       const panel = el("div", "device-panel plugin-auth-step"); const labels = {starting: "正在准备授权", awaiting_user: "等待你完成授权", verifying: "正在确认授权", connected: "授权完成", failed: "授权未完成", cancelled: "已取消授权", expired: "授权已过期"}; panel.append(el("h3", "", labels[active.status]));
@@ -182,7 +198,7 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
       if (running(active)) { const cancel = button("取消授权", () => void command("cancel")); cancel.disabled = busy; panel.append(cancel); } authContent.append(panel);
     }
     renderConfig();
-    if (item.installation.installed) { const remove = button("卸载插件", () => void command("uninstall"), "button"); remove.disabled = busy; const removal = el("div", "plugin-uninstall"); removal.append(note("卸载仅停用你的插件，保留账号授权。需要撤销授权时，请单独断开账号。"), remove); removalContent.append(removal); }
+    if (item.installation.installed && !isExtraDwsSlot(item.id)) { const remove = button("卸载插件", () => void command("uninstall"), "button"); remove.disabled = busy; const removal = el("div", "plugin-uninstall"); removal.append(note("卸载仅停用你的插件，保留账号授权。需要撤销授权时，请单独断开账号。"), remove); removalContent.append(removal); }
   }
   return {node, isDirty: () => life.live() && dirty, isBusy: () => life.live() && busy, beforeLeave: async () => { if (!life.live()) return true; if (busy) return false; if (!dirty) return true; const answer = await ctx.dialogs.ask("离开插件配置", "尚未保存的配置将丢失。", [["stay", "继续编辑"], ["leave", "放弃修改"]] as const, "stay"); if (!life.live()) return true; if (answer !== "leave") return false; discardConfig(); render(); return true; },
     async refresh() { if (!life.live() || busy) return; const epoch = life.begin(); try { if (refreshed && !await catalog(epoch)) return; refreshed = true; if (item.activeAuthSessionId) { const id = item.activeAuthSessionId; const result = await ctx.request(sessionPath(id), {signal: life.signal()}); if (!life.valid(epoch)) return; active = parsePluginSession(result, item.id, id); } else active = null; render(); schedule(); } catch { if (life.valid(epoch)) { active = null; render(); notice("暂时无法读取授权状态，请重新读取。"); try { await catalog(epoch); } catch { /* Keep the safe unavailable state. */ } } } }, dispose: life.dispose, act(action) { if (action === "auth" ? canConnect(item) : true) void command(action); }};

@@ -231,10 +231,10 @@ export class TwinMonitorStore {
     integer(now); this.stale(evaluationId, now);
   }
 
-  markIdentityStale(identity: { ownerAccountId: string; organizationId: string; subjectId: string; generation: number }, now: number): void {
+  markIdentityStale(identity: { ownerAccountId: string; organizationId: string; subjectId: string; generation: number }, now: number, live: readonly typeof identity[] = [identity]): void {
     integer(now);
-    this.db.query("UPDATE twin_monitor_evaluations SET state='skipped_stale',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE owner=? AND identity_json<>? AND state IN ('pending','failed','overflow')")
-      .run(now, identity.ownerAccountId, JSON.stringify(identity));
+    this.db.query("UPDATE twin_monitor_evaluations SET state='skipped_stale',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE owner=? AND identity_json NOT IN (SELECT value FROM json_each(?)) AND state IN ('pending','failed','overflow')")
+      .run(now, identity.ownerAccountId, JSON.stringify(live.filter(item=>item.ownerAccountId===identity.ownerAccountId).map(item=>JSON.stringify(item))));
   }
 
   retry(evaluationId: string, now: number, scope?: { owner: string; twinId: string }): MonitorEvaluation {

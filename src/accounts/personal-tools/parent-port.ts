@@ -168,7 +168,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
   /** pin set and current connected binding of the same generation. */
   function accountReady(record: RunRecord, actionId: PersonalActionId): boolean {
     if (options.rehearsal === true && store.isRehearsalRequest(record.userId, record.requestId)) return true;
-    const provider = catalogAction(actionId).provider;
+    const provider = store.pluginCredentialProvider(record.userId, record.requestId, catalogAction(actionId).provider);
     const pin = store.readRequest(record.userId, record.requestId).accountPins.find((p) => p.provider === provider);
     if (!pin || pin.generation === null) return false;
     const account = store.accounts(record.userId).find((a) => a.provider === provider);

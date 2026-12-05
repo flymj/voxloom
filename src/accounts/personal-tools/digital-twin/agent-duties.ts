@@ -1,5 +1,6 @@
 // Agent-scoped owner view of the existing personal DWS twin host. No listener,
 // credential, subscription or copy of the user's settings lives on this path.
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { fail } from "../control-validation.ts";
 import { twinInstanceGroupPatch, type TwinInstancesHttpPort } from "./instance-http.ts";
@@ -22,7 +23,7 @@ const groupPatch = z.unknown().transform((value, ctx) => {
 
 export const dutyAction = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("list") }).strict(),
-  z.object({ kind: z.literal("create") }).strict(),
+  z.object({ kind: z.literal("create"), profileId: z.string().regex(/^dws-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/).optional() }).strict(),
   z.object({ kind: z.literal("search"), twinId: id, query: twinSearchInput.shape.query }).strict(),
   z.object({ kind: z.literal("bind"), twinId: id, candidateId: id }).strict(),
   z.object({ kind: z.literal("toggleTwin"), twinId: id, expectedRevision: revision, enabled: z.boolean() }).strict(),
@@ -36,9 +37,19 @@ function projectGroup(g: Awaited<ReturnType<TwinInstancesHttpPort["groups"]>>[nu
     replyMode: g.replyMode, monitorEnabled: g.monitorEnabled, monitorAction: g.monitorAction,
     selfTriggerEnabled: g.selfTriggerEnabled, hostExecutionAuthorized: g.hostExecutionAuthorized };
 }
-type Service = Pick<TwinInstancesHttpPort, "list" | "groups" | "create" | "search" | "selectGroups" | "saveConfig" | "updateGroup">;
+type Profile = { profileId: string; label: string; aliases?: string[]; identity: TwinIdentity };
+function sameIdentity(a: Omit<TwinIdentity,"ownerAccountId">, b: Omit<TwinIdentity,"ownerAccountId">) {
+  return a.organizationId === b.organizationId && a.subjectId === b.subjectId && a.generation === b.generation;
+}
+// A selection from a previous login (even in the same slot) must never create a
+// binding using new credentials. The renderer has no use for the native CLI ids.
+function publicId({profileId,identity:i}: Profile): string {
+  const hash = createHash("sha256").update(JSON.stringify([i.ownerAccountId,profileId,i.organizationId,i.subjectId,i.generation])).digest("hex");
+  return `dws-${hash.slice(0,8)}-${hash.slice(8,12)}-8${hash.slice(13,16)}-a${hash.slice(17,20)}-${hash.slice(20,32)}`;
+}
+type Service = {create(owner: string, input: Parameters<TwinInstancesHttpPort["create"]>[1], identity: TwinIdentity): ReturnType<TwinInstancesHttpPort["create"]>} & Pick<TwinInstancesHttpPort, "list" | "groups" | "search" | "selectGroups" | "saveConfig" | "updateGroup">;
 export function makeAgentDuties(
-  store: Pick<TwinInstances, "list" | "get">, service: Service, currentIdentity: (owner: string) => TwinIdentity,
+  store: Pick<TwinInstances, "list" | "get">, service: Service, connections: (owner: string) => Profile[],
   authorizeGroup: (...args: Parameters<Service["updateGroup"]>) => Promise<void>,
   authorizeInstance: (...args: Parameters<Service["saveConfig"]>) => Promise<void>,
 ) {
@@ -46,33 +57,39 @@ export function makeAgentDuties(
     // Synchronous checks and the following store effect must remain in the same
     // turn. Console can reassign a twin to another Agent during a DWS probe.
     const name = ownedAgentName();
-    const identity = currentIdentity(owner);
-    const matchesIdentity = (snapshot: Omit<TwinIdentity, "ownerAccountId">) => identity.organizationId === snapshot.organizationId
-      && identity.subjectId === snapshot.subjectId && identity.generation === snapshot.generation;
-    const assertIdentity = () => { if (!matchesIdentity(currentIdentity(owner))) fail("CONFLICT"); };
+    const profiles = connections(owner).map(profile => ({ ...profile, id: publicId(profile) }));
     if (action.kind === "create") {
-      if (!store.list(owner).some(t => t.agentId === agentId && t.archivedAt === null && matchesIdentity(t.identity))) {
-        await service.create(owner, { name: name, agentId });
+      if (!profiles.length) fail("twin_dws_not_connected");
+      const selected = action.profileId ? profiles.find(p => p.id === action.profileId) : profiles.length === 1 ? profiles[0] : undefined;
+      if (!selected) fail("CONFLICT");
+      if (!store.list(owner).some(t => t.agentId === agentId && t.archivedAt === null && sameIdentity(selected.identity,t.identity))) {
+        await service.create(owner, { name, agentId }, selected.identity);
       }
       return { kind: "changed" } as const;
     }
     if (action.kind === "list") {
       const { instances } = await service.list(owner);
-      const selected = instances.filter(t => t.archivedAt === null && t.agentId === agentId && matchesIdentity(t.observer));
-      const twins = await Promise.all(selected.map(async t => ({
+      const selected = instances.flatMap(t => {
+        const profile = profiles.find(p => sameIdentity(p.identity, t.observer));
+        return t.archivedAt === null && t.agentId === agentId && profile ? [{t, profile}] : [];
+      });
+      const twins = await Promise.all(selected.map(async ({t,profile}) => ({
         id: t.id, name: t.name, enabled: t.enabled, revision: t.revision, state: t.state,
-        groups: (await service.groups(owner, t.id)).map(projectGroup),
+        profileId: profile.id, profileLabel: profile.label, groups: (await service.groups(owner, t.id)).map(projectGroup),
       })));
       ownedAgentName();
-      assertIdentity();
-      if (selected.some(t => store.get(owner, t.id)?.revision !== t.revision)) fail("CONFLICT");
-      return { kind: "list", twins } as const;
+      const current = new Set(connections(owner).map(publicId));
+      if (current.size !== profiles.length || profiles.some(p => !current.has(p.id))
+        || selected.some(({t}) => store.get(owner, t.id)?.revision !== t.revision)) fail("CONFLICT");
+      return { kind: "list", profiles: profiles.map(({id,label,aliases}) => ({id,label,...(aliases?.length ? {aliases} : {})})), twins } as const;
     }
     const snapshot = store.get(owner, action.twinId);
-    if (!snapshot || snapshot.agentId !== agentId || snapshot.archivedAt !== null || !matchesIdentity(snapshot.identity)) fail("NOT_FOUND");
+    if (!snapshot || snapshot.agentId !== agentId || snapshot.archivedAt !== null) fail("NOT_FOUND");
+    const profile = profiles.find(p => sameIdentity(p.identity,snapshot.identity));
+    if (!profile) fail("NOT_FOUND");
     const current = () => {
       ownedAgentName();
-      assertIdentity();
+      if (!connections(owner).some(p => publicId(p) === profile.id)) fail("CONFLICT");
       if (store.get(owner, action.twinId)?.revision !== snapshot.revision) fail("CONFLICT");
     };
     switch (action.kind) {

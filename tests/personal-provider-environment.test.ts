@@ -69,6 +69,16 @@ describe("personal provider environment: pinned STATIC contract, not CLI conform
     });
   });
 
+  test("DWS profile roots accept exact managed slots and cannot be used by other executables", () => {
+    const f = fixture(), account = dirname(dirname(f.dwsRoot));
+    const slot = "dws-11111111-1111-4111-8111-111111111111";
+    const root = directory(join(account,slot,"generation-7"));
+    expect(prepare({ executable:"dws", version:"1.0.62", authRoot:root }).DWS_CONFIG_DIR).toBe(join(root,"config"));
+    rejects({ executable:"a1", version:"0.2.72", authRoot:root });
+    for (const other of ["dws-alternate",slot.toUpperCase(),slot.replace("4111","3111"),slot.replace("8111","0111")])
+      rejects({ executable:"dws", version:"1.0.62", authRoot:directory(join(account,other,"generation-7")) });
+  });
+
   test("dws file-DEK expected internal root is R/keychain/dws-cli (no DWS execution)", () => {
     const f = fixture();
     const environment = prepare({ executable: "dws", version: "1.0.62", authRoot: f.dwsRoot });

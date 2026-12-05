@@ -19,6 +19,8 @@ export interface PersonalSharedPluginLayer {
   sourceLabel: string;
   /** pluginId -> confirmed level, as captured when the run was prepared. */
   plugins: ReadonlyMap<string, ShareLevel>;
+  /** Host-derived DWS credential of a digital twin group. */
+  dwsSlot?: string;
   /** Hash of everything a delegated call depends on (source, binding epoch, shared plugins and levels) when the run was prepared. */
   fingerprint: string;
   /** Re-reads the installation: `ok` only while the share still allows `level` of `pluginId` exactly as captured. */
@@ -38,6 +40,7 @@ export interface PersonalSharedPluginPort {
 
 /** A twin group is a real host-owned scope, not a synthetic bot installation. */
 export function createTwinSharedPluginLayer(input: {
+  dwsSlot: string;
   group: Pick<import("./digital-twin/model.ts").TwinGroup, "id" | "shareScope">;
   ownerAccountId: string;
   isLive: () => boolean;
@@ -46,6 +49,7 @@ export function createTwinSharedPluginLayer(input: {
   const plugins = new Map(input.group.shareScope.plugins.map(item => [item.pluginId, item.confirmedLevel] as const));
   return {
     installationId: input.group.id, hostAccountId: input.ownerAccountId, sourceAccountId: input.ownerAccountId,
+    dwsSlot:input.dwsSlot,
     sourceLabel: "数字分身所有者", fingerprint: input.group.shareScope.fingerprint, plugins,
     check(pluginId, level) {
       try {

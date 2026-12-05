@@ -185,7 +185,7 @@ test('Agent-scoped duties reuse native candidates, binding and CAS; pause preser
   const initial=await duty({kind:'list'}); if(initial.kind!=='list')throw Error('expected list');
   expect(initial.twins).toHaveLength(1);const twin=initial.twins[0]!;
   expect(twin).toMatchObject({name:'SLA Assistant',enabled:false,groups:[]});
-  expect(Object.keys(twin).sort()).toEqual(['enabled','groups','id','name','revision','state']);
+  expect(Object.keys(twin).sort()).toEqual(['enabled','groups','id','name','profileId','profileLabel','revision','state']);
   const search=await duty({kind:'search',twinId:twin.id,query:'群'});if(search.kind!=='search')throw Error('expected search');
   const candidateId=search.candidates[0]!.id;
   await duty({kind:'bind',twinId:twin.id,candidateId});
@@ -200,9 +200,9 @@ test('Agent-scoped duties reuse native candidates, binding and CAS; pause preser
   await duty({...edit,expectedRevision:enabled!.revision,patch:{enabled:false}});
   const [paused]=await f.port.groups(owner,twin.id);
   expect(paused).toMatchObject({enabled:false,instructions:'观察 SLA 风险',hostExecutionAuthorized:false,aliasOverride:[]});
-  expect(await f.port.agentDuties(owner,'other',{kind:'list'},name)).toEqual({kind:'list',twins:[]});
+  expect(await f.port.agentDuties(owner,'other',{kind:'list'},name)).toMatchObject({kind:'list',twins:[]});
   await expect(f.port.agentDuties(owner,'other',{kind:'bind',twinId:twin.id,candidateId},name)).rejects.toMatchObject({code:'NOT_FOUND'});
-  await f.port.archive(owner,twin.id,{expectedRevision:(await f.port.config(owner,twin.id)).revision});expect(await duty({kind:'list'})).toEqual({kind:'list',twins:[]});
+  await f.port.archive(owner,twin.id,{expectedRevision:(await f.port.config(owner,twin.id)).revision});expect(await duty({kind:'list'})).toMatchObject({kind:'list',twins:[]});
  } finally {await f.close();}
 });
 
@@ -227,9 +227,39 @@ test('reconnecting DWS starts a new Agent duty scope and never reuses the previo
   await duty({kind:'create'});const first=await duty({kind:'list'});if(first.kind!=='list')throw Error();const old=first.twins[0]!;
   const c=f.control.claimProvider(owner,'dws','auth'),attempt=randomUUID(),next=f.control.beginCandidate(c,attempt);
   f.control.activateCandidate(c,attempt,next.generation,{organizationId:'org',subjectId:'person',displayName:'owner'},[{id:'dws',ready:true,reason:null}]);f.control.releaseClaim(c);
-  expect(await duty({kind:'list'})).toEqual({kind:'list',twins:[]});
+  expect(await duty({kind:'list'})).toMatchObject({kind:'list',twins:[]});
   await expect(duty({kind:'toggleTwin',twinId:old.id,expectedRevision:old.revision,enabled:true})).rejects.toMatchObject({code:'NOT_FOUND'});
   await duty({kind:'create'});const second=await duty({kind:'list'});if(second.kind!=='list')throw Error();
   expect(second.twins).toHaveLength(1);expect(second.twins[0]!.id).not.toBe(old.id);
+ }finally{await f.close();}
+});
+
+test('an Agent selects exact DWS identities, with isolated candidates and stale profile menus',async()=>{
+ const f=fixture(),name=()=>'值班助理',duty=(action:Parameters<typeof f.port.agentDuties>[2])=>f.port.agentDuties(owner,'agent',action,name);
+ const slot='dws-'+randomUUID();
+ const enroll=(org:string,who:string)=>{
+  const c=f.control.claimProvider(owner,slot,'auth'),attempt=randomUUID();
+  try{const next=f.control.beginCandidate(c,attempt);f.control.activateCandidate(c,attempt,next.generation,
+   {organizationId:org,subjectId:who,displayName:who},[{id:'dws',ready:true,reason:null}]);}finally{f.control.releaseClaim(c);}
+ };
+ const list=async()=>{const r=await duty({kind:'list'});if(r.kind!=='list')throw Error();return r;};
+ try{
+  const [first]=(await list()).profiles;enroll('secondcorp','seconduser');const both=await list();
+  expect(both.profiles.length).toBe(2);const second=both.profiles.find(p=>p.id!==first!.id)!;
+  expect(second.id).not.toBe(slot);await expect(duty({kind:'create'})).rejects.toMatchObject({code:'CONFLICT'});
+  for(const p of both.profiles)await duty({kind:'create',profileId:p.id});
+  const {twins}=await list(), a=twins.find(t=>t.profileId===first!.id)!,b=twins.find(t=>t.profileId===second.id)!;
+  expect(f.control.twinInstances().get(owner,a.id)!.identity.organizationId).toBe('org');
+  expect(f.control.twinInstances().get(owner,b.id)!.identity.organizationId).toBe('secondcorp');
+  const found=await duty({kind:'search',twinId:b.id,query:'同名群'});if(found.kind!=='search')throw Error();
+  const candidateId=found.candidates[0]!.id;
+  await expect(duty({kind:'bind',twinId:a.id,candidateId})).rejects.toThrow();
+  await duty({kind:'bind',twinId:b.id,candidateId});
+  expect((await f.port.groups(owner,a.id))).toHaveLength(0);
+  expect((await f.port.groups(owner,b.id))).toHaveLength(1);
+  enroll('secondcorp','replacement');
+  await expect(duty({kind:'create',profileId:second.id})).rejects.toMatchObject({code:'CONFLICT'});
+  await expect(duty({kind:'search',twinId:b.id,query:'同名群'})).rejects.toMatchObject({code:'NOT_FOUND'});
+  expect((await list()).twins.map(t=>t.id)).toEqual([a.id]);
  }finally{await f.close();}
 });

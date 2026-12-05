@@ -32,13 +32,14 @@ async function fixture() {
   const pkg=await add('fourth','1.0.0',true);
   const host=new PluginAccountHost(store,{dirs:createPersonalCredentialDirs(root),processHost:new PersonalProcessHost({store,assertReady:()=>{throw Error('No processes in fixture');}})});
   cleanups.push(()=>host.drain());
-  const service=new mod.PersonalPluginService!(store,{accountHostFor:()=>host,executionSupport:async()=>({supported:false,reason:'protocol_unsupported'})});
+  const grantEvents:string[]=[];
+  const service=new mod.PersonalPluginService!(store,{accountHostFor:()=>host,beginDwsGrantChange:async(_owner,slot)=>{grantEvents.push("begin "+slot);return ()=>grantEvents.push("end "+slot);},executionSupport:async()=>({supported:false,reason:'protocol_unsupported'})});
   const user=randomUUID(),other=randomUUID(); let current:string|null=user;
   const http=new PersonalHttp({origin:'https://console.example',auth:{user:()=>current?{userId:current}:null},service:{} as PersonalHttpService,plugins:service});
   async function request(path: string,method='GET',body?:unknown,headers:Record<string,string>={}) {
     return (await http.handle(new Request(`https://console.example/api/auth/v1/${path}`,{method,headers:{cookie:'synthetic',...(method!=='GET'?{origin:'https://console.example','x-voxloom-account-id':current!}:{}),...(body===undefined?{}:{'content-type':'application/json'}),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})})))!;
   }
-  return {root,store,registry,service,host,http,user,other,pkg,add,request,setUser:(id:string|null)=>{current=id;}};
+  return {root,store,registry,service,host,http,user,other,pkg,add,request,grantEvents,setUser:(id:string|null)=>{current=id;}};
 }
 async function install(f:Awaited<ReturnType<typeof fixture>>,installed=true,expectedRevision=0,key=randomUUID()) { return f.request('plugins/fourth/installation','PUT',{installed,expectedRevision,idempotencyKey:key}); }
 async function start(f:Awaited<ReturnType<typeof fixture>>) {
@@ -190,4 +191,47 @@ test('ordinary text keeps manifest semantics and 4096 bounds while identities re
     expect(pluginCatalogItemSchema.safeParse({ ...projected, display: { ...projected.display, description } }).success).toBe(false);
   const account = { provider: 'fourth', generation: 1, state: 'connected', identity: { subjectId: 'fixture', displayName: 'First\nSecond', organizationId: null }, checkedAt: 1, capabilities: [] };
   expect(pluginAccountSchema.safeParse(account).success).toBe(false);
+});
+
+test("DWS additional authorization uses the selected owner only, returns an independent session and keeps the legacy account",async()=>{
+  const f=await fixture();await f.add('dws','2.0.0',true);
+  expect((await f.request('plugins/dws/connections','POST',{})).status).toBe(409);
+  expect((await f.request('plugins/dws/installation','PUT',{installed:true,expectedRevision:0,idempotencyKey:randomUUID()})).status).toBe(200);
+  const first=f.store.claimProvider(f.user,'dws','auth'),candidate=f.store.beginCandidate(first,'first');
+  f.store.activateCandidate(first,'first',candidate.generation,{displayName:'甲',subjectId:'one',organizationId:'org-A'},[]);f.store.releaseClaim(first);
+  const response=await f.request('plugins/dws/connections','POST',{});expect(response.status).toBe(201);
+  const session:any=await response.json();
+  const same:any=await (await f.request('plugins/dws/connections','POST',{})).json();expect(same.sessionId).toBe(session.sessionId);
+  expect(session.pluginId).toMatch(/^dws-[a-f0-9-]{36}$/);
+  for(let i=0;i<100&&!f.host.session(f.user,session.sessionId).step;i++)await Bun.sleep(5);
+  const step=f.host.session(f.user,session.sessionId).step!;
+  expect((await f.service.catalog(f.user)).find(x=>x.id===session.pluginId)?.activeAuthSessionId).toBe(session.sessionId);
+  f.setUser(f.other);expect((await f.request('plugin-auth-sessions/'+session.sessionId)).status).toBe(404);
+  expect((await f.service.catalog(f.other)).some(x=>x.id===session.pluginId)).toBe(false);f.setUser(f.user);
+  const finish=await f.request('plugin-auth-sessions/'+session.sessionId+'/input','POST',{stepId:step.id,expectedRevision:step.revision,value:'answer'});expect(finish.status).toBe(200);
+  for(let i=0;i<100&&f.host.session(f.user,session.sessionId).status!=='connected';i++)await Bun.sleep(5);
+  expect(f.host.session(f.user,session.sessionId).status).toBe('connected');
+  expect(f.store.accounts(f.user).find(a=>a.provider===session.pluginId)?.identity?.subjectId).toBe('fixture');
+  expect((await f.request('plugins/'+session.pluginId+'/account','DELETE')).status).toBe(200);
+  expect(f.store.currentBinding(f.user,'dws',candidate.generation).identity?.subjectId).toBe('one');
+});
+
+
+test("concurrent enrollment shares one device attempt and global DWS uninstall fences every slot",async()=>{
+  const f=await fixture();await f.add("dws","2.0.0",true);
+  const toggle=(installed:boolean,expectedRevision:number)=>f.service.setInstalled(f.user,"dws",{installed,expectedRevision,idempotencyKey:randomUUID()});
+  await toggle(true,0);
+  const c=f.store.claimProvider(f.user,"dws","auth"),a=f.store.beginCandidate(c,"primary");
+  f.store.activateCandidate(c,"primary",a.generation,{subjectId:"old",displayName:"Old",organizationId:"org"},[]);f.store.releaseClaim(c);
+  const [first,second]=await Promise.all([f.service.authorizeDwsConnection(f.user),f.service.authorizeDwsConnection(f.user)]);
+  expect(second.sessionId).toBe(first.sessionId);expect(f.store.accounts(f.user).filter(x=>x.provider.startsWith("dws-"))).toHaveLength(1);
+  expect(()=>f.store.reserveAuthSession(f.user,"dws-"+randomUUID(),1000)).toThrow();
+  await toggle(false,1);expect(f.grantEvents).toEqual(["begin dws","begin "+first.pluginId,"end "+first.pluginId,"end dws"]);
+  expect(f.store.readAuthSession(f.user,first.sessionId).status).toBe("cancelled");
+  expect(()=>f.store.reserveAuthSession(f.user,first.pluginId,1000)).toThrow();
+  for(let i=0;i<150&&f.store.hasUnreleasedProviderClaim(f.user,first.pluginId);i++)await Bun.sleep(5);
+  expect(f.store.hasUnreleasedProviderClaim(f.user,first.pluginId)).toBe(false);
+  await toggle(true,2);expect(f.store.currentBinding(f.user,"dws",a.generation).identity?.subjectId).toBe("old");
+  const next=await f.service.authorizeDwsConnection(f.user);expect(next.pluginId).toBe(first.pluginId);expect(next.sessionId).not.toBe(first.sessionId);
+  await f.service.cancelAuth(f.user,next.sessionId);
 });

@@ -1,3 +1,4 @@
+import { isExtraDwsSlot } from "../../plugins/account-slot.ts";
 import { isProxy } from "node:util/types";
 import type { Database } from 'bun:sqlite';
 import type { PluginConfigField, PluginId } from '../../plugins/model.ts';
@@ -105,6 +106,11 @@ export class PluginInstallationStore {
             if (!command.installed) {
                 result.removedAt = time;
                 // Fence presentation/publication only. The host must positively close processes before releasing claims.
+                if (pluginId === "dws") {
+                    const slots = this.db.query<{provider:string},[string]>("SELECT DISTINCT provider FROM personal_auth_sessions WHERE user_id=? AND status='active'").all(userId);
+                    for (const {provider: slot} of slots) if (isExtraDwsSlot(slot))
+                        this.db.query("UPDATE personal_auth_sessions SET status='cancelled',revision=revision+1 WHERE user_id=? AND provider=? AND status='active'").run(userId,slot);
+                }
                 this.db.query("UPDATE personal_auth_sessions SET status='cancelled',revision=revision+1 WHERE user_id=? AND provider=? AND status='active'").run(userId, pluginId);
             }
             this.db.query(`INSERT INTO personal_plugin_installations VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(user_id,plugin_id) DO UPDATE SET installed=excluded.installed,grant_generation=excluded.grant_generation,revision=excluded.revision,installed_at=excluded.installed_at,removed_at=excluded.removed_at,config_json=excluded.config_json`)

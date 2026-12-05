@@ -1,3 +1,4 @@
+import { twinIdentityCurrent } from "./dws-authority.ts";
 import {normalizeTwinShareScope} from './share-scope.ts';
 import {normalizeTwinKnowledgeSelection} from './knowledge-selection.ts';
 import type {Database} from 'bun:sqlite';
@@ -63,8 +64,7 @@ export class TwinInstances {
   return this.db.transaction(()=>{const old=this.get(owner,id);if(!old||old.archivedAt!==null||old.revision!==expectedRevision)fail('CONFLICT');
    if(patch.name!==undefined)text(patch.name);if(patch.agentId!==undefined)text(patch.agentId);const names=patch.defaultAliases===undefined?old.defaultAliases:aliases(patch.defaultAliases),knowledge=selection??old.knowledge;
    if(patch.enabled===true&&!old.enabled) {
-    const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);let principal:{organizationId?:string;subjectId?:string}|null=null;try{principal=account?.identity_json?JSON.parse(account.identity_json):null;}catch{}
-    if(account?.state!=='connected'||account.generation!==old.identity.generation||principal?.organizationId!==old.identity.organizationId||principal?.subjectId!==old.identity.subjectId||this.authorizeEnable(old)!==true)fail('CONFLICT');
+    if(!twinIdentityCurrent(this.db,owner,old.identity)||this.authorizeEnable(old)!==true)fail('CONFLICT');
    }
    if(patch.enabled===true&&!old.enabled)for(const group of this.db.query<{id:string},[string]>('SELECT id FROM twin_groups WHERE twin_id=?').all(id))this.db.query('UPDATE twin_groups SET context_epoch=? WHERE id=?').run(randomUUID(),group.id);
    if (old.enabled && patch.defaultAliases !== undefined) {
@@ -127,12 +127,7 @@ export class TwinInstances {
    const expectedIdentity=JSON.stringify(instance.identity);
    if(JSON.stringify(binding.identity)!==expectedIdentity)fail('CONFLICT');
    const pin=()=>{
-    const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);
-    if(!account||account.state!=='connected'||account.generation!==instance.identity.generation||account.identity_json===null)fail('CONFLICT');
-    let identity:unknown;try{identity=JSON.parse(account.identity_json);}catch{fail('CONFLICT');}
-    if(!identity||typeof identity!=='object'||Array.isArray(identity))fail('CONFLICT');
-    const actual=identity as Record<string,unknown>;
-    if(actual.subjectId!==instance.identity.subjectId||actual.organizationId!==instance.identity.organizationId||instance.identity.ownerAccountId!==owner)fail('CONFLICT');
+    if(!twinIdentityCurrent(this.db,owner,instance.identity))fail('CONFLICT');
    };
    pin();
    if(this.authorizeScope(structuredClone(instance),structuredClone(binding),structuredClone(normalized))!==true)fail('CONFLICT');

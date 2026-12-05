@@ -1,3 +1,4 @@
+import { twinIdentityCurrent } from "./dws-authority.ts";
 import {twinContextReadSql} from './passive-observation.ts';
 import type {Database} from 'bun:sqlite';
 import {randomUUID,createHash} from 'node:crypto';
@@ -185,7 +186,8 @@ export class TwinReceipts {
   return this.db.transaction(()=>{
    const row=this.db.query<{identity_json:string;conversation_id:string;message_id:string;message_json:string;expires_at:number;group_id:string;agent_id:string;agent_revision:number;scope_fingerprint:string;config_revision:number;group_revision:number;reply_mode:'approval'|'automatic';trigger_reason:'platform_mention'|'text_alias'|'content_monitor';evaluation_id:string|null;monitor_action:'owner'|'group'|'prompt'},[string,string,number,string|null,string|null,number,string|null,number]>(`SELECT t.*,g.reply_mode FROM twin_instance_triggers t JOIN twin_instances i ON i.id=t.twin_id JOIN twin_groups g ON g.id=t.group_id AND g.twin_id=i.id WHERE i.owner=? AND i.id=? AND i.enabled=1 AND i.archived_at IS NULL AND i.revision=t.config_revision AND i.identity_json=t.identity_json AND g.identity_json=t.identity_json AND g.enabled=1 AND g.revision=t.group_revision AND t.expires_at>? AND ((? IS NOT NULL AND t.claim_token=? AND t.claim_until>?) OR (? IS NULL AND g.host_execution_authorized=0 AND (t.claim_until IS NULL OR t.claim_until<=?))) ORDER BY t.expires_at,t.message_id LIMIT 1`).get(owner,twinId,now,claimToken??null,claimToken??null,now,claimToken??null,now);
    if(!row || this.agentRevision(owner,row.agent_id)!==row.agent_revision)return null;
-   const identity=JSON.parse(row.identity_json) as TwinIdentity,account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);let principal:{organizationId?:string;subjectId?:string}|null=null;try{principal=account?.identity_json?JSON.parse(account.identity_json):null;}catch{}if(account?.state!=='connected'||account.generation!==identity.generation||principal?.organizationId!==identity.organizationId||principal?.subjectId!==identity.subjectId)return null;
+   const identity=JSON.parse(row.identity_json) as TwinIdentity;
+   if(!twinIdentityCurrent(this.db,owner,identity))return null;
    const sender=(JSON.parse(row.message_json) as TwinMessage).senderId,noticeId=randomUUID(),draftId=randomUUID(),text=noticeText(reason,'trigger'),queuedScope=parseTwinInstanceScopeFingerprint(row.scope_fingerprint);
    if(!queuedScope)return null;
    const monitor=row.trigger_reason==='content_monitor'&&row.evaluation_id?{id:row.evaluation_id,action:row.monitor_action}:null;
@@ -212,7 +214,8 @@ export class TwinReceipts {
  context(owner:string,twinId:string,identity:TwinIdentity,conversationId:string):TwinMessage[] {
   if(owner!==identity.ownerAccountId || !this.isUserEnabled(owner))return [];
   const ident=JSON.stringify({ownerAccountId:owner,organizationId:identity.organizationId,subjectId:identity.subjectId,generation:identity.generation});
-  const binding=this.db.query<{context_epoch:string},[string,string,string,string]>(`SELECT g.context_epoch FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id JOIN personal_accounts a ON a.user_id=i.owner AND a.provider='dws' WHERE i.owner=? AND i.id=? AND i.identity_json=? AND i.enabled=1 AND i.archived_at IS NULL AND g.identity_json=i.identity_json AND g.conversation_id=? AND g.enabled=1 AND a.state='connected' AND a.generation=json_extract(i.identity_json,'$.generation') AND json_extract(a.identity_json,'$.organizationId')=json_extract(i.identity_json,'$.organizationId') AND json_extract(a.identity_json,'$.subjectId')=json_extract(i.identity_json,'$.subjectId')`).get(owner,twinId,ident,conversationId);
+  if(!twinIdentityCurrent(this.db,owner,identity))return [];
+  const binding=this.db.query<{context_epoch:string},[string,string,string,string]>(`SELECT g.context_epoch FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND g.owner=i.owner WHERE i.owner=? AND i.id=? AND i.identity_json=? AND i.enabled=1 AND i.archived_at IS NULL AND g.identity_json=i.identity_json AND g.conversation_id=? AND g.enabled=1`).get(owner,twinId,ident,conversationId);
   if(!binding)return [];
   return this.db.query<{message_json:string},[string,string,string,string]>('SELECT message_json FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND context_epoch=? ORDER BY id').all(twinId,ident,conversationId,binding.context_epoch).map(row=>JSON.parse(row.message_json) as TwinMessage);
  }
@@ -230,8 +233,8 @@ export class TwinReceipts {
     this.db.query('DELETE FROM twin_instance_triggers WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').run(twinId,candidate.identity_json,candidate.conversation_id,candidate.message_id);
    }
    if(!row)return null;
-   const id=JSON.parse(row.identity_json) as TwinIdentity,account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);let principal:{organizationId?:string;subjectId?:string}|null=null;try{principal=account?.identity_json?JSON.parse(account.identity_json):null;}catch{}
-   if(account?.state!=='connected'||account.generation!==id.generation||principal?.organizationId!==id.organizationId||principal?.subjectId!==id.subjectId)return null;
+   const id=JSON.parse(row.identity_json) as TwinIdentity;
+   if(!twinIdentityCurrent(this.db,owner,id))return null;
    const token=randomUUID();this.db.query('UPDATE twin_instance_triggers SET claim_token=?,claim_until=? WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').run(token,now+leaseMs,twinId,row.identity_json,row.conversation_id,row.message_id);
    const receipt=this.db.query<{state:string},[string,string,string]>('SELECT state FROM twin_route_receipts WHERE identity_json=? AND conversation_id=? AND message_id=?').get(row.identity_json,row.conversation_id,row.message_id);
    const triggerReason=row.trigger_reason==='content_monitor'?'content_monitor' as const:receipt?.state==='routed_alias'||receipt?.state==='history_routed'?'text_alias' as const:receipt?.state==='routed_default'?'platform_mention' as const:undefined;
@@ -273,7 +276,8 @@ export class TwinReceipts {
    if(!row || count!==rows.length || count>MAX_BATCH_MESSAGES || !Array.isArray(ids) || ids.length!==count || new Set(ids).size!==count || rows.some(r=>!ids.includes(r.message_id) || r.claim_until<=now || r.expires_at<=now || r.identity_json!==row.identity_json || r.conversation_id!==row.conversation_id || r.group_id!==row.group_id || r.agent_id!==row.agent_id || r.agent_revision!==row.agent_revision || r.config_revision!==row.config_revision || r.group_revision!==row.group_revision || r.scope_fingerprint!==row.scope_fingerprint || JSON.parse(r.message_json).senderId!==requester?.subject_id || this.agentRevision(owner,r.agent_id)!==r.agent_revision))throw Error('twin_admission_conflict');
    const queuedScope=parseTwinInstanceScopeFingerprint(row.scope_fingerprint);
    if(!queuedScope||queuedScope.group!==source.digitalTwin?.scopeFingerprint||queuedScope.knowledge!==(source.digitalTwin?.knowledge?.fingerprint??null))throw Error('twin_admission_conflict');
-   const identity=JSON.parse(row.identity_json) as TwinIdentity;const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);let principal:{organizationId?:string;subjectId?:string}|null=null;try{principal=account?.identity_json?JSON.parse(account.identity_json):null;}catch{}if(account?.state!=='connected'||account.generation!==identity.generation||principal?.organizationId!==identity.organizationId||principal?.subjectId!==identity.subjectId)throw Error('twin_admission_conflict');
+   const identity=JSON.parse(row.identity_json) as TwinIdentity;
+   if(!twinIdentityCurrent(this.db,owner,identity))throw Error('twin_admission_conflict');
    const message=JSON.parse(row.message_json);if(requester?.kind!=='twin_member'||requester.organization_id!==identity.organizationId||requester.subject_id!==message.senderId||agent.ownerAccountId!==owner||agent.agentId!==row.agent_id||agent.revision!==row.agent_revision||JSON.stringify(source.digitalTwin?.identity)!==row.identity_json||source.provider!=='digital_twin'||source.digitalTwin?.version!==2||source.digitalTwin?.twinId!==twinId||source.digitalTwin?.groupId!==row.group_id||source.digitalTwin?.configRevision!==row.config_revision||source.digitalTwin?.groupRevision!==row.group_revision||source.digitalTwin?.agentId!==row.agent_id||source.digitalTwin?.scopeFingerprint!==queuedScope.group||source.conversationId!==row.conversation_id||source.messageId!==row.message_id)throw Error('twin_admission_conflict');
    if(row.trigger_reason==='content_monitor'){
     if(count!==1 || !row.evaluation_id || source.digitalTwin?.triggerReason!=='content_monitor' || source.digitalTwin.monitorAction!==row.monitor_action || source.digitalTwin.evaluationId!==row.evaluation_id)throw Error('twin_admission_conflict');
@@ -308,9 +312,7 @@ export class TwinReceipts {
     receipt=this.db.query<Receipt,[string,string,string]>('SELECT * FROM twin_route_receipts WHERE identity_json=? AND conversation_id=? AND message_id=?').get(ident,event.conversationId,event.messageId)!;
    }
    if(receipt.sender_id!==event.senderId || receipt.self_id!==self || receipt.first_intake===null || !receipt.snapshot_json)throw Error('twin_receipt_conflict');
-   const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(identity.ownerAccountId);
-   let principal:{organizationId?:string;subjectId?:string}|null=null;try {principal=account?.identity_json?JSON.parse(account.identity_json):null;}catch{}
-   if(!this.isUserEnabled(identity.ownerAccountId) || account?.state!=='connected' || account.generation!==identity.generation || principal?.organizationId!==identity.organizationId || principal?.subjectId!==identity.subjectId) {
+   if(!this.isUserEnabled(identity.ownerAccountId) || !twinIdentityCurrent(this.db,identity.ownerAccountId,identity)) {
     this.db.query("UPDATE twin_route_receipts SET state='suppressed',body=NULL,snapshot_json=NULL,sender_id=NULL,self_id=NULL WHERE identity_json=? AND conversation_id=? AND message_id=?").run(ident,event.conversationId,event.messageId);
     return {state:'suppressed' as const,recipients:[],expiresAt:receipt.expires_at??0};
    }

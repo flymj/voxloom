@@ -38,15 +38,19 @@ export function createAuthAdapter(): PluginAuthAdapter {
             const listed = parseDwsProfileList(profiles.stdout);
             if (!listed.ok)
                 throw Error(listed.code);
-            const { corpId, userId, selector } = listed.selected;
+            const { corpId, userId, selector, organizationName, userName } = listed.selected;
             if ((logged.corpId !== undefined && logged.corpId !== corpId) || (logged.userId !== undefined && logged.userId !== userId))
                 throw Error('dws_identity_mismatch');
             const self = await ctx.run(['--profile', selector, 'contact', 'user', 'get-self', '--format', 'json']);
             clean(self, 'dws_identity_failed');
-            const parsed = parseDwsGetSelf(self.stdout, { corpId, userId });
+            const parsed = parseDwsGetSelf(self.stdout, { corpId, userId, ...(userName ? {userName} : {}) });
             if (!parsed.ok)
                 throw Error(parsed.code);
-            return parsed.identity;
+            if (!organizationName) return parsed.identity;
+            // The selected profile's organization/user ids were checked against get-self above.
+            const person = parsed.identity.displayName !== userId ? parsed.identity.displayName : "";
+            const displayName = (person ? organizationName + " · " + person : organizationName).slice(0,256).replace(/[\uD800-\uDBFF]$/u,"");
+            return {...parsed.identity,displayName,organizationName};
         },
         async check(ctx) {
             const status = await ctx.run(['auth', 'status', '--format', 'json']);

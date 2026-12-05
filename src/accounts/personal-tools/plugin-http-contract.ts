@@ -68,6 +68,7 @@ export interface PersonalPluginHttpService {
   catalog(userId:string):Promise<PluginCatalogItem[]>;
   setInstalled(userId:string,pluginId:PluginId,input:z.infer<typeof pluginInstallBodySchema>):Promise<PluginCatalogItem>;
   configure(userId:string,pluginId:PluginId,input:z.infer<typeof pluginConfigBodySchema>):Promise<PluginCatalogItem>;
+  authorizeDwsConnection?(userId:string):Promise<PluginAuthSessionView>;
   authorize(userId:string,pluginId:PluginId):Promise<PluginAuthSessionView>;
   check(userId:string,pluginId:PluginId):Promise<PersonalAccountView>;
   revoke(userId:string,pluginId:PluginId):Promise<PersonalAccountView>;

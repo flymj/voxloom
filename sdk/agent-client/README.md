@@ -271,3 +271,10 @@ Bind the candidate the owner selected, then configure its role. A mutation retur
 To pause a group, configure just `{enabled: false}` with its current revision. This preserves
 its instructions, permissions and reply policy. The account's DWS identity and credentials remain
 in VoxLoom.
+
+Engines advertising `dingTalkDutyProfiles` include a `profiles` array in the duty list and a
+`profileId` and `profileLabel` on each twin. Pass the selected opaque `profileId` to
+`create`. Omission is allowed with a single connected identity. A new authorization
+invalidates its previous selection. Search, bind and configure continue to take the twin ID.
+Use an exact profile label or an exact, unique entry from its optional verified `aliases` for a named search.
+If a label or alias matches multiple accounts, ask the owner to choose.

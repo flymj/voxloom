@@ -265,3 +265,15 @@ test("linked history displays its retained task but cannot reply, cancel or appr
   expect(posts(h)).toEqual([]);
   h.dispose();
 });
+
+test("a twin write review identifies the selected DWS profile and hides its storage id", async () => {
+  const provider="dws-11111111-1111-4111-8111-111111111111";
+  const dto=task("waiting_for_approval",{approvals:[{...approval(),provider}]});
+  dto.request.accountPins=[{provider,generation:3,identity:{organizationId:"org",subjectId:"member",displayName:"项目账号"}}];
+  const h=await open(reading(dto));
+  try {
+    expect(h.page.node.textContent).toContain("项目账号（11111111）");
+    expect(h.page.node.textContent).not.toContain(provider);
+    expect(buttons(h)).toContain("批准");
+  } finally {h.dispose();}
+});

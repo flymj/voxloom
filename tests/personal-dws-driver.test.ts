@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { listPersonalActions } from "../src/accounts/personal-tools/actions.ts";
+import { DelegatedActionBroker } from "../src/accounts/personal-tools/delegated-actions.ts";
+import { newDwsSlot } from "../src/accounts/personal-tools/dws-connections.ts";
 import { createPersonalParentPort } from "../src/accounts/personal-tools/parent-port.ts";
 import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
 import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provider-runtime.ts";
@@ -34,6 +36,7 @@ afterEach(async () => {
 function fakeScript(dir: string): string {
   return `#!/bin/sh
 D="${dir}"
+printf '%s\\n' "$HOME" >> "$D/homes.log"
 printf '%s\\n' "$*" >> "$D/argv.log"
 case " $* " in *" --profile "*) ;; *) echo "no profile" >&2; exit 7 ;; esac
 MODE=$(cat "$D/mode" 2>/dev/null || echo ok)
@@ -419,4 +422,69 @@ describe("DWS action driver through the parent port", () => {
     expect(f.argvLog()).toEqual(["--profile corp1:user1 todo +remind --task=Review plan -f json --yes"]);
     expect(f.open()).toEqual({ intents: 0, claims: 0 });
   });
+});
+
+test("delegated DWS wrappers pin reads and exact write approvals to their twin's profile", async () => {
+  const f = fixture(), slot = newDwsSlot(), attempt = randomUUID();
+  const token = f.store.claimProvider(USER, slot, "auth");
+  const {generation} = f.store.beginCandidate(token, attempt);
+  const principal = {...identity, organizationId: "corp2"};
+  f.store.activateCandidate(token, attempt, generation, principal, [{id:"dws",ready:true,reason:null}]);
+  f.store.releaseClaim(token);
+  const dirs = createPersonalCredentialDirs(f.root).ensureGenerationDir(USER,slot,generation);
+  const parent = createPersonalParentPort({store:f.store,driver:f.driver});
+  const broker = new DelegatedActionBroker({store:f.store,port:parent.port,runs:parent.runs});
+  const sender = {requestId:randomUUID(),agent:f.request.agent,correlationId:"test",requester:{kind:"twin_member"},
+    source:{...f.request.source,provider:"digital_twin" as const,digitalTwin:{identity:{ownerAccountId:USER,subjectId:identity.subjectId,organizationId:"corp2",generation},
+      configRevision:1,groupId:"group",groupRevision:1,replyMode:"approval" as const,agentId:"agent",scopeFingerprint:"share"}}};
+  const input = {sender,layer:{installationId:"group",hostAccountId:USER,sourceAccountId:USER,plugins:new Set(["dws"])}};
+  const scope = await broker.commandScope(input), id = scope.requestId;
+  const run = async (action: typeof SEARCH | typeof WRITE, confirmedWrite=false) => {
+    const ctx = {runtimeRunId:"sender",executionRunId:"sender-run",callId:randomUUID(),attemptId:"test",leaseGeneration:1,
+      cancellationRevision:0,deadlineAt:null,signal:new AbortController().signal};
+    const events = [];
+    for await (const event of broker.execute({...input,ctx,action:action as never,confirmedWrite})) events.push(event);
+    return events.at(-1);
+  };
+  try {
+    const pin=f.store.readRequest(USER,id).accountPins.find(p=>p.provider===slot);
+    expect(pin).toMatchObject({generation,identity:principal});
+    expect(f.store.snapshots().get(id)!.entries.find(e=>e.ref.pluginId==="dws")!.accountGeneration).toBe(generation);
+    expect(await run(SEARCH)).toMatchObject({kind:"completed"});
+    expect(await run(WRITE)).toEqual({kind:"failed",payload:{error_code:"personal_approval_rejected"}});
+    expect(f.argvLog()).toHaveLength(1);
+    expect((await run(WRITE,true))?.kind).toBe("completed");
+    expect(f.store.listApprovals(USER,id,10)[0]).toMatchObject({state:"consumed",provider:slot,bindingGeneration:generation});
+    expect(f.argvLog()).toEqual(["--profile corp2:user1 doc +search --query=quarterly plan --limit 5 -f json",
+      "--profile corp2:user1 todo +remind --task=Review plan -f json --yes"]);
+    expect(readFileSync(join(f.fake,"homes.log"),"utf8").trim().split("\n")).toEqual([dirs.home,dirs.home]);
+
+    const {assignment}=f.store.assertRuntimeConnection(scope.runScope.runtimeClaim,scope.runScope.connection);
+    const pending=f.store.registerOperation(USER,id,assignment,{...WRITE,callId:randomUUID()});
+    const approval=f.store.createApproval(USER,id,pending.operationId,assignment);
+    const a=f.store.claimProvider(USER,"dws","operation");
+    // Another connected DWS account may not arm this operation, even after approval.
+    f.store.approve(USER,id,approval.approvalId,approval.revision);
+    try { expect(()=>f.store.armOperation(a,id,pending.operationId,assignment,pending.revision,approval.approvalId)).toThrow(); }
+    finally { f.store.releaseClaim(a); }
+    // A's revoke clears only A's approvals. Its new login cannot replace B's frozen approval or B's pin.
+    const oldA=f.store.beginRevoke(USER,"dws");f.store.finishRevoke(USER,"dws",oldA.generation);
+    expect(f.store.approvalForOperation(USER,id,pending.operationId)?.state).toBe("approved");
+    const newA=f.store.claimProvider(USER,"dws","auth"), login=randomUUID(), refreshed=f.store.beginCandidate(newA,login);
+    f.store.activateCandidate(newA,login,refreshed.generation,identity,[{id:"dws",ready:true,reason:null}]);
+    f.store.releaseClaim(newA);
+    expect(f.store.assertOperationActive(USER,id,pending.operationId,assignment).provider).toBe(slot);
+    const next=f.store.registerOperation(USER,id,assignment,{...WRITE,callId:randomUUID()});
+    const held=f.store.createApproval(USER,id,next.operationId,assignment);
+    const revoke=f.store.beginRevoke(USER,slot);f.store.finishRevoke(USER,slot,revoke.generation);
+    expect(f.store.accounts(USER).find(a=>a.provider==="dws")?.state).toBe("connected");
+    expect(()=>f.store.approve(USER,id,held.approvalId,held.revision)).toThrow();
+    expect(()=>f.store.assertOperationActive(USER,id,pending.operationId,assignment)).toThrow();
+    const after=[];
+    for await(const event of f.driver.execute({userId:USER,requestId:id,operation:f.store.authoritativeOperation(USER,id,pending.operationId),
+      action:WRITE as never,signal:new AbortController().signal})) after.push(event);
+    expect(after).toEqual([{kind:"failed",payload:{error_code:"dws_account_changed"}}]);
+    expect((await run(SEARCH))?.kind).toBe("failed");
+    expect(f.argvLog()).toHaveLength(2);
+  } finally {broker.end(sender.requestId);}
 });

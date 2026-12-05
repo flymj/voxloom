@@ -47,7 +47,7 @@ export interface PluginAuthContext {
     };
 }
 export interface PluginAuthAdapter {
-    login(ctx: PluginAuthContext): Promise<PersonalExternalIdentity>;
+    login(ctx: PluginAuthContext): Promise<PersonalExternalIdentity & { organizationName?: string }>;
     check(ctx: PluginAuthContext): Promise<PersonalHealthResult>;
     disconnect(ctx: PluginAuthContext): Promise<{
         providerRevoked: boolean;

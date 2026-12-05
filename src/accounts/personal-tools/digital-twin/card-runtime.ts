@@ -63,7 +63,7 @@ export async function ensureTwinCard(deps: TwinCardDeps, accepted: TwinCardAccep
   try {
     card = deps.cards.begin({ taskId: accepted.taskId, owner: deps.identity.ownerAccountId, twinId: accepted.twinId, identity: deps.identity, conversationId: accepted.conversationId, triggerMessageId: accepted.messageId }, now());
   } catch { return; }
-  if (card.state !== "creating") return;
+  if (card.state !== "creating" || JSON.stringify(card.identity)!==JSON.stringify(deps.identity)) return;
   const initial = projectTwinCard({ events: [], lastSeq: 0, finalText: null, failed: false });
   const receipt = await deps.port.createCard(deps.identity, {
     twinId: accepted.twinId, conversationId: accepted.conversationId, triggerMessageId: accepted.messageId,
@@ -84,7 +84,7 @@ export async function refreshTwinCards(deps: TwinCardRefreshDeps): Promise<void>
   const now = clock(deps);
   const throttle = deps.throttleMs ?? 2_000;
   for (const card of deps.cards.active(deps.owner)) {
-    if (card.state !== "active" || card.bizId === null) continue;
+    if (card.state !== "active" || card.bizId === null || JSON.stringify(card.identity)!==JSON.stringify(deps.identity)) continue;
     if (now() - card.updatedAt < throttle) continue;
     let snapshot;
     try {
@@ -106,7 +106,7 @@ export async function refreshTwinCards(deps: TwinCardRefreshDeps): Promise<void>
 /** A failed or cancelled task collapses its card to the safe failure line. */
 export async function failTwinCard(deps: TwinCardDeps, taskId: string, reason: string): Promise<boolean> {
   const card = deps.cards.forTask(taskId);
-  if (!card || card.state !== "active" || card.bizId === null) return false;
+  if (!card || card.state !== "active" || card.bizId === null || JSON.stringify(card.identity)!==JSON.stringify(deps.identity)) return false;
   const snapshot = projectTwinCard({ events: [], lastSeq: card.lastEventSeq, finalText: null, failed: true });
   try {
     const receipt = await deps.port.updateCard(deps.identity, { twinId: card.twinId, conversationId: card.conversationId, triggerMessageId: card.triggerMessageId, idempotencyKey: `card:${card.taskId}`, bizId: card.bizId, content: snapshot.content, flowStatus: 5 }, AbortSignal.timeout(30_000));
@@ -128,11 +128,13 @@ export function twinCardFailureReason(result: { status: string; reason?: string 
 export async function settleTwinCards(deps: {
   cards: TwinCardStore;
   owner: string;
+  identity?: TwinIdentity;
   activeTaskIds: ReadonlySet<string>;
   facts: (taskId: string) => readonly { status: string; reason: string | null }[];
   fail: (taskId: string, reason: string) => Promise<boolean>;
 }): Promise<void> {
   for (const card of deps.cards.active(deps.owner)) {
+    if (deps.identity && JSON.stringify(card.identity)!==JSON.stringify(deps.identity)) continue;
     if (card.state !== "active" || card.bizId === null || deps.activeTaskIds.has(card.taskId)) continue;
     const fact = deps.facts(card.taskId).at(-1);
     if (!fact || (fact.status !== "failed" && fact.status !== "cancelled")) continue;
@@ -173,7 +175,7 @@ export function cardAwareSender(deps: {
     const draft = deps.draftFor(input.idempotencyKey);
     if (draft !== null) {
       const card = deps.cards.forTask(draft.taskId);
-      if (card?.state === "active" && card.bizId !== null) {
+      if (card?.state === "active" && card.bizId !== null && JSON.stringify(card.identity)===JSON.stringify(identity) && card.conversationId===input.conversationId) {
         let reason = "card_update_unconfirmed";
         const content = twinCardFinalContent(input.text, recapFor(card));
         for (let attempt = 1; attempt <= attempts; attempt++) {

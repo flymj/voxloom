@@ -1,3 +1,4 @@
+import { dwsSlotForIdentity } from "../dws-connections.ts";
 import {TwinStartupTimeout} from "./startup-failure.ts";
 import { log } from "../../../observability/logger.ts";
 import { PluginCommandHost, type PluginCommandRequest } from "../../../plugins/command-host.ts";
@@ -74,14 +75,16 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
     let claim: ReturnType<PersonalControlStore["claimProvider"]> | undefined;
     let claimBusy:TwinSendBusyError|undefined;
     try {
-      const account=store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+      let slot:string, account:ReturnType<PersonalControlStore["currentBinding"]>;
+      try {slot=dwsSlotForIdentity(store,identity);account=store.currentBinding(identity.ownerAccountId,slot,identity.generation);}
+      catch {return failed("twin_probe_not_connected");}
       if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) return failed("twin_probe_not_connected");
       const registry=new PluginRegistry(store.plugins()),current=registry.capture("dws");
       if(!current?.commandsReady) return failed("twin_probe_commands_not_ready");
       registry.resolveDependencies(current.selection);
       const currentKey=cacheKey(current.selection,identity.ownerAccountId,identity.generation,identity.organizationId,identity.subjectId);
       if(verified.has(currentKey)) return {ok:true};
-      try {claim=options.reportBusy ? store.claimTwinSendProbe(identity.ownerAccountId,identity.generation) : store.claimProvider(identity.ownerAccountId,"dws","health");}
+      try {claim=options.reportBusy ? store.claimTwinSendProbe(identity.ownerAccountId,identity.generation) : store.claimProvider(identity.ownerAccountId,slot,"health");}
       catch(error) {if(options.reportBusy && error instanceof TwinSendBusyError) claimBusy=error;throw error;}
       const capture=store.claimPluginResources(claim); if(!capture?.commandsReady) return failed("twin_probe_commands_not_ready");
       new PluginRegistry(store.plugins()).resolveDependencies(capture.selection);
@@ -115,11 +118,12 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
   async function probe(identity:TwinIdentity, signal:AbortSignal, options:{reportBusy?:boolean}={}):Promise<boolean> {
     return (await probeDetailed(identity,signal,options)).ok;
   }
-  async function resolveSelf(identity:TwinIdentity,signal:AbortSignal):Promise<string|null> {
-    const outcome=await probeDetailed(identity,signal);if(!outcome.ok){if(outcome.failure==="twin_probe_timeout")throw new TwinStartupTimeout();return null;}
+  async function resolveSelf(identity:TwinIdentity,signal:AbortSignal,onUnavailable?:(reason:TwinProbeFailure)=>void):Promise<string|null> {
+    const outcome=await probeDetailed(identity,signal);if(!outcome.ok){onUnavailable?.(outcome.failure);if(outcome.failure==="twin_probe_timeout")throw new TwinStartupTimeout();return null;}
     let claim:ReturnType<PersonalControlStore["claimProvider"]>|undefined;
     try {
-      const account=store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+      const slot=dwsSlotForIdentity(store,identity);
+      const account=store.currentBinding(identity.ownerAccountId,slot,identity.generation);
       if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) return null;
       claim=store.claimTwinSelf(identity.ownerAccountId,identity.generation);
       const capture=store.claimPluginResources(claim); if(!capture?.commandsReady) return null;
@@ -140,9 +144,9 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
   function selfMatchesSelection(identity:TwinIdentity,selection:PluginResourceSelection,openId:string):boolean {
     return selfCache.get(cacheKey(selection,identity.ownerAccountId,identity.generation,identity.organizationId,identity.subjectId))===openId;
   }
-  async function recoverOwner(userId:string,signal:AbortSignal):Promise<{state:"recovered"|"cleanup_pending"}> {
+  async function recoverOwner(userId:string,signal:AbortSignal,slot="dws"):Promise<{state:"recovered"|"cleanup_pending"}> {
     try {
-      const restored=store.restoreTwinCleanup(userId);
+      const restored=store.restoreTwinCleanup(userId,slot);
       if(signal.aborted) return {state:"cleanup_pending"};
       if(restored.claims.length) {
         const first=restored.claims[0]!,capture=store.claimPluginResources(first.claim);if(!capture?.commandsReady)return {state:"cleanup_pending"};
