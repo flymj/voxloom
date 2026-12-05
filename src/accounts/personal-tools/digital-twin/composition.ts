@@ -1,3 +1,4 @@
+import {dwsConnections, dwsSlotForIdentity, isDwsSlot} from "../dws-connections.ts";
 import {SharedTwinCatchupRunner} from './shared-catchup-runner.ts';
 import type { PersonalControlStore } from "../control-store.ts";
 import { fail } from "../control-validation.ts";
@@ -41,7 +42,12 @@ const PROBE_FAILURES = {
 
 type Agents = { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }>; knowledge?(owner: string, ref: { ownerAccountId: string; agentId: string }): readonly string[] | null };
 type Service = { twinAdmissionPort(owner: string, agents: Agents): TwinAdmissionPort; admitDigitalTwinInstanceTask?: (input: Parameters<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>[0]) => ReturnType<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>; taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => { events: import('../run-events/model.ts').LoggedEvent[] }; twinMonitorModel?: (owner: string, agentId: string) => MonitorModelResolution | null; ownerMessageReceipt?: (userId: string, requestId: string, key: string) => import('../owner-message.ts').Receipt | null };
-type Owner = { catchup:SharedTwinCatchupRunner; consumer: TwinTriggerConsumer; delivery: TwinDelivery; listener: ReturnType<typeof createManagedTwinListener>; shared:SharedTwinListener|null; startup:AbortController|null; startupTask:Promise<string|null>|null; instances:Map<string,TwinInstanceTriggerConsumer>; identity: TwinIdentity; stopRetention: () => void; monitor: TwinMonitorRunner | undefined };
+type Owner = { slot: string; draining?: boolean; probeAgainAt?: number; tickTask?: Promise<void>; catchup:SharedTwinCatchupRunner; consumer: TwinTriggerConsumer; delivery: TwinDelivery; listener: ReturnType<typeof createManagedTwinListener>; shared:SharedTwinListener|null; startup:AbortController|null; startupTask:Promise<string|null>|null; instances:Map<string,TwinInstanceTriggerConsumer>; identity: TwinIdentity; monitor: TwinMonitorRunner | undefined };
+// The default slot retains its historical key. A slot is a credential binding owned by the
+// same real account; it never becomes a synthetic owner in task, memory or delivery stores.
+const laneKey = (owner: string, slot = "dws"): string => slot === "dws" ? owner : JSON.stringify([owner, slot]);
+const sameIdentity = (a: TwinIdentity | undefined, b: TwinIdentity | undefined): boolean =>
+  !!a && !!b && a.ownerAccountId === b.ownerAccountId && a.organizationId === b.organizationId && a.subjectId === b.subjectId && a.generation === b.generation;
 const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, selfTriggerEnabled: group.selfTriggerEnabled, triggerAliases: group.triggerAliases, revision: group.revision, instructions: group.instructions, monitorEnabled: group.monitorEnabled, monitorAction: group.monitorAction, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })), knowledge: group.shareScope.knowledge ?? { items: [] } } });
 export function guardTwinAdmission(base: TwinAdmissionPort, prepare: (group: TwinGroup) => Promise<"changed" | "unavailable" | null>): TwinAdmissionPort {
   return { ...base, admit: async input => { const issue = await prepare(input.group); if (issue) throw new TwinAdmissionInvalidError(issue === "changed" ? "resource_changed" : "resource_unavailable"); return base.admit(input); } };
@@ -56,7 +62,12 @@ export class TwinHost implements TwinHttpPort {
   private readonly managed;
   private readonly twin;
   private readonly owners = new Map<string, Owner>();
+  // Raw inbox TTL belongs to the real owner and survives the last profile disconnect.
+  // Expiring retained payloads needs no DWS credential or running subscription.
+  private readonly retentionDue = new Map<string,number>();
   private readonly held = new Set<string>();
+  private readonly startupFailures = new Map<string, string>();
+  private readonly changingIdentities = new Map<string,TwinIdentity>();
   private readonly prepared = new Set<string>();
   private readonly resourceIssues = new Map<string, "changed" | "unavailable">();
   private readonly planner: TwinSharePlanner<TwinGroup> | null;
@@ -140,39 +151,65 @@ export class TwinHost implements TwinHttpPort {
   private assertLegacyEnable(owner: string, agentId: string, evidence: string, fact: TwinKnowledgeContextFact, groups: readonly TwinGroup[]): void {
     if (this.legacyAgent(owner, agentId)?.revision !== fact.agentRevision || evidence !== this.legacyEnableEvidence(fact, groups) || groups.some(group => !twinKnowledgeGrantCurrent(fact, { mode: "inherit" }, group.shareScope.knowledge))) fail("CONFLICT");
   }
-  private fenceKey(owner: string, group: TwinGroup): ResourceFenceKey { return { owner, identity: JSON.stringify(group.identity), group: group.id, scope: group.shareScope.fingerprint }; }
-  private markChanged(owner: string, group: TwinGroup): void {
-    this.resourceIssues.set(group.id, "changed"); this.prepared.delete(group.shareScope.fingerprint); this.freshScopes.delete(group.shareScope.fingerprint);
-    try { this.resourceFence.mark(this.fenceKey(owner, group)); } catch { this.held.add(owner); }
+  private slotOf(identity: TwinIdentity): string | null {
+    try { return dwsSlotForIdentity(this.control, identity); } catch { return null; }
   }
-  noticeTransportCurrent(owner: string): boolean { return !this.stopping && !this.held.has(owner) && !this.accountFences.get(owner)?.count && !this.accountFences.get(owner)?.revoked; }
+  private existingLane(identity: TwinIdentity): Owner | undefined {
+    for (const state of this.owners.values()) if (sameIdentity(state.identity, identity)) return state;
+    return undefined;
+  }
+  private groupLane(owner: string, group: TwinGroup): string {
+    return laneKey(owner, this.existingLane(group.identity)?.slot ?? this.slotOf(group.identity) ?? "dws");
+  }
+  private markStaleMonitorIdentities(owner: string, identity: TwinIdentity): void {
+    const live = dwsConnections(this.control, owner).map(connection => connection.identity);
+    // Another slot may be between the initial auth fence and its final callback.
+    // Its rows are retired only after a change to its identity has actually finished.
+    for(const changing of this.changingIdentities.values())if(changing.ownerAccountId===owner)live.push(changing);
+    this.control.twinMonitorStore().markIdentityStale(identity, Date.now(), live);
+  }
+  private fenceKey(owner: string, group: TwinGroup): ResourceFenceKey { return { owner, identity: JSON.stringify(group.identity), group: group.id, scope: group.shareScope.fingerprint }; }
+  private proofKey(group: TwinGroup): string {
+    return JSON.stringify([group.identity.ownerAccountId, group.identity.organizationId, group.identity.subjectId, group.identity.generation, group.shareScope.fingerprint]);
+  }
+  private markChanged(owner: string, group: TwinGroup): void {
+    this.resourceIssues.set(group.id, "changed"); this.prepared.delete(this.proofKey(group)); this.freshScopes.delete(this.proofKey(group));
+    try { this.resourceFence.mark(this.fenceKey(owner, group)); } catch { this.held.add(this.groupLane(owner,group)); }
+  }
+  noticeTransportCurrent(owner: string, identity?: TwinIdentity): boolean {
+    const slot = identity ? this.slotOf(identity) : "dws";
+    if (slot === null || (identity && identity.ownerAccountId !== owner)) return false;
+    const key = laneKey(owner, slot), fence = this.accountFences.get(key);
+    return !this.stopping && !this.held.has(key) && !fence?.count && !fence?.revoked;
+  }
   resourcesCurrent(owner: string, group: import("./model.ts").TwinGroup): boolean {
     if (this.stopping) return false;
     const scope = group.shareScope, empty = !scope.plugins.length && !scope.mcp.length && !scope.skills.items.length && (!scope.knowledge || (scope.knowledge.mode !== "follow_twin" && scope.knowledge.items.length === 0));
-    if (this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked) return false;
+    const fence = this.accountFences.get(this.groupLane(owner, group));
+    if (fence?.count || fence?.revoked) return false;
     if (empty) return scope.confirmations.length === 0;
-    try { if (this.resourceFence.has(this.fenceKey(owner, group))) { this.resourceIssues.set(group.id, "changed"); return false; } } catch { this.held.add(owner); return false; }
-    const issue = this.resources?.issue(owner, scope) ?? (this.resources ? null : "unavailable");
-    if (issue) { if (issue === "changed") this.markChanged(owner, group); else { this.resourceIssues.set(group.id, "unavailable"); this.prepared.delete(scope.fingerprint); } return false; }
-    return this.prepared.has(scope.fingerprint);
+    try { if (this.resourceFence.has(this.fenceKey(owner, group))) { this.resourceIssues.set(group.id, "changed"); return false; } } catch { this.held.add(this.groupLane(owner,group)); return false; }
+    const issue = this.resources?.issue(owner, scope, group.identity) ?? (this.resources ? null : "unavailable");
+    if (issue) { if (issue === "changed") this.markChanged(owner, group); else { this.resourceIssues.set(group.id, "unavailable"); this.prepared.delete(this.proofKey(group)); } return false; }
+    return this.prepared.has(this.proofKey(group));
   }
   private readonly freshScopes = new Map<string, number>();
   private async prepareGroup(owner: string, group: import("./model.ts").TwinGroup, options?: { allowRecent?: boolean }): Promise<boolean> {
     const ok = await this.prepareGroupChecked(owner, group, options);
-    if (!ok) this.freshScopes.delete(group.shareScope.fingerprint);
+    if (!ok) this.freshScopes.delete(this.proofKey(group));
     return ok;
   }
   private async prepareGroupChecked(owner: string, group: import("./model.ts").TwinGroup, options?: { allowRecent?: boolean }): Promise<boolean> {
     const scope = group.shareScope, empty = !scope.plugins.length && !scope.mcp.length && !scope.skills.items.length && (!scope.knowledge || (scope.knowledge.mode !== "follow_twin" && scope.knowledge.items.length === 0));
     if (empty) return scope.confirmations.length === 0;
-    try { if (this.resourceFence.has(this.fenceKey(owner, group))) { this.resourceIssues.set(group.id, "changed"); return false; } } catch { this.held.add(owner); return false; }
-    const lastFresh = this.freshScopes.get(scope.fingerprint);
+    try { if (this.resourceFence.has(this.fenceKey(owner, group))) { this.resourceIssues.set(group.id, "changed"); return false; } } catch { this.held.add(this.groupLane(owner,group)); return false; }
+    const lastFresh = this.freshScopes.get(this.proofKey(group));
     const recent = options?.allowRecent === true && lastFresh !== undefined && Date.now() - lastFresh <= 15_000 && this.resources !== undefined;
-    const issue = this.resources ? (recent ? this.resources.issue(owner, scope) : await this.resources.refreshIssue(owner, scope)) : "unavailable";
-    if (issue) { if (issue === "changed") this.markChanged(owner, group); else { this.resourceIssues.set(group.id, issue); this.prepared.delete(scope.fingerprint); } return false; }
+    const issue = this.resources ? (recent ? this.resources.issue(owner, scope, group.identity) : await this.resources.refreshIssue(owner, scope, group.identity)) : "unavailable";
+    if (issue) { if (issue === "changed") this.markChanged(owner, group); else { this.resourceIssues.set(group.id, issue); this.prepared.delete(this.proofKey(group)); } return false; }
     const current = 'twinId' in group && typeof group.twinId==='string' ? this.control.twinInstances().listGroups(owner,group.twinId).find(item=>item.id===group.id) : this.control.digitalTwins().listGroups(owner).find(item => item.id === group.id);
-    if (!current || current.revision !== group.revision || current.shareScope.fingerprint !== scope.fingerprint || this.resources?.current(owner, scope) !== true) return false;
-    this.resourceIssues.delete(group.id); this.prepared.add(scope.fingerprint); if (!recent) this.freshScopes.set(scope.fingerprint, Date.now()); return true;
+    if (!current || current.revision !== group.revision || current.shareScope.fingerprint !== scope.fingerprint || this.resources?.current(owner, scope, group.identity) !== true) return false;
+    this.resourceIssues.delete(group.id); this.prepared.add(this.proofKey(group)); if (!recent) this.freshScopes.set(this.proofKey(group), Date.now()); return true;
   }
   private monitorFor(identity:TwinIdentity):TwinMonitorRunner|undefined {
     if(!this.monitorCompletion)return undefined;
@@ -204,24 +241,30 @@ export class TwinHost implements TwinHttpPort {
   }
   async instanceMonitorRetry(owner:string,twinId:string,evaluationId:string) {
     return this.track(()=>this.serialize(owner,async()=>{
-      const state=this.owners.get(owner),instance=this.control.twinInstances().get(owner,twinId);
+      const instance=this.control.twinInstances().get(owner,twinId),state=instance && this.existingLane(instance.identity);
       if(!instance||instance.archivedAt!==null||JSON.stringify(instance.identity)!==JSON.stringify(state?.identity))fail('NOT_FOUND');
       if(!state?.monitor)fail('UNAVAILABLE');
+      if(state.draining || !this.noticeTransportCurrent(owner,state.identity))fail('CONFLICT');
       const evaluation=this.control.twinMonitorStore().get(evaluationId);
       if(!evaluation||evaluation.twinId!==twinId||evaluation.owner!==owner)fail('NOT_FOUND');
       return state.monitor.retry(evaluationId);
     }));
   }
   async instanceChanged(owner:string,twinId:string):Promise<void> {
-    return this.track(()=>this.serialize(owner,async()=>{
+    const instance = this.control.twinInstances().get(owner,twinId);
+    if (!instance) return;
+    const slot = this.slotOf(instance.identity) ?? this.existingLane(instance.identity)?.slot;
+    if (!slot) return;
+    const key = laneKey(owner,slot);
+    return this.track(()=>this.serialize(key,async()=>{
       if(!this.started)return;
-      const state=this.owners.get(owner);
-      if(!state || !state.shared) {await this.reconfigure(owner);return;}
+      const state=this.owners.get(key);
+      if(!state || !state.shared || !sameIdentity(state.identity, instance.identity)) {await this.reconfigure(owner,slot);return;}
       const previousMonitor=state.monitor;
       // Swap the observation target before joining the old evaluator; listener and catch-up never see an empty monitor.
       state.monitor=this.monitorFor(state.identity);
       await previousMonitor?.stop();
-      this.control.twinMonitorStore().markIdentityStale(state.identity,Date.now());
+      this.markStaleMonitorIdentities(owner,state.identity);
       await state.delivery.drainInstance(twinId);
       const instances=this.control.twinInstances().list(owner);
       const live=new Set(instances.filter(instance=>JSON.stringify(instance.identity)===JSON.stringify(state.identity)).map(instance=>instance.id));
@@ -230,24 +273,41 @@ export class TwinHost implements TwinHttpPort {
         if(!state.instances.has(instance.id))state.instances.set(instance.id,this.instanceConsumer(owner,instance));
         for(const group of this.control.twinInstances().listGroups(owner,instance.id))if(instance.enabled&&group.enabled)await this.prepareGroup(owner,group);
       }
-      try {await state.shared.reconcile();} catch(error) {this.held.add(owner);throw error;}
+      try {await state.shared.reconcile();} catch(error) {this.held.add(key);throw error;}
       state.catchup.start();
     }));
   }
   async instanceDeleted(owner:string,twinId:string):Promise<void> {
-    return this.track(()=>this.serialize(owner,async()=>{
+    const key = [...this.owners].find(([,state]) => state.identity.ownerAccountId === owner && state.instances.has(twinId))?.[0];
+    if (!key) return;
+    return this.track(()=>this.serialize(key,async()=>{
       if(!this.started)return;
-      const state=this.owners.get(owner);
-      state?.instances.delete(twinId);
-      if(!state || !state.shared) {await this.reconfigure(owner);return;}
+      const state=this.owners.get(key);
+      if (!state || !state.instances.delete(twinId)) return;
+      if(!state.shared) {await this.reconfigure(owner,state.slot);return;}
       try {await state.delivery.drainInstance(twinId);} catch {}
-      try {await state.shared.reconcile();} catch(error) {this.held.add(owner);throw error;}
+      try {await state.shared.reconcile();} catch(error) {this.held.add(key);throw error;}
       state.catchup.start();
     }));
   }
-  async accountTransportStatus(owner:string) {
-    const status=await this.status(owner);
-    return {state:status.state,reason:status.reason,coverage:status.coverage,lastEventAt:status.lastEventAt};
+  async accountTransportStatus(owner:string, identity?: TwinIdentity) {
+    if (!identity) {
+      const status=await this.status(owner);
+      return {state:status.state,reason:status.reason,coverage:status.coverage,lastEventAt:status.lastEventAt};
+    }
+    if (this.stopping || identity.ownerAccountId !== owner) fail("UNAVAILABLE");
+    const slot = this.slotOf(identity);
+    if (slot === null) return {state:"stopped" as const,reason:"twin_dws_not_connected",coverage:null,lastEventAt:null};
+    const key = laneKey(owner,slot), state = this.owners.get(key);
+    const fence=this.accountFences.get(key);
+    if (fence?.count) return {state:"held" as const,reason:"twin_dws_busy",coverage:"uncertain" as const,lastEventAt:null};
+    if (fence?.revoked) return {state:"stopped" as const,reason:"twin_dws_not_connected",coverage:null,lastEventAt:null};
+    if (this.held.has(key)) return {state:"degraded" as const,reason:"cleanup_pending",coverage:"uncertain" as const,lastEventAt:null};
+    if(state?.startup && sameIdentity(state.identity,identity))return {state:"connecting" as const,reason:null,coverage:"uncertain" as const,lastEventAt:null};
+    const reason=this.startupFailures.get(key);
+    if (reason) return {state:"degraded" as const,reason,coverage:"uncertain" as const,lastEventAt:null};
+    const status = sameIdentity(state?.identity,identity) ? state?.shared?.status() ?? state?.listener.status() : undefined;
+    return {state:status?.state??"stopped",reason:status?.reason??null,coverage:status?.coverage??null,lastEventAt:status?.lastEventAt??null};
   }
   instanceHistory(owner:string,twinId:string) {
     const store=this.control.digitalTwins(),receipts=this.control.twinReceipts(()=>null);
@@ -264,8 +324,8 @@ export class TwinHost implements TwinHttpPort {
   async instanceDecide(owner:string,twinId:string,id:string,input:{revision:number;digest:string;decision:'approve'|'reject'}) {
     return this.track(async()=>{
       if(this.stopping || !this.started)fail('UNAVAILABLE');
-      const instance=this.control.twinInstances().get(owner,twinId),draft=this.control.digitalTwins().deliveryDraft(id),state=this.owners.get(owner);
-      if(!instance || instance.archivedAt!==null || !state)fail('CONFLICT');
+      const instance=this.control.twinInstances().get(owner,twinId),draft=this.control.digitalTwins().deliveryDraft(id),state=instance && this.existingLane(instance.identity);
+      if(!instance || instance.archivedAt!==null || !state || state.draining || !this.noticeTransportCurrent(owner,instance.identity))fail('CONFLICT');
       if(!draft || draft.authority.identity.ownerAccountId!==owner)fail('NOT_FOUND');
       const authority=draft.authority;
       const belongs=authority.version===2 ? authority.twinId===twinId : authority.version===undefined && authority.twinId===undefined && this.control.twinInstances().legacyDefaultId(owner)===twinId && this.control.digitalTwins().legacyAuthorityOwned(owner,draft.taskId,authority.groupId);
@@ -359,7 +419,8 @@ export class TwinHost implements TwinHttpPort {
   async status(owner: string) {
     if (this.stopping) fail("UNAVAILABLE");
     const running=this.owners.get(owner);
-    const state = this.held.has(owner) ? { state: "degraded" as const, reason: "cleanup_pending", coverage: "uncertain" as const } : running?.shared?.status() ?? running?.listener.status() ?? { state: "stopped" as const };
+    const startupFailure = this.held.has(owner) ? "cleanup_pending" : this.startupFailures.get(owner);
+    const state = startupFailure ? { state: "degraded" as const, reason: startupFailure, coverage: "uncertain" as const } : running?.shared?.status() ?? running?.listener.status() ?? { state: "stopped" as const };
     const history = this.control.digitalTwins().triggerHistory(owner).slice(-50).reverse().map(item => ({ reason: item.reason, recordedAt: item.recordedAt }));
     const resourceIssues = this.control.digitalTwins().listCurrentGroups(owner).flatMap(group => { const reason = this.resourceIssues.get(group.id); return reason ? [{ groupId: group.id, groupName: group.name, reason }] : []; });
     const legacyGap=this.control.digitalTwins().hasLegacyCoverageGap(owner);
@@ -448,22 +509,31 @@ export class TwinHost implements TwinHttpPort {
       .flatMap(instance => this.control.twinInstances().listGroups(owner, instance.id))
       .find(item => item.id === capture.groupId) : undefined;
     const prepared = group === undefined || await this.prepareGroup(owner, group, { allowRecent: true });
-    if (this.held.has(owner)) throw Error("twin_resource_unavailable");
+    if (this.held.has(group ? this.groupLane(owner,group) : owner)) throw Error("twin_resource_unavailable");
     if (group && !prepared) this.noticeForTask(owner, taskId, group);
     await acknowledge();
   }
-  private async reconfigure(owner: string): Promise<void> {
-    const previous = this.owners.get(owner);
-    if (previous) { try { await previous.catchup.stop(); await previous.shared?.stop(); await previous.listener.stop(); await previous.monitor?.stop(); previous.stopRetention(); await previous.delivery.drain(); await previous.consumer.drain(); await Promise.all([...previous.instances.values()].map(c=>c.drain())); this.owners.delete(owner); } catch(error) { this.held.add(owner); throw error; } }
-    if (this.stopping || this.held.has(owner) || this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked) return;
+  private async reconfigure(owner: string, slot = "dws"): Promise<void> {
+    if (!this.retentionDue.has(owner))this.retentionDue.set(owner,0);
+    const key = laneKey(owner,slot), primary = slot === "dws";
+    const previous = this.owners.get(key);
+    if (previous) { previous.draining=true; try { await previous.tickTask; await previous.catchup.stop(); await previous.shared?.stop(); await previous.listener.stop(); await previous.monitor?.stop(); await previous.delivery.drain(); await previous.consumer.drain(); await Promise.all([...previous.instances.values()].map(c=>c.drain())); this.owners.delete(key); } catch(error) { this.held.add(key); throw error; } }
+    if (this.stopping || this.held.has(key) || this.accountFences.get(key)?.count || this.accountFences.get(key)?.revoked) return;
+    this.startupFailures.delete(key);
     const store = this.control.digitalTwins();
-    let config; try { config = store.getConfig(owner); } catch { config = null; }
+    let config; try { config = primary ? store.getConfig(owner) : null; } catch { config = null; }
     const instances = this.control.twinInstances();
     const ownerInstances=()=>{try{return instances.list(owner);}catch{return [];}};
-    let connected:TwinIdentity|undefined;try{connected=this.identity(owner);}catch{/* Historical work remains recoverable without a live account. */}
-    const identity = connected ?? config?.identity ?? ownerInstances().find(i=>i.enabled && i.archivedAt===null)?.identity ?? store.activeForOwner(owner)[0]?.identity ?? store.deliveryHistory(owner, 1)[0]?.authority.identity;
+    const connected = dwsConnections(this.control,owner).find(connection => connection.profileId === slot)?.identity;
+    if (connected && !this.control.installations().get(owner,"dws").installed) {
+      this.startupFailures.set(key,"twin_dws_not_installed");return;
+    }
+    // Historical default work can still be settled after disconnect. Never claim an
+    // identity from another slot just because both slots belong to this owner.
+    const identity = connected ?? (primary ? config?.identity ?? store.activeForOwner(owner)[0]?.identity ??
+      store.deliveryHistory(owner,200).find(draft=>draft.authority.version!==2)?.authority.identity : undefined);
     if (!identity) return;
-    this.control.twinMonitorStore().markIdentityStale(identity,Date.now());
+    this.markStaleMonitorIdentities(owner,identity);
     const baseAdmission = this.service.twinAdmissionPort(owner, this.agents);
     const admission = guardTwinAdmission(baseAdmission, async group => await this.prepareGroup(owner, group) ? null : this.resourceIssues.get(group.id) ?? "changed");
     const consumer = new TwinTriggerConsumer(store, identity, admission, { resourceNotices: true });
@@ -472,9 +542,9 @@ export class TwinHost implements TwinHttpPort {
     for(const instance of ownerInstances()) if(JSON.stringify(instance.identity)===JSON.stringify(identity)) consumers.set(instance.id,this.instanceConsumer(owner,instance));
     const activeInstances=()=>[...consumers.keys()].flatMap(id=>queue.active(owner,id));
     const delivery = new TwinDelivery(store, {
-      recoverActive:()=>[...consumer.recoverActive(),...activeInstances()],
+      recoverActive:()=>[...(primary ? consumer.recoverActive() : []),...activeInstances()],
       result:taskId=>activeInstances().some(a=>a.taskId===taskId)?admission.result(taskId):consumer.result(taskId),
-      complete:async (conversationId,taskId,status)=>this.completeDeliveryTask(owner,taskId,async()=>{const id=[...consumers.keys()].find(id=>queue.active(owner,id).some(a=>a.taskId===taskId));if(id){await consumers.get(id)!.complete(taskId);return;}await consumer.complete(conversationId,taskId,status);}),
+      complete:async (conversationId,taskId,status)=>this.completeDeliveryTask(owner,taskId,async()=>{const id=[...consumers.keys()].find(id=>queue.active(owner,id).some(a=>a.taskId===taskId));if(id){await consumers.get(id)!.complete(taskId);return;}if (primary) await consumer.complete(conversationId,taskId,status);}),
     }, deliveryAuthorityFromAdmission(admission), permits => {
       const text = new ManagedTwinDwsPort(this.control, this.managed, permits);
       const cards = this.cards;
@@ -489,26 +559,36 @@ export class TwinHost implements TwinHttpPort {
     const monitor=this.monitorFor(identity);
     const historyPort=new ManagedTwinDwsPort(this.control,this.managed);
     const catchupStore=this.control.twinInstanceCatchup((user,id)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===id)?.revision??null,(current,event,routed,self)=>state.monitor?.observe(current,event,routed,self));
-    const catchup=new SharedTwinCatchupRunner(owner,{eligible:user=>catchupStore.eligible(user).length>0,windows:(user,now)=>catchupStore.windows(user,now),read:(batch,signal)=>historyPort.historyBatch(batch,signal),current:window=>catchupStore.current(window),commitBaseline:(window,ids,now)=>catchupStore.commitBaseline(window,ids,now),commitMessages:(window,batch,records,self,now)=>catchupStore.commitMessages(window,batch,records,self,now),report:(window,reason)=>catchupStore.reason(window,reason)});
-    const state: Owner = { catchup, consumer, delivery, listener, shared:null, startup:null, startupTask:null, instances:consumers, identity, stopRetention: () => {}, monitor };
-    this.owners.set(owner, state);
-    delivery.recoverInterrupted(owner);
+    const catchup=new SharedTwinCatchupRunner(owner,{eligible:user=>catchupStore.eligible(user).some(row=>row.identity_json===JSON.stringify(identity)),windows:(user,now)=>catchupStore.windows(user,now).filter(window=>sameIdentity(identity,window.identity)),read:(batch,signal)=>historyPort.historyBatch(batch,signal),current:window=>catchupStore.current(window),commitBaseline:(window,ids,now)=>catchupStore.commitBaseline(window,ids,now),commitMessages:(window,batch,records,self,now)=>catchupStore.commitMessages(window,batch,records,self,now),report:(window,reason)=>catchupStore.reason(window,reason)});
+    const state: Owner = { slot, catchup, consumer, delivery, listener, shared:null, startup:null, startupTask:null, instances:consumers, identity, monitor };
+    this.owners.set(key,state);
     if (config) for (const group of store.listGroups(owner)) if (group.enabled) await this.prepareGroup(owner, group);
-    if (!this.stopping) state.stopRetention = consumer.startRetention();
     const demand=()=>ownerInstances().filter(i=>i.enabled&&i.archivedAt===null&&JSON.stringify(i.identity)===JSON.stringify(identity)).flatMap(i=>instances.listGroups(owner,i.id).filter(g=>g.enabled).map(g=>g.conversationId));
-    if (connected && demand().length && !this.stopping && !this.accountFences.get(owner)?.count && !this.accountFences.get(owner)?.revoked) {
+    if (connected && demand().length && !this.stopping && !this.accountFences.get(key)?.count && !this.accountFences.get(key)?.revoked) {
       const startup=new AbortController();state.startup=startup;
       const signature=()=>JSON.stringify(ownerInstances().filter(i=>i.enabled&&i.archivedAt===null&&JSON.stringify(i.identity)===JSON.stringify(identity)).map(i=>({instance:i,groups:instances.listGroups(owner,i.id).filter(g=>g.enabled)})));
       const initial=signature();
+      let probeFailure: TwinProbeFailure | undefined;
       const startupTask=(async()=>{const delays=[1000,5000,15000];for(let attempt=0;;attempt++){
         if(startup.signal.aborted||this.stopping||signature()!==initial)return null;
-        try{return await this.managed.resolveSelf(identity,startup.signal);}catch(error){
+        try{return await this.managed.resolveSelf(identity,startup.signal,reason=>{probeFailure=reason;});}catch(error){
           if(!(error instanceof TwinStartupTimeout)||attempt>=delays.length||startup.signal.aborted)throw error;
           await new Promise<void>(resolve=>{const timer=setTimeout(done,delays[attempt]);function done(){clearTimeout(timer);startup.signal.removeEventListener('abort',done);resolve();}startup.signal.addEventListener('abort',done,{once:true});if(startup.signal.aborted)done();});
         }
       }})();state.startupTask=startupTask;
-      let self:string|null;try{self=await startupTask;}catch(error){if(error instanceof Error&&error.message==='cleanup_pending')this.held.add(owner);throw error;}finally{if(state.startup===startup)state.startup=null;if(state.startupTask===startupTask)state.startupTask=null;}
-      if(startup.signal.aborted || this.stopping || this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked || signature()!==initial)return;
+      let self:string|null;try{
+        self=await startupTask;
+        if (!self && !startup.signal.aborted) throw Error('self_identity_unverified');
+      } catch(error) {
+        if(error instanceof Error&&error.message==='cleanup_pending')this.held.add(key);
+        else {
+          const reason=probeFailure ? PROBE_FAILURES[probeFailure] : error instanceof TwinStartupTimeout ? "twin_dws_command_failed" : "self_identity_unverified";
+          this.startupFailures.set(key,reason);
+          if(["twin_dws_busy","twin_dws_not_ready","twin_dws_command_failed"].includes(reason))state.probeAgainAt=Date.now()+30_000;
+        }
+        throw error;
+      }finally{if(state.startup===startup)state.startup=null;if(state.startupTask===startupTask)state.startupTask=null;}
+      if(startup.signal.aborted || this.stopping || this.accountFences.get(key)?.count || this.accountFences.get(key)?.revoked || signature()!==initial)return;
       if(!self)throw Error('self_identity_unverified');
       const port=new ManagedTwinDwsPort(this.control,this.managed,undefined,(i,selection)=>this.managed.selfMatchesSelection(i,selection,self));
       state.shared=new SharedTwinListener(identity,port,demand,event=>{if(store.knownTwinSent(identity,event.conversationId,event.messageId)||store.knownTwinReplyEcho(identity,event,self))return;if(event.senderId===self&&event.replyToMessageId)delivery.observeOwnerReply(identity,event.conversationId,event.replyToMessageId,event.messageId);const routed=queue.ingest(identity,event,self,Date.now());state.monitor?.observe(identity,event,routed,self);});
@@ -519,30 +599,45 @@ export class TwinHost implements TwinHttpPort {
   async start(): Promise<void> {
     if (this.started || this.stopping) return;
     this.started = true;
+    const recoveries: Promise<void>[] = [];
     for (const owner of this.control.twinRecoveryOwners()) {
+      this.retentionDue.set(owner,0);
       recoverInterruptedDeliveries(this.control.digitalTwins(),owner);
-      if (this.control.hasTwinStreamOwner(owner)) {
-        const result = await this.managed.recoverOwner(owner, new AbortController().signal);
-        if (result.state !== "recovered") { this.held.add(owner); continue; }
+      const slots = new Set(["dws", ...this.control.twinRecoverySlots(owner)]);
+      // A disabled owner can still have crash-recovery evidence. A failed live
+      // account lookup must not skip that cleanup or strand another owner's start.
+      try { for (const c of dwsConnections(this.control,owner))slots.add(c.profileId); }
+      catch { this.startupFailures.set(owner,"twin_dws_not_connected"); }
+      for (const slot of slots) {
+        const key=laneKey(owner,slot);
+        recoveries.push(this.serialize(key,async()=>{
+          if (this.control.hasTwinStreamOwner(owner,slot)) {
+            const result=await this.managed.recoverOwner(owner,new AbortController().signal,slot);
+            if(result.state!=="recovered"){this.held.add(key);return;}
+          }
+          await this.reconfigure(owner,slot);
+        }).catch(error=>{
+          if(error instanceof Error && error.message==="cleanup_pending")this.held.add(key);
+          else if(!this.startupFailures.has(key)) this.startupFailures.set(key, error instanceof Error && error.message==="self_identity_unverified" ? "self_identity_unverified" : "listener_error");
+        }));
       }
-      await this.serialize(owner, () => this.reconfigure(owner));
     }
-    await this.tick();
-    if(this.stopping)return;
+    // A slow login or probe may outlive several ticks. Other verified slots can
+    // admit the work from their listeners as soon as they are ready.
     this.timer = setInterval(() => { void this.tick(); }, 1000); this.timer.unref?.();
+    await Promise.all(recoveries);
+    await this.tick();
   }
-  private async ensureCard(owner: string, accepted: NonNullable<Awaited<ReturnType<TwinInstanceTriggerConsumer["consumeNext"]>>>): Promise<void> {
+  private async ensureCard(state: Owner, accepted: NonNullable<Awaited<ReturnType<TwinInstanceTriggerConsumer["consumeNext"]>>>): Promise<void> {
     const cards = this.cards;
-    const state = this.owners.get(owner);
-    if (cards === null || !state) return;
+    if (cards === null) return;
     await ensureTwinCard({ cards, port: this.cardPort, identity: state.identity }, accepted);
   }
 
-  private async refreshCards(owner: string): Promise<void> {
+  private async refreshCards(state: Owner): Promise<void> {
     const cards = this.cards;
-    const state = this.owners.get(owner);
-    if (cards === null || !state) return;
-    await refreshTwinCards({ cards, port: this.cardPort, identity: state.identity, owner,
+    if (cards === null) return;
+    await refreshTwinCards({ cards, port: this.cardPort, identity: state.identity, owner:state.identity.ownerAccountId,
       taskTracePage: (userId, taskId, after, limit) => this.traces.read(userId, taskId, { after, limit }),
       ...(this.service.taskEventsPage === undefined ? {} : { taskEventsPage: (userId: string, taskId: string, after: number, limit: number) => this.service.taskEventsPage!(userId, taskId, after, limit) }) });
   }
@@ -551,7 +646,7 @@ export class TwinHost implements TwinHttpPort {
     const cards = this.cards;
     if (cards === null) return false;
     const card = cards.forTask(taskId);
-    const state = card ? this.owners.get(card.owner) : undefined;
+    const state = card ? this.existingLane(card.identity) : undefined;
     if (!card || !state) return false;
     return failTwinCard({ cards, port: this.cardPort, identity: state.identity }, taskId, reason);
   }
@@ -573,28 +668,48 @@ export class TwinHost implements TwinHttpPort {
   }
 
   /** A task that left the active set without collapsing its card must not leave the group card spinning forever. */
-  private async settleCards(owner: string, activeTaskIds: ReadonlySet<string>): Promise<void> {
+  private async settleCards(state: Owner, activeTaskIds: ReadonlySet<string>): Promise<void> {
     const cards = this.cards;
     if (cards === null) return;
-    await settleTwinCards({ cards, owner, activeTaskIds,
+    await settleTwinCards({ cards, owner:state.identity.ownerAccountId, identity:state.identity, activeTaskIds,
       facts: taskId => this.control.digitalTwins().deliveryResultFacts(taskId),
       fail: (taskId, reason) => this.failCardThrottled(taskId, reason) });
   }
 
   private tick(): Promise<void> {
     if (this.stopping) return Promise.resolve();
-    if (this.running) return this.running;
-    const work = (async () => {
-      for (const [owner, state] of this.owners) {
-        if (this.stopping) break;
-        if (this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked) continue;
+    const now=Date.now();
+    for(const [owner,due] of this.retentionDue)if(due<=now) {
+      try {
+        const store=this.control.digitalTwins();store.expirePending(owner,now);
+        const next=store.nextPendingExpiry(owner);this.retentionDue.set(owner,next===null?now+60_000:Math.min(next,now+60_000));
+      }catch{this.retentionDue.set(owner,now+1_000);}
+    }
+    const jobs: Promise<void>[]=[];
+    for (const [key,state] of this.owners) {
+      if (state.draining || this.accountFences.get(key)?.count || this.accountFences.get(key)?.revoked) continue;
+      if (state.probeAgainAt !== undefined && Date.now()>=state.probeAgainAt && !this.held.has(key)) {
+        delete state.probeAgainAt;
+        const retry=this.serialize(key,()=>this.owners.get(key)===state?this.reconfigure(state.identity.ownerAccountId,state.slot):Promise.resolve());
+        this.jobs.add(retry);void retry.then(()=>this.jobs.delete(retry),()=>this.jobs.delete(retry));
+      }
+      state.tickTask ??= this.tickLane(state).finally(()=>{delete state.tickTask;});
+      jobs.push(state.tickTask);
+    }
+    this.running = Promise.all(jobs).then(()=>{});
+    return this.running;
+  }
+  private async tickLane(state: Owner): Promise<void> {
+        const owner=state.identity.ownerAccountId, primary=state.slot==="dws";
         const groupById=(id:string)=>this.control.twinInstances().list(owner).flatMap(instance=>this.control.twinInstances().listGroups(owner,instance.id)).find(group=>group.id===id);
         try {
           // Listener recovery must not strand admitted tasks when subscription cleanup is held.
           // The listener retains its degraded status and fence; delivery checks its own authority.
           try { await state.shared?.reconcile(); } catch { /* Continue task and delivery reconciliation. */ }
-          state.consumer.reconcilePending(); await state.consumer.reconcileActive();
-          for (const active of state.consumer.recoverActive()) {
+          // Only the default lane consumes the pre-instance (legacy) ledger. All other
+          // work is owned by the specific twin or captured draft identity.
+          if(primary) {state.consumer.reconcilePending(); await state.consumer.reconcileActive();}
+          for (const active of primary ? state.consumer.recoverActive() : []) {
             const result = await state.consumer.result(active.taskId);
             if (result.status === "completed" || result.status === "failed" || result.status === "cancelled") {
               const capture = this.service.twinAdmissionPort(owner, this.agents).snapshot?.(active.taskId);
@@ -608,24 +723,24 @@ export class TwinHost implements TwinHttpPort {
             await state.delivery.reconcileTask(active.taskId);
           }
           for (const draft of this.control.digitalTwins().deliveryPending(owner)) {
-            if (draft.kind === "resource_notice") continue;
+            if (!sameIdentity(draft.authority.identity,state.identity) || draft.kind === "resource_notice") continue;
             const group = groupById(draft.authority.groupId);
             if (group && !this.resourcesCurrent(owner, group)) this.noticeForTask(owner, draft.taskId, group);
           }
-          await state.delivery.sweep(owner);
-          for (const draft of this.control.digitalTwins().deliveryPending(owner)) if (draft.status === "pending") {
+          await state.delivery.sweep(owner,state.identity);
+          for (const draft of this.control.digitalTwins().deliveryPending(owner)) if (draft.status === "pending" && sameIdentity(draft.authority.identity,state.identity)) {
             const group = groupById(draft.authority.groupId);
             if (group && (draft.kind === "resource_notice" || await this.prepareGroup(owner, group, { allowRecent: true }))) await state.delivery.resumePending(owner, draft.id);
           }
           const config = this.control.digitalTwins().getConfig(owner);
-          if (config?.enabled && JSON.stringify(config.identity) === JSON.stringify(state.identity)) await state.consumer.consumeNext();
+          if (primary && config?.enabled && sameIdentity(config.identity,state.identity) && this.slotOf(state.identity)==="dws") await state.consumer.consumeNext();
           const activeTaskIds = new Set<string>();
           for(const [id,instanceConsumer] of state.instances) {
             try {
               const receipts=this.control.twinReceipts((user,agent)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===agent)?.revision??null);
               receipts.refuseUnauthorized(owner,id,Date.now());
               const accepted = await instanceConsumer.consumeNext();
-              if (accepted) await this.ensureCard(owner, accepted);
+              if (accepted) await this.ensureCard(state, accepted);
               for(const active of receipts.active(owner,id)) {
                 activeTaskIds.add(active.taskId);
                 const port=this.service.twinAdmissionPort(owner,this.agents);
@@ -641,43 +756,51 @@ export class TwinHost implements TwinHttpPort {
               }
             } catch { /* This instance retries independently; siblings continue. */ }
           }
-          await this.settleCards(owner, activeTaskIds);
-          await this.refreshCards(owner);
+          await this.settleCards(state, activeTaskIds);
+          await this.refreshCards(state);
         } catch { /* retry on the next tick; durable states remain authoritative */ }
-      }
-    })();
-    this.running = work.finally(() => { this.running = null; });
-    return this.running;
   }
   async drainOwner(owner: string, plugin: string): Promise<void> {
-    if (plugin !== "dws") return;
-    await this.owners.get(owner)?.catchup.stop();
-    await this.owners.get(owner)?.shared?.stop();
-    await this.owners.get(owner)?.listener.drain(owner, plugin);
+    if (!isDwsSlot(plugin)) return;
+    const state=this.owners.get(laneKey(owner,plugin));
+    if(state) {state.draining=true; await state.tickTask;}
+    await state?.catchup.stop();
+    await state?.shared?.stop();
+    if(plugin==="dws")await state?.listener.drain(owner,plugin);
   }
   /** Fence before the first await; release belongs to the exact account operation, never to a timer. */
   async beginAccountChange(owner: string, plugin: string, mode: "authorize" | "check" | "revoke"): Promise<() => void> {
-    if (plugin !== "dws") return () => {};
+    if (!isDwsSlot(plugin)) return () => {};
     if (this.stopping) throw Error("twin_host_stopped");
-    this.owners.get(owner)?.startup?.abort();
-    const fence = this.accountFences.get(owner) ?? { count: 0, generation: 0, revoked: false };
+    const key=laneKey(owner,plugin);
+    const old=this.owners.get(key);
+    old?.startup?.abort();
+    if(old)this.changingIdentities.set(key,old.identity);
+    const fence = this.accountFences.get(key) ?? { count: 0, generation: 0, revoked: false };
     if (mode === "revoke") { fence.generation++; fence.revoked = true; }
-    const generation = fence.generation; fence.count++; this.accountFences.set(owner, fence);
-    const draining = this.serialize(owner, async () => {
-      const state = this.owners.get(owner);
+    const generation = fence.generation; fence.count++; this.accountFences.set(key, fence);
+    const draining = this.serialize(key, async () => {
+      const state = this.owners.get(key);
       if (state) {
-        await state.catchup.stop(); await state.shared?.stop(); await state.listener.stop(); await state.monitor?.stop(); await this.running;
-        state.stopRetention(); await state.delivery.drain(); await state.consumer.drain(); await Promise.all([...state.instances.values()].map(c=>c.drain()));
-        if (this.owners.get(owner) === state) this.owners.delete(owner);
+        state.draining=true;
+        await state.catchup.stop(); await state.shared?.stop(); await state.listener.stop(); await state.monitor?.stop(); await state.tickTask;
+        await state.delivery.drain(); await state.consumer.drain(); await Promise.all([...state.instances.values()].map(c=>c.drain()));
+        if (this.owners.get(key) === state) this.owners.delete(key);
       }
     });
     this.jobs.add(draining); void draining.then(() => this.jobs.delete(draining), () => this.jobs.delete(draining));
-    try { await draining; } catch (error) { fence.count--; this.held.add(owner); throw error; }
+    try { await draining; } catch (error) { fence.count--; if(!fence.count)this.changingIdentities.delete(key); this.held.add(key); throw error; }
     let released = false;
     return () => {
       if (released) return; released = true; fence.count--;
+      if(!fence.count)this.changingIdentities.delete(key);
+      // A later successful login/check may open the slot again; a concurrent release
+      // that predates revocation can never reopen it.
+      if (generation === fence.generation && mode !== "revoke") {
+        try {if (dwsConnections(this.control,owner).some(c=>c.profileId===plugin)) fence.revoked=false;}catch{/* An inactive account cannot reopen its slot. */}
+      }
       if (!fence.count && generation === fence.generation && !fence.revoked && this.started && !this.stopping) {
-        const job = this.serialize(owner, () => this.reconfigure(owner)).then(() => this.tick()).catch(() => { this.held.add(owner); });
+        const job = this.serialize(key, () => this.reconfigure(owner,plugin)).then(() => this.tick()).catch(() => { this.held.add(key); });
         this.jobs.add(job); void job.finally(() => this.jobs.delete(job));
       }
     };
@@ -699,8 +822,8 @@ export class TwinHost implements TwinHttpPort {
     await Promise.allSettled([...this.owners.values()].map(state=>state.monitor?.stop()));
     await Promise.allSettled([...this.jobs]);
     await this.running;
-    for (const state of this.owners.values()) { state.stopRetention(); await state.delivery.drain(); await state.consumer.drain(); await Promise.all([...state.instances.values()].map(c=>c.drain())); }
-    this.owners.clear(); await this.managed.host.shutdown();
+    for (const state of this.owners.values()) { await state.delivery.drain(); await state.consumer.drain(); await Promise.all([...state.instances.values()].map(c=>c.drain())); }
+    this.owners.clear(); this.retentionDue.clear(); await this.managed.host.shutdown();
     if (listeners.some(result => result.status === "rejected")) throw Error("cleanup_pending");
   }
   /** Call only after the personal service's execution and provider work has joined. */

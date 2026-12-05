@@ -74,7 +74,7 @@ function ensureRepins(db:Database):boolean {
 }
 /** Durable facts share the control transaction; reading/recovery never chooses current resources. */
 export class PluginSnapshotStore {
-  constructor(private readonly db:Database,private readonly registry:PluginRegistryStore,private readonly installations:PluginInstallationStore){}
+  constructor(private readonly db:Database,private readonly registry:PluginRegistryStore,private readonly installations:PluginInstallationStore,private readonly credentialProvider:(userId:string,requestId:string,pluginId:string)=>string){}
   private row(runId:string){uuid(runId);return this.db.query<SnapshotRow,[string]>("SELECT * FROM personal_plugin_snapshots WHERE request_id=?").get(runId);}
   get(runId:string):RunPluginSnapshot|null {
     const row=this.row(runId);if(!row || row.released_at!==null)return null;
@@ -145,7 +145,7 @@ export class PluginSnapshotStore {
         if(pluginIds!==undefined && !pluginIds.includes(installation.pluginId))continue;
         const captured=host.capture(installation.pluginId);if(!captured)continue;
         const definition=this.registry.version(captured.selection.ref).pkg.definition;
-        const account=this.db.query<{generation:number;state:string},[string,string]>("SELECT generation,state FROM personal_accounts WHERE user_id=? AND provider=?").get(initiatorUserId,installation.pluginId);
+        const account=this.db.query<{generation:number;state:string},[string,string]>("SELECT generation,state FROM personal_accounts WHERE user_id=? AND provider=?").get(initiatorUserId,this.credentialProvider(initiatorUserId,runId,installation.pluginId));
         entries.push({...captured.selection,installationGrantGeneration:installation.grantGeneration,config:installation.config,
           authentication:definition.auth===null?'none':'account',skillDescriptions:Object.fromEntries(definition.skills.map(s=>[`${definition.id}:${s.name}`,s.description])),
           accountGeneration:definition.auth!==null&&account?.state==='connected'?account.generation:null,skillIds:definition.skills.map(s=>`${definition.id}:${s.name}`),

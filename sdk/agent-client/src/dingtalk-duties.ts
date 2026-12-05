@@ -17,7 +17,12 @@ export interface DutyGroup {
   hostExecutionAuthorized: boolean;
 }
 
+export interface DutyProfile { id: string; label: string; aliases?: string[] }
+
 export interface DutyTwin {
+  /** Present for engines advertising dingTalkDutyProfiles. */
+  profileId?: string;
+  profileLabel?: string;
   id: string;
   name: string;
   enabled: boolean;
@@ -31,14 +36,14 @@ export type DutyPatch = Partial<Omit<DutyGroup, "id" | "name" | "revision" | "tr
 
 export type DutyAction =
   | { kind: "list" }
-  | { kind: "create" }
+  | { kind: "create"; profileId?: string }
   | { kind: "search"; twinId: string; query: string }
   | { kind: "bind"; twinId: string; candidateId: string }
   | { kind: "toggleTwin"; twinId: string; expectedRevision: number; enabled: boolean }
   | { kind: "configure"; twinId: string; groupId: string; expectedRevision: number; patch: DutyPatch };
 
 export type DutyResult =
-  | { kind: "list"; twins: DutyTwin[] }
+  | { kind: "list"; twins: DutyTwin[]; profiles?: DutyProfile[] }
   | { kind: "search"; candidates: { id: string; name: string; hint: string; expiresAt: number }[]; complete: boolean }
   | { kind: "changed" };
 
@@ -81,16 +86,28 @@ function group(value: unknown): DutyGroup {
     selfTriggerEnabled: bool(r.selfTriggerEnabled), hostExecutionAuthorized: bool(r.hostExecutionAuthorized),
   };
 }
+function profileId(value: unknown): string {
+  return typeof value === "string" && value.startsWith("dws-") && id(value.slice(4)) ? value : invalid();
+}
 function twin(value: unknown): DutyTwin {
   const r = row(value);
-  return { id: id(r.id), name: str(r.name, 120, 1), enabled: bool(r.enabled), revision: integer(r.revision, 1),
+  return { ...(r.profileId === undefined && r.profileLabel === undefined ? {} : { profileId: profileId(r.profileId), profileLabel: str(r.profileLabel, 256, 1) }),
+    id: id(r.id), name: str(r.name, 120, 1), enabled: bool(r.enabled), revision: integer(r.revision, 1),
     state: r.state === null ? null : oneOf(r.state, ["stopped", "connecting", "ready", "degraded", "held"]), groups: rows(r.groups, group) };
 }
 
 /** Project only the public fields of the reply. A different action's acknowledgement is never accepted. */
 export function decodeDutyResult(action: DutyAction, value: unknown): DutyResult {
   const r = row(value);
-  if (action.kind === "list") return r.kind === "list" ? { kind: "list", twins: rows(r.twins, twin) } : invalid();
+  if (action.kind === "list") {
+    if (r.kind !== "list") return invalid();
+    const twins = rows(r.twins, twin);
+    if (r.profiles === undefined) return twins.every(t => !t.profileId) ? {kind:"list",twins} : invalid();
+    const profiles = rows(r.profiles, v => { const p = row(v); return {id:profileId(p.id),label:str(p.label,256,1),...(p.aliases === undefined ? {} : {aliases:list(p.aliases,8,a=>str(a,256,1))})}; });
+    const labels = new Map(profiles.map(p => [p.id,p.label]));
+    if (twins.some(t => !t.profileId || !labels.has(t.profileId) || labels.get(t.profileId) !== t.profileLabel)) return invalid();
+    return {kind:"list",profiles,twins};
+  }
   if (action.kind === "search") {
     if (r.kind !== "search") return invalid();
     return { kind: "search", complete: bool(r.complete), candidates: rows(r.candidates, item => {

@@ -1,3 +1,4 @@
+import { packageForSlot } from '../accounts/personal-tools/dws-connections.ts';
 import { validNativeCliStdin } from "../executor/native-cli-stdin.ts";
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -140,6 +141,9 @@ export class PluginCommandHost {
         return host;
     }
     async prepare(request: PluginCommandRequest): Promise<IssuedLaunch> {
+        // Keep the same account, claim and operation through asynchronous adapter preparation and launch.
+        request={...request, argv:[...request.argv], identity:request.identity && {...request.identity},
+            config:{...request.config}, selection:structuredClone(request.selection)};
         this.#assert(request);
         validArgv(request.argv);
         if(request.stdinBase64!==undefined && (request.purpose!=="command" || !validNativeCliStdin(request.stdinBase64))) throw Error("native_cli_stdin_invalid");
@@ -156,7 +160,17 @@ export class PluginCommandHost {
         const dependencies = this.#registry.resolveDependencies(request.selection);
         const authless=request.generation===null;
         if(authless && (request.purpose!=='command'||pkg.definition.auth!==null||request.identity!==null))throw Error('plugin_launch_refused');
-        const credentialRoot=authless?null:join(this.dirs.root,request.userId,request.pluginId,`generation-${request.generation}`);
+        // A credential directory belongs to the host-issued claim's account slot.
+        // Different DWS connections execute the same pinned plugin but never share their HOME/keychain.
+        const provider=this.store.providerOfClaim(request.claim);
+        if (packageForSlot(provider) !== request.pluginId || request.selection.ref.pluginId !== request.pluginId)
+            throw Error('plugin_launch_refused');
+        if (request.pluginId === 'dws' && request.generation !== null && (request.purpose === 'command' || request.purpose === 'health')) {
+            const principal=this.store.currentBinding(request.userId,provider,request.generation).identity;
+            if (!principal || !request.identity || principal.organizationId !== request.identity.organizationId || principal.subjectId !== request.identity.subjectId)
+                throw Error('plugin_launch_refused');
+        }
+        const credentialRoot=authless?null:join(this.dirs.root,request.userId,provider,`generation-${request.generation}`);
         if(credentialRoot!==null) {try {privatePath(credentialRoot,credentialRoot);}catch{throw Error('plugin_credentials_missing');}}
         const temporaryRoot=authless||policy==='seatbelt'||request.stdinBase64!==undefined?mkdtempSync(join(this.dirs.ensureInvocationRoot(),'plugin-')):null;
         const root=credentialRoot??temporaryRoot!;

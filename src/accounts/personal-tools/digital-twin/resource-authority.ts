@@ -10,7 +10,8 @@ import { PluginRegistry } from "../../../plugins/registry.ts";
 import { CredentialStore } from "../../../secrets/credential-store.ts";
 import { SkillLibrary } from "../../../skills/skill-library.ts";
 import type { PersonalControlStore } from "../control-store.ts";
-import type { TwinShareScope, TwinShareSelection } from "./model.ts";
+import { isDwsSlot, resolveDwsSlot } from "../dws-connections.ts";
+import type { TwinIdentity, TwinShareScope, TwinShareSelection } from "./model.ts";
 import type { ShareLevel, ShareRequest } from "./share-plan.ts";
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -29,11 +30,16 @@ export class TwinResourceAuthority {
     library.scope([name]); // verifies the immutable snapshot bytes as well as the installed tree.
     return { name, digest: entry.digest, level: entry.level };
   }
-  private plugin(owner: string, id: string) {
+  private plugin(owner: string, id: string, identity?: TwinIdentity) {
+    if (id !== "dws" && isDwsSlot(id)) throw Error("twin_plugin_unavailable");
     const installation = this.control.installations().get(owner, id);
     const capture = new PluginRegistry(this.control.plugins()).capture(id);
     if (!installation.installed || !capture?.commandsReady) throw Error("twin_plugin_unavailable");
-    const account = this.control.accounts(owner).find(item => item.provider === id);
+    const accounts = this.control.accounts(owner);
+    // Sharing a package grants commands in this group’s selected DingTalk account, independent of the legacy default.
+    const slot = id === "dws" && identity ? (identity.ownerAccountId === owner ? resolveDwsSlot(accounts, identity) : null) : id;
+    if (slot === null) throw Error("twin_plugin_unavailable");
+    const account = accounts.find(item => item.provider === slot);
     return { id, revision: installation.revision, selection: capture.selection, account: account ? { generation: account.generation, state: account.state, identity: account.identity } : null };
   }
   private server(owner: string, id: string) {
@@ -55,11 +61,11 @@ export class TwinResourceAuthority {
     }));
     return { skills: skills.slice(0, 128), plugins: plugins.slice(0, 128), mcp };
   }
-  async prepare(owner: string, selection: ShareRequest): Promise<{ scope: TwinShareSelection; proof: string; preview: string[] }> {
+  async prepare(owner: string, selection: ShareRequest, identity?: TwinIdentity): Promise<{ scope: TwinShareSelection; proof: string; preview: string[] }> {
     const seen = new Set<string>(), evidence: Evidence[] = [], preview: string[] = [];
     const unique = (item: string) => { if (seen.has(item)) throw Error("twin_resource_duplicate"); seen.add(item); };
     const skillEntries = selection.skills.map(name => { const item = skillItem(name); unique(item); const fact = this.skill(owner, name); evidence.push({ item, local: digest(fact), level: fact.level }); preview.push(`技能 ${name} · ${fact.level}`); return fact; });
-    const plugins = selection.plugins.map(input => { const item = pluginItem(input.id); unique(item); const fact = this.plugin(owner, input.id); evidence.push({ item, local: digest(fact), level: input.level }); preview.push(`插件 ${input.id} · ${input.level}`); return { pluginId: input.id, requestedLevel: input.level, confirmedLevel: input.level }; });
+    const plugins = selection.plugins.map(input => { const item = pluginItem(input.id); unique(item); const fact = this.plugin(owner, input.id, identity); evidence.push({ item, local: digest(fact), level: input.level }); preview.push(`插件 ${input.id} · ${input.level}`); return { pluginId: input.id, requestedLevel: input.level, confirmedLevel: input.level }; });
     const mcp: TwinShareSelection["mcp"] = [];
     for (const selected of selection.mcp) {
       const server = this.server(owner, selected.serverId), listed = await this.mcp.tools(owner, selected.serverId, undefined, { fresh: true });
@@ -79,10 +85,10 @@ export class TwinResourceAuthority {
     const maxLevel = skillEntries.reduce<ShareLevel>((highest, entry) => rank[entry.level] > rank[highest] ? entry.level : highest, "read");
     const confirmedAt = Date.now();
     const scope: TwinShareSelection = { plugins, mcp, skills: { items: skillEntries.map(entry => ({ kind: "skill" as const, name: entry.name })), maxLevel }, confirmations: evidence.map(entry => ({ item: entry.item, level: entry.level, confirmedBy: { kind: "account" as const, id: owner }, confirmedAt, fingerprint: entry.remote ? entry.local + ":" + entry.remote : entry.local })) };
-    if (!this.current(owner, { ...scope, fingerprint: "pending" })) throw Error("twin_resource_changed");
+    if (!this.current(owner, { ...scope, fingerprint: "pending" }, identity)) throw Error("twin_resource_changed");
     return { scope, proof: JSON.stringify(evidence), preview };
   }
-  private check(owner: string, scope: TwinShareScope): boolean {
+  private check(owner: string, scope: TwinShareScope, identity?: TwinIdentity): boolean {
       const evidence = new Map(scope.confirmations.filter(item => item.item.startsWith("twin:")).map(item => [item.item, item]));
       let count = 0;
       for (const item of scope.skills.items) {
@@ -90,24 +96,24 @@ export class TwinResourceAuthority {
         const fact = this.skill(owner, item.name), entry = evidence.get(skillItem(item.name)); count++;
         if (!entry || entry.fingerprint !== digest(fact) || entry.level !== fact.level || rank[fact.level] > rank[scope.skills.maxLevel]) return false;
       }
-      for (const item of scope.plugins) { const entry = evidence.get(pluginItem(item.pluginId)); count++; if (!entry || entry.fingerprint !== digest(this.plugin(owner, item.pluginId)) || entry.level !== item.confirmedLevel) return false; }
+      for (const item of scope.plugins) { const entry = evidence.get(pluginItem(item.pluginId)); count++; if (!entry || entry.fingerprint !== digest(this.plugin(owner, item.pluginId, identity)) || entry.level !== item.confirmedLevel) return false; }
       for (const server of scope.mcp) {
         const local = this.server(owner, server.serverId); if (local.fingerprint !== server.fingerprint) return false;
         for (const tool of server.tools) { const entry = evidence.get(toolItem(server.serverId, tool.name)); count++; if (!entry || !entry.fingerprint.startsWith(local.local + ":") || !/^[a-f0-9]{64}:[a-f0-9]{64}$/.test(entry.fingerprint) || entry.level !== tool.confirmedLevel) return false; }
       }
       return evidence.size === count && scope.confirmations.length === count;
   }
-  issue(owner: string, scope: TwinShareScope): "changed" | "unavailable" | null {
-    try { return this.check(owner, scope) ? null : "changed"; }
+  issue(owner: string, scope: TwinShareScope, identity?: TwinIdentity): "changed" | "unavailable" | null {
+    try { return this.check(owner, scope, identity) ? null : "changed"; }
     catch (error) {
       const message = error instanceof Error ? error.message : "";
       return ["twin_skill_unavailable", "twin_plugin_unavailable", "twin_mcp_unavailable", "twin_mcp_unauthorized"].includes(message) || (error instanceof Error && error.name === "SkillLibraryError") ? "changed" : "unavailable";
     }
   }
-  current(owner: string, scope: TwinShareScope): boolean { return this.issue(owner, scope) === null; }
-  async refreshIssue(owner: string, scope: TwinShareScope): Promise<"changed" | "unavailable" | null> {
+  current(owner: string, scope: TwinShareScope, identity?: TwinIdentity): boolean { return this.issue(owner, scope, identity) === null; }
+  async refreshIssue(owner: string, scope: TwinShareScope, identity?: TwinIdentity): Promise<"changed" | "unavailable" | null> {
     try {
-      const initial = this.issue(owner, scope); if (initial) return initial;
+      const initial = this.issue(owner, scope, identity); if (initial) return initial;
       for (const server of scope.mcp) {
         const listed = await this.mcp.tools(owner, server.serverId, undefined, { fresh: true }); if (!listed.ok) return "unavailable";
         for (const tool of server.tools) {
@@ -115,7 +121,7 @@ export class TwinResourceAuthority {
           if (!actual || !entry || entry.fingerprint.split(":")[1] !== digest({ name: actual.name, level: actual.level, share: actual.share, reason: actual.reason ?? null, declarationChanged: actual.declarationChanged })) return "changed";
         }
       }
-      return this.issue(owner, scope);
+      return this.issue(owner, scope, identity);
     } catch { return "unavailable"; }
   }
 }

@@ -79,13 +79,14 @@ export class DelegatedActionBroker {
     if (!layer.plugins.has(provider)) { yield failed("personal_delegated_unavailable"); return; }
     // Never let the source-side pre hold on a missing connection: the source must be connected, with its pin on the current generation.
     try {
-      const account = this.#store.accounts(scope.sourceUserId).find((item) => item.provider === provider);
+      const slot = this.#store.pluginCredentialProvider(scope.sourceUserId, scope.requestId, provider);
+      const account = this.#store.accounts(scope.sourceUserId).find((item) => item.provider === slot);
       if (account === undefined || account.state !== "connected") { yield failed("personal_delegated_source_not_connected"); return; }
       let request = this.#store.readRequest(scope.sourceUserId, scope.requestId);
-      let pin = request.accountPins.find((item) => item.provider === provider);
+      let pin = request.accountPins.find((item) => item.provider === slot);
       if (pin !== undefined && pin.generation === null) {
-        request = this.#store.bindRequestAccount(scope.sourceUserId, scope.requestId, request.revision, provider as never, account.generation);
-        pin = request.accountPins.find((item) => item.provider === provider);
+        request = this.#store.bindRequestAccount(scope.sourceUserId, scope.requestId, request.revision, slot, account.generation);
+        pin = request.accountPins.find((item) => item.provider === slot);
       }
       if (pin === undefined || pin.generation !== account.generation) { yield failed("personal_delegated_source_not_connected"); return; }
     } catch { yield failed("personal_delegated_source_not_connected"); return; }

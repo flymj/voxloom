@@ -55,3 +55,6 @@ export const pluginStatus = (item: PluginCatalogItem): string => pluginBadge(ite
 /** Plugin descriptions arrive in English from the catalog; the Console shows Chinese only. */
 export function pluginDescription(item: PluginCatalogItem): string { return /[\u3400-\u9fff]/u.test(item.display.description) ? item.display.description : "连接个人账号"; }
 export function friendlyReason(code: string | null): string { const reasons: Record<string, string> = {dependency_missing: "所需工具尚未准备好，请联系管理员。", dependency_unavailable: "所需工具暂不可用，请联系管理员。", execution_unsupported: "当前执行环境暂不支持此插件。", auth_expired: "授权已过期，请主动重新连接。", identity_mismatch: "账号身份发生变化，请检查连接。"}; return code && reasons[code] ? reasons[code]! : "暂不可用，请稍后重试或联系管理员。"; }
+
+/** Only generated owner-local DWS connection ids may be adopted from an additional login response. */
+export function isExtraDwsSlot(id:string):boolean {return /^dws-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);}

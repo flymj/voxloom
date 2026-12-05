@@ -70,3 +70,15 @@ test("only an engine advertising the boolean capability qualifies", () => {
     expect(supportsDingTalkDuties({ product: "voxloom", version: "1", api: {}, capabilities: { dingTalkDuties: flag } })).toBe(flag === true);
   }
 });
+
+test("profiles are paired with each binding and secrets or unknown identities never reach the caller", async () => {
+  const id = "dws-"+twinId, label = "平芯钉 · 测试";
+  const profile = {id,label,aliases:["平芯钉"]}, bound = {...twin,profileId:id,profileLabel:label};
+  const call = (reply:unknown) => backend(reply).dingTalkDuties!(agent, {kind:"list"});
+  expect(await call({kind:"list",profiles:[{...profile,selector:"private"}],twins:[bound]})).toEqual({kind:"list",profiles:[profile],twins:[bound]});
+  for (const reply of [
+    {profiles:[],twins:[bound]}, {profiles:[profile,profile],twins:[]}, {twins:[bound]},
+    {profiles:[profile],twins:[twin]}, {profiles:[profile],twins:[{...bound,profileLabel:"another profile"}]},
+    {profiles:[{id:"personal:uid",label}],twins:[]},
+  ]) await expect(call({kind:"list",...reply})).rejects.toMatchObject({code:"internal_error"});
+});

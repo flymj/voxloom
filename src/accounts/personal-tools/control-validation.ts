@@ -1,3 +1,4 @@
+import { isExtraDwsSlot } from "../../plugins/account-slot.ts";
 import { pluginIdSchema } from "../../plugins/model.ts";
 import { createHash } from "node:crypto";
 import { isProxy } from "node:util/types";
@@ -126,7 +127,7 @@ export function validateIdentity(value: unknown): PersonalExternalIdentity {
   return { subjectId: text(obj.subjectId, 512), displayName: text(obj.displayName), organizationId: obj.organizationId === null ? null : text(obj.organizationId, 512) };
 }
 /** Transitional legacy declarations until bundled manifests are seeded. Never infer new IDs. */
-export function legacyCapabilityIds(p: PersonalProvider): string[] { return p === "a1" ? ["a1", "acode"] : p === "dws" ? ["dws"] : p === "github" ? ["github"] : []; }
+export function legacyCapabilityIds(p: PersonalProvider): string[] { return p === "a1" ? ["a1", "acode"] : (p === "dws" || isExtraDwsSlot(p)) ? ["dws"] : p === "github" ? ["github"] : []; }
 export function validateCapabilities(value: unknown, expected: readonly string[]): PersonalCapability[] {
   const entries = array(value, expected.length);
   if (entries.length !== expected.length) fail("INVALID_INPUT");

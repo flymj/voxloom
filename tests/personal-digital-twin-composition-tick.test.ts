@@ -26,10 +26,10 @@ test('allowRecent skips remote refresh within the window; admission paths stay f
   expect(calls.refresh).toBe(1);expect(calls.current).toBeGreaterThan(1);
   expect(await host.prepareForAdmission(owner,group)).toBe(true);expect(calls.refresh).toBe(2);
   // window expiry forces a fresh check
-  host.freshScopes.set('fp-1',Date.now()-16_000);
+  host.freshScopes.set(host.proofKey(group),Date.now()-16_000);
   expect(await host.prepareGroup(owner,group,{allowRecent:true})).toBe(true);expect(calls.refresh).toBe(3);
   // markChanged clears the memo
-  host.markChanged(owner,group);expect(host.freshScopes.has('fp-1')).toBe(false);
+  host.markChanged(owner,group);expect(host.freshScopes.has(host.proofKey(group))).toBe(false);
  }finally{close();}
 });
 
@@ -44,7 +44,7 @@ test.each([true,false])('active instance recovery refreshes restart-empty proof 
  const host=new TwinHost(control,service as never,{list:()=>[]} as never);
  try{
   (control as any).twinReceipts=()=>({refuseUnauthorized:()=>{},active:()=>[{taskId:'task',identity:{ownerAccountId:owner},conversationId:'room',messageId:'message',senderId:'member',groupId:'group',revoked:false}]});
-  const state={
+  const state={slot:'dws',
    consumer:{reconcilePending:()=>{},reconcileActive:async()=>{},recoverActive:()=>[],consumeNext:async()=>null},
    delivery:{sweep:async()=>{},reconcileTask:async()=>{}},identity:{ownerAccountId:owner},instances:new Map(),
   };
@@ -61,6 +61,6 @@ test('recent path still fails closed when the local version changed',async()=>{
   expect(await host.prepareGroup(owner,group,{allowRecent:true})).toBe(true);
   (host.resources as any).issue=()=>'unavailable';
   expect(await host.prepareGroup(owner,group,{allowRecent:true})).toBe(false);
-  expect(host.freshScopes.has('fp-1')).toBe(false);expect(calls.refresh).toBe(1);
+  expect(host.freshScopes.has(host.proofKey(group))).toBe(false);expect(calls.refresh).toBe(1);
  }finally{close();}
 });

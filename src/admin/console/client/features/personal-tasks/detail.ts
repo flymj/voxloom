@@ -30,7 +30,14 @@ const actionLabels: Readonly<Record<string, string>> = {
   "dws.doc.search": "搜索文档", "dws.doc.fetch": "读取文档", "dws.todo.self.create": "创建我的待办", "dws.chat.messages": "读取群消息",
 };
 export const actionLabel = (actionId: string): string => Object.hasOwn(actionLabels, actionId) ? actionLabels[actionId]! : "个人操作";
-const providerName = (provider: string) => provider === "a1" ? "a1 + acode" : "DWS";
+function providerName(provider: string, task: TaskView): string {
+  if (provider === "a1") return "a1 + acode";
+  if (provider === "github") return "GitHub";
+  if (provider === "dws") return "DWS";
+  const identity = task.pins.find(pin => pin.provider === provider)?.identity;
+  const name = identity && identity.displayName !== identity.subjectId ? identity.displayName : "钉钉身份";
+  return name + "（" + provider.slice(-8) + "）";
+}
 export const liveStates: ReadonlyArray<TaskView["state"]> = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running"];
 
 function rows(className: string, values: ReadonlyArray<readonly [string, string]>): HTMLElement {
@@ -39,8 +46,8 @@ function rows(className: string, values: ReadonlyArray<readonly [string, string]
   return dl;
 }
 /** The 09 operation preview: what will happen if the owner approves. */
-function operation(approval: Approval): HTMLElement {
-  return rows("operation", [["操作", actionLabel(approval.actionId)], ["目标", approval.target], ["执行账号", providerName(approval.provider)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
+function operation(approval: Approval, task: TaskView): HTMLElement {
+  return rows("operation", [["操作", actionLabel(approval.actionId)], ["目标", approval.target], ["执行账号", providerName(approval.provider, task)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
 }
 
 const selfKinds: Record<SelfApproval["kind"], string> = { agent_config: "修改自己的配置", agent_skills: "启用技能", control_tool: "执行一项账号管理操作" };
@@ -108,7 +115,7 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: 
       if (!pending.length && !selfPending.length) card.append(note("暂时没有待确认的具体操作，请稍后重新读取。"));
       for (const approval of selfPending) card.append(selfChange(approval, live, actions));
       for (const approval of pending) {
-        card.append(operation(approval));
+        card.append(operation(approval, task));
         if (live) {
           const row = el("div", "buttons");
           row.append(button("批准", () => actions.decide(approval.approvalId, approval.revision, "approve"), "button primary"), button("拒绝", () => actions.decide(approval.approvalId, approval.revision, "reject"), "button danger"));
@@ -118,7 +125,7 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: 
       return card;
     }
     case "waiting_for_account": {
-      const card = el("section", "action-needed"), names = task.pins.map(pin => providerName(pin.provider)).join("、");
+      const card = el("section", "action-needed"), names = task.pins.map(pin => providerName(pin.provider, task)).join("、");
       card.append(el("h3", "", "连接你的" + (names ? " " + names : "工作账号")), el("p", "", "这件事需要先连接所需的工作账号。连接后点击“恢复”继续原任务，不用重新输入，也不会使用管理员的账号。"));
       const link = el("a", "", "去「我的账号」连接") as HTMLAnchorElement; link.href = "#account";
       link.addEventListener("click", event => { event.preventDefault(); actions.go("#account"); });
@@ -164,7 +171,7 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: 
     case "unavailable": {
       const card = el("div", "result");
       card.append(el("h3", "", "请求已保留，执行尚不可用"), el("p", "", "执行功能暂不可用。保留请求不代表操作已执行；当前不能作出决定。"), ...reasonNodes(trace));
-      for (const approval of task.approvals.filter(item => item.state === "pending")) card.append(operation(approval));
+      for (const approval of task.approvals.filter(item => item.state === "pending")) card.append(operation(approval, task));
       return card;
     }
   }
@@ -273,7 +280,7 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
   const accounts = section("本次请求的工作账号");
   if (!task.pins.length) accounts.append(note("本次请求未固定工作账号。"));
   for (const pin of task.pins) {
-    const row = el("div", "process-item"); row.append(el("strong", "", providerName(pin.provider)));
+    const row = el("div", "process-item"); row.append(el("strong", "", providerName(pin.provider, task)));
     row.append(note(pin.identity ? pin.identity.displayName + " · " + (pin.identity.organizationId || "未提供组织") : "尚未选择外部身份"));
     if (pin.identity) row.append(note("外部身份：" + pin.identity.subjectId));
     row.append(note(pin.generation === null ? "尚未固定授权版本" : "授权版本：" + pin.generation)); accounts.append(row);
@@ -282,7 +289,7 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
   if (!task.approvals.length) approvals.append(note("暂无操作确认请求。"));
   for (const approval of task.approvals) {
     const row = el("div", "process-item"); row.append(el("strong", "", "操作 " + approval.actionId));
-    row.append(rows("process-facts", [["工作账号", providerName(approval.provider)], ["目标", approval.target], ["预期影响", approval.effect], ["状态", approvalStates[approval.state]], ["到期于", dateText(approval.expiresAt)]])); approvals.append(row);
+    row.append(rows("process-facts", [["工作账号", providerName(approval.provider, task)], ["目标", approval.target], ["预期影响", approval.effect], ["状态", approvalStates[approval.state]], ["到期于", dateText(approval.expiresAt)]])); approvals.append(row);
   }
   if (task.selfApprovals.length) {
     const own = section("Agent 自我修改确认");

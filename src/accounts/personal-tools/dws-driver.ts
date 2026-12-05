@@ -121,16 +121,18 @@ export function createDwsActionDriver(options: DwsActionDriverOptions): Personal
   const lifetime = { read: options.lifetimeMs?.read ?? READ_LIFETIME_MS, write: options.lifetimeMs?.write ?? WRITE_LIFETIME_MS };
 
   async function* execute(input: Parameters<PersonalActionDriver["execute"]>[0]): AsyncGenerator<PersonalExecutionEvent> {
-    // Registered before anything else and ended only after the claim is released or deliberately held.
-    const handle = options.inflight?.begin(input.userId);
+    if (!DWS_ACTIONS.has(input.action.actionId)) { yield failed("personal_provider_unavailable"); return; }
+    let slot: string;
+    try { slot = store.pluginCredentialProvider(input.userId, input.requestId, "dws"); }
+    catch { yield failed("dws_account_changed"); return; }
+    const handle = options.inflight?.begin(input.userId, slot);
     try {
-      yield* body(input, handle ? AbortSignal.any([input.signal, handle.signal]) : input.signal);
+      yield* body(input, slot, handle ? AbortSignal.any([input.signal, handle.signal]) : input.signal);
     } finally { handle?.end(); }
   }
 
-  async function* body(input: Parameters<PersonalActionDriver["execute"]>[0], signal: AbortSignal): AsyncGenerator<PersonalExecutionEvent> {
+  async function* body(input: Parameters<PersonalActionDriver["execute"]>[0], slot: string, signal: AbortSignal): AsyncGenerator<PersonalExecutionEvent> {
     const { userId, requestId, action } = input;
-    if (!DWS_ACTIONS.has(action.actionId)) { yield failed("personal_provider_unavailable"); return; }
     if (signal.aborted) { yield cancelled(); return; }
     // Readiness and the binary hash are re-checked on every call; nothing is spawned when either fails.
     let mode: "unsandboxed" | "sandboxed";
@@ -147,12 +149,12 @@ export function createDwsActionDriver(options: DwsActionDriverOptions): Personal
     let prepared;
     try {
       operation = store.authoritativeOperation(userId, requestId, input.operation.operationId);
-      if (operation.actionId !== action.actionId || operation.provider !== "dws" || operation.requestId !== requestId
+      if (operation.actionId !== action.actionId || operation.provider !== slot || operation.requestId !== requestId
         || operation.bindingGeneration === null) { yield failed("personal_action_invalid"); return; }
       prepared = preparePersonalAction(operation.actionId, operation.normalizedArguments);
       assignment = store.authoritativeRequest(userId, requestId).runtimeAssignment;
       if (!assignment) { yield failed("personal_release_refused"); return; }
-      account = store.accounts(userId).find((a) => a.provider === "dws");
+      account = store.accounts(userId).find((a) => a.provider === slot);
     } catch { yield failed("personal_action_invalid"); return; }
     const generation = operation.bindingGeneration;
     if (!account || account.state !== "connected" || account.generation !== generation || !account.identity?.organizationId
@@ -171,7 +173,7 @@ export function createDwsActionDriver(options: DwsActionDriverOptions): Personal
       } catch { yield failed("dws_approval_required"); return; }
     } else if (operation.approvalClass !== "admission") { yield failed("dws_approval_required"); return; }
 
-    const dir = join(runtime.dirs.root, userId, "dws", `generation-${generation}`);
+    const dir = join(runtime.dirs.root, userId, slot, `generation-${generation}`);
     if (!privateDir(dir)) { yield failed("dws_credentials_missing"); return; }
     const argv = ["--profile", selector, ...prepared.argv, ...(write ? ["--yes"] : [])];
     let launch;
@@ -184,7 +186,7 @@ export function createDwsActionDriver(options: DwsActionDriverOptions): Personal
     } catch { yield failed("dws_credentials_missing"); return; }
 
     let claim: PersonalProviderClaim;
-    try { claim = store.claimProvider(userId, "dws", "operation"); } catch { yield failed("dws_busy"); return; }
+    try { claim = store.claimProvider(userId, slot, "operation"); } catch { yield failed("dws_busy"); return; }
     let intent: PersonalProcessIntent;
     try {
       intent = store.armOperation(claim, requestId, operation.operationId, assignment, operation.revision, approvalId);

@@ -1,3 +1,4 @@
+import { isExtraDwsSlot } from "../../plugins/account-slot.ts";
 import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, normalize } from "node:path";
 import { isProxy } from "node:util/types";
@@ -76,8 +77,8 @@ function canonical(path: string, kind: "directory" | "binary") {
  */
 export function preparePersonalProviderEnvironment(input: PersonalProviderEnvironmentInput): Readonly<Record<string, string>> {
   input = hostInput(input);
-  const suffix = /\/[A-Za-z0-9_-]{1,128}\/(a1|dws)\/generation-([1-9][0-9]*)$/.exec(input.authRoot);
-  if (!suffix || suffix[1] !== (input.executable === "dws" ? "dws" : "a1") || !Number.isSafeInteger(Number(suffix[2]))) invalid();
+  const suffix = /\/[A-Za-z0-9_-]{1,128}\/([a-z][a-z0-9-]{0,63})\/generation-([1-9][0-9]*)$/.exec(input.authRoot);
+  if (!suffix || (input.executable === "dws" ? suffix[1] !== "dws" && !isExtraDwsSlot(suffix[1]!) : suffix[1] !== "a1") || !Number.isSafeInteger(Number(suffix[2]))) invalid();
   canonical(input.authRoot, "directory");
   if (input.executable === "acode") {
     if (/^ncs(?:[._-]|$)/i.test(basename(input.a1Binary))) invalid();

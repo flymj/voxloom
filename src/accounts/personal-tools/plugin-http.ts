@@ -1,13 +1,16 @@
+import { isExtraDwsSlot } from "../../plugins/account-slot.ts";
+import { fail } from "./control-validation.ts";
 import { z } from 'zod';
 import { pluginIdSchema } from '../../plugins/model.ts';
 import { personalEmptySchema } from './http-contract.ts';
 import { pluginAccountSchema, pluginAuthInputBodySchema, pluginAuthSessionSchema, pluginCatalogItemSchema, pluginCatalogSchema, pluginConfigBodySchema, pluginInstallBodySchema, pluginUuidSchema, type PersonalPluginHttpService } from './plugin-http-contract.ts';
 export const PLUGIN_HTTP_PREFIXES=['/api/auth/v1/plugins','/api/auth/v1/plugin-auth-sessions'] as const;
-export type PluginRoute = {kind:'plugins';action:'catalog'} | {kind:'plugins';action:'installation'|'config'|'auth'|'check'|'account';id:string} | {kind:'plugins';action:'session'|'cancel'|'input';sessionId:string};
+export type PluginRoute = {kind:'plugins';action:'catalog'|'dwsConnection'} | {kind:'plugins';action:'installation'|'config'|'auth'|'check'|'account';id:string} | {kind:'plugins';action:'session'|'cancel'|'input';sessionId:string};
 type Input=<T>(schema:z.ZodType<T>,value:unknown)=>T;
 /** Route/DTO dispatch only. PersonalHttp owns cookie, body, Origin and pre/post-effect checks. */
 export function pluginRoute(path:string,method:string,input:Input):PluginRoute|null {
   if(path===PLUGIN_HTTP_PREFIXES[0]&&method==='GET')return {kind:'plugins',action:'catalog'};
+  if(path===PLUGIN_HTTP_PREFIXES[0]+"/dws/connections" && method==="POST")return {kind:"plugins",action:"dwsConnection"};
   const plugin=/^\/api\/auth\/v1\/plugins\/([^/]+)\/(installation|config|auth|check|account)$/.exec(path);
   if(plugin){const action=plugin[2] as 'installation'|'config'|'auth'|'check'|'account';
     if((['installation','config'].includes(action)&&method==='PUT')||(['auth','check'].includes(action)&&method==='POST')||(action==='account'&&method==='DELETE'))return {kind:'plugins',action,id:input(pluginIdSchema,plugin[1])};
@@ -21,6 +24,9 @@ export function pluginRoute(path:string,method:string,input:Input):PluginRoute|n
 export function pluginBodyMaximum(route:PluginRoute):number {return route.action==='config'?6*64*4096+16384:route.action==='input'?6*16384+1024:8192;}
 export async function handlePluginRoute(route:PluginRoute,user:string,body:unknown,service:PersonalPluginHttpService,input:Input,reply:<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status?:number)=>Promise<Response>):Promise<Response> {
   switch(route.action){
+    case 'dwsConnection':
+      input(personalEmptySchema,body);
+      return reply(()=>service.authorizeDwsConnection?.(user)??fail('UNAVAILABLE'),pluginAuthSessionSchema.refine(item=>isExtraDwsSlot(item.pluginId)),201);
     case 'catalog':return reply(()=>service.catalog(user),pluginCatalogSchema);
     case 'installation':{const value=input(pluginInstallBodySchema,body);return reply(()=>service.setInstalled(user,route.id,value),pluginCatalogItemSchema.refine(item=>item.id===route.id));}
     case 'config':{const value=input(pluginConfigBodySchema,body);return reply(()=>service.configure(user,route.id,value),pluginCatalogItemSchema.refine(item=>item.id===route.id));}

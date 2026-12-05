@@ -1,6 +1,12 @@
 import { identity, integer, nullableInteger, oneOf, providers, record, text, uuid, type Identity, type Provider } from "../personal-account/metadata.ts";
+import { isExtraDwsSlot } from "../personal-account/plugin-contract.ts";
 import { taskStates } from "./badge.ts";
 export { taskStates };
+type TaskProvider = Provider | `dws-${string}`;
+function taskProvider(value: unknown): TaskProvider {
+  if (typeof value === "string" && isExtraDwsSlot(value)) return value as `dws-${string}`;
+  return oneOf(value, providers);
+}
 const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create", "dws.chat.messages"] as const;
 /** An Agent's proposal to widen its own capabilities, with the host-rendered field diff the owner decides on. */
 export interface SelfApproval {
@@ -16,7 +22,7 @@ export interface TaskView {
   id: string; owner: string; input: string; source: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin" | "mcp" | "connector";
   agent: { ownerAccountId: string; agentId: string; revision: number };
   state: typeof taskStates[number]; createdAt: number; revision: number; revokedAt: number | null;
-  pins: { provider: Provider; generation: number | null; identity: Identity | null }[];
+  pins: { provider: TaskProvider; generation: number | null; identity: Identity | null }[];
   /** Only while the task waits for the owner's reply. */
   question: string | null;
   /** Final text of a completed run (held by the server in memory only), otherwise null. */
@@ -33,7 +39,7 @@ export interface TaskView {
   operations: TaskOperation[];
   /** Calls of this task (agent_call). Null when the server does not run collaboration; `collaborating` is true while a child call is still unfinished. */
   collaboration: { hasParent: boolean; children: number } | null; collaborating: boolean;
-  approvals: { approvalId: string; revision: number; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
+  approvals: { approvalId: string; revision: number; actionId: string; provider: TaskProvider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
   /** Detail reads only; empty in lists and older servers. Decided over the same approvals route as `approvals`. */
   selfApprovals: SelfApproval[];
 }
@@ -54,11 +60,11 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const policy = record(request.policy); integer(policy.revision); integer(policy.catalogRevision, 1);
   const actions = list(policy.actionIds, 7).map(item => oneOf(item, actionIds)); unique(actions);
   digest(request.inputDigest); oneOf(request.audience, ["private"]);
-  const pins = list(request.accountPins, 2).map(item => { const pin = record(item); return { provider: oneOf(pin.provider, providers), generation: nullableInteger(pin.generation, 1), identity: identity(pin.identity) }; }); unique(pins.map(pin => pin.provider));
+  const pins = list(request.accountPins, 2).map(item => { const pin = record(item); return { provider: taskProvider(pin.provider), generation: nullableInteger(pin.generation, 1), identity: identity(pin.identity) }; }); unique(pins.map(pin => pin.provider));
   const approvals = list(dto.approvals, 100).map(item => {
     const row = record(item); uuid(row.operationId); if (uuid(row.requestId) !== id) throw new Error("Invalid task"); digest(row.digest);
     nullableInteger(row.bindingGeneration, 1); oneOf(row.approvalClass, ["admission", "caller_exact"]); integer(row.operationRevision, 1); integer(row.createdAt);
-    return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), actionId: oneOf(row.actionId, actionIds), provider: oneOf(row.provider, providers), target: text(row.targetSummary, 1024), effect: text(row.effectSummary, 1024), state: oneOf(row.state, ["pending", "approved", "consumed", "rejected"] as const), expiresAt: integer(row.expiresAt) };
+    return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), actionId: oneOf(row.actionId, actionIds), provider: taskProvider(row.provider), target: text(row.targetSummary, 1024), effect: text(row.effectSummary, 1024), state: oneOf(row.state, ["pending", "approved", "consumed", "rejected"] as const), expiresAt: integer(row.expiresAt) };
   }); unique(approvals.map(row => row.approvalId));
   const selfApprovals = dto.selfApprovals === undefined || dto.selfApprovals === null ? [] : list(dto.selfApprovals, 20).map((item): SelfApproval => {
     const row = record(item); if (uuid(row.requestId) !== id) throw new Error("Invalid task");

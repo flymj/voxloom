@@ -212,10 +212,11 @@ export class TwinDelivery {
     },()=>taskId===undefined?[]:[taskId]);
   }
   /** Host retention driver expires and invalidates pre-launch drafts without resending. */
-  sweep(owner:string):Promise<void> {
+  sweep(owner:string, identity?: TwinIdentity):Promise<void> {
     const taskIds=new Set<string>();
     return this.track(async()=>{
       for(const draft of this.store.deliveryPending(owner)) {
+        if(identity && JSON.stringify(draft.authority.identity)!==JSON.stringify(identity))continue;
         taskIds.add(draft.taskId);
         const target=draft.expiresAt<=this.now()?"expired":!await this.refreshed(draft) || !this.valid(draft)?"cancelled":null;
         if(target) this.store.transitionDelivery(draft.id,draft.revision,draft.status,target,this.now());

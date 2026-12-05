@@ -1,3 +1,4 @@
+import { dwsSlotForTaskSource } from './twin-source-dws.ts';
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -40,15 +41,20 @@ export class OwnerMessageHost {
  readonly #host:PluginCommandHost;
  readonly #ledger:OwnerMessageLedger;
  constructor(readonly store:PersonalControlStore){this.#host=new PluginCommandHost(store);this.#ledger=new OwnerMessageLedger(join(store.plugins().platformRoot,'control','owner-messages.sqlite'));}
- available(userId:string):boolean {try {const account=this.store.accounts(userId).find(a=>a.provider==='dws');return this.store.installations().get(userId,'dws').installed && account?.state==='connected' && !!account.identity && !!new PluginRegistry(this.store.plugins()).capture('dws')?.commandsReady;}catch{return false;}}
+ available(userId:string,requestId?:string):boolean {try {const slot=dwsSlotForTaskSource(this.store,userId,requestId===undefined?undefined:this.store.readRequest(userId,requestId).source);const account=this.store.accounts(userId).find(a=>a.provider===slot);return this.store.installations().get(userId,'dws').installed && account?.state==='connected' && !!account.identity && !!new PluginRegistry(this.store.plugins()).capture('dws')?.commandsReady;}catch{return false;}}
  async send(input:{userId:string;requestId:string;scope:PersonalRunScope;args:Record<string,unknown>;signal:AbortSignal;deadlineAt:number|null;authorize:()=>boolean}):Promise<Receipt> {
   const parsed=ownerMessageArgsSchema.safeParse(input.args);if(!parsed.success)throw new SelfExecutionError('self_invalid_input');
   const {userId,requestId,signal}=input;
   if(signal.aborted)throw new SelfExecutionError('self_cancelled');
   if(!input.authorize())throw new SelfExecutionError('self_unavailable');
+  try {
+   const bound=this.store.assertRuntimeConnection(input.scope.runtimeClaim,input.scope.connection);
+   if(bound.userId!==userId || bound.requestId!==requestId)throw Error("owner_message_scope_mismatch");
+  } catch {throw new SelfExecutionError('self_unavailable');}
   const request=this.store.readRequest(userId,requestId);
   if(request.agent.ownerAccountId!==userId || ['agent','a2a'].includes(request.source.provider))throw new SelfExecutionError('self_not_owner');
-  const account=this.store.accounts(userId).find(a=>a.provider==='dws');
+  let slot:string;try{slot=dwsSlotForTaskSource(this.store,userId,request.source);}catch{throw new SelfExecutionError('self_unavailable');}
+  const account=this.store.accounts(userId).find(a=>a.provider===slot);
   if(account?.state!=='connected' || !account.identity?.organizationId)throw new SelfExecutionError('self_unavailable');
   const digest=createHash('sha256').update(JSON.stringify([account.generation,account.identity,parsed.data.text])).digest('hex');
   const old=this.#ledger.reserve(userId,requestId,parsed.data.idempotency_key,digest);if(old)return old;

@@ -32,3 +32,31 @@ test("missing server resource evidence denies a nonempty scope while an empty sc
     expect(authority.issue("owner", { ...empty, plugins: [{ pluginId: "dws", confirmedLevel: "read" }] })).toBe("changed");
   } finally { control.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("DWS sharing fingerprints follow the connected identity of this twin across changes to the default account", async () => {
+  const {Database} = await import("bun:sqlite"), {randomUUID} = await import("node:crypto");
+  const {installBuiltinFixture, removeBuiltinFixture} = await import("./helpers/plugin-builtins.ts");
+  const {newDwsSlot} = await import("../src/accounts/personal-tools/dws-connections.ts");
+  const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-share-profiles-"))), owner=randomUUID(), other=newDwsSlot();
+  const control=PersonalControlStore.open(root,{isUserEnabled:()=>true}), db=new Database(join(root,"control/personal-tools.sqlite"));
+  try {
+    installBuiltinFixture(control,owner,"dws");
+    const connect=(slot:string,organizationId:string)=>{
+      const handle=control.claimProvider(owner,slot,"auth"), attempt=randomUUID(), {generation}=control.beginCandidate(handle,attempt);
+      control.activateCandidate(handle,attempt,generation,{subjectId:"engineer",organizationId,displayName:"Engineer"},[{id:"dws",ready:true,reason:null}]);
+      control.releaseClaim(handle); return {ownerAccountId:owner,organizationId,subjectId:"engineer",generation};
+    };
+    const a=connect("dws","org-a"), b=connect(other,"org-b");
+    const authority=new TwinResourceAuthority(control,resolvePaths(root),{list:()=>[],tools:async()=>({ok:false as const,reason:"unknown_server" as const})} as never);
+    const request={plugins:[{id:"dws",level:"read" as const}],skills:[],mcp:[]};
+    const sa=await authority.prepare(owner,request,a), sb=await authority.prepare(owner,request,b);
+    expect(sa.proof).not.toBe(sb.proof);
+    const scope={...sb.scope,fingerprint:"test"};
+    expect(authority.current(owner,scope,a)).toBe(false);
+    expect(authority.current(owner,scope,b)).toBe(true);
+    db.query("DELETE FROM personal_accounts WHERE user_id=? AND provider=?").run(owner,"dws");
+    expect(authority.current(owner,scope,b)).toBe(true);
+    db.query("DELETE FROM personal_accounts WHERE user_id=? AND provider=?").run(owner,other);
+    expect(authority.current(owner,scope,b)).toBe(false);
+  } finally { db.close();control.close();removeBuiltinFixture(root); }
+});

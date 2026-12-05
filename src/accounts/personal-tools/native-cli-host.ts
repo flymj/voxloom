@@ -94,7 +94,8 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
             } else if(!({dws:'dws',a1:'a1',gh:'github'} as Record<string,string>)[input.cli] || ({dws:'dws',a1:'a1',gh:'github'} as Record<string,string>)[input.cli]!==provider)return refused('plugin_command_refused');
             const authless=store.plugins().version(entry.ref).pkg.definition.auth===null;
             if(authless && input.bindingId===undefined)return refused('plugin_command_refused');
-            const account=store.accounts(input.userId).find(a=>a.provider===provider);
+            let slot:string;try{slot=store.pluginCredentialProvider(input.userId,scope.requestId,provider);}catch{return refused("plugin_account_unavailable");}
+            const account=store.accounts(input.userId).find(a=>a.provider===slot);
             if(!authless && (account?.state!=='connected'||!account.identity||account.generation!==entry.accountGeneration))return refused('plugin_account_unavailable');
             let claim: PersonalProviderClaim;
             try {
@@ -104,7 +105,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
                 return refused('native_cli_busy');
             }
             const capture = store.claimPluginResources(claim)!;
-            const handle = options.inflight?.begin(input.userId, provider, capture.grantGeneration ?? 0), signal = handle ? AbortSignal.any([input.signal, handle.signal]) : input.signal;
+            const handle = options.inflight?.begin(input.userId, slot, capture.grantGeneration ?? 0), signal = handle ? AbortSignal.any([input.signal, handle.signal]) : input.signal;
             let armed = false;
             try {
                 let host = hosts.get(provider);
@@ -126,7 +127,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
                 return { status, stdout: redact(outcome.stdout, masks), stderr: redact(outcome.stderr, masks), returncode: outcome.returncode, truncated: outcome.truncated, reason: status === 'timeout' ? 'native_cli_timeout' : null };
             }
             catch (e) {
-                const intents = store.inspectProviderClaim(input.userId, provider)?.intents;
+                const intents = store.inspectProviderClaim(input.userId, slot)?.intents;
                 const cleanupPending = armed && (intents?.length ?? 1) > 0;
                 if (cleanupPending)
                     return { status: 'cleanup_pending', stdout: '', stderr: '', returncode: null, truncated: false, reason: 'native_cli_cleanup_pending' };

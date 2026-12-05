@@ -1,3 +1,4 @@
+import {dwsConnections,dwsSlotForIdentity} from '../dws-connections.ts';
 import {mayReadTwinContext} from './passive-observation.ts';
 import {makeAgentDuties,type AgentDuties} from './agent-duties.ts';
 import type {PersonalControlStore} from '../control-store.ts';
@@ -22,13 +23,13 @@ type TransportStatus={state:'stopped'|'connecting'|'ready'|'degraded'|'held';rea
 interface Host {
  instanceChanged(owner:string,twinId:string):Promise<void>;
  instanceDeleted(owner:string,twinId:string):Promise<void>;
- accountTransportStatus(owner:string):Promise<TransportStatus>;
+ accountTransportStatus(owner:string,identity?:TwinIdentity):Promise<TransportStatus>;
  catalog(owner:string):ReturnType<TwinHttpPort['catalog']>;
  /** Base resources only; production instances must not inherit the legacy Agent-knowledge read. */
  baseCatalog?(owner:string):ReturnType<TwinHttpPort['catalog']>;
  resourcesCurrent(owner:string,group:TwinGroup):boolean;
  prepareForAdmission(owner:string,group:TwinGroup):Promise<boolean>;
- noticeTransportCurrent(owner:string):boolean;
+ noticeTransportCurrent(owner:string,identity?:TwinIdentity):boolean;
  instanceCatchupStatus?(owner:string,twinId:string):Array<{groupId:string;state:'active'|'initializing';reason:string|null;through:number}>;
  instanceHistory?(owner:string,twinId:string):Array<{reason:string;recordedAt:number}>;
  instanceTelemetry?(owner:string,twinId:string):ReturnType<TwinInstancesHttpPort['telemetry']>;
@@ -41,14 +42,17 @@ interface Host {
 type ResourceAuthority=Pick<TwinResourceAuthority,'prepare'|'current'>;
 type Search=ManagedTwinDwsPort['searchGroups'];
 const PROBE_FAILURES={twin_probe_cancelled:'UNAVAILABLE',twin_probe_not_connected:'twin_dws_not_connected',twin_probe_commands_not_ready:'twin_dws_not_ready',twin_probe_claim_busy:'twin_dws_busy',twin_probe_claim_failed:'twin_dws_busy',twin_probe_timeout:'twin_dws_command_failed',twin_probe_execution_failed:'twin_dws_command_failed',twin_probe_authority_invalid:'twin_dws_authority_invalid',twin_probe_version_mismatch:'twin_contract_unavailable',twin_probe_schema_mismatch:'twin_contract_unavailable'} as const satisfies Record<TwinProbeFailure,string>;
-function identity(control:PersonalControlStore,owner:string):TwinIdentity {
- const account=control.accounts(owner).find(item=>item.provider==='dws'&&item.state==='connected');
- if(!account?.generation||!account.identity?.organizationId||!account.identity.subjectId)fail('twin_dws_not_connected');
- const current=control.currentBinding(owner,'dws',account.generation);
- if(!current.identity?.organizationId||!current.identity.subjectId)fail('twin_dws_not_connected');
- return {ownerAccountId:owner,organizationId:current.identity.organizationId,subjectId:current.identity.subjectId,generation:current.generation};
+function identity(control:PersonalControlStore,owner:string,bound?:TwinIdentity):TwinIdentity {
+ if (bound) {
+  if (bound.ownerAccountId !== owner) fail('CONFLICT');
+  dwsSlotForIdentity(control,bound);
+  return bound;
+ }
+ // Historical Console creates target the original managed DWS account.
+ const primary=dwsConnections(control,owner).find(c=>c.profileId==='dws');
+ return primary?.identity ?? fail('twin_dws_not_connected');
 }
-const same=(a:TwinIdentity,b:TwinIdentity)=>JSON.stringify(a)===JSON.stringify(b);
+const same=(a:TwinIdentity,b:TwinIdentity)=>a.ownerAccountId===b.ownerAccountId&&a.organizationId===b.organizationId&&a.subjectId===b.subjectId&&a.generation===b.generation;
 const groupView=(g:TwinInstanceGroup)=>({id:g.id,twinId:g.twinId,name:g.name,enabled:g.enabled,replyMode:g.replyMode,hostExecutionAuthorized:g.hostExecutionAuthorized,selfTriggerEnabled:g.selfTriggerEnabled,triggerAliases:g.triggerAliases,aliasOverride:g.aliasOverride,defaultReceiver:g.defaultReceiver,revision:g.revision,instructions:g.instructions,monitorEnabled:g.monitorEnabled,monitorAction:g.monitorAction,share:{skills:g.shareScope.skills.items.flatMap(item=>item.kind==='skill'?[item.name]:[]),plugins:g.shareScope.plugins.map(p=>({id:p.pluginId,level:p.confirmedLevel})),mcp:g.shareScope.mcp.map(server=>({serverId:server.serverId,tools:server.tools.map(t=>({name:t.name,level:t.confirmedLevel}))})),knowledge:g.shareScope.knowledge??{items:[]}}});
 function build(control:PersonalControlStore,agents:Agents,host:Host,resources:ResourceAuthority|undefined,search:Search):TwinInstanceHttpHost {
  const agentCurrent=(owner:string,id:string)=>agents.list(owner).find(agent=>agent.ownerAccountId===owner&&agent.agentId===id&&(agent.kind===undefined||agent.kind==='local'));
@@ -72,11 +76,11 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  };
  const checkFactAgent=(owner:string,agentId:string,fact:TwinKnowledgeContextFact):void=>{if(agentCurrent(owner,agentId)?.revision!==fact.agentRevision)fail('CONFLICT');};
  const instances=control.twinInstances(instance=>{
-  if(!agentExists(instance.ownerAccountId,instance.agentId)||!same(instance.identity,identity(control,instance.ownerAccountId)))return false;
+  if(!agentExists(instance.ownerAccountId,instance.agentId)||!same(instance.identity,identity(control,instance.ownerAccountId,instance.identity)))return false;
   return instances.listGroups(instance.ownerAccountId,instance.id).filter(g=>g.enabled).every(g=>mayReadTwinContext(g)&&host.resourcesCurrent(instance.ownerAccountId,g));
- },(instance,_group,scope)=>agentExists(instance.ownerAccountId,instance.agentId)&&resources?.current(instance.ownerAccountId,scope)===true&&scopeProofs.has(scope.fingerprint));
+ },(instance,_group,scope)=>agentExists(instance.ownerAccountId,instance.agentId)&&resources?.current(instance.ownerAccountId,scope,instance.identity)===true&&scopeProofs.has(scope.fingerprint));
  const planners=new Map<string,TwinSharePlanner<TwinInstanceGroup>>();
- const binding=(owner:string,twinId:string,id:string)=>{const instance=instances.get(owner,twinId),group=instances.listGroups(owner,twinId).find(g=>g.id===id);if(!instance||instance.archivedAt!==null||!group||group.twinId!==twinId||!same(instance.identity,group.identity)||!same(instance.identity,identity(control,owner)))fail('CONFLICT');return {instance,group};};
+ const binding=(owner:string,twinId:string,id:string)=>{const instance=instances.get(owner,twinId),group=instances.listGroups(owner,twinId).find(g=>g.id===id);if(!instance||instance.archivedAt!==null||!group||group.twinId!==twinId||!same(instance.identity,group.identity)||!same(instance.identity,identity(control,owner,instance.identity)))fail('CONFLICT');return {instance,group};};
  const planner=(twinId:string)=>{
   if(!resources)fail('UNAVAILABLE');let value=planners.get(twinId);if(value)return value;
   value=new TwinSharePlanner<TwinInstanceGroup>({
@@ -102,14 +106,14 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
      return {grant,knowledge:twinKnowledgeFingerprint({agentRefs:fact.agentRefs,selection:instance.knowledge,grant,catalog:fact.catalog}),preview};
     };
     const initial=binding(owner,twinId,id),initialFact=await knowledgeFacts(owner,initial.instance,true,true);prepareKnowledge(initial.instance,initialFact);
-    const prepared=await resources.prepare(owner,{skills:selection.skills,plugins:selection.plugins,mcp:selection.mcp});
+    const prepared=await resources.prepare(owner,{skills:selection.skills,plugins:selection.plugins,mcp:selection.mcp},initial.instance.identity);
     // The fresh authority read is the last await before the synchronous snapshot check and store CAS.
     const current=binding(owner,twinId,id),currentFact=await knowledgeFacts(owner,current.instance,true,true),knowledge=prepareKnowledge(current.instance,currentFact);
     const normalized=normalizeTwinShareScope({...prepared.scope,knowledge:knowledge.grant}),proof=JSON.stringify({resources:prepared.proof,knowledge:knowledge.knowledge});
     scopeProofs.set(normalized.fingerprint,proof);const {fingerprint:_fingerprint,...scope}=normalized;
     return {scope,proof,preview:[...prepared.preview,...knowledge.preview]};
    },
-   current:(owner,_id,proof,scope)=>{const normalized=normalizeTwinShareScope(scope);return scopeProofs.get(normalized.fingerprint)===proof&&resources.current(owner,normalized);},
+   current:(owner,id,proof,scope)=>{const normalized=normalizeTwinShareScope(scope);return scopeProofs.get(normalized.fingerprint)===proof&&resources.current(owner,normalized,binding(owner,twinId,id).instance.identity);},
    commit:(owner,id,revision,scope)=>{const {group}=binding(owner,twinId,id);if(group.revision!==revision)fail('CONFLICT');const confirmedAt=Math.max(Date.now(),...group.shareScope.confirmations.map(c=>c.confirmedAt+1)),selection={...scope,confirmations:scope.confirmations.map(c=>({...c,confirmedAt}))},before=normalizeTwinShareScope(scope),after=normalizeTwinShareScope(selection),proof=scopeProofs.get(before.fingerprint);if(!proof)fail('CONFLICT');scopeProofs.set(after.fingerprint,proof);return instances.updateShareScope(owner,twinId,id,revision,selection);},
    now:Date.now,
   });planners.set(twinId,value);return value;
@@ -121,8 +125,8 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
   const selectedRefs=refs===null?null:resolveTwinKnowledgeSelection(refs,instance.knowledge,undefined).selectedRefs;
   return {agentRevision:agent.revision,agentRefs:refs===null?null:[...refs],selection:instance.knowledge,selectedRefs,catalog:{status:'unavailable' as const,kbs:[],sourceVersions:{}}} as unknown as TwinKnowledgeContextView;
  };
- const service=new TwinInstanceService({instances,identity:owner=>identity(control,owner),agentExists,changed:(owner,twinId)=>host.instanceChanged(owner,twinId),deleted:(owner,twinId)=>host.instanceDeleted(owner,twinId),transport:async owner=>(await host.accountTransportStatus(owner)).state,monitorRetry:(owner,twinId,evaluationId)=>host.instanceMonitorRetry!(owner,twinId,evaluationId),search:async(i,q,s,id)=>{try{return await search(i,q,s,id);}catch(error){const reason=twinContractFailure(error);if(reason)fail(PROBE_FAILURES[reason]);if(isTwinContractUnavailable(error))fail('twin_contract_unavailable');throw error;}},catalog:async(owner,id)=>{const instance=instances.get(owner,id);if(!instance)fail('NOT_FOUND');const base=host.baseCatalog?await host.baseCatalog(owner):await host.catalog(owner);try{const fact=await knowledgeFacts(owner,instance),selectedRefs=resolveTwinKnowledgeSelection(fact.agentRefs,instance.knowledge,undefined).selectedRefs;return {...base,knowledge:{agentRevision:fact.agentRevision,agentRefs:[...fact.agentRefs],selection:instance.knowledge,selectedRefs,catalog:fact.catalog}};}catch{return {...base,knowledge:unavailableKnowledge(owner,instance)};}},status:async(owner,twinId)=>{
-  const transport=await host.accountTransportStatus(owner),groups=instances.listGroups(owner,twinId),ids=new Set(groups.map(g=>g.id));
+ const service=new TwinInstanceService({instances,identity:(owner,bound)=>identity(control,owner,bound),agentExists,changed:(owner,twinId)=>host.instanceChanged(owner,twinId),deleted:(owner,twinId)=>host.instanceDeleted(owner,twinId),transport:async (owner,bound)=>(await host.accountTransportStatus(owner,bound)).state,monitorRetry:(owner,twinId,evaluationId)=>host.instanceMonitorRetry!(owner,twinId,evaluationId),search:async(i,q,s,id)=>{try{return await search(i,q,s,id);}catch(error){const reason=twinContractFailure(error);if(reason)fail(PROBE_FAILURES[reason]);if(isTwinContractUnavailable(error))fail('twin_contract_unavailable');throw error;}},catalog:async(owner,id)=>{const instance=instances.get(owner,id);if(!instance)fail('NOT_FOUND');const base=host.baseCatalog?await host.baseCatalog(owner):await host.catalog(owner);try{const fact=await knowledgeFacts(owner,instance),selectedRefs=resolveTwinKnowledgeSelection(fact.agentRefs,instance.knowledge,undefined).selectedRefs;return {...base,knowledge:{agentRevision:fact.agentRevision,agentRefs:[...fact.agentRefs],selection:instance.knowledge,selectedRefs,catalog:fact.catalog}};}catch{return {...base,knowledge:unavailableKnowledge(owner,instance)};}},status:async(owner,twinId)=>{
+  const instance=instances.get(owner,twinId);if(!instance)fail('NOT_FOUND');const transport=await host.accountTransportStatus(owner,instance.identity),groups=instances.listGroups(owner,twinId),ids=new Set(groups.map(g=>g.id));
   return {...transport,transportScope:'account',history:host.instanceHistory?.(owner,twinId)??[],resourceIssues:(host.instanceResourceIssues?.(owner,twinId)??[]).filter(issue=>ids.has(issue.groupId)),catchup:(host.instanceCatchupStatus?.(owner,twinId)??[]).filter(c=>ids.has(c.groupId)).map(c=>({groupId:c.groupId,state:c.state,reason:c.reason,through:c.through}))};
  },drafts:async(owner,twinId)=>{const groups=instances.listGroups(owner,twinId);return control.digitalTwins().deliveryHistory(owner,200,twinId).filter(d=>belongs(owner,twinId,d)).map(d=>({id:d.id,kind:d.kind==='resource_notice'?'resource_notice' as const:'task' as const,taskId:d.kind==='resource_notice'?null:d.taskId,groupName:groups.find(g=>g.id===d.authority.groupId)?.name??'已移除的群',text:d.text,digest:d.digest,revision:d.revision,status:d.status,createdAt:d.createdAt,updatedAt:d.updatedAt,expiresAt:d.expiresAt}));},telemetry:async(owner,twinId)=>{if(!host.instanceTelemetry)fail('UNAVAILABLE');return host.instanceTelemetry(owner,twinId);},decide:async(owner,twinId,id,input)=>{const draft=control.digitalTwins().deliveryDraft(id);if(!draft||!belongs(owner,twinId,draft))fail('NOT_FOUND');if(!host.instanceDecide)fail('UNAVAILABLE');return host.instanceDecide(owner,twinId,id,input);},sharePlan:async(owner,twinId,id,input)=>{const {instance}=binding(owner,twinId,id);await knowledgeFacts(owner,instance,true,true);return planner(twinId).plan(owner,id,{skills:input.skills,plugins:input.plugins,mcp:input.mcp,knowledge:input.knowledge??{items:[]}});},confirmShare:async(owner,twinId,id,input)=>{const {instance}=binding(owner,twinId,id);await knowledgeFacts(owner,instance,true,true);return groupView(await planner(twinId).confirm(owner,id,input.token));}});
  const enableEvidence=(fact:TwinKnowledgeContextFact,selection:TwinKnowledgeSelection,groups:readonly TwinInstanceGroup[])=>JSON.stringify({agentRevision:fact.agentRevision,groups:groups.map(group=>({id:group.id,revision:group.revision,knowledge:twinKnowledgeFingerprint({agentRefs:fact.agentRefs,selection,grant:group.shareScope.knowledge??{items:[]},catalog:fact.catalog})}))});
@@ -172,7 +176,7 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  };
  let stopping=false,stopPromise:Promise<void>|null=null;const jobs=new Set<Promise<unknown>>();
  const track=<T>(work:()=>Promise<T>):Promise<T>=>{if(stopping)return Promise.reject(Error('twin_instance_host_stopped'));const job=Promise.resolve().then(work);jobs.add(job);void job.then(()=>jobs.delete(job),()=>jobs.delete(job));return job;};
- const agentDuties=makeAgentDuties(instances,service,owner=>identity(control,owner),authorizeUpdateGroup,authorizeSaveConfig);
+ const agentDuties=makeAgentDuties(instances,service,owner=>dwsConnections(control,owner),authorizeUpdateGroup,authorizeSaveConfig);
  return {
   agentDuties:(...args)=>track(()=>agentDuties(...args)),
   list:owner=>track(()=>service.list(owner)),create:(owner,input)=>track(()=>service.create(owner,input)),config:(owner,id)=>track(()=>service.config(owner,id)),

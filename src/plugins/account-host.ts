@@ -1,3 +1,4 @@
+import { packageForSlot } from '../accounts/personal-tools/dws-connections.ts';
 import { PluginCommandHost } from './command-host.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,6 +18,8 @@ const ASYNC_PROTOTYPE = Object.getPrototypeOf(async () => { });
 export interface PluginLaunchRequest {
     userId: string;
     pluginId: PluginId;
+    /** The host-validated account slot. Only this slot owns the credential directory. */
+    credentialProvider: string;
     generation: number;
     config: Record<string, string | boolean>;
     selection: PluginResourceSelection;
@@ -202,6 +205,7 @@ export class PluginAccountHost {
     }
     async #load(run: Work): Promise<StoredPluginPackage> {
         this.#assert(run);
+        if (run.capture.selection.ref.pluginId !== packageForSlot(run.pluginId)) fail('CONFLICT');
         const pkg = await this.#registry.resolve(run.capture.selection.ref);
         this.#assert(run);
         if (!pkg.definition.auth)
@@ -379,12 +383,12 @@ export class PluginAccountHost {
         if (!Array.isArray(argv) || argv.length > 1024 || argv.some(v => typeof v !== 'string' || v.includes('\0') || v.length > 16384))
             fail('INVALID_INPUT');
         if(this.options.commandHost){
-            const launch=await this.options.commandHost.prepare({userId:run.user,pluginId:run.pluginId,generation:run.generation,claim:run.claim,selection:run.capture.selection,config:{...run.capture.config},identity:('sessionId' in run)?null:this.store.accounts(run.user).find(a=>a.provider===run.pluginId)?.identity??null,purpose:('sessionId' in run)?'auth':'health',signal:run.controller.signal,deadline:run.deadline,argv});
+            const launch=await this.options.commandHost.prepare({userId:run.user,pluginId:packageForSlot(run.pluginId),generation:run.generation,claim:run.claim,selection:run.capture.selection,config:{...run.capture.config},identity:('sessionId' in run)?null:this.store.accounts(run.user).find(a=>a.provider===run.pluginId)?.identity??null,purpose:('sessionId' in run)?'auth':'health',signal:run.controller.signal,deadline:run.deadline,argv});
             try {const result=await this.options.commandHost.runPrepared(launch,()=>{this.#assert(run);return run.arm();},onOutput);if(result.cleanup!=='confirmed'){run.pending=true;throw Error(`${run.pluginId}_cleanup_pending`);}return result;}
             catch(error){run.pending=this.store.inspectProviderClaim(run.user,run.pluginId)?.intents.length!==0;throw error;}
         }
         const dependencies = this.#registry.resolveDependencies(run.capture.selection);
-        const prepared = this.options.prepare!({ userId: run.user, pluginId: run.pluginId, generation: run.generation, config: { ...run.capture.config }, selection: run.capture.selection, dependencies, argv });
+        const prepared = this.options.prepare!({ userId: run.user, pluginId: packageForSlot(run.pluginId), credentialProvider: run.pluginId, generation: run.generation, config: { ...run.capture.config }, selection: run.capture.selection, dependencies, argv });
         const intent = run.arm();
         try {
             let result = await this.options.processHost.run({ intent, runId: `plugin-${randomUUID()}-${++run.sequence}`, signal: run.controller.signal, deadlineAt: run.deadline, prepared, ...(onOutput ? { onOutput } : {}) });
@@ -424,7 +428,7 @@ export class PluginAccountHost {
             catch (error) {
                 if (!run.pending) {
                     this.#assert(run);
-                    this.store.recordHealth(claim, account.generation, { status: 'unavailable', reason: safeCode(error, p).startsWith(`${p}_`) ? safeCode(error, p) : 'unavailable' });
+                    this.store.recordHealth(claim, account.generation, { status: 'unavailable', reason: safeCode(error, p).startsWith(`${packageForSlot(p)}_`) ? safeCode(error, p) : 'unavailable' });
                 }
             }
         }
@@ -479,6 +483,7 @@ export class PluginAccountHost {
                     const context: PluginAuthContext = { signal: controller.signal, deadline, config: Object.freeze({ ...capture.config }), credentialGeneration: account.generation,
                         credentials: this.#credentials({ user, pluginId: p, generation: account.generation }, assert), run: async () => denied(), publishStep: denied, consumeInput: async () => denied() };
                     const disconnect = (async () => {
+                        if (capture.selection.ref.pluginId !== packageForSlot(p)) fail('CONFLICT');
                         const pkg = await this.#registry.resolve(capture.selection.ref);
                         assert();
                         if (!pkg.definition.auth)
@@ -526,10 +531,11 @@ export class PluginAccountHost {
         this.#abort(check); await Promise.all([...runs, ...checks].map(r => r.done)); await Promise.allSettled(revokes.map(r => r.done)); await this.options.shutdown?.(); }
 }
 function failureCode(p:string,suffix:string):string {
-    const code=`${p}_${suffix}`;
+    const code=`${packageForSlot(p)}_${suffix}`;
     return /^[a-z][a-z0-9_]{0,63}$/.test(code)?code:`plugin_${suffix}`;
 }
 function safeCode(error: unknown, p: string):string {
+    p=packageForSlot(p);
     return error instanceof Error && /^[a-z][a-z0-9_]{0,63}$/.test(error.message) && new RegExp(`^${p}_[a-z0-9_]{1,48}$`).test(error.message) ? error.message : failureCode(p,'auth_failed');
 }
 function validatePrompt(prompt: PluginAuthPrompt, pkg: StoredPluginPackage, deadline: number): PluginAuthPrompt {

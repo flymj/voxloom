@@ -269,3 +269,8 @@ export function supportsMarketplaceSkills(meta: Meta): boolean {
 export function supportsDingTalkDuties(meta: Meta): boolean {
   return meta?.capabilities?.dingTalkDuties === true;
 }
+
+/** An Agent can bind duties to concurrent managed DWS identities. */
+export function supportsDingTalkDutyProfiles(meta: Meta): boolean {
+  return supportsDingTalkDuties(meta) && meta.capabilities?.dingTalkDutyProfiles === true;
+}

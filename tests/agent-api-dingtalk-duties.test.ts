@@ -15,7 +15,7 @@ test("only the owning management key can access a local Agent's DingTalk duty ho
   const noHost=new AgentApiHttp(base);
   const host=new AgentApiHttp({...base,dingTalkDuties:async(owner,agentId,action,check)=>{
     calls++;expect(owner).toBe("alice");expect(agentId).toBe("helper");expect(check()).toBe("SLA");
-    if(action.kind==="create")throw new PersonalControlError("twin_dws_not_connected");return {kind:"list",twins:[]};
+    if(action.kind==="create")throw new PersonalControlError("twin_dws_not_connected");return {kind:"list",profiles:[],twins:[]};
   }});
   const api = async (key: string|null, body: unknown, agent="helper", api=host) => {
     const res=await api.handle(new Request(`http://localhost/api/agent/v1/agents/alice/${agent}/dingtalk-duties`,{
@@ -37,7 +37,11 @@ test("only the owning management key can access a local Agent's DingTalk duty ho
     expect((await api("owner",{...invalid,patch})).status).toBe(400);
   }
   expect(calls).toBe(0);
-  expect(await api("owner",{kind:"list"})).toEqual({status:200,body:{kind:"list",twins:[]}});
+  expect(await api("owner",{kind:"list"})).toEqual({status:200,body:{kind:"list",profiles:[],twins:[]}});
   expect((await api("owner",{kind:"create"})).body).toMatchObject({code:"unavailable",details:{toolCode:"twin_dws_not_connected"}});
-  expect(calls).toBe(2);
+  const selected = "dws-"+crypto.randomUUID();
+  expect((await api("owner",{kind:"create",profileId:selected})).body).toMatchObject({details:{toolCode:"twin_dws_not_connected"}});
+  expect((await api("owner",{kind:"create",profileId:"unvalidated:principal"})).status).toBe(400);
+  expect((await api("owner",{kind:"list",profileId:selected})).status).toBe(400);
+  expect(calls).toBe(3);
 });

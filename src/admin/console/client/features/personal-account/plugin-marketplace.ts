@@ -1,3 +1,4 @@
+import { isExtraDwsSlot } from "./plugin-contract.ts";
 import { newCommandId } from "../../core/command-id.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, status } from "../../ui/dom.ts";
@@ -35,7 +36,9 @@ export function createPluginMarketplace(ctx: FeatureContext, options: PluginMark
       {key: "account", label: "账号 / 操作", render: row => {
         if (row.kind === "group") return "";
         if (row.kind === "installable") { const b = button("安装", () => { void install(row.item); }, "button small"); b.disabled = busy; return b; }
-        return row.item.account?.identity?.displayName ?? "—";
+        const identity=row.item.account?.identity;
+        if(identity && (row.item.id==="dws" || isExtraDwsSlot(row.item.id)) && identity.displayName===identity.subjectId) return "钉钉身份";
+        return identity?.displayName ?? "—";
       }},
     ],
     rows: [], rowId: row => row.id, empty: emptyBox,
@@ -43,7 +46,7 @@ export function createPluginMarketplace(ctx: FeatureContext, options: PluginMark
     rowMenu: row => row.kind !== "installed" ? [] : [
       {label: row.item.account?.state === "connected" ? "重新授权" : "授权", onClick: () => { void run(row.item, "auth"); }, disabled: !canConnect(row.item) || (!!row.item.activeAuthSessionId)},
       {label: "断开", onClick: () => { void run(row.item, "disconnect"); }, disabled: !row.item.account || row.item.account.state === "not_connected"},
-      {label: "卸载", onClick: () => { void run(row.item, "uninstall"); }, danger: true, disabled: !row.item.installation.installed},
+      ...isExtraDwsSlot(row.item.id) ? [] : [{label: "卸载", onClick: () => { void run(row.item, "uninstall"); }, danger: true, disabled: !row.item.installation.installed}],
     ] satisfies MenuItem[],
     filterBar: {search: {placeholder: "搜索插件名称或说明", onChange: value => { search = value; paintRows(); }}, counts: ""},
   });
@@ -86,7 +89,7 @@ export function createPluginMarketplace(ctx: FeatureContext, options: PluginMark
     const item = find(id); if (!item) { paintDetailEmpty(); return; }
     if (user) hash(BASE + "/plugins/" + item.id);
     if (!installedOf(item)) { detailHost.replaceChildren(installable(item)); md.select(id); return; }
-    const panel = createPluginAuthPanel(ctx, item, {...(options.pollMs === undefined ? {} : {pollMs: options.pollMs}), onChange: () => { void reload(); }});
+    const panel = createPluginAuthPanel(ctx, item, {...(options.pollMs === undefined ? {} : {pollMs: options.pollMs}), onChange: () => { void reload(); }, onProfileSelected: id=>{selectedId=id;table.select(id);md.select(id);hash(BASE+"/plugins/"+id);}});
     child = panel; detailHost.replaceChildren(panel.node); md.select(id); await panel.refresh();
   }
   function installable(item: PluginCatalogItem): HTMLElement {

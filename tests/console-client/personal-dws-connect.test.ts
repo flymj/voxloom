@@ -66,7 +66,7 @@ test("a missing legacy runtime block does not override explicit plugin dependenc
 });
 test("ready installed DWS exposes connect; connected identity exposes exact account actions",async()=>{
   const idle=await open();expect(buttons(idle.h)).toContain("连接账号");idle.h.dispose();
-  const ready=await open({item:item("connected")});expect(ready.h.page.node.textContent).toContain("林舟 · user1");
+  const ready=await open({item:item("connected")});expect(ready.h.page.node.textContent).toContain("林舟");
   for(const label of ["重新连接","检查连接","断开账号"]) expect(buttons(ready.h)).toContain(label);ready.h.dispose();
 });
 test("installed DWS generic device step shows code and safe official link with explicit cancel",async()=>{
@@ -80,7 +80,7 @@ test("installed DWS generic device step shows code and safe official link with e
 test("polling reaches connected, refreshes account identity and removes transient device code",async()=>{
   const {s,h}=await open({sessions:[view(),view(),view("verifying"),view("connected")]});await connect(h);
   s.state.item.account=item("connected").account;
-  await until(()=>h.page.node.textContent.includes("林舟 · user1"),"connected identity");
+  await until(()=>h.page.node.textContent.includes("林舟"),"connected identity");
   expect(h.page.node.textContent).toContain("授权完成");expect(h.page.node.textContent).not.toContain("ABCD-EFGH");
   const polls=s.state.polls;await Bun.sleep(30);expect(s.state.polls).toBe(polls);h.dispose();
 });
@@ -115,7 +115,7 @@ test("unsafe URLs and malformed or foreign generic session metadata never render
 });
 test("reconnect starts the generic device flow while preserving the current identity",async()=>{
   const {s,h}=await open({item:item("connected")});h.button("重新连接").click();await flush();
-  await until(()=>!!h.page.node.querySelector(".plugin-user-code"),"reconnect step");expect(h.page.node.textContent).toContain("林舟 · user1");expect(s.state.authorizeBody).toEqual({});h.dispose();
+  await until(()=>!!h.page.node.querySelector(".plugin-user-code"),"reconnect step");expect(h.page.node.textContent).toContain("林舟");expect(s.state.authorizeBody).toEqual({});h.dispose();
 });
 test("check posts once to the plugin check route and rereads catalog without auth",async()=>{
   const {s,h}=await open({item:item("connected")});const reads=h.calls.filter(c=>c.path===catalogPath).length;
@@ -143,4 +143,23 @@ test("account switch scrubs the device step and leaves stale controls unable to 
   expect(h.page.node.textContent).not.toContain("ABCD-EFGH");expect(h.page.node.textContent).not.toContain("login.dingtalk.com");
   expect(writes(h)).toHaveLength(count);
   await h.page.refresh();expect(h.page.node.textContent).toBe("");h.dispose();
+});
+
+test("another DingTalk identity gets its own device authorization without reconnecting the default",async()=>{
+  const slot="dws-12345678-1234-4444-8444-0123456789ab", first=item("connected"), second=plugin(slot);
+  const extra={...view(),pluginId:slot};second.activeAuthSessionId=sessionId;
+  let started=0;
+  const request=async(path:string,options?:any)=>{
+    if(path===catalogPath && !options?.method)return started?[first,second]:[first];
+    if(path===pluginPath+"/connections" && options?.method==="POST"){started++;return extra;}
+    if(path===sessionPath && !options?.method)return extra;
+    throw Error("unexpected request");
+  };
+  const h=await featureHarness("./features/personal-account/working-accounts.ts","createWorkingAccounts",request,false,[()=>true,{pollMs:25}]);
+  try{
+    await h.page.refresh();pluginRows(h)[0].click();await flush();expect(h.page.node.textContent).not.toContain("user1");
+    h.button("连接另一个 DWS 身份").click();await until(()=>!!h.page.node.querySelector(".plugin-user-code"),"second device step");
+    expect(started).toBe(1);expect(authWrites(h)).toHaveLength(0);expect(first.account.identity).toEqual(who);
+    expect(h.page.node.textContent).toContain("ABCD-EFGH");
+  }finally{h.dispose();}
 });

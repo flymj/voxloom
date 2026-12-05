@@ -379,7 +379,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
@@ -471,7 +471,7 @@ export class AgentApiHttp {
           if (!agent) throw new AgentApiError("not_found", "This account does not own that local Agent.");
           return agent.displayName;
         };
-        const input = dutyAction.safeParse(await this.body(request, ["kind", "twinId", "groupId", "query", "candidateId", "expectedRevision", "enabled", "patch"]));
+        const input = dutyAction.safeParse(await this.body(request, ["kind", "profileId", "twinId", "groupId", "query", "candidateId", "expectedRevision", "enabled", "patch"]));
         if (!input.success) throw new AgentApiError("invalid_request", "Check the selected group, settings and revision.");
         ownedAgentName();
         const result = await this.options.dingTalkDuties(id, action, input.data, ownedAgentName);

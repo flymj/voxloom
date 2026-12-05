@@ -231,14 +231,16 @@ export function parseDwsLoginResult(stdout: string): DwsLoginResult {
   }
 }
 
-export type DwsProfile = Readonly<{ corpId: string; userId: string; selector: string }>;
+export type DwsProfile = Readonly<{ corpId: string; userId: string; selector: string; organizationName?: string; userName?: string }>;
 export type DwsProfileListResult =
   | Readonly<{ ok: true; profiles: DwsProfile[]; selected: DwsProfile }>
   | Readonly<{ ok: false; code: "dws_profile_unparsed" | "dws_profile_ambiguous" }>;
 
-function profileOf(corpId: string | undefined, userId: string | undefined): DwsProfile | null {
+function profileOf(corpId: string | undefined, userId: string | undefined, entry: Record<string,unknown>): DwsProfile | null {
   if (corpId === undefined || userId === undefined || corpId.includes(":") || userId.includes(":")) return null;
-  return { corpId, userId, selector: `${corpId}:${userId}` };
+  const organizationName = displayName({name:own(entry,"corpName")});
+  const userName = displayName({name:own(entry,"userName")});
+  return { corpId, userId, selector: `${corpId}:${userId}`, ...(organizationName && organizationName!==corpId ? {organizationName} : {}), ...(userName && userName!==userId ? {userName} : {}) };
 }
 
 /**
@@ -258,7 +260,7 @@ export function parseDwsProfileList(stdout: string): DwsProfileListResult {
       return {
         name: typeof name === "string" ? name : undefined,
         current: own(entry, "isCurrent") === true,
-        profile: profileOf(optionalId(entry, "corpId"), optionalId(entry, "userId")),
+        profile: profileOf(optionalId(entry, "corpId"), optionalId(entry, "userId"), entry),
       };
     });
     const profiles = entries.flatMap(entry => entry.profile ? [entry.profile] : []);

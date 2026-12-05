@@ -225,6 +225,10 @@ test("identity change retires retryable old work without pumping the old identit
   const currentEvent = event("current-pending"); context(currentTwin.id, currentIdentity, currentEvent);
   const current = store.enqueue(currentGroup, currentEvent, 200_002);
 
+  // Starting a second verified profile for the same owner must preserve outstanding
+  // evaluations from the other connected identity.
+  store.markIdentityStale(currentIdentity, 200_002, [currentIdentity, f.identity]);
+  expect(store.get(pending.evaluationId)?.state).toBe("pending");
   store.markIdentityStale(currentIdentity, 200_003);
   expect(store.get(failed.evaluationId)).toMatchObject({ state: "skipped_stale" });
   expect(store.get(pending.evaluationId)).toMatchObject({ state: "skipped_stale" });

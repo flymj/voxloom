@@ -278,3 +278,17 @@ test('a trace read that throws never blocks or alters the final answer', async (
     expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a second DingTalk profile cannot refresh, settle, or cancel the first profile's card", async () => {
+  const {root, cards}=freshStore(), port=new Port(), other={...identity,subjectId:"different-subject",generation:2};
+  try {
+    await ensureTwinCard({cards,port,identity,now:()=>1000},accepted);
+    let read=false;
+    await refreshTwinCards({cards,port,identity:other,owner,now:()=>5000,taskTracePage:()=>{read=true;return {steps:[]};}});
+    expect(read).toBe(false);
+    await settleTwinCards({cards,owner,identity:other,activeTaskIds:new Set(),facts:()=>{throw Error("wrong identity ledger");},fail:async()=>{throw Error("wrong card");}});
+    expect(await failTwinCard({cards,port,identity:other},accepted.taskId,"cancelled")).toBe(false);
+    expect(port.updates).toHaveLength(0);
+    expect(cards.forTask(accepted.taskId)?.state).toBe("active");
+  }finally{cards.close();rmSync(root,{recursive:true,force:true});}
+});
