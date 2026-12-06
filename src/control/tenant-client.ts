@@ -66,7 +66,7 @@ export function createTenantToolClient(options: TenantToolClientOptions): Intern
 
   const viaWorker = async (workers: AccountWorkerPool, principal: ControlPrincipal, name: string, args: Record<string, unknown>): Promise<ToolOutcome> => {
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), name === "install_library_skill" || name === "update_library_skill" ? LIBRARY_INSTALL_TIMEOUT_MS + 10_000 : WORKER_TIMEOUT_MS);
+    const timer = setTimeout(() => abort.abort(), name === "install_library_skill" || name === "update_library_skill" || name === "install_agent_skill" ? LIBRARY_INSTALL_TIMEOUT_MS + 10_000 : WORKER_TIMEOUT_MS);
     timer.unref?.();
     try {
       const worker = await workers.ensure(principal.userId);
@@ -75,7 +75,15 @@ export function createTenantToolClient(options: TenantToolClientOptions): Intern
           target.username !== "" || target.password !== "" || target.pathname !== "/" || target.search !== "" || target.hash !== "") return unavailable();
       const response = await fetch(new URL(MCP_INBOUND_PATH, worker.origin), {
         method: "POST",
-        headers: { authorization: `Bearer ${worker.token}`, "x-voxloom-mcp-principal": principal.userId, ...(principal.ownerConfirmed === true ? { "x-voxloom-owner-confirmed": "1" } : {}), "content-type": "application/json", accept: "application/json" },
+        headers: {
+          authorization: `Bearer ${worker.token}`,
+          "x-voxloom-mcp-principal": principal.userId,
+          ...(principal.ownerConfirmed === true ? { "x-voxloom-owner-confirmed": "1" } : {}),
+          ...(principal.channel === "chat" || principal.channel === "app" ? { "x-voxloom-channel": principal.channel } : {}),
+          ...(options.allowLocalSkillPath?.() === true ? { "x-voxloom-allow-local-skill-path": "1" } : {}),
+          "content-type": "application/json",
+          accept: "application/json",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
         signal: abort.signal, redirect: "manual",
       });

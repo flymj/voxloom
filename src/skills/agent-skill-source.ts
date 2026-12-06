@@ -30,12 +30,38 @@ const archiveExtension = (pathname: string): ".zip" | ".tar.gz" | ".tgz" | null 
 export interface SkillGitOptions { signal: AbortSignal; env: NodeJS.ProcessEnv; maxBytes?: number }
 export type SkillGitRunner = (args: string[], options: SkillGitOptions) => Promise<Buffer>;
 
+const MAX_STDERR_BYTES = 8 * 1024;
+
+/** Classify Git stderr into a safe, path/URL-free reason string so the model and user can act on it. */
+function classifyGitFailure(stderr: string, code: number | null): string {
+  const lower = stderr.toLowerCase();
+  if (/ssl certificate|unable to get local issuer|self[- ]signed certificate|certificate verify failed|server certificate verification failed/u.test(lower)) {
+    return "TLS certificate verification failed (try SSH source git@<host>:<owner>/<repo> or configure system CA)";
+  }
+  if (/host key verification failed|known_hosts/u.test(lower)) {
+    return "SSH host key verification failed (trust the host in ~/.ssh/known_hosts)";
+  }
+  if (/permission denied \(publickey\)|could not read from remote repository|authentication failed|could not read username|terminal prompts disabled/u.test(lower)) {
+    return "SSH/Git authentication failed (verify SSH key/agent or repository access)";
+  }
+  if (/repository .*not found|remote:.*not found|does not appear to be a git repository/u.test(lower)) {
+    return "Repository not found or no access";
+  }
+  if (/couldn't find remote ref|could not find remote ref|not our ref/u.test(lower)) {
+    return "Branch, tag, or commit ref not found on remote";
+  }
+  if (/could not resolve host|failed to connect|connection refused|connection timed out|operation timed out|proxy/u.test(lower)) {
+    return "Network or proxy connection failed";
+  }
+  return `Skill Git command failed (${code ?? "signal"}); check repository access and ref`;
+}
+
 /** No shell; each child owns a process group so cancellation also reaps transport children. */
 export const runSkillGit: SkillGitRunner = (args, options) => {
   options.signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn("git", args, { env: options.env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
-    const chunks: Buffer[] = []; let bytes = 0; let failure: Error | undefined;
+    const chunks: Buffer[] = []; const errChunks: Buffer[] = []; let bytes = 0; let errBytes = 0; let failure: Error | undefined;
     const stop = (error: Error) => {
       failure ??= error;
       try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); } catch { /* already exited */ }
@@ -51,13 +77,21 @@ export const runSkillGit: SkillGitRunner = (args, options) => {
     child.stderr.on("data", (value: Buffer) => {
       bytes += value.length;
       if (bytes > (options.maxBytes ?? 2 * 1024 * 1024)) stop(new Error("Skill Git output exceeds package limits"));
+      else if (errBytes < MAX_STDERR_BYTES) {
+        const take = value.subarray(0, MAX_STDERR_BYTES - errBytes);
+        errBytes += take.length;
+        errChunks.push(take);
+      }
     });
     child.once("error", error => { failure = error; });
     child.once("close", code => {
       options.signal.removeEventListener("abort", abort);
       if (failure) reject(failure);
-      else if (code !== 0) reject(new Error(`Skill Git command failed (${code ?? "signal"}); check repository access and ref`));
-      else resolve(Buffer.concat(chunks));
+      else if (code !== 0) {
+        const stderr = Buffer.concat(errChunks).toString("utf8");
+        const reason = classifyGitFailure(stderr, code);
+        reject(new Error(reason));
+      } else resolve(Buffer.concat(chunks));
     });
   });
 };
@@ -80,9 +114,25 @@ function gitSource(value: string): boolean {
     (url.protocol === "https:" && url.username)) throw new Error("Skill Git source must use HTTPS or SSH without inline credentials");
   return true;
 }
+const SAFE_GIT_ENV = new Set(["GIT_SSL_CAINFO", "GIT_SSL_CAPATH"]);
+
+function isPersonalHostEnvProcess(): boolean {
+  return process.env.VOXLOOM_HOST_ENV_WORKER === "1" && process.env.VOXLOOM_ACCOUNT_SANDBOX_ACTIVE !== "1";
+}
+
 function gitEnvironment(): NodeJS.ProcessEnv {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-  return { ...env, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "https:ssh", GIT_SSH_COMMAND: "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes" };
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_") || SAFE_GIT_ENV.has(key)));
+  const personalHostEnv = isPersonalHostEnvProcess();
+  const hostHome = personalHostEnv ? process.env.VOXLOOM_HOST_HOME?.trim() : undefined;
+  return {
+    ...env,
+    ...(hostHome ? { HOME: hostHome } : {}),
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ALLOW_PROTOCOL: "https:ssh",
+    GIT_SSH_COMMAND: personalHostEnv
+      ? "ssh -oBatchMode=yes -oStrictHostKeyChecking=accept-new"
+      : "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes",
+  };
 }
 const GIT_CONFIG = ["-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "-c", "fetch.recurseSubmodules=false", "-c", "http.followRedirects=false"];
 
@@ -188,12 +238,38 @@ function gitTransport(source: string): string {
   return source;
 }
 
+/** Optional SSH equivalent for an HTTPS Git URL when TLS cert verification or HTTPS auth fails in personal host-env mode. */
+function sshFallbackTransport(source: string): string | null {
+  if (!source.startsWith("https://")) return null;
+  const url = new URL(source);
+  if (url.port || url.username || url.password || url.search || url.hash) return null;
+  const path = url.pathname.replace(/^\/+/u, "");
+  if (!path) return null;
+  if (url.hostname === "code.alibaba-inc.com") return null; // already rewritten to SSH by gitTransport
+  return `git@${url.hostname}:${path}`;
+}
+
+function shouldFallbackToSsh(error: unknown): boolean {
+  if (!isPersonalHostEnvProcess()) return false;
+  const msg = error instanceof Error ? error.message : String(error);
+  return /TLS certificate|authentication failed|SSH\/Git authentication/iu.test(msg);
+}
+
 /** Branch and tag names via `git ls-remote --heads --tags` under the same hardened environment as clones. */
 export function createRemoteRefLister(git: SkillGitRunner = runSkillGit): (repoUrl: string, signal?: AbortSignal) => Promise<string[]> {
   return async (repoUrl, signal) => {
     gitSource(repoUrl);
     const combined = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30_000)]);
-    const output = (await git([...GIT_CONFIG, "ls-remote", "--heads", "--tags", gitTransport(repoUrl)], { signal: combined, env: gitEnvironment(), maxBytes: 8 * 1024 * 1024 })).toString("utf8");
+    const runList = async (transport: string) =>
+      (await git([...GIT_CONFIG, "ls-remote", "--heads", "--tags", transport], { signal: combined, env: gitEnvironment(), maxBytes: 8 * 1024 * 1024 })).toString("utf8");
+    let output: string;
+    try {
+      output = await runList(gitTransport(repoUrl));
+    } catch (error) {
+      const ssh = !combined.aborted && shouldFallbackToSsh(error) ? sshFallbackTransport(repoUrl) : null;
+      if (ssh === null) throw error;
+      output = await runList(ssh);
+    }
     const refs = new Set<string>();
     for (const line of output.split("\n")) {
       const match = /^[0-9a-f]{40,64}\trefs\/(?:heads|tags)\/(\S+)$/u.exec(line.trim());
@@ -296,18 +372,29 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
     }, 100);
     try {
       const transport = gitTransport(repo);
-      try {
-        await execute(["init", "--bare", "--quiet", repository]);
-        await inRepo(["remote", "add", "origin", transport]);
+      const fetchFrom = async (remoteUrl: string) => {
+        await inRepo(["remote", "set-url", "origin", remoteUrl]).catch(() => inRepo(["remote", "add", "origin", remoteUrl]));
         if (!options.allowCollection) {
           await inRepo(["config", "remote.origin.promisor", "true"]);
           await inRepo(["config", "remote.origin.partialclonefilter", "blob:none"]);
         }
         // Collections consume every selected blob: one bounded fetch avoids an SSH connection per file.
         await inRepo(["fetch", "--quiet", "--depth=1", ...(options.allowCollection ? [] : ["--filter=blob:none"]), "--no-tags", "--no-recurse-submodules", "origin", ref]);
+      };
+      try {
+        await execute(["init", "--bare", "--quiet", repository]);
+        try {
+          await fetchFrom(transport);
+        } catch (firstError) {
+          const ssh = !signal.aborted && shouldFallbackToSsh(firstError) ? sshFallbackTransport(repo) : null;
+          if (ssh === null) throw firstError;
+          await fetchFrom(ssh);
+        }
       } catch (error) {
         if (signal.aborted) throw error;
-        throw new SkillSourceError(gitLink.generic ? "skill_link_invalid" : "skill_source_unreachable", error instanceof Error ? error.message : String(error));
+        const msg = error instanceof Error ? error.message : String(error);
+        if (/ref not found/iu.test(msg)) throw new SkillSourceError("skill_ref_not_found", msg);
+        throw new SkillSourceError(gitLink.generic ? "skill_link_invalid" : "skill_source_unreachable", msg);
       }
       const commit = (await inRepo(["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).toString("utf8").trim();
       if (!/^[0-9a-f]{40,64}$/u.test(commit)) throw new Error("Invalid resolved Skill Git commit");

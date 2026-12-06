@@ -64,10 +64,17 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import {
   applyLibrarySkillUpdate,
   inspectLibrarySkill,
+  installAgentSkillFromLink,
+  installAgentSkillFromLocalPath,
+  installAgentSkillFromOtherAgent,
   installLibraryFromAgent,
   installLibraryLink,
   installLibraryLocalPath,
   previewAgentSkill,
+  previewAgentSkillInstallFromAgent,
+  previewAgentSkillInstallFromLibrary,
+  previewAgentSkillInstallLink,
+  previewAgentSkillInstallLocalPath,
   previewLibraryLink,
   previewLibraryLocalPath,
   previewLibrarySkillUpdate,
@@ -1232,7 +1239,7 @@ export class AdminService {
   /** Host Skill management for this tenant's own Agents (worker route for personal runs). */
   hostSkillManager(): AgentSkillManagerService {
     return this.#hostSkillManager ??= new AgentSkillManagerService({
-      paths: this.#requirePaths(), registry: this.#registry, sourceResolver: createAgentSkillSourceResolver(this.#requirePaths(), { allowedHosts: () => effectiveSkillSourceHosts(this.#requirePaths()) }),
+      paths: this.#requirePaths(), registry: this.#registry, sourceResolver: createAgentSkillSourceResolver(this.#requirePaths(), { allowCollection: true, allowedHosts: () => effectiveSkillSourceHosts(this.#requirePaths()) }),
     });
   }
   #hostSkillManager: AgentSkillManagerService | null = null;
@@ -1324,6 +1331,37 @@ export class AdminService {
     const entry = library.list().find(item => item.name === name);
     if (entry === undefined) throw new SkillLibraryError("skill_not_found", "该技能不在当前账号的技能库中。");
     return new AgentSkillStore(paths.root).install(agentId, join(library.root, "skills", entry.name), { force: options.force === true });
+  }
+
+  previewAgentSkillInstallLink(agentId: string, args: LibraryLinkArgs, signal: AbortSignal): Promise<LibraryCandidate[]> {
+    if (this.agent(agentId).kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    return previewAgentSkillInstallLink(this.#requirePaths(), agentId, args, signal);
+  }
+  installAgentSkillFromLink(agentId: string, args: LibraryLinkArgs, expect: Readonly<Record<string, string>>, options: { force: boolean; signal: AbortSignal }) {
+    if (this.agent(agentId).kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    return installAgentSkillFromLink(this.#requirePaths(), agentId, args, expect, options);
+  }
+  previewAgentSkillInstallLocalPath(agentId: string, localPath: string) {
+    if (this.agent(agentId).kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    return previewAgentSkillInstallLocalPath(this.#requirePaths(), agentId, localPath);
+  }
+  installAgentSkillFromLocalPath(agentId: string, localPath: string, expect: Readonly<Record<string, string>>, options: { force: boolean }) {
+    if (this.agent(agentId).kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    return installAgentSkillFromLocalPath(this.#requirePaths(), agentId, localPath, expect, options);
+  }
+  previewAgentSkillInstallFromAgent(targetAgentId: string, sourceAgentId: string, skillName: string): Promise<LibraryCandidate> {
+    if (this.agent(targetAgentId).kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    if (this.agent(sourceAgentId).kind !== "local") throw new Error("Remote Agents do not have local skills");
+    return previewAgentSkillInstallFromAgent(this.#requirePaths(), targetAgentId, sourceAgentId, skillName);
+  }
+  installAgentSkillFromOtherAgent(targetAgentId: string, sourceAgentId: string, skillName: string, expectDigest: string, options: { force: boolean }) {
+    if (this.agent(targetAgentId).kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    if (this.agent(sourceAgentId).kind !== "local") throw new Error("Remote Agents do not have local skills");
+    return installAgentSkillFromOtherAgent(this.#requirePaths(), targetAgentId, sourceAgentId, skillName, expectDigest, options);
+  }
+  previewAgentSkillInstallFromLibrary(targetAgentId: string, skillName: string): Promise<LibraryCandidate> {
+    if (this.agent(targetAgentId).kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    return previewAgentSkillInstallFromLibrary(this.#requirePaths(), targetAgentId, skillName);
   }
 
   removeAgentSkill(agentId: string, name: string): void {

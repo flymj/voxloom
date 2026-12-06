@@ -249,6 +249,7 @@
     "accountEvents": true,
     "activity": true,
     "agentPlacement": true,
+    "agentSkills": true,
     "approvals": true,
     "bundles": true,
     "changeFields": true,
@@ -270,6 +271,7 @@
     "librarySkills": true,
     "managedCloudParents": true,
     "management": true,
+    "mcpManagement": true,
     "mcpOAuth": true,
     "modelExecutorState": true,
     "models": true,
@@ -283,6 +285,8 @@
     "runs": true,
     "scheduleManagement": true,
     "schedules": true,
+    "skillInspect": true,
+    "skillSourceHosts": true,
     "steer": true,
     "tokenStreaming": true,
     "watches": true
@@ -463,8 +467,8 @@
       "configure"
     ],
     "capability": "dingTalkDuties",
-    "profileCapability": "dingTalkDutyProfiles",
     "organizationCapability": "dingTalkDutyOrganizations",
+    "profileCapability": "dingTalkDutyProfiles",
     "scope": "management"
   },
   "errorBody": {
@@ -2052,6 +2056,11 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/skills",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/bundles/import",
       "auth": true
@@ -2332,6 +2341,16 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/mcp-servers",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/mcp-servers/:serverId/test",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/mcp/:serverId/oauth/start",
       "auth": true
@@ -2498,7 +2517,17 @@
     },
     {
       "method": "GET",
+      "path": "/skill-source-hosts",
+      "auth": true
+    },
+    {
+      "method": "GET",
       "path": "/skills",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/skills/:name",
       "auth": true
     },
     {

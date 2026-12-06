@@ -18,6 +18,8 @@ export interface ControlPrincipal {
   channel?: "mcp" | "chat" | "app";
   /** Host-set only: the parent re-runs a frozen call the owner approved (tenant tools). A worker honours it only with its private token. */
   ownerConfirmed?: true;
+  /** Host-set only: the parent runs in personal host-env mode and allows canonical localPath skill imports. Honoured only with the worker token. */
+  allowLocalSkillPath?: true;
 }
 
 export type McpPrincipal = ControlPrincipal;

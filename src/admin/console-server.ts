@@ -128,7 +128,7 @@ import { PersonalMemoryUpkeep } from "../memory/personal-upkeep.ts";
 import { PersonalMemoryError } from "../knowledge/personal-memory-service.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { migrateLegacyChannelTaskUsers, readSettings, writeSettings } from "../config/settings.ts";
-import { mcpToolRefLevel } from "../mcp/servers.ts";
+import { listMcpServers, mcpToolRefLevel } from "../mcp/servers.ts";
 import { mcpCredentialView } from "../mcp/credential-view.ts";
 import { readSharedSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { readSharedGitHosts } from "../config/git-hosts.ts";
@@ -1219,6 +1219,7 @@ export async function startAdminConsole(options: {
     if (!accountContext.worker) {
       accountContext.workers = options.accountWorkers ?? new (await import("../accounts/worker-manager.ts")).AccountWorkerManager({
         paths: options.paths, accounts: registry.accounts(), kind: "console",
+        hostEnv: () => isHostEnvMode(),
         ...(knowledgeProvisioner === null ? {} : { knowledge: (accountId: string) => knowledgeProvisioner.entitlements(accountId) }),
       });
       if (knowledgeProvisioner !== null) {
@@ -1868,8 +1869,20 @@ export async function startAdminConsole(options: {
             if (ownAccountId === null || header !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "The trusted principal does not match this account." };
             if (bearer !== token) return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
             const user = registry.accounts().getUser(ownAccountId);
-            // The parent marks a frozen call the owner approved; only the worker token above can carry it.
-            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId, worker: true, ...(request.headers.get("x-voxloom-owner-confirmed") === "1" ? { ownerConfirmed: true as const } : {}) } };
+            // The parent marks a frozen call the owner approved (and host-env localPath allowance); only the worker token above can carry them.
+            const channelHeader = request.headers.get("x-voxloom-channel");
+            const channel = channelHeader === "chat" || channelHeader === "app" ? channelHeader : undefined;
+            return {
+              ok: true,
+              principal: {
+                userId: ownAccountId,
+                displayName: user?.displayName ?? ownAccountId,
+                worker: true,
+                ...(channel === undefined ? {} : { channel }),
+                ...(request.headers.get("x-voxloom-owner-confirmed") === "1" ? { ownerConfirmed: true as const } : {}),
+                ...(request.headers.get("x-voxloom-allow-local-skill-path") === "1" ? { allowLocalSkillPath: true as const } : {}),
+              },
+            };
           }
           // Workers are internal: only the parent's worker token plus its trusted principal header are accepted.
           // A personal vlu_ token is validated by the parent (platform audience), never here.
@@ -1879,6 +1892,7 @@ export async function startAdminConsole(options: {
         execute: (principal, name, args) => executeTenantTool(name, args, principal, {
           admin, accounts: registry.accounts(), ownerAccountId: ownAccountId ?? principal.userId, provisionsRoot: options.paths.root,
           workbench: registryWorkbenchOpener(registry, { accountWorker: true }),
+          ...(principal.allowLocalSkillPath === true ? { allowLocalSkillPath: true } : {}),
         }),
       });
     }
@@ -2504,14 +2518,97 @@ export async function startAdminConsole(options: {
                 return use({
                   agent,
                   store: new AgentSkillStore(dirname(registryFile), { toolLevelOf: platformToolLevelOf }),
-                  bind: skills => tenantRegistry.updateAgent(agentId, agent.revision, { skills }),
+                  bind: skills => {
+                    const updated = tenantRegistry.updateAgent(agentId, agent.revision, { skills });
+                    nudgeAgentEvents();
+                    return updated;
+                  },
                 });
               } finally {
                 tenantRegistry.close();
               }
             },
+            withLibrary: (principal, authorized) => use => {
+              if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again to manage marketplace skills.");
+              const tenantPaths = prepareAccountTenant(options.paths, principal.userId).paths;
+              const result = use({ library: SkillLibrary.open(tenantPaths.root), actor: principal.userId });
+              nudgeAgentEvents();
+              return result;
+            },
           },
         }),
+        skillSourceHosts: {
+          list: () => readSettings(options.paths).skillSourceHosts,
+        },
+        mcpServers: {
+          list: (principal) => {
+            const tenantPaths = prepareAccountTenant(options.paths, principal.userId).paths;
+            const rawConfigs = new Map(readSettings(tenantPaths).mcpServers.map(cfg => [cfg.serverId, cfg] as const));
+            const credStore = CredentialStore.open(tenantPaths.credentialsFile);
+            const listed = listMcpServers(tenantPaths, credStore).filter(server => server.profile !== "knowloom");
+            const ownedAgents = baseContextFor(principal).ownedAgents?.() ?? [];
+            return {
+              allowStdio: isHostEnvMode(),
+              servers: listed.map(server => {
+                const raw = rawConfigs.get(server.serverId);
+                const mountedAgents = ownedAgents
+                  .filter(agent => agent.kind === "local" && agent.mcpServers.includes(server.serverId))
+                  .map(agent => `${principal.userId}/${agent.agentId}`);
+                if (server.transport === "stdio") {
+                  const hasCredentials = (server.secretEnvNames?.length ?? 0) > 0 || (server.secretFiles?.length ?? 0) > 0;
+                  return {
+                    serverId: server.serverId,
+                    label: server.label,
+                    transport: "stdio" as const,
+                    authKind: "none" as const,
+                    readOnly: server.readOnly,
+                    timeoutMs: server.timeoutMs,
+                    credentialConfigured: server.credentialConfigured,
+                    hasCredentials,
+                    mountedAgents,
+                    createdAt: server.createdAt,
+                    ...(server.command === undefined ? {} : { command: server.command }),
+                    ...(server.args === undefined ? {} : { args: [...server.args] }),
+                    ...(server.envNames === undefined ? {} : { envNames: [...server.envNames] }),
+                    ...(server.secretEnvNames === undefined ? {} : { secretEnvNames: [...server.secretEnvNames] }),
+                    ...(server.secretFiles === undefined ? {} : { secretFiles: server.secretFiles.map(f => ({ ...f })) }),
+                    ...(server.tools === undefined ? {} : { tools: server.tools }),
+                  };
+                }
+                let host = "";
+                let path = "";
+                try {
+                  const parsed = new URL(server.url);
+                  host = parsed.host;
+                  path = parsed.pathname;
+                } catch { /* fallback empty */ }
+                const hasCredentials = server.auth.kind === "bearer" || server.auth.kind === "headers" || server.secretHeaderNames.length > 0;
+                const oauth = server.auth.kind === "oauth"
+                  ? mcpOAuth.status({ principal: principal.userId, serverId: server.serverId, paths: tenantPaths, store: credStore })
+                  : undefined;
+                return {
+                  serverId: server.serverId,
+                  label: server.label,
+                  transport: "streamable-http" as const,
+                  authKind: server.auth.kind,
+                  readOnly: server.readOnly,
+                  timeoutMs: server.timeoutMs,
+                  credentialConfigured: server.credentialConfigured,
+                  hasCredentials,
+                  mountedAgents,
+                  createdAt: server.createdAt,
+                  allowPrivate: raw !== undefined && raw.transport === "streamable-http" && raw.allowPrivate === true,
+                  host,
+                  path,
+                  headerNames: [...server.headerNames],
+                  secretHeaderNames: [...server.secretHeaderNames],
+                  ...(server.tools === undefined ? {} : { tools: server.tools }),
+                  ...(oauth === undefined ? {} : { oauth }),
+                };
+              }),
+            };
+          },
+        },
         events: agentEvents,
         groups,
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),

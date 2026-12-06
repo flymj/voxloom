@@ -33,7 +33,7 @@ import type { TelemetrySource } from "../telemetry/store.ts";
 import { TEXT_GUARD_KEYS, blockStability, orderInstructionBlocks, type InstructionBlock, type ContextManifest, type AgentDefinition, type AgentSkillRef, type InstallationTextGuards, type RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
-import { advisoryGroupSearchCandidates, libraryEntriesAt, materializeExtraSkillScope, selectAdvisoryGroupCandidates, type AdvisoryGroupScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
+import { advisoryGroupSearchCandidates, advisoryLibrarySearchCandidates, libraryEntriesAt, materializeExtraSkillScope, selectAdvisoryGroupCandidates, type AdvisoryGroupScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
 import { setSkillSearchSourcesProvider } from "../../node_modules/@aerie/agent-core/src/agent-run/skill-discovery.ts";
 import { mergeDefaultProviderScope } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
@@ -950,6 +950,7 @@ export class RuntimeHost implements CodingRuntimePort {
   #skillInstallRuns: GroupSkillRunStore | null = null;
   /** D4: recent runs' group-shared layers, advisory skill.search candidates only (bounded, newest last). */
   readonly #advisoryGroupScopes: AdvisoryGroupScope[] = [];
+  readonly #advisoryLibraryScopes: AdvisoryGroupScope[] = [];
   readonly #sessionStore: RuntimeSessionStore;
   readonly #questionMatches = new Map<string, QuestionMatch>();
   readonly #workspaces: Pick<WorkspaceManager, "open">;
@@ -1092,7 +1093,7 @@ export class RuntimeHost implements CodingRuntimePort {
       };
       const agentSkillManager = options.sessionStore instanceof Registry
         ? new AgentSkillManagerService({ paths: options.paths, registry: options.sessionStore,
-          sourceResolver: createAgentSkillSourceResolver(options.paths, { allowedHosts: () => effectiveSkillSourceHosts(options.paths) }) })
+          sourceResolver: createAgentSkillSourceResolver(options.paths, { allowCollection: true, allowedHosts: () => effectiveSkillSourceHosts(options.paths) }) })
         : null;
       let host: RuntimeHost;
       if (agentSkillManager !== null) runtimeOptions.hostSkillManagement = {
@@ -1213,7 +1214,9 @@ export class RuntimeHost implements CodingRuntimePort {
         setSkillSearchSourcesProvider(({ dataDir, introducedNames }) => {
           if (dataDir !== advisoryDataDir) return {};
           return {
-            library: process.env.VOXLOOM_ACCOUNT_WORKER === "1" ? libraryEntriesAt(options.paths.root) : [],
+            library: process.env.VOXLOOM_ACCOUNT_WORKER === "1"
+              ? libraryEntriesAt(options.paths.root)
+              : selectAdvisoryGroupCandidates(host.#advisoryLibraryScopes, introducedNames),
             group: selectAdvisoryGroupCandidates(host.#advisoryGroupScopes, introducedNames),
           };
         });
@@ -3445,10 +3448,17 @@ export class RuntimeHost implements CodingRuntimePort {
    * them back to runs whose pinned skills overlap the scope, so a single chat sees no group shares.
    */
   #rememberAdvisoryGroupScope(input: GenericRunInput): void {
-    const scope = advisoryGroupSearchCandidates(input.extraSkillScope, (owner) => libraryEntriesAt(this.#skillOwnerDataRoot(owner)));
-    if (scope === null) return;
-    this.#advisoryGroupScopes.push(scope);
-    if (this.#advisoryGroupScopes.length > 32) this.#advisoryGroupScopes.shift();
+    const entriesOf = (owner: SkillOwner) => libraryEntriesAt(this.#skillOwnerDataRoot(owner));
+    const scope = advisoryGroupSearchCandidates(input.extraSkillScope, entriesOf);
+    if (scope !== null) {
+      this.#advisoryGroupScopes.push(scope);
+      if (this.#advisoryGroupScopes.length > 32) this.#advisoryGroupScopes.shift();
+    }
+    const libScope = advisoryLibrarySearchCandidates(input.extraSkillScope, entriesOf);
+    if (libScope !== null) {
+      this.#advisoryLibraryScopes.push(libScope);
+      if (this.#advisoryLibraryScopes.length > 32) this.#advisoryLibraryScopes.shift();
+    }
   }
 
   async #prepareRepositoryScope(input: GenericRunInput): Promise<Record<string, unknown> | undefined> {

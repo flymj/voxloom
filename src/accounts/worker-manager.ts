@@ -194,6 +194,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   readonly #proxyRoot: string;
   readonly #chatOnly: boolean;
   readonly #localExecutionDisabled: boolean;
+  readonly #hostEnv: (() => boolean) | null;
   readonly #knowledge: ((accountId: string) => SharedKnowledgeProvision[]) | null;
   readonly #questionAction: PrivateTaskQuestionActionHandler | undefined;
   readonly #ledger: (() => ChannelTaskLedger | null) | null;
@@ -206,6 +207,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
 
   constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; kind: AccountWorkerKind; spawn?: AccountWorkerSpawn;
     provisions?: boolean; proxyRoot?: string; chatOnly?: boolean;
+    hostEnv?: () => boolean;
     knowledge?: (accountId: string) => SharedKnowledgeProvision[];
     /** The serve root's platform channel ledger; only a serve-kind, non-chat manager ever uses it. */
     privateTaskLedger?: () => ChannelTaskLedger | null;
@@ -219,6 +221,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     this.#proxyRoot = options.proxyRoot ?? options.paths.root;
     this.#chatOnly = options.chatOnly ?? false;
     this.#localExecutionDisabled = resolveLocalExecution(options.paths, process.env).disabled;
+    this.#hostEnv = options.hostEnv ?? null;
     this.#knowledge = options.knowledge ?? null;
     this.#ledger = this.#kind === "serve" && !this.#chatOnly ? options.privateTaskLedger ?? null : null;
   }
@@ -421,7 +424,12 @@ export class AccountWorkerManager implements AccountWorkerPool {
         });
       }
       const sharedSkillRoots = platformSharedSkillRoots(this.#paths.root);
-      const environment = accountWorkerEnvironment(layout, { sharedSkillRoots, skillSourceHosts: platformSkillSourceHosts(this.#paths.root), webAccessDefault: platformWebAccessSnapshot(this.#paths.root) });
+      const environment = accountWorkerEnvironment(layout, {
+        sharedSkillRoots,
+        skillSourceHosts: platformSkillSourceHosts(this.#paths.root),
+        webAccessDefault: platformWebAccessSnapshot(this.#paths.root),
+        ...(this.#hostEnv?.() === true ? { hostEnv: true } : {}),
+      });
       worker.sharedSkillRoots = sharedSkillConfigSnapshot(environment[SHARED_SKILL_ROOTS_ENV]!, environment[SKILL_SOURCE_HOSTS_ENV]!, environment[WEB_ACCESS_DEFAULT_ENV]!, JSON.stringify([JSON.parse(environment[GIT_HOSTS_ENV]!), JSON.parse(environment[REPO_CACHE_ENV]!)]));
       if (worker.sharedSkillRoots !== sharedSkillRootsSnapshot(this.#paths.root)) {
         void this.#reconfigure(worker);

@@ -89,9 +89,10 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
   // Every tool a chat run may call: its own operations, and the ones reachable only through `invoke`.
   const specs = new Map(invocableTools().map(spec => [spec.name, spec] as const));
 
-  /** The chat port is the chat door: the confirm tier applies to every call that goes through it,
-   * except the owner's own interactive Agent API conversation, where the owner is present and writes go direct. */
-  const chatPrincipal: ControlPrincipal = { ...deps.principal, channel: "chat", ...(deps.ownerInteractive === true ? { ownerConfirmed: true as const } : {}) };
+  /** The chat port is the chat door: the confirm tier applies to every call that goes through it.
+   * Only `update_agent` (non-instructions, non-dryRun) writes directly in an owner-interactive Agent API run;
+   * two-phase digest-pinned tools (`install_library_skill`, `attach_agent_skills`, etc.) always propose first. */
+  const chatPrincipal: ControlPrincipal = { ...deps.principal, channel: "chat" };
 
   /**
    * What the model is told once a Change it proposed has ended. A standing approval that applied it directly says so; anything
@@ -256,8 +257,8 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     if (TENANT_AGENT_TOOLS.has(name)) {
       if (deps.tenant === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
       const gateContext = deps.context();
-      if ((name === "install_library_skill" || name === "update_library_skill") && args.localPath !== undefined && gateContext?.allowLocalSkillPath !== true) {
-        return fail("unavailable", "Installing or updating library skills from localPath is only available in personal host-env mode.");
+      if ((name === "install_library_skill" || name === "update_library_skill" || name === "install_agent_skill") && args.localPath !== undefined && gateContext?.allowLocalSkillPath !== true) {
+        return fail("unavailable", "Installing or updating skills from localPath is only available in personal host-env mode.");
       }
       // Tenant tools never reach the control executor, so the confirm tier is decided here, with the root's read of the account.
       let held: ToolOutcome | null = null;
@@ -265,7 +266,10 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         if (gateContext === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
         held = gateConfirmTier(name, args, { ...gateContext, principal: chatPrincipal });
       }
-      outcome = held ?? await deps.tenant.invoke(chatPrincipal, name, args);
+      const tenantPrincipal: ControlPrincipal = name === "update_agent" && deps.ownerInteractive === true && args.dryRun !== true && args.instructions === undefined
+        ? { ...chatPrincipal, ownerConfirmed: true as const }
+        : chatPrincipal;
+      outcome = held ?? await deps.tenant.invoke(tenantPrincipal, name, args);
     } else {
       const base = deps.context();
       if (base === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");

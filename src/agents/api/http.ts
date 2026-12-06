@@ -82,6 +82,36 @@ export interface AgentApiScheduleRow {
   lastDeliveryOutcome: string;
 }
 
+export interface AgentApiMcpServerSummary {
+  serverId: string;
+  label: string;
+  transport: "streamable-http" | "stdio";
+  authKind: "none" | "bearer" | "headers" | "oauth";
+  readOnly: boolean;
+  timeoutMs: number;
+  credentialConfigured: boolean;
+  hasCredentials: boolean;
+  mountedAgents: string[];
+  createdAt: string;
+  allowPrivate?: boolean;
+  host?: string;
+  path?: string;
+  headerNames?: string[];
+  secretHeaderNames?: string[];
+  command?: string;
+  args?: string[];
+  envNames?: string[];
+  secretEnvNames?: string[];
+  secretFiles?: Array<{ name: string; env: string; configured: boolean }>;
+  tools?: {
+    allow?: string[] | undefined;
+    deny?: string[] | undefined;
+    confirm?: string[] | undefined;
+    levels?: Record<string, "read" | "write" | "high"> | undefined;
+  } | undefined;
+  oauth?: { status: string; configured: boolean; expiresAt?: number | undefined; error?: string | undefined } | undefined;
+}
+
 export interface AgentApiOptions {
   publicDraft?(ownerAccountId: string, agentId: string, message: string, signal: AbortSignal): Promise<{ text: string }>;
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
@@ -90,7 +120,19 @@ export interface AgentApiOptions {
   /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
   context(principal: McpPrincipal): AgentListContext;
   dingTalkDuties?: AgentDuties;
-  marketplace?: { service: VivariumMarketplace; withTarget: (principal: McpPrincipal, agentId: string, authorized: () => boolean) => Parameters<VivariumMarketplace["search"]>[2] };
+  marketplace?: {
+    service: VivariumMarketplace;
+    withTarget: (principal: McpPrincipal, agentId: string, authorized: () => boolean) => Parameters<VivariumMarketplace["search"]>[2];
+    withLibrary?: (principal: McpPrincipal, authorized: () => boolean) => Parameters<VivariumMarketplace["searchLibrary"]>[2];
+  };
+  /** Account-level MCP server catalog (`GET /mcp-servers`), never returning raw origins or credentials. */
+  mcpServers?: {
+    list(principal: McpPrincipal): { allowStdio: boolean; servers: AgentApiMcpServerSummary[] };
+  };
+  /** Platform allowed skill source hosts (`GET /skill-source-hosts`). */
+  skillSourceHosts?: {
+    list(): string[];
+  };
   /** Portable Agent bundles (export, preview, import). Absent: those routes answer `unavailable`. */
   bundles?: AgentBundleService;
   /**
@@ -498,6 +540,17 @@ export class AgentApiHttp {
         if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before publishing an Agent.");
         return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized, body.ssh === true), 201);
       }
+      if (head === "agents" && rest.length === 4 && approvalId === "skills") {
+        allow("GET");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (id !== principal.userId || action === undefined || action === "" || action.length > 128 || action.includes("\u0000")) {
+          throw new AgentApiError("not_found", "Agent not found.");
+        }
+        const listed = await this.options.service.agentSkills(principal, action);
+        if (listed.kind === "refused") throw changeRefusal(listed.code, listed.message);
+        return json(listed.detail);
+      }
       if (head === "agents" && rest.length === 4 && approvalId === "exchanges") {
         allow("GET");
         queryOf(url, []);
@@ -595,20 +648,26 @@ export class AgentApiHttp {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
         const marketplace = this.options.marketplace;
         if (marketplace === undefined) throw new AgentApiError("unavailable", "This VoxLoom has no configured skill marketplace.");
+        const isAuthorized = () => {
+          const current = this.options.authenticate(request);
+          return current?.userId === principal.userId && current.preset === "management";
+        };
         const target = (value: unknown) => {
           const ref = parseAgentRef(value);
           if (ref?.ownerAccountId !== principal.userId) throw new AgentApiError("not_found", "Agent not found.");
-          return marketplace.withTarget(principal, ref.agentId, () => {
-            const current = this.options.authenticate(request);
-            return current?.userId === principal.userId && current.preset === "management";
-          });
+          return marketplace.withTarget(principal, ref.agentId, isAuthorized);
         };
         if (request.method === "GET") {
           const { values } = queryOf(url, AGENT_API_MARKETPLACE.query);
           const query = values.get("query") ?? "";
           const refresh = values.get("refresh");
           if (query.length > AGENT_API_MARKETPLACE.maxQueryChars || (refresh !== undefined && refresh !== "true")) throw new AgentApiError("invalid_request", "Invalid marketplace query or refresh selector.");
-          return json(await marketplace.service.search(query, refresh === "true", target(values.get("ref"))));
+          const refParam = values.get("ref");
+          if (refParam === "library") {
+            if (marketplace.withLibrary === undefined) throw new AgentApiError("unavailable", "Marketplace library installation is unavailable.");
+            return json(await marketplace.service.searchLibrary(query, refresh === "true", marketplace.withLibrary(principal, isAuthorized)));
+          }
+          return json(await marketplace.service.search(query, refresh === "true", target(refParam)));
         }
         allow("POST");
         queryOf(url, []);
@@ -618,6 +677,10 @@ export class AgentApiHttp {
         if (!/^[a-z0-9][a-z0-9-]*$/u.test(packageId) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(revision) ||
             (body.enable !== undefined && typeof body.enable !== "boolean")) throw new AgentApiError("invalid_request", "Invalid marketplace package, revision, or enable flag.");
         const ref = requireString(body.ref, "ref", 3, 257);
+        if (ref === "library") {
+          if (marketplace.withLibrary === undefined) throw new AgentApiError("unavailable", "Marketplace library installation is unavailable.");
+          return json(await marketplace.service.installLibrary({ packageId, revision }, marketplace.withLibrary(principal, isAuthorized)));
+        }
         return json(await marketplace.service.install({ ref, packageId, revision, enable: body.enable === true }, target(ref)));
       }
       if (head === "skills" && rest.length === 1) {
@@ -627,6 +690,37 @@ export class AgentApiHttp {
         const listed = await this.options.service.librarySkills(principal);
         if (listed.kind === "refused") throw changeRefusal(listed.code, listed.message);
         return json({ skills: listed.skills });
+      }
+      if (head === "skills" && rest.length === 2) {
+        allow("GET");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Skill not found.");
+        const inspected = await this.options.service.inspectLibrarySkill(principal, id);
+        if (inspected.kind === "refused") throw changeRefusal(inspected.code, inspected.message);
+        return json({ skill: inspected.skill });
+      }
+      if (head === "skill-source-hosts" && rest.length === 1) {
+        allow("GET");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (this.options.skillSourceHosts === undefined) throw new AgentApiError("unavailable", "Skill source host settings are unavailable.");
+        return json({ hosts: this.options.skillSourceHosts.list(), canManage: principal.operator === true });
+      }
+      if (head === "mcp-servers") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (rest.length === 1) {
+          allow("GET");
+          queryOf(url, []);
+          if (this.options.mcpServers === undefined) throw new AgentApiError("unavailable", "MCP server management is unavailable.");
+          return json(this.options.mcpServers.list(principal));
+        }
+        if (rest.length === 3 && action === "test") {
+          allow("POST");
+          queryOf(url, []);
+          if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "MCP server not found.");
+          return json(await this.options.service.testMcpServer(principal.userId, id));
+        }
       }
       if (head === "models" && rest.length === 1) {
         allow("GET");

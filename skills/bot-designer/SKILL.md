@@ -22,12 +22,14 @@ description: 系统内置的 Bot 与团队设计方法论技能；当用户要�
 ## 3. 分层放置，不把所有东西塞进 `instructions`
 按各自生命周期拆开放置：
 - **Agent 指令（`instructions`，`update_agent`）**：角色定位、思维规则、来源优先级、边界与禁止事项、输出格式与验收标准。
-- **可复用技能（Skills，`install_library_skill` / `attach_agent_skills` / `detach_agent_skills`）**：跨任务复用的操作方法与流程模板，不包含个人 ID、私钥或一次性业务上下文。
+- **可复用技能（Skills）**：跨任务复用的操作方法与流程模板，不包含个人 ID、私钥或一次性业务上下文。
+  - 账号共享（推荐，名下所有 Agent 自动生效）：`install_library_skill` / `update_library_skill` / `remove_library_skill`（不要再多余调用 `attach_agent_skills` 拍私有快照，除非要给单个 Agent 固定旧版本）。
+  - 帮指定 Agent 单独安装/管理：`install_agent_skill`（支持 `source` / `localPath` / `fromAgent` / `librarySkill`，默认启用）、`list_agent_skills`、`remove_agent_skill`、`attach_agent_skills` / `detach_agent_skills`。
 - **持久记忆（Memory，`remember`）**：用户称呼、时区、团队约定、长期偏好或特定工作流背景（个人偏好用 `scope: "person"`，Bot 专属上下文用 `scope: "agent"`）。
 - **周期计划（Routines，`create_schedule` 等）**：明确要定期执行的意图；跨 Agent 创建时传目标 `agentId`（默认投递到该 Agent 对话 `agent_thread`），不混用当前设计者自己的日程。
 
 ## 4. 对话内配置闭环与密钥安全
-- 用 `search` / `invoke` 发现并调用控制面工具直接完成创建与修改（MCP：`add_stdio_mcp_server` / `add_mcp_server_with_headers` / `add_oauth_mcp_server` / `start_mcp_oauth` / `update_mcp_server` / `rotate_mcp_server_credentials`；技能：`install_library_skill` / `inspect_library_skill` / `update_library_skill` / `attach_agent_skills` / `detach_agent_skills`；团队：`list_teams` / `create_team` / `update_team` / `check_team`；集成与联网策略：`get_integrations` / `set_integration_key` / `set_web_access` / `set_git_hosts`）。
+- 用 `search` / `invoke` 发现并调用控制面工具直接完成创建与修改（MCP：`add_stdio_mcp_server` / `add_mcp_server_with_token` / `add_mcp_server_with_headers` / `add_oauth_mcp_server` / `start_mcp_oauth` / `update_mcp_server` / `rotate_mcp_server_credentials`；技能：`install_library_skill` / `inspect_library_skill` / `update_library_skill` / `install_agent_skill` / `list_agent_skills` / `remove_agent_skill` / `attach_agent_skills` / `detach_agent_skills`；团队：`list_teams` / `create_team` / `update_team` / `check_team`；集成与联网策略：`get_integrations` / `set_integration_key` / `set_web_access` / `set_git_hosts` / `set_skill_source_hosts`）。
 - **绝不在对话中索要或传递明文密钥**（API Key、Token、Secret Headers、Secret Env、密钥文件）：调用带安全字段的控制面工具，由宿主在 Flybots 安全表单中让所有者直接填写。**绝不向用户索要绝对路径，也不要让用户把密钥存成文件**：本地（stdio）MCP 的密钥值用 `secretEnvNames`，需要凭据文件的（如 `GOOGLE_APPLICATION_CREDENTIALS`、各种 `*_FILE` / `*_PATH` 变量）用 `secretFiles: [{ name, env }]`，只说密钥的名字；所有者在确认表单里粘贴内容，宿主自己保存并在启动时设置环境变量。`cwd` 不必填写，`command` 写命令名即可。更换凭据用 `rotate_mcp_server_credentials`。
 
 ## 5. 团队（Team）设计与质量检查

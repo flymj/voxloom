@@ -206,7 +206,26 @@ export function advisoryGroupSearchCandidates(
   scope: ExtraSkillScope | null | undefined,
   entriesOf: (owner: SkillOwner) => readonly LibraryEntryInfo[],
 ): AdvisoryGroupScope | null {
-  const refs = (scope?.refs ?? []).filter((ref) => ref.origin === "group_grant");
+  return advisoryOriginSearchCandidates(scope, "group_grant", entriesOf);
+}
+
+/**
+ * The account_library refs of a resolved run scope as search candidates: mirrors {@link advisoryGroupSearchCandidates}
+ * so executors running outside an account worker still surface the owner's library in `skill.search`.
+ */
+export function advisoryLibrarySearchCandidates(
+  scope: ExtraSkillScope | null | undefined,
+  entriesOf: (owner: SkillOwner) => readonly LibraryEntryInfo[],
+): AdvisoryGroupScope | null {
+  return advisoryOriginSearchCandidates(scope, "account_library", entriesOf);
+}
+
+function advisoryOriginSearchCandidates(
+  scope: ExtraSkillScope | null | undefined,
+  origin: ExtraSkillOrigin,
+  entriesOf: (owner: SkillOwner) => readonly LibraryEntryInfo[],
+): AdvisoryGroupScope | null {
+  const refs = (scope?.refs ?? []).filter((ref) => ref.origin === origin);
   if (refs.length === 0) return null;
   const candidates = refs.map((ref) => {
     const entry = entriesOf(ref.owner).find((item) => item.name === ref.name);
