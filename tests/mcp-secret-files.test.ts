@@ -31,6 +31,13 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cl
 const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 400; i += 1) { if (await check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
 const ctx = (callId = "call-1") => ({ signal: new AbortController().signal, deadlineAt: Date.now() + 30_000, runId: "run-1", callId });
 
+/** True while `pending` has not settled: the call is parked on its Change, not merely slow. */
+const stillParked = async (pending: Promise<unknown>): Promise<boolean> => {
+  const marker = Symbol("parked");
+  const raced = await Promise.race([pending.then(() => "settled" as const), Bun.sleep(50).then(() => marker)]);
+  return raced === marker;
+};
+
 function fakeServer(dir: string): string {
   const script = join(dir, "fake-secret-mcp.ts");
   writeFileSync(script, `
@@ -106,17 +113,19 @@ const everything = async (f: F, id: string, extra: unknown[] = []): Promise<stri
 const FILE_FIELDS = { "env:API_KEY": ENV_SECRET, "file:gcp-key.json": KEY_JSON };
 const propose = async (f: F, args: Record<string, unknown>) => {
   const run = await f.start();
-  const out = await run.admin.invoke("invoke", { tool: "add_stdio_mcp_server", args }, ctx());
+  // A model-origin Change parks the call that proposed it: the owner's decision is what resumes this call.
+  const call = run.admin.invoke("invoke", { tool: "add_stdio_mcp_server", args }, ctx());
+  await until(() => f.service.changesOfRun(A, run.id).length === 1);
   const change = f.service.changesOfRun(A, run.id).at(-1);
-  return { run, out, change };
+  return { run, call, change };
 };
 const modeOf = (path: string) => statSync(path).mode & 0o777;
 
 describe("add_stdio_mcp_server with secretFiles through the model door", () => {
   test("is held as a Change with a file field and the env field; nothing is written and no path is shown", async () => {
     const f = fixture();
-    const { run, out, change } = await propose(f, addArgs(f));
-    expect(out).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+    const { run, call, change } = await propose(f, addArgs(f));
+    expect(await stillParked(call)).toBe(true);
     expect(change).toMatchObject({ tool: expect.stringContaining("add_stdio_mcp_server"), state: "pending", tier: "confirm",
       fields: [{ name: "env:API_KEY", secret: true }, { name: "file:gcp-key.json", secret: true, kind: "file" }] });
     expect(change!.fields[0]).not.toHaveProperty("kind");
@@ -126,6 +135,10 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
     expect(text).toContain("gcp-key.json");
     expect(text).not.toContain(f.tenant.root);
     expect(text).not.toContain("mcp-secrets");
+    // The owner's refusal is what ends the hold; the call comes back with that decision and nothing was written either way.
+    await f.service.decideChange(A, change!.changeId, "reject");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "rejected", effective: "future_run" } });
+    expect(readSettings(f.tenant).mcpServers).toEqual([]);
   });
 
   test("approval stores the file 0600 in a 0700 directory at the tenant path, the credential is declared by name, and the path/content are nowhere observable", async () => {
@@ -133,9 +146,11 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
     const spies = (["log", "error", "warn", "info"] as const).map(name => spyOn(console, name).mockImplementation((...a: unknown[]) => { logs.push(a.map(String).join(" ")); }));
     try {
       const f = fixture();
-      const { run, change } = await propose(f, addArgs(f));
+      const { run, call, change } = await propose(f, addArgs(f));
       const done = await f.service.decideChange(A, change!.changeId, "approve", FILE_FIELDS);
       expect(done).toMatchObject({ state: "applied" });
+      const out = await call;
+      expect(out).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run" } });
       const expected = join(f.tenant.root, "mcp-secrets", "gcp", "gcp-key.json");
       expect(mcpSecretFilePath(f.tenant.root, "gcp", "gcp-key.json")).toBe(expected);
       expect(readFileSync(expected, "utf8")).toBe(KEY_JSON);
@@ -152,7 +167,7 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
       expect(readFileSync(f.tenant.credentialsFile, "utf8")).not.toContain("CANARYFILEBODY");
       const listed = f.service.listMcpServers(A);
       expect(listed).toEqual([expect.objectContaining({ serverId: "gcp" })]);
-      const seen = await everything(f, run.id, [logs, done, listMcpServers(f.tenant, f.store())]);
+      const seen = await everything(f, run.id, [logs, done, out, listMcpServers(f.tenant, f.store())]);
       for (const leak of [expected, f.tenant.root, "mcp-secrets", "CANARYFILEBODY", "BEGIN PRIVATE KEY", ENV_SECRET]) expect(seen, leak).not.toContain(leak);
       expect(listMcpServers(f.tenant, f.store())[0]!.secretFiles).toEqual([{ name: "gcp-key.json", env: "GOOGLE_APPLICATION_CREDENTIALS", configured: true }]);
     } finally { for (const spy of spies) spy.mockRestore(); }
@@ -160,8 +175,9 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
 
   test("at spawn the env points at the stored file; the default cwd is the host's per-server directory; errors scrub the path", async () => {
     const f = fixture();
-    const { change } = await propose(f, addArgs(f));
+    const { call, change } = await propose(f, addArgs(f));
     await f.service.decideChange(A, change!.changeId, "approve", FILE_FIELDS);
+    expect(await call).toMatchObject({ ok: true, payload: { status: "applied" } });
     const config = readSettings(f.tenant).mcpServers[0]!;
     const client = createMcpClient(f.store(), config, { allowStdio: true });
     try {
@@ -178,8 +194,9 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
 
   test("a server whose file was never stored does not start, and the refusal names only the secret", async () => {
     const f = fixture();
-    const { change } = await propose(f, addArgs(f));
+    const { call, change } = await propose(f, addArgs(f));
     await f.service.decideChange(A, change!.changeId, "approve", FILE_FIELDS);
+    expect(await call).toMatchObject({ ok: true, payload: { status: "applied" } });
     rmSync(join(f.tenant.root, "mcp-secrets"), { recursive: true });
     const config = readSettings(f.tenant).mcpServers[0]!;
     let message = "";
@@ -191,16 +208,19 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
 
   test("remove_mcp_server deletes the secret directory and the host working directory", async () => {
     const f = fixture();
-    const { change } = await propose(f, addArgs(f));
+    const { call, change } = await propose(f, addArgs(f));
     await f.service.decideChange(A, change!.changeId, "approve", FILE_FIELDS);
+    expect(await call).toMatchObject({ ok: true, payload: { status: "applied" } });
     const client = createMcpClient(f.store(), readSettings(f.tenant).mcpServers[0]!, { allowStdio: true });
     try { await client.callTool("probe", {}); } finally { await client.close(); }
     expect(existsSync(join(f.tenant.root, "mcp-secrets", "gcp"))).toBe(true);
     expect(existsSync(join(f.tenant.root, "mcp-work", "gcp"))).toBe(true);
     const run = await f.start();
-    await run.admin.invoke("invoke", { tool: "remove_mcp_server", args: { serverId: "gcp" } }, ctx("call-rm"));
+    const removalCall = run.admin.invoke("invoke", { tool: "remove_mcp_server", args: { serverId: "gcp" } }, ctx("call-rm"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const removal = f.service.changesOfRun(A, run.id).at(-1)!;
     expect(await f.service.decideChange(A, removal.changeId, "approve")).toMatchObject({ state: "applied" });
+    expect(await removalCall).toMatchObject({ ok: true, payload: { status: "applied" } });
     expect(readSettings(f.tenant).mcpServers).toEqual([]);
     expect(existsSync(join(f.tenant.root, "mcp-secrets", "gcp"))).toBe(false);
     expect(existsSync(join(f.tenant.root, "mcp-work", "gcp"))).toBe(false);
@@ -237,17 +257,19 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
 
   test("approval with missing, extra or oversized content is refused and stores nothing", async () => {
     const f = fixture();
-    const { change } = await propose(f, addArgs(f));
+    const { call, change } = await propose(f, addArgs(f));
     const id = change!.changeId;
     await expect(f.service.decideChange(A, id, "approve", { "env:API_KEY": ENV_SECRET })).rejects.toMatchObject({ code: "INVALID_INPUT" });
     await expect(f.service.decideChange(A, id, "approve", { ...FILE_FIELDS, "file:other": "x" })).rejects.toMatchObject({ code: "INVALID_INPUT" });
     await expect(f.service.decideChange(A, id, "approve", { ...FILE_FIELDS, "file:gcp-key.json": "x".repeat(AGENT_API_CHANGES.fileValueMaxBytes + 1) })).rejects.toMatchObject({ code: "INVALID_INPUT" });
     await expect(f.service.decideChange(A, id, "approve", { ...FILE_FIELDS, "file:gcp-key.json": "  \n " })).rejects.toMatchObject({ code: "INVALID_INPUT" });
     expect(f.service.change(A, id)).toMatchObject({ state: "pending" });
+    expect(await stillParked(call)).toBe(true); // a refused decision leaves the card, and the call, waiting
     expect(existsSync(join(f.tenant.root, "mcp-secrets"))).toBe(false);
     // A multi-line body larger than the ordinary field limit is accepted for a file, up to the file limit.
     const big = `{"k":"${"a".repeat(20_000)}"}\n`;
     expect(await f.service.decideChange(A, id, "approve", { ...FILE_FIELDS, "file:gcp-key.json": big })).toMatchObject({ state: "applied" });
+    expect(await call).toMatchObject({ ok: true, payload: { status: "applied" } });
     expect(readFileSync(join(f.tenant.root, "mcp-secrets", "gcp", "gcp-key.json"), "utf8")).toBe(big);
   });
 });
@@ -255,8 +277,9 @@ describe("add_stdio_mcp_server with secretFiles through the model door", () => {
 describe("rotate_mcp_server_credentials", () => {
   const setup = async () => {
     const f = fixture();
-    const { change } = await propose(f, addArgs(f));
+    const { call, change } = await propose(f, addArgs(f));
     await f.service.decideChange(A, change!.changeId, "approve", FILE_FIELDS);
+    expect(await call).toMatchObject({ ok: true, payload: { status: "applied" } });
     return f;
   };
 
@@ -269,8 +292,9 @@ describe("rotate_mcp_server_credentials", () => {
     // The host computes the slots: a model cannot name them.
     expect(await run.admin.invoke("invoke", { tool: "rotate_mcp_server_credentials", args: { serverId: "gcp", parts: [] } }, ctx("c1"))).toMatchObject({ ok: false, code: "invalid_arguments" });
     expect(await run.admin.invoke("invoke", { tool: "rotate_mcp_server_credentials", args: { serverId: "nope" } }, ctx("c2"))).toMatchObject({ ok: false, code: "not_found" });
-    const out = await run.admin.invoke("invoke", { tool: "rotate_mcp_server_credentials", args: { serverId: "gcp" } }, ctx("c3"));
-    expect(out).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+    const call = run.admin.invoke("invoke", { tool: "rotate_mcp_server_credentials", args: { serverId: "gcp" } }, ctx("c3"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
+    expect(await stillParked(call)).toBe(true);
     const change = f.service.changesOfRun(A, run.id).at(-1)!;
     expect(change.fields).toEqual([
       { name: "env:API_KEY", label: expect.any(String), secret: true },
@@ -279,17 +303,23 @@ describe("rotate_mcp_server_credentials", () => {
     expect(change.summary).toContain("GCP tools");
     expect(JSON.stringify(change)).not.toContain(f.tenant.root);
     expect(mcpRotationFields(readSettings(f.tenant).mcpServers[0]!).map(field => field.name)).toEqual(["env:API_KEY", "file:gcp-key.json"]);
+    // The card is the owner's to answer; refusing it ends the hold and rotates nothing.
+    await f.service.decideChange(A, change.changeId, "reject");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "rejected", effective: "future_run" } });
   });
 
   test("approval replaces the file and the env secret; the old values and the new ones are nowhere observable; wrong fields are refused", async () => {
     const f = await setup();
     const run = await f.start();
-    await run.admin.invoke("invoke", { tool: "rotate_mcp_server_credentials", args: { serverId: "gcp" } }, ctx("c3"));
+    const call = run.admin.invoke("invoke", { tool: "rotate_mcp_server_credentials", args: { serverId: "gcp" } }, ctx("c3"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const change = f.service.changesOfRun(A, run.id).at(-1)!;
     await expect(f.service.decideChange(A, change.changeId, "approve", { "env:API_KEY": ENV_SECRET_2 })).rejects.toMatchObject({ code: "INVALID_INPUT" });
     expect(readFileSync(join(f.tenant.root, "mcp-secrets", "gcp", "gcp-key.json"), "utf8")).toBe(KEY_JSON);
     const done = await f.service.decideChange(A, change.changeId, "approve", { "env:API_KEY": ENV_SECRET_2, "file:gcp-key.json": KEY_JSON_2 });
     expect(done).toMatchObject({ state: "applied" });
+    const out = await call;
+    expect(out).toMatchObject({ ok: true, payload: { status: "applied" } });
     const path = join(f.tenant.root, "mcp-secrets", "gcp", "gcp-key.json");
     expect(readFileSync(path, "utf8")).toBe(KEY_JSON_2);
     expect(modeOf(path)).toBe(0o600);
@@ -299,7 +329,7 @@ describe("rotate_mcp_server_credentials", () => {
       const probed = JSON.parse((await client.callTool("probe", {})).text) as { content: string; token: string };
       expect(probed).toMatchObject({ content: KEY_JSON_2, token: ENV_SECRET_2 });
     } finally { await client.close(); }
-    const seen = await everything(f, run.id, [done]);
+    const seen = await everything(f, run.id, [done, out]);
     for (const leak of ["ROTATEDFILEBODY", ENV_SECRET_2, "CANARYFILEBODY", ENV_SECRET, path]) expect(seen, leak).not.toContain(leak);
   });
 

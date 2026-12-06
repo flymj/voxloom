@@ -242,10 +242,10 @@ export function selfContextSection(input: SelfContextInput): string {
     ...(available.includes("twin_context") ? ["- 数字分身观察：agent_self.twin_context 可读取你的数字分身在所选群里保留的最近消息（每群最多 500 条），可按 twin_id / group_id / since 过滤；配合 send_owner_message 或定时任务可以做群聊总结。系统不会自动创建总结计划。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(adminRows.length === 0 ? [] : [adminUnavailable === undefined
-      ? `- 账号管理（以你的使用者本人账号执行）：${CHAT_NAMESPACES.map(group => ({ group, names: adminRows.filter(row => row.op.startsWith(`${group.namespace}.`)).map(row => row.op.slice(group.namespace.length + 1)) })).filter(entry => entry.names.length > 0).map(entry => `${entry.group.namespace} 可用 ${entry.names.join("、")}`).join("；")}。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改会返回 awaiting_user_approval，由本人确认后生效。`
+      ? `- 账号管理（以你的使用者本人账号执行）：${CHAT_NAMESPACES.map(group => ({ group, names: adminRows.filter(row => row.op.startsWith(`${group.namespace}.`)).map(row => row.op.slice(group.namespace.length + 1)) })).filter(entry => entry.names.length > 0).map(entry => `${entry.group.namespace} 可用 ${entry.names.join("、")}`).join("；")}。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改：先说明为什么需要、它会改什么，再调用工具；调用会一直等到本人确认（或确认超时）才返回真实结果，在此之前不要继续做依赖它的后续步骤。`
       : `- 账号管理（voxloom_admin）：不可用（${adminUnavailable.code ?? "admin_unavailable"}：${REASONS[adminUnavailable.code ?? "admin_unavailable"] ?? "不可用"}）。`]),
     ...(operatorRows.length === 0 ? [] : [operatorUnavailable === undefined
-      ? `- 平台管理（${OPERATOR_NAMESPACE}）：可用 ${operatorRows.map(row => row.op.slice(OPERATOR_NAMESPACE.length + 1)).join("、")}。仅你的账号是平台 operator 时才有；停用账号、删除账号组、改绑会话、改默认模型等变更会返回 awaiting_user_approval，由本人确认后生效，确认前不要声称已完成。`
+      ? `- 平台管理（${OPERATOR_NAMESPACE}）：可用 ${operatorRows.map(row => row.op.slice(OPERATOR_NAMESPACE.length + 1)).join("、")}。仅你的账号是平台 operator 时才有；停用账号、删除账号组、改绑会话、改默认模型等变更：先说明为什么需要、它会改什么，再调用工具；调用会一直等到本人确认（或确认超时）才返回真实结果，在此之前不要继续做依赖它的后续步骤，也不要声称已完成。`
       : `- 平台管理（${OPERATOR_NAMESPACE}）：不可用（${operatorUnavailable.code ?? "admin_unavailable"}：${REASONS[operatorUnavailable.code ?? "admin_unavailable"] ?? "不可用"}）。`]),
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),
     ...(input.sourceProvider === "a2a" ? ["- 本次运行由外部 A2A 调用方发起；结果经 A2A 返回给外部调用方。"] : []),

@@ -266,8 +266,9 @@ describe("through the personal service", () => {
     const { host } = fakeHost({ [A]: [QUOTES, NOTES] });
     const f = serviceFixture(host);
     const { id, self } = await f.start();
-    const result = await self.invoke("update_config", { expected_revision: 1, patch: { mcpServers: ["notes", "quotes"] } }, ctx());
-    expect(result).toMatchObject({ status: "awaiting_user_approval", needs_approval: ["mcpServers"] });
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { mcpServers: ["notes", "quotes"] } }, ctx());
+    // The call waits for the owner: the Change exists and nothing is written while it does.
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     expect(f.worker.state.writes).toEqual([]);
     const task = await f.service.task(A, id);
     expect(task.status).toBe("waiting_for_approval");
@@ -278,6 +279,7 @@ describe("through the personal service", () => {
     // Only the owner's approval writes it, with the frozen key; the model never acknowledges.
     const approval = task.selfApprovals![0]!;
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(await call).toMatchObject({ agent_revision: 2, effective: "future_run" });
     expect(f.worker.state.writes).toEqual([{ patch: { mcpServers: ["notes", "quotes"] }, acknowledged: ["mcpServers+:quotes"] }]);
   });
 

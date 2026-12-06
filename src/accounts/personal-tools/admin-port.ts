@@ -20,10 +20,23 @@ import type { RuntimeFileAttachment } from "../../intake/intake-model.ts";
 import { PRIOR_STATE_TOOLS, PRIOR_UNREADABLE_MESSAGE, readPriorState, type PriorState } from "../../control/prior-state.ts";
 import { classifiedItems } from "./self-config.ts";
 import type { FrozenSelfChange } from "./self-approvals.ts";
-import { AWAITING_APPROVAL_MESSAGE } from "./self-protocol.ts";
+import { CHANGE_DECIDED_MESSAGES, type ChangeDecidedStatus } from "./self-protocol.ts";
 
 /** Host text when a standing approval auto-applies a change: the model is told it happened, not that it awaits a card. */
 const STANDING_APPLIED_MESSAGE = "已按你设定的常批直接执行这类变更，并留下可撤销的记录；无需再确认。";
+
+/**
+ * What became of a Change this port proposed. The call that proposed it WAITS for this, so the model never carries on with work
+ * that assumes the owner already agreed.
+ */
+export interface AdminConfirmation {
+  /** A standing approval applied it at once: nothing was asked and nothing waited. */
+  standingApplied?: boolean;
+  /** The owner's decision, or the ending that replaced one (expiry, cancellation). */
+  status: ChangeDecidedStatus;
+  /** The refusing tool's own code when the confirmed call failed. */
+  failureCode?: string;
+}
 
 /** A direct write that was applied: what the host records as a Change receipt (the model learns nothing of it). */
 export interface AdminAppliedFacts { tool: string; args: Record<string, unknown>; result: Record<string, unknown>; agentId?: string; /** What the host read just before a simple setter wrote (host-held; never shown to the model). */ prior?: PriorState | null }
@@ -40,10 +53,10 @@ export interface AdminPortDeps {
   /** The files the person attached to the message that started this run (host snapshots); empty when none. */
   currentFiles?: () => readonly RuntimeFileAttachment[];
   usable: () => Promise<boolean>;
-  /** Records an owner approval for `agentId` and returns the fixed host text the model may see. */
-  confirm: (agentId: string, change: FrozenSelfChange) => Record<string, unknown>;
-  /** Records an owner approval for a refused control-plane call; same host-text result as {@link confirm}. */
-  proposeControl?: (proposal: ControlProposal, expectedRevision: number) => Record<string, unknown>;
+  /** Records an owner approval for `agentId` and resolves when the owner has decided it (or it ended). */
+  confirm: (agentId: string, change: FrozenSelfChange) => Promise<AdminConfirmation>;
+  /** Records an owner approval for a refused control-plane call; same result as {@link confirm}. */
+  proposeControl?: (proposal: ControlProposal, expectedRevision: number) => Promise<AdminConfirmation>;
   /** The run is the owner's own Agent API conversation: config writes go direct (owner present), lifecycle still proposes. */
   ownerInteractive?: boolean;
   receipt: (facts: AdminReceiptFacts) => void;
@@ -79,6 +92,21 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
   /** The chat port is the chat door: the confirm tier applies to every call that goes through it,
    * except the owner's own interactive Agent API conversation, where the owner is present and writes go direct. */
   const chatPrincipal: ControlPrincipal = { ...deps.principal, channel: "chat", ...(deps.ownerInteractive === true ? { ownerConfirmed: true as const } : {}) };
+
+  /**
+   * What the model is told once a Change it proposed has ended. A standing approval that applied it directly says so; anything
+   * else is the owner's own decision (or the expiry / cancellation that replaced one), never a card the model has to wait on.
+   */
+  const confirmationOutcome = (confirmed: AdminConfirmation, tool: string, needsApproval: string[], agentId?: string): AdminOutcome => {
+    if (confirmed.standingApplied === true) {
+      return { ok: true, payload: { status: "applied", effective: "future_run", message: STANDING_APPLIED_MESSAGE } };
+    }
+    deps.receipt({ tool, outcome: confirmed.status === "applied" ? "applied" : "refused", ...(confirmed.status === "applied" ? {} : { code: confirmed.status }), ...(agentId === undefined ? {} : { agentId }) });
+    return { ok: true, payload: {
+      status: confirmed.status, effective: "future_run", message: CHANGE_DECIDED_MESSAGES[confirmed.status], needsApproval,
+      ...(confirmed.failureCode === undefined ? {} : { failureCode: confirmed.failureCode }),
+    } };
+  };
 
   const run = async (name: string, rawArgs: Record<string, unknown>, signal: AbortSignal, viaInvoke = false): Promise<AdminOutcome> => {
     if (name === "search") return await search(rawArgs);
@@ -136,9 +164,8 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         const change: FrozenSelfChange = { kind: "agent_delete", expectedRevision: args.expectedRevision as number,
           patch: { ref: args.ref, reason: typeof args.reason === "string" ? args.reason : "proposed by the Agent in conversation" },
           items: [{ key: "delete", field: "delete", tier: "confirm", before: null, after: null }] };
-        deps.confirm(ref.agentId, change);
-        deps.receipt({ tool: name, outcome: "awaiting_approval", agentId: ref.agentId });
-        return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["delete"] } };
+        const confirmed = await deps.confirm(ref.agentId, change);
+        return confirmationOutcome(confirmed, name, ["delete"], ref.agentId);
       }
       if (typeof args.name !== "string" || args.name.trim() === "") return fail("invalid_arguments", "create_agent needs a name.");
       if (args.access !== undefined && args.access !== "off") {
@@ -184,30 +211,22 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         if (args.dryRun === true) return { ok: true, payload: { dryRun: true, valid: true } };
       }
       if (args.dryRun === true) return fail("unavailable", "The request cannot be checked here; propose it without dryRun.");
-      deps.confirm("", change);
-      deps.receipt({ tool: name, outcome: "awaiting_approval" });
-      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: createItems.map(item => item.field) } };
+      const confirmed = await deps.confirm("", change);
+      return confirmationOutcome(confirmed, name, createItems.map(item => item.field));
     }
     // A change to an Agent's instructions that a model proposes is the owner's call on every chat door (D3): standing instructions
     // that injected text rewrote would keep working until someone noticed. Other items keep the classifier's own tier.
     // A standing approval means the host applies the change itself (same receipt/undo as a manual approval); the model must be
     // told "applied", not "awaiting". The apply path records the receipt, so the applied branch adds no duplicate trace note.
-    const confirmationOutcome = (confirmed: Record<string, unknown>, tool: string, needsApproval: string[], agentId?: string): AdminOutcome => {
-      if (confirmed.standingApplied === true) {
-        return { ok: true, payload: { status: "applied", effective: "future_run", message: STANDING_APPLIED_MESSAGE } };
-      }
-      deps.receipt({ tool, outcome: "awaiting_approval", ...(agentId === undefined ? {} : { agentId }) });
-      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
-    };
     const ownerTier = (items: ReturnType<typeof classifiedItems>) => items === null ? null : items.map(item => item.field === "instructions" ? { ...item, tier: "confirm" as const } : item);
-    const proposeAgentChange = (rawItems: ReturnType<typeof classifiedItems>): AdminOutcome | null => {
+    const proposeAgentChange = async (rawItems: ReturnType<typeof classifiedItems>): Promise<AdminOutcome | null> => {
       const items = ownerTier(rawItems);
       const ref = parseAgentRef(args.ref);
       if (items === null || !items.some(item => item.tier === "confirm") || ref === null || !Number.isSafeInteger(args.expectedRevision)) return null;
       const patch: Record<string, unknown> = {};
       for (const [key, field] of Object.entries(CHAT_UPDATE_TO_AGENT_FIELD)) if (Object.hasOwn(args, key)) patch[field] = args[key];
       const needsApproval = [...new Set(items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
-      const confirmed = deps.confirm(ref.agentId, { kind: "agent_config", expectedRevision: args.expectedRevision as number, patch, items });
+      const confirmed = await deps.confirm(ref.agentId, { kind: "agent_config", expectedRevision: args.expectedRevision as number, patch, items });
       return confirmationOutcome(confirmed, name, needsApproval, ref.agentId);
     };
     if (name === "update_agent" && typeof args.instructions === "string" && args.dryRun !== true && args.enabled === undefined && deps.tenant !== null) {
@@ -215,7 +234,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       if (!preview.isError && isRecord(preview.payload)) {
         const items = classifiedItems(preview.payload.items);
         if (items !== null && items.some(item => item.field === "instructions")) {
-          const proposed = proposeAgentChange(items);
+          const proposed = await proposeAgentChange(items);
           if (proposed !== null) return proposed;
         }
       }
@@ -277,14 +296,14 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     // A widening update becomes an owner approval; the model gets fixed host text, never an approval id.
     if (code === "confirmation_required" && name === "update_agent" && isRecord(payload)) {
       const details = isRecord(payload.details) ? payload.details : {};
-      const proposed = proposeAgentChange(classifiedItems(details.items));
+      const proposed = await proposeAgentChange(classifiedItems(details.items));
       if (proposed !== null) return proposed;
     }
     // Any tool may answer with a structured proposal; the host turns it into an approval that re-runs the call once the owner agrees.
     if (code === "confirmation_required" && isRecord(payload) && deps.proposeControl !== undefined) {
       const proposal = proposalOf(isRecord(payload.details) ? payload.details.proposal : undefined, name);
       if (proposal !== null) {
-        const confirmed = deps.proposeControl(proposal, Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0);
+        const confirmed = await deps.proposeControl(proposal, Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0);
         return confirmationOutcome(confirmed, name, proposal.items.map(item => item.label).slice(0, 16), proposal.agentId);
       }
     }

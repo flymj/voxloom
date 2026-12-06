@@ -81,7 +81,9 @@ describe("model-origin Changes", () => {
   test("a pending run proposal is exposed as a Change: summary, frozen digest, no secrets, the model learns nothing", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    const answer = await self.invoke("update_config", widen, ctx());
+    const call = self.invoke("update_config", widen, ctx());
+    // The proposing call waits: the Change is what the owner sees, and nothing is written until it is decided.
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const [c] = f.service.changesOfRun(A, id);
     expect(c).toMatchObject({ origin: "model", runId: id, tool: "update_config", summary: "修改配置", tier: "confirm", state: "pending", fields: [], undoable: false, undoneAt: null });
     expect(c!.digest).toMatch(/^[0-9a-f]{64}$/u);
@@ -92,21 +94,27 @@ describe("model-origin Changes", () => {
     expect(view.approvalId).toBe(c!.changeId);
     expect(Object.keys(view)).not.toContain("digest");
     expect(Object.keys(view)).not.toContain("summary");
-    // The model's answer is the fixed host text: no id, no digest.
-    expect(JSON.stringify(answer)).not.toContain(c!.changeId);
-    expect(JSON.stringify(answer)).not.toContain(c!.digest);
     // Owner-private: another account does not see it.
     expect(f.service.change(B, c!.changeId)).toBeNull();
     expect(f.service.changes(B)).toEqual([]);
     expect(f.service.changes(A, { state: "pending" }).map(x => x.changeId)).toEqual([c!.changeId]);
+    // The owner's refusal resumes the very call that proposed it; what the model gets back names no id and no digest.
+    await f.service.decideChange(A, c!.changeId, "reject");
+    const answer = await call;
+    expect(answer).toMatchObject({ status: "rejected", effective: "future_run" });
+    expect(JSON.stringify(answer)).not.toContain(c!.changeId);
+    expect(JSON.stringify(answer)).not.toContain(c!.digest);
+    expect(f.state.writes).toBe(0);
   });
 
   test("approve through decideChange applies the frozen patch, records the revisions and undo restores them", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", widen, ctx());
+    const call = self.invoke("update_config", widen, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const [c] = f.service.changesOfRun(A, id);
     const done = await f.service.decideChange(A, c!.changeId, "approve");
+    expect(await call).toMatchObject({ agent_revision: 2, effective: "future_run" });
     expect(done).toMatchObject({ state: "applied", undoable: true });
     expect(f.state.writes).toBe(1);
     const undone = await f.service.undoChange(A, c!.changeId);
@@ -120,9 +128,11 @@ describe("model-origin Changes", () => {
   test("undo is refused as stale (and stays refused) once the Agent moved; the restore is never attempted", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", widen, ctx());
+    const call = self.invoke("update_config", widen, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const [c] = f.service.changesOfRun(A, id);
     await f.service.decideChange(A, c!.changeId, "approve");
+    expect(await call).toMatchObject({ agent_revision: 2 });
     f.state.def = { ...f.state.def, revision: f.state.def.revision + 1 }; // the Console edited it meanwhile
     expect(f.service.change(A, c!.changeId)).toMatchObject({ undoable: false });
     await expect(f.service.undoChange(A, c!.changeId)).rejects.toMatchObject({ code: "CONFLICT" });
@@ -132,50 +142,63 @@ describe("model-origin Changes", () => {
   test("a restore that loses the race at the worker is stale for good; a down worker is unavailable and leaves undo possible", async () => {
     const raced = fixture({ restore: "conflict" });
     const run1 = await raced.start();
-    await run1.self.invoke("update_config", widen, ctx());
+    const call1 = run1.self.invoke("update_config", widen, ctx());
+    await until(() => raced.service.changesOfRun(A, run1.id).length === 1);
     const [c1] = raced.service.changesOfRun(A, run1.id);
     await raced.service.decideChange(A, c1!.changeId, "approve");
+    expect(await call1).toMatchObject({ agent_revision: 2 });
     await expect(raced.service.undoChange(A, c1!.changeId)).rejects.toMatchObject({ code: "CONFLICT" });
     expect(raced.service.change(A, c1!.changeId)).toMatchObject({ undoable: false });
 
     const down = fixture({ restore: "down" });
     const run2 = await down.start();
-    await run2.self.invoke("update_config", widen, ctx());
+    const call2 = run2.self.invoke("update_config", widen, ctx());
+    await until(() => down.service.changesOfRun(A, run2.id).length === 1);
     const [c2] = down.service.changesOfRun(A, run2.id);
     await down.service.decideChange(A, c2!.changeId, "approve");
+    expect(await call2).toMatchObject({ agent_revision: 2 });
     await expect(down.service.undoChange(A, c2!.changeId)).rejects.toMatchObject({ code: "UNAVAILABLE" });
     expect(down.service.change(A, c2!.changeId)).toMatchObject({ undoable: true });
 
     const confirm = fixture({ restore: "confirm" });
     const run3 = await confirm.start();
-    await run3.self.invoke("update_config", widen, ctx());
+    const call3 = run3.self.invoke("update_config", widen, ctx());
+    await until(() => confirm.service.changesOfRun(A, run3.id).length === 1);
     const [c3] = confirm.service.changesOfRun(A, run3.id);
     await confirm.service.decideChange(A, c3!.changeId, "approve");
+    expect(await call3).toMatchObject({ agent_revision: 2 });
     await expect(confirm.service.undoChange(A, c3!.changeId)).rejects.toBeInstanceOf(McpToolError);
   });
 
   test("reject, expiry, stale and failed leave nothing written and name their state; failed carries the tool's code", async () => {
     const f = fixture();
     const a = await f.start();
-    await a.self.invoke("update_config", widen, ctx());
+    const callA = a.self.invoke("update_config", widen, ctx());
+    await until(() => f.service.changesOfRun(A, a.id).length === 1);
     const [rej] = f.service.changesOfRun(A, a.id);
     expect(await f.service.decideChange(A, rej!.changeId, "reject")).toMatchObject({ state: "rejected", undoable: false });
+    expect(await callA).toMatchObject({ status: "rejected" });
     await expect(f.service.decideChange(A, rej!.changeId, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
     expect(f.state.writes).toBe(0);
 
     const b = await f.start();
-    await b.self.invoke("update_config", { expected_revision: 1, patch: { thinkingEffort: "high" } }, ctx("call-2"));
+    const callB = b.self.invoke("update_config", { expected_revision: 1, patch: { thinkingEffort: "high" } }, ctx("call-2"));
+    await until(() => f.service.changesOfRun(A, b.id).length === 1);
     const pending = f.service.changesOfRun(A, b.id).find(x => x.state === "pending")!;
     setSystemTime(new Date(pending.expiresAt + 1));
     await expect(f.service.decideChange(A, pending.changeId, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
     expect(f.service.change(A, pending.changeId)).toMatchObject({ state: "expired" });
+    // The proposing call is told the Change ended without a decision.
+    expect(await callB).toMatchObject({ status: "expired" });
     setSystemTime();
 
     const broken = fixture({ failWrites: true });
     const c = await broken.start();
-    await c.self.invoke("update_config", widen, ctx());
+    const callC = c.self.invoke("update_config", widen, ctx());
+    await until(() => broken.service.changesOfRun(A, c.id).length === 1);
     const [bad] = broken.service.changesOfRun(A, c.id);
     expect(await broken.service.decideChange(A, bad!.changeId, "approve")).toMatchObject({ state: "failed", undoable: false, failure: { code: "internal_error" } });
+    expect(await callC).toMatchObject({ status: "failed", failure_code: "internal_error" });
   });
 });
 
@@ -234,7 +257,8 @@ describe("owner-door decisions of host-only approvals", () => {
   test("a management key decides a self approval; a usage key is refused with confirmation_required and nothing is written", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", widen, ctx());
+    const call = self.invoke("update_config", widen, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     const refused = await decideRoute(http(f.service, "usage"), id, approval.approvalId, approval.revision);
     expect([refused.status, (await refused.json() as { code: string }).code]).toEqual([409, "confirmation_required"]);
@@ -245,6 +269,8 @@ describe("owner-door decisions of host-only approvals", () => {
     expect(body.run.selfApprovals[0]!.state).toBe("applied");
     expect(body.run.changes).toMatchObject([{ state: "applied", origin: "model", runId: id }]); // the run view reports its own Changes
     expect(f.state.writes).toBe(1);
+    // The owner door's decision resumes the call that proposed the Change.
+    expect(await call).toMatchObject({ agent_revision: 2, effective: "future_run" });
   });
 
   test("the owner door decides self and MCP approvals through their existing paths; remote MCP approve_task still refuses host-only approvals", async () => {

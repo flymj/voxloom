@@ -119,7 +119,7 @@ test("through admin-port: an Agent gets immediate field-level guidance before an
     usable: async () => true,
     ownerInteractive: true,
     context: () => ({ principal: f.principal, models: () => [], service: {} }) as unknown as ControlContext,
-    confirm: (_agentId, change) => { confirms.push(change); return {}; },
+    confirm: async (_agentId, change) => { confirms.push(change); return { status: "applied" }; },
     receipt: facts => receipts.push(facts),
   });
   const sig = { signal: new AbortController().signal, deadlineAt: null };
@@ -142,7 +142,7 @@ test("through admin-port: an Agent gets immediate field-level guidance before an
   const second = await port.invoke("create_agent", {
     name: "Debug大屎", model: "magpie.sol", idempotencyKey: "k2",
   }, sig);
-  expect(second).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["displayName", "modelId"] } });
+  expect(second).toMatchObject({ ok: true, payload: { status: "applied", needsApproval: ["displayName", "modelId"] } });
   expect(confirms).toHaveLength(1);
 });
 

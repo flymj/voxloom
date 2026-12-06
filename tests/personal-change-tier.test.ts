@@ -141,8 +141,10 @@ test("one owner approval supplies the shared procedure to private runs of existi
   expect(await invoke("get_shared_instructions")).toMatchObject({ ok: true, payload: { instructions: "", revision: 1 } });
   const patch = { instructions: procedure, expectedRevision: 1 };
   expect(await invoke("set_shared_instructions", { ...patch, ownerAccountId: B })).toMatchObject({ ok: false, code: "invalid_arguments" });
-  expect(await invoke("set_shared_instructions", patch)).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
-  expect(await invoke("set_shared_instructions", patch)).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  // The proposing calls PARK until the owner decides: the model never carries on as if the procedure were already shared.
+  const firstCall = invoke("set_shared_instructions", patch);
+  await until(() => f.service.changesOfRun(A, first.id).length === 1);
+  const secondCall = invoke("set_shared_instructions", patch);
   const changes = f.service.changesOfRun(A, first.id);
   expect(changes).toHaveLength(1);
   const [change] = changes;
@@ -165,6 +167,9 @@ test("one owner approval supplies the shared procedure to private runs of existi
   ]);
   expect(applied.state).toBe("applied");
   expect(stale.state).toBe("stale");
+  // Both parked calls resume with what actually happened: the owner's approval wrote the procedure.
+  expect(await firstCall).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run" } });
+  expect(await secondCall).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run" } });
   await expect(f.service.decideChange(A, change!.changeId, "approve")).rejects.toThrow(/conflict/i);
 
   expect(await invoke("get_shared_instructions")).toMatchObject({ ok: true, payload: { instructions: procedure, revision: 2 } });
@@ -195,36 +200,43 @@ describe("confirm tier on the chat port", () => {
   test("forget_memory proposes; delete_agent on the chat door is proposal-only via agent_self", async () => {
     const f = fixture();
     const run = await f.start();
-    const forget = await run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
-    expect(forget).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval" } });
+    // forget_memory parks until the owner decides; nothing is forgotten while it waits.
+    const forget = run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const del = await run.admin.invoke("delete_agent", { ref: `${A}/other-agent`, expectedRevision: 2 }, ctx());
     expect(del).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
     expect(f.memory.calls).toEqual([]);
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
-    const proposed = await run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "retire the scratch" }, ctx("call-2"));
-    expect(proposed).toMatchObject({ state: "pending" });
+    const proposed = run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "retire the scratch" }, ctx("call-2"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 2);
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
-    // The model is told nothing of ids or digests.
     const changes = f.service.changesOfRun(A, run.id);
     expect(changes.map(change => [change.tier, change.state])).toEqual([["confirm", "pending"], ["confirm", "pending"]]);
-    for (const change of changes) { expect(JSON.stringify([forget, del, proposed])).not.toContain(change.changeId); expect(JSON.stringify([forget, del, proposed])).not.toContain(change.digest); }
     expect(changes[0]!.items[0]).toMatchObject({ label: "记忆", before: "likes tea" });
     // Approve: the held call is re-run as the owner exactly once.
     await f.service.decideChange(A, changes[0]!.changeId, "approve");
+    const forgotten = await forget;
+    expect(forgotten).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run" } });
     expect(f.memory.calls).toEqual(["forget:m1"]);
     await f.service.decideChange(A, changes[1]!.changeId, "approve");
+    const deleted = await proposed;
+    expect(deleted).toMatchObject({ state: "applied" });
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toMatchObject([{ confirmed: true }]);
     expect(f.service.changesOfRun(A, run.id).map(change => change.state)).toEqual(["applied", "applied"]);
+    // The model is told nothing of ids or digests.
+    for (const change of changes) { expect(JSON.stringify([forgotten, del, deleted])).not.toContain(change.changeId); expect(JSON.stringify([forgotten, del, deleted])).not.toContain(change.digest); }
   });
 
   test("an enabled Agent's delete proposal fails at apply with its own reason", async () => {
     const f = fixture();
     const run = await f.start();
     expect(await run.admin.invoke("delete_agent", { ref: `${A}/busy-agent`, expectedRevision: 2 }, ctx())).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
-    const proposed = await run.self.invoke("propose_delete_agent", { ref: `${A}/busy-agent`, reason: "cleanup" }, ctx());
-    expect(proposed).toMatchObject({ state: "pending" });
+    const proposed = run.self.invoke("propose_delete_agent", { ref: `${A}/busy-agent`, reason: "cleanup" }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const [change] = f.service.changesOfRun(A, run.id);
     await f.service.decideChange(A, change!.changeId, "approve");
+    // The owner's approval reached the tenant, which refused it; the parked call resumes with that ending.
+    expect(await proposed).toMatchObject({ state: "failed" });
     expect(f.service.changesOfRun(A, run.id)[0]).toMatchObject({ state: "failed" });
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toMatchObject([{ confirmed: true }]);
   });
@@ -232,9 +244,14 @@ describe("confirm tier on the chat port", () => {
   test("rejecting leaves the memory and the Agent alone", async () => {
     const f = fixture();
     const run = await f.start();
-    await run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
-    await run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "retire" }, ctx("call-2"));
+    const forget = run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
+    const proposed = run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "retire" }, ctx("call-2"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 2);
+    expect(f.memory.calls).toEqual([]);
+    expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
     for (const change of f.service.changesOfRun(A, run.id)) expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected" });
+    expect(await forget).toMatchObject({ ok: true, payload: { status: "rejected" } });
+    expect(await proposed).toMatchObject({ state: "rejected" });
     expect(f.memory.calls).toEqual([]);
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
   });
@@ -244,8 +261,9 @@ describe("a model's change to instructions needs the owner on both model paths",
   test("chat voxloom_admin.update_agent: pending with the full text, digest-bound; approval applies it; short text too", async () => {
     const f = fixture();
     const run = await f.start();
-    const answer = await run.admin.invoke("update_agent", { ref: ref(f), expectedRevision: 1, instructions: LONG }, ctx());
-    expect(answer).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["instructions"] } });
+    // The call parks on the owner's decision: nothing is written while it waits.
+    const answer = run.admin.invoke("update_agent", { ref: ref(f), expectedRevision: 1, instructions: LONG }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     expect(f.state.writes).toBe(0);
     const [change] = f.service.changesOfRun(A, run.id);
     expect(change).toMatchObject({ state: "pending", tier: "confirm", origin: "model" });
@@ -253,20 +271,30 @@ describe("a model's change to instructions needs the owner on both model paths",
     expect(item.text).toBe(LONG);
     expect(item.text!.length).toBeGreaterThan(1200);
     expect(item.after.length).toBeLessThan(LONG.length);
-    expect(JSON.stringify(answer)).not.toContain("Standing instructions");
     // Bound to the text: the same proposal with other text has another digest.
-    const other = await run.admin.invoke("update_agent", { ref: ref(f), expectedRevision: 1, instructions: `${LONG} more` }, ctx("call-2"));
-    expect(other).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+    const other = run.admin.invoke("update_agent", { ref: ref(f), expectedRevision: 1, instructions: `${LONG} more` }, ctx("call-2"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 2);
     const digests = f.service.changesOfRun(A, run.id).map(entry => entry.digest);
     expect(new Set(digests).size).toBe(2);
     await f.service.decideChange(A, change!.changeId, "approve");
+    const applied = await answer;
+    expect(applied).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run", needsApproval: ["instructions"] } });
+    expect(JSON.stringify(applied)).not.toContain("Standing instructions");
     expect(f.state.def.instructions).toBe(LONG);
     expect(f.state.writes).toBe(1);
     // A short instruction is the owner's call as well, and carries its text.
-    const short = await run.admin.invoke("update_agent", { ref: ref(f), expectedRevision: 2, instructions: "Short." }, ctx("call-3"));
-    expect(short).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+    const short = run.admin.invoke("update_agent", { ref: ref(f), expectedRevision: 2, instructions: "Short." }, ctx("call-3"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 3);
     const pending = f.service.changesOfRun(A, run.id).find(entry => entry.state === "pending" && entry.items.some(i => i.text === "Short."));
     expect(pending).toBeDefined();
+    expect(f.state.writes).toBe(1);
+    // Both other calls are still parked on their own Change: the owner's refusals resume them and write nothing.
+    for (const change2 of f.service.changesOfRun(A, run.id).filter(entry => entry.state === "pending")) {
+      expect(await f.service.decideChange(A, change2.changeId, "reject")).toMatchObject({ state: "rejected" });
+    }
+    expect(await other).toMatchObject({ ok: true, payload: { status: "rejected" } });
+    expect(await short).toMatchObject({ ok: true, payload: { status: "rejected" } });
+    expect(f.state.writes).toBe(1);
   });
 
   test("a chat update with a name only stays direct; so does an unchanged instructions text", async () => {
@@ -280,12 +308,16 @@ describe("a model's change to instructions needs the owner on both model paths",
   test("agent_self.update_config: pending with the full text; approval applies it; other fields stay direct", async () => {
     const f = fixture();
     const run = await f.start();
-    const answer = await run.self.invoke("update_config", { expected_revision: 1, patch: { instructions: LONG } }, ctx());
-    expect(answer).toMatchObject({ status: "awaiting_user_approval", needs_approval: ["instructions"] });
+    // The call parks on the owner's decision: nothing is written while it waits.
+    const answer = run.self.invoke("update_config", { expected_revision: 1, patch: { instructions: LONG } }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     expect(f.state.writes).toBe(0);
     const [change] = f.service.changesOfRun(A, run.id);
+    expect(change).toMatchObject({ state: "pending", tier: "confirm", origin: "model" });
     expect(change!.items.find(entry => entry.label === "指令")!.text).toBe(LONG);
     await f.service.decideChange(A, change!.changeId, "approve");
+    // The owner's approval resumes the very call with what was actually written.
+    expect(await answer).toMatchObject({ agent_revision: 2, effective: "future_run", changed: ["instructions"] });
     expect(f.state.def.instructions).toBe(LONG);
     expect(await run.self.invoke("update_config", { expected_revision: 2, patch: { displayName: "Renamed" } }, ctx("call-2"))).toMatchObject({ agent_revision: 3 });
   });
@@ -331,11 +363,13 @@ describe("a model's direct write is recorded as a Change of its run", () => {
     const f = fixture();
     const run = await f.start();
     expect(await run.admin.invoke("create_agent", { name: "Fresh", idempotencyKey: "k" }, ctx())).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
-    const proposed = await run.self.invoke("propose_create_agent", { name: "Fresh" }, ctx("call-2"));
-    expect(proposed).toMatchObject({ state: "pending" });
+    const proposed = run.self.invoke("propose_create_agent", { name: "Fresh" }, ctx("call-2"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const [created] = f.service.changesOfRun(A, run.id);
     expect(created).toMatchObject({ tool: "agent_self.propose_create_agent", state: "pending", undoable: false, origin: "model" });
+    expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
     await f.service.decideChange(A, created!.changeId, "approve");
+    expect(await proposed).toMatchObject({ state: "applied" });
     expect(f.tenantLog.filter(call => call.name === "create_agent")).toMatchObject([{ confirmed: true }]);
     const remember = await run.admin.invoke("remember", { text: "my token is sk-secret-123456789", idempotencyKey: "k" }, ctx("call-3"));
     expect(remember).toMatchObject({ ok: true });
@@ -392,20 +426,25 @@ describe("lifecycle proposals: create/delete need the owner, boundaries hold", (
   test("rejecting a create proposal never reaches the tenant", async () => {
     const f = fixture();
     const run = await f.start();
-    await run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    const proposed = run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const [change] = f.service.changesOfRun(A, run.id);
     expect(change).toMatchObject({ tool: "agent_self.propose_create_agent", state: "pending" });
     expect(await f.service.decideChange(A, change!.changeId, "reject")).toMatchObject({ state: "rejected" });
+    expect(await proposed).toMatchObject({ state: "rejected" });
     expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
   });
 
   test("an expired create proposal cannot be approved", async () => {
     const f = fixture();
     const run = await f.start();
-    await run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    const proposed = run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const [change] = f.service.changesOfRun(A, run.id);
     setSystemTime(new Date(Date.now() + SELF_APPROVAL_TTL_MS + 1000));
     await expect(f.service.decideChange(A, change!.changeId, "approve")).rejects.toThrow(/conflict/i);
+    // The parked call resumes with the expiry: nobody asked and nothing was created.
+    expect(await proposed).toMatchObject({ state: "expired" });
     expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
   });
 
@@ -420,12 +459,15 @@ describe("lifecycle proposals: create/delete need the owner, boundaries hold", (
   test("a create proposal carries the default limits package and the owner sees the name", async () => {
     const f = fixture();
     const run = await f.start();
-    await run.self.invoke("propose_create_agent", { name: "Scratch", limits: { maxConcurrentTasks: 4 } }, ctx());
+    const proposed = run.self.invoke("propose_create_agent", { name: "Scratch", limits: { maxConcurrentTasks: 4 } }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const [change] = f.service.changesOfRun(A, run.id);
     expect(change!.summary).toContain("Scratch");
     expect(change!.items.find(item => item.field === "limits")!.after).toContain('"maxConcurrentTasks":4');
     expect(change!.items.find(item => item.field === "limits")!.after).toContain('"maxTaskRuntimeSeconds":1800');
+    expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
     await f.service.decideChange(A, change!.changeId, "approve");
+    expect(await proposed).toMatchObject({ state: "applied" });
     const created = f.tenantLog.find(call => call.name === "create_agent");
     expect(created).toMatchObject({ confirmed: true });
     expect((created!.args.configuration as Record<string, unknown>).limits).toMatchObject({ maxConcurrentTasks: 4, maxTaskRuntimeSeconds: 1800 });
@@ -436,13 +478,14 @@ describe("agent_self lifecycle proposals (2026-11-22 permission model)", () => {
   test("propose_create_agent freezes a default-pack proposal; approval creates through the tenant as owner", async () => {
     const f = fixture();
     const run = await f.start();
-    const answer = await run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
-    expect(answer).toMatchObject({ state: "pending" });
+    const answer = run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
     const [change] = f.service.changesOfRun(A, run.id);
     expect(change).toMatchObject({ tool: "agent_self.propose_create_agent", state: "pending", tier: "confirm" });
     expect(change!.summary).toContain("Scratch");
     await f.service.decideChange(A, change!.changeId, "approve");
+    expect(await answer).toMatchObject({ state: "applied" });
     const created = f.tenantLog.find(call => call.name === "create_agent");
     expect(created).toMatchObject({ confirmed: true });
     expect((created!.args.configuration as Record<string, unknown>).limits).toMatchObject({ maxConcurrentTasks: 2, maxTaskRuntimeSeconds: 1800 });
@@ -451,12 +494,13 @@ describe("agent_self lifecycle proposals (2026-11-22 permission model)", () => {
   test("propose_delete_agent waits for the owner and deletes through the tenant on approval", async () => {
     const f = fixture();
     const run = await f.start();
-    const answer = await run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "cleanup" }, ctx());
-    expect(answer).toMatchObject({ state: "pending" });
+    const answer = run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "cleanup" }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
     const [change] = f.service.changesOfRun(A, run.id);
     expect(change).toMatchObject({ tool: "agent_self.propose_delete_agent", state: "pending", tier: "confirm" });
     await f.service.decideChange(A, change!.changeId, "approve");
+    expect(await answer).toMatchObject({ state: "applied" });
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toMatchObject([{ confirmed: true }]);
   });
 
@@ -470,25 +514,31 @@ describe("agent_self lifecycle proposals (2026-11-22 permission model)", () => {
 describe("placement of a new Agent: an opaque machine name the engine never interprets", () => {
   const propose = async (f: ReturnType<typeof fixture>, args: Record<string, unknown>) => {
     const run = await f.start();
-    await run.self.invoke("propose_create_agent", { name: "Remote", ...args }, ctx());
-    return { run, change: f.service.changesOfRun(A, run.id).at(-1)! };
+    // The proposing call parks until the owner decides it; the helper hands the parked call back so each test settles it.
+    const call = run.self.invoke("propose_create_agent", { name: "Remote", ...args }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
+    return { run, call, change: f.service.changesOfRun(A, run.id).at(-1)! };
   };
   const created = (f: ReturnType<typeof fixture>) => f.tenantLog.filter(call => call.name === "create_agent");
 
   test("the proposal carries placement to the Change, its item and the approval view", async () => {
     const f = fixture();
-    const { run, change } = await propose(f, { placement: "  lab-server  " });
+    const { run, call, change } = await propose(f, { placement: "  lab-server  " });
     expect(change).toMatchObject({ state: "pending", placement: "lab-server" });
     expect(change.items.find(item => item.key === "placement")).toMatchObject({ field: "placement", after: "lab-server", label: "放置位置" });
     const approval = (await f.service.task(A, run.id)).selfApprovals!.at(-1)!;
     expect(approval).toMatchObject({ placement: "lab-server" });
     expect(approval.items.find(item => item.field === "placement")).toMatchObject({ key: "placement", after: "lab-server" });
     expect(created(f)).toEqual([]);
+    // The owner refuses it: the parked call resumes with that ending and still nothing is created.
+    expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected" });
+    expect(await call).toMatchObject({ state: "rejected" });
+    expect(created(f)).toEqual([]);
   });
 
   test("approving without the override is refused with placement_elsewhere and creates nothing; the Change stays pending", async () => {
     const f = fixture();
-    const { run, change } = await propose(f, { placement: "lab-server" });
+    const { run, call, change } = await propose(f, { placement: "lab-server" });
     await expect(f.service.decideChange(A, change.changeId, "approve")).rejects.toMatchObject({ code: "placement_elsewhere" });
     await expect(f.service.decideChange(A, change.changeId, "approve", undefined, undefined)).rejects.toMatchObject({ code: "placement_elsewhere" });
     const approval = (await f.service.task(A, run.id)).selfApprovals!.at(-1)!;
@@ -498,32 +548,40 @@ describe("placement of a new Agent: an opaque machine name the engine never inte
     // A channel reply code cannot decide it either.
     const outcome = await f.service.channelTaskOutcome(A, run.id);
     expect(outcome.selfConfirmation).toMatchObject({ needsFields: true });
+    // No door decided it, so the proposing call is still parked: rejecting it here is what ends it, and nothing is created.
+    expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected" });
+    expect(await call).toMatchObject({ state: "rejected" });
+    expect(created(f)).toEqual([]);
   });
 
   test("the client that owns the other machine rejects it here; rejecting needs no override and creates nothing", async () => {
     const f = fixture();
-    const { change } = await propose(f, { placement: "lab-server" });
+    const { call, change } = await propose(f, { placement: "lab-server" });
     expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected", placement: "lab-server" });
+    expect(await call).toMatchObject({ state: "rejected" });
     expect(created(f)).toEqual([]);
   });
 
   test('with placement "here" the Agent is created locally, and the placement is not passed to create_agent', async () => {
     const f = fixture();
-    const { change } = await propose(f, { placement: "lab-server" });
+    const { call, change } = await propose(f, { placement: "lab-server" });
     expect(await f.service.decideChange(A, change.changeId, "approve", undefined, "here")).toMatchObject({ state: "applied", placement: "lab-server" });
+    expect(await call).toMatchObject({ state: "applied" });
     expect(created(f)).toHaveLength(1);
     expect(JSON.stringify(created(f)[0]!.args)).not.toContain("lab-server");
   });
 
   test("no placement behaves exactly as before: no field, no item, plain approval creates; a harmless override is ignored", async () => {
     const f = fixture();
-    const { change } = await propose(f, {});
+    const { call, change } = await propose(f, {});
     expect(change).not.toHaveProperty("placement");
     expect(change.items.some(item => item.field === "placement")).toBe(false);
     expect(await f.service.decideChange(A, change.changeId, "approve")).toMatchObject({ state: "applied" });
+    expect(await call).toMatchObject({ state: "applied" });
     expect(created(f)).toHaveLength(1);
     const second = await propose(f, { name: "Again" });
     expect(await f.service.decideChange(A, second.change.changeId, "approve", undefined, "here")).toMatchObject({ state: "applied" });
+    expect(await second.call).toMatchObject({ state: "applied" });
     expect(created(f)).toHaveLength(2);
   });
 
@@ -534,10 +592,17 @@ describe("placement of a new Agent: an opaque machine name the engine never inte
     await expect(run.self.invoke("propose_create_agent", { name: "X", placement: "a\nb" }, ctx("c2"))).rejects.toMatchObject({ code: "self_invalid_input" });
     await expect(run.self.invoke("propose_create_agent", { name: "X", placement: "   " }, ctx("c3"))).rejects.toMatchObject({ code: "self_invalid_input" });
     expect(f.service.changesOfRun(A, run.id)).toEqual([]);
-    await run.self.invoke("propose_create_agent", { name: "X", placement: "a" }, ctx("c4"));
-    await run.self.invoke("propose_create_agent", { name: "X", placement: "b" }, ctx("c5"));
-    const [one, two] = f.service.changesOfRun(A, run.id);
-    expect(one!.digest).not.toBe(two!.digest);
+    const one = run.self.invoke("propose_create_agent", { name: "X", placement: "a" }, ctx("c4"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
+    const two = run.self.invoke("propose_create_agent", { name: "X", placement: "b" }, ctx("c5"));
+    await until(() => f.service.changesOfRun(A, run.id).length === 2);
+    const [first, second] = f.service.changesOfRun(A, run.id);
+    expect(first!.digest).not.toBe(second!.digest);
+    // Each call is parked on its own Change: refusing both settles them, and neither placement is created anywhere.
+    for (const change of [first!, second!]) expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected" });
+    expect(await one).toMatchObject({ state: "rejected" });
+    expect(await two).toMatchObject({ state: "rejected" });
+    expect(created(f)).toEqual([]);
   });
 
   test("the Agent API answers placement_elsewhere (409) from the closed code set", async () => {

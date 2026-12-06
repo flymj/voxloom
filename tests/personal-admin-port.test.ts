@@ -10,7 +10,7 @@ import { PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
 import { createPersonalMemoryService } from "../src/knowledge/personal-memory-service.ts";
 import { authorityForAccount, type RunAuthority } from "../src/accounts/run-authority.ts";
 import type { FrozenSelfChange } from "../src/accounts/personal-tools/self-approvals.ts";
-import { AWAITING_APPROVAL_MESSAGE } from "../src/accounts/personal-tools/self-protocol.ts";
+import { CHANGE_DECIDED_MESSAGES } from "../src/accounts/personal-tools/self-protocol.ts";
 import { chatControlTools, toolError, ok, type ToolOutcome } from "../src/control/catalog.ts";
 import type { ControlContext } from "../src/control/execute.ts";
 import type { TenantToolClient } from "../src/control/tenant-client.ts";
@@ -47,7 +47,7 @@ function harness(over: { usable?: boolean; tenant?: TenantToolClient | null; con
     usable: async () => over.usable ?? true,
     ownerInteractive: over.ownerInteractive === true,
     context: () => over.context === undefined ? fakeContext : over.context,
-    confirm: (agentId, change) => { log.confirms.push({ agentId, change }); return {}; },
+    confirm: async (agentId, change) => { log.confirms.push({ agentId, change }); return { status: "applied" }; },
     receipt: facts => log.receipts.push(facts),
   });
   return { port, log };
@@ -105,12 +105,12 @@ test("a widening update becomes an owner approval for the target Agent and never
   const { port, log } = harness({ tenant });
   const args = { ref: "alice/a7", expectedRevision: 5, name: "Y", model: "b", knowloomKbs: ["k", "j"], enabled: true, dryRun: false };
   const result = await port.invoke("update_agent", args, signal());
-  expect(result).toEqual({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["modelId", "knowloomKbs"] } });
+  expect(result).toEqual({ ok: true, payload: { status: "applied", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.applied, needsApproval: ["modelId", "knowloomKbs"] } });
   expect(log.confirms).toHaveLength(1);
   expect(log.confirms[0]!.agentId).toBe("a7");
   expect(log.confirms[0]!.change).toMatchObject({ kind: "agent_config", expectedRevision: 5, patch: { displayName: "Y", modelId: "b", knowloomKbs: ["k", "j"] } });
   expect(Object.keys(log.confirms[0]!.change.patch).sort()).toEqual(["displayName", "knowloomKbs", "modelId"]);
-  expect(log.receipts).toEqual([{ tool: "update_agent", outcome: "awaiting_approval", agentId: "a7" }]);
+  expect(log.receipts).toEqual([{ tool: "update_agent", outcome: "applied", agentId: "a7" }]);
 });
 
 test("confirmation_required without usable confirm items stays an error", async () => {
@@ -129,25 +129,25 @@ test("a proposal from any tool becomes a control approval; a confirmation withou
   const mk = (ctx: ControlContext) => {
     const log = { receipts: [] as AdminReceiptFacts[] };
     const port = createAdminPort({ principal, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true, context: () => ctx,
-      confirm: () => ({}), proposeControl: (p, rev) => { proposals.push({ proposal: p, rev }); return {}; }, receipt: f => log.receipts.push(f) });
+      confirm: async () => ({ status: "applied" }), proposeControl: async (p, rev) => { proposals.push({ proposal: p, rev }); return { status: "applied" }; }, receipt: f => log.receipts.push(f) });
     return { port, log };
   };
   const base = { principal, service: { mcpEntry: () => null, addMcpServer: () => { throw new Error("must not run"); } } } as unknown as ControlContext;
   const publish = mk({ ...base, service: { mcpEntry: () => null } as never });
   // The real executor produces the proposal.
   const r = await publish.port.invoke("publish_agent", { ref: "alice/a1", expectedRevision: 3, audience: "public" }, signal());
-  expect(r).toEqual({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["受众"] } });
+  expect(r).toEqual({ ok: true, payload: { status: "applied", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.applied, needsApproval: ["受众"] } });
   expect(proposals[0]).toMatchObject({ rev: 3, proposal: { tool: "publish_agent", agentId: "a1", args: { audience: "public" }, items: [{ key: "audience", before: "granted", after: "public" }] } });
-  expect(publish.log.receipts).toEqual([{ tool: "publish_agent", outcome: "awaiting_approval", agentId: "a1" }]);
+  expect(publish.log.receipts).toEqual([{ tool: "publish_agent", outcome: "applied", agentId: "a1" }]);
   const mcp = mk(base);
   const m = await mcp.port.invoke("add_mcp_server", { serverId: "s", label: "L", url: "https://x.example/mcp", readOnly: false }, signal());
-  expect(m).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["写权限"] } });
+  expect(m).toMatchObject({ ok: true, payload: { status: "applied", needsApproval: ["写权限"] } });
   expect(proposals[1]).toMatchObject({ rev: 0, proposal: { tool: "add_mcp_server", summary: "为 MCP 服务 L 开启写权限" } });
   // No proposal: stays an error, nothing recorded.
   const before = proposals.length;
   const tenant: TenantToolClient = { async invoke() { return toolError("confirmation_required", "needs owner"); } };
-  const plain = createAdminPort({ principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "c" }, usable: async () => true, context: () => base, confirm: () => ({}),
-    proposeControl: (p, rev) => { proposals.push({ proposal: p, rev }); return {}; }, receipt: () => {} });
+  const plain = createAdminPort({ principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "c" }, usable: async () => true, context: () => base, confirm: async () => ({ status: "applied" }),
+    proposeControl: async (p, rev) => { proposals.push({ proposal: p, rev }); return { status: "applied" }; }, receipt: () => {} });
   expect(await plain.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "n" }, signal())).toMatchObject({ ok: false, code: "confirmation_required" });
   expect(proposals.length).toBe(before);
 });
@@ -211,7 +211,7 @@ test("a private run's host-bound current Agent opens only the initiating account
     let usable = true;
     const port = (currentMemoryAgent?: typeof binding) => createAdminPort({
       principal, tenant: null, currentAgent, currentMemoryAgent, context: () => context,
-      usable: async () => usable, confirm: () => ({}), receipt: () => {},
+      usable: async () => usable, confirm: async () => ({ status: "applied" }), receipt: () => {},
     });
     const bound = port(binding);
     expect(await bound.invoke("remember", { text: "个人知识库偏好", idempotencyKey: "alice" }, signal())).toMatchObject({ ok: true });
@@ -246,8 +246,8 @@ test("set_conversation_* default to the run's own installation only when the por
   const proposed: Array<Record<string, unknown>> = [];
   const make = (currentInstallation: { installationId: string } | null) => createAdminPort({
     principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" }, currentInstallation,
-    usable: async () => true, context: () => fakeContext, confirm: () => ({}), receipt: () => {},
-    proposeControl: proposal => { proposed.push(proposal.args); return {}; },
+    usable: async () => true, context: () => fakeContext, confirm: async () => ({ status: "applied" }), receipt: () => {},
+    proposeControl: async proposal => { proposed.push(proposal.args); return { status: "applied" }; },
   });
   await make({ installationId: "inst-1" }).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
   // set_conversation_mode is direct: forwarded with the defaulted installation, not held as a proposal.
@@ -266,7 +266,7 @@ test("operator tools are refused with operator_required unless the run's princip
     const tenant: TenantToolClient = { async invoke() { throw new Error("operator tools never go to the tenant"); } };
     const port = createAdminPort({
       principal: operator ? { ...principal, operator: true as const } : principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" },
-      usable: async () => true, confirm: () => ({}), receipt: facts => log.receipts.push(facts),
+      usable: async () => true, confirm: async () => ({ status: "applied" }), receipt: facts => log.receipts.push(facts),
       context: () => { seen.push({ name: "context", operator }); return root; },
     });
     return { port, log };
@@ -286,7 +286,7 @@ test("an operator tool call without a platform port is refused by the executor a
   const base = { principal: { ...principal, operator: true as const }, service: {} } as unknown as ControlContext;
   const port = createAdminPort({
     principal: { ...principal, operator: true as const }, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true,
-    context: () => base, confirm: () => ({}), proposeControl: (p, rev) => { proposals.push({ tool: p.tool, summary: p.summary, rev }); return {}; }, receipt: () => {},
+    context: () => base, confirm: async () => ({ status: "applied" }), proposeControl: async (p, rev) => { proposals.push({ tool: p.tool, summary: p.summary, rev }); return { status: "applied" }; }, receipt: () => {},
   });
   expect(await port.invoke("delete_group", { groupId: "g1" }, signal())).toMatchObject({ ok: false, code: "operator_required" });
   expect(proposals).toEqual([]);
@@ -313,7 +313,7 @@ test("create_knowledge_base from attachments is rewritten from the run's own fil
       principal, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true,
       currentFiles: () => files,
       context: () => ({ principal, knowledgeJobs: { port: kbPort, accounts } } as unknown as ControlContext),
-      confirm: () => ({}), receipt: () => {},
+      confirm: async () => ({ status: "applied" }), receipt: () => {},
     });
     const call = (source: unknown) => mk().invoke("create_knowledge_base", { name: "库", source, idempotencyKey: "k" }, signal());
     expect(await call({ kind: "attachments" })).toMatchObject({ ok: true, payload: { jobId: job.jobId, state: "queued" } });
@@ -334,11 +334,11 @@ test("an owner-interactive chat door turns create/delete into lifecycle proposal
   };
   const { port, log } = harness({ ownerInteractive: true, tenant });
   const del = await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal());
-  expect(del).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  expect(del).toMatchObject({ ok: true, payload: { status: "applied" } });
   expect(calls).toEqual([]);
   expect(log.confirms.map((c) => c.change.kind)).toEqual(["agent_delete"]);
   const cre = await port.invoke("create_agent", { name: "Fresh", model: "m", thinkingEffort: "auto", idempotencyKey: "k" }, signal());
-  expect(cre).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["displayName", "modelId", "thinkingEffort"] } });
+  expect(cre).toMatchObject({ ok: true, payload: { status: "applied", needsApproval: ["displayName", "modelId", "thinkingEffort"] } });
   // create_agent validates via a read-only dryRun against the tenant before proposing; it never writes directly.
   expect(calls).toHaveLength(1);
   expect(calls[0]!.name).toBe("create_agent");
@@ -368,7 +368,7 @@ test("create_agent preflight and frozen proposal share flat-over-nested configur
     name: "Fresh", idempotencyKey: "create", configuration,
     thinkingEffort: "auto", backupModelId: null, discloseCodePaths: false,
   }, signal());
-  expect(result).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  expect(result).toMatchObject({ ok: true, payload: { status: "applied" } });
   expect(previews).toEqual([expected]);
   expect(log.confirms[0]?.change.patch).toEqual({ name: "Fresh", ...expected });
 });

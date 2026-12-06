@@ -153,7 +153,7 @@ describe("voxloom_admin rows", () => {
   test("an eligible run lists the tools in one 账号管理 line and keeps them out of the generic lists", () => {
     const { operations, input } = withAdmin(null);
     expect(operations.filter(row => isChatAdminOperation(row.op)).map(row => [row.op, row.available, row.code])).toEqual(tools.map(tool => [`${chatNamespaceOf(tool)}.${tool}`, true, null]));
-    expect(adminLine(input)).toBe("- 账号管理（以你的使用者本人账号执行）：voxloom_admin 可用 list_agents、create_agent；voxloom_knowledge 可用 create_knowledge_base、list_knowledge_jobs。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改会返回 awaiting_user_approval，由本人确认后生效。");
+    expect(adminLine(input)).toBe("- 账号管理（以你的使用者本人账号执行）：voxloom_admin 可用 list_agents、create_agent；voxloom_knowledge 可用 create_knowledge_base、list_knowledge_jobs。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改：先说明为什么需要、它会改什么，再调用工具；调用会一直等到本人确认（或确认超时）才返回真实结果，在此之前不要继续做依赖它的后续步骤。");
     const generic = selfContextSection(input).split("\n").find(line => line.startsWith("- 可用的自我管理操作"))!;
     expect(generic).not.toContain("voxloom_admin");
     expect(describeSelf(input).available_operations).toEqual(expect.arrayContaining(tools.map(tool => `${chatNamespaceOf(tool)}.${tool}`)));

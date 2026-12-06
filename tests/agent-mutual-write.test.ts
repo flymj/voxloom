@@ -54,7 +54,7 @@ function portFixture(ownerInteractive: boolean) {
     tenant: { invoke: async (principal: Record<string, unknown>, name: string, args: Record<string, unknown>) => { calls.push({ principal, name, args }); if (args.dryRun === true) return { isError: false, payload: { items: [{ key: "instructions", field: "instructions", label: "指令", action: "change", tier: "confirm", before: "old", after: "new" }] } }; return { isError: false, payload: { agentId: "a1", revision: 2 } }; } } as never,
     currentAgent: { ownerAccountId: "acc-1", agentId: "a1" },
     usable: async () => true,
-    confirm: (agentId: string) => { confirms.push(agentId); return { status: "awaiting_user_approval" }; },
+    confirm: async (agentId: string) => { confirms.push(agentId); return { status: "applied" as const }; },
     receipt: () => undefined,
     ownerInteractive,
   } as never);
