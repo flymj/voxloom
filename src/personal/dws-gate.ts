@@ -75,17 +75,23 @@ const STRICT_READ_VERBS = new Set([
   "list-groups", "list-conversations", "search-groups", "conversation-info", "list-members",
   "list-by-time", "query-send-status", "read-status", "read-list", "download-media",
   "+chat-search", "+chat-messages",
-  // Read-only shortcuts & domain queries across doc, sheet, drive, minutes, calendar, todo, contact, aisearch, aitable
+  // Read-only shortcuts & domain queries across doc, sheet, drive, minutes, calendar, todo, contact, aisearch, aitable, wiki, report, agoal, attendance
   "review", "recent", "cover", "detail", "latest", "action-items", "audio-memo", "formula-verify",
   "today", "tomorrow", "week", "busy", "suggest-time", "suggestion",
+  "agenda", "conflicts", "free", "free-slots", "my-free", "next-event", "room-find", "room-groups",
   "created-todos", "due-today", "overdue",
   "by-mobile", "dept-members", "lookup", "me", "org", "resolve-dept", "team",
   "ask", "entity", "behavior", "enterprise", "person",
+  "record-query", "role-query-user", "resolve-base", "resolve-table", "resolve-space", "url-resolve",
+  "chart-templates", "datasource-get-config", "datasource-get-fields", "datasource-list-sources", "section-list-nodes",
+  "mindmap", "speaker-insights", "report-latest",
+  "contract-fields", "report-submit-detail", "user-rules", "calculate-approve-duration",
 ]);
 
 const STRICT_READ_PREFIXES = ["list-", "get-", "search-", "query-", "view-", "show-", "read-", "find-", "fetch-", "download-", "export-", "check-", "describe-"];
-const STRICT_READ_SUFFIXES = ["-get", "-list", "-read", "-search", "-info", "-history", "-status", "-download", "-preview", "-csv"];
+const STRICT_READ_SUFFIXES = ["-get", "-list", "-read", "-search", "-info", "-history", "-status", "-download", "-preview", "-csv", "-query", "-find", "-mget"];
 const NON_READ_OVERRIDES = new Set(["show-gridline", "export-submit", "download-overwrite", "+summary"]);
+const MUTATION_TOKEN_RE = /(?:^|-)(?:set|duplicate|create|delete|remove|update|add|put|write|patch|insert|replace|rename|move|copy|clear|revert|restore|grant|share|send|reply|recall|cancel|upload|import|sync|bootstrap|dismiss|mute|hide|mark)(?:-|$)/u;
 
 const OUTBOUND_KEYWORDS = new Set([
   "send", "reply", "reply-all", "forward", "combine-forward", "forward-topic",
@@ -109,6 +115,7 @@ function isReadVerb(verb: string): boolean {
   const normalized = verb.startsWith("+") ? verb.slice(1) : verb;
   if (!normalized || NON_READ_OVERRIDES.has(normalized)) return false;
   if (STRICT_READ_VERBS.has(verb) || STRICT_READ_VERBS.has(normalized)) return true;
+  if (MUTATION_TOKEN_RE.test(normalized)) return false;
   if (STRICT_READ_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return true;
   return STRICT_READ_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
 }
@@ -236,8 +243,16 @@ export function classifyDwsCommand(argv: readonly string[]): DwsCommandClassific
     if ([
       "list-groups", "list-conversations", "list-all-conversations", "list-top-conversations",
       "list", "ls", "search", "search-groups", "search-common",
-      "conversation-info", "info", "get", "members", "list-members",
-      "+chat-search", "+chat-messages", "help",
+      "conversation-info", "info", "get", "members", "list-members", "help",
+      // Read-only `+` shortcuts documented by dingtalk-chat skills
+      "+chat-search", "+chat-messages", "+search-msg", "+at-me",
+      "+bot-find", "+bot-search", "+chat-bots",
+      "+category-list", "+category-list-conversations",
+      "+chat-list-mine", "+chat-members-get", "+chat-members-list",
+      "+conversation-info", "+conversation-list", "+conversation-list-top",
+      "+flag-list", "+messages-mget", "+messages-query-send-status",
+      "+messages-resource-download", "+messages-resource-folder",
+      "+my-groups", "+recent-conversations", "+thread-replies", "+unread-chats",
     ].includes(sub1)) {
       return { tier: "read", service, toolName, reason: "chat_read" };
     }
@@ -323,7 +338,7 @@ export function classifyDwsCommand(argv: readonly string[]): DwsCommandClassific
 
   // DING urgent messages
   if (service === "ding") {
-    if (sub1 === "message" && ["get", "list", "status", "receiver-status", "info", "help"].includes(sub2)) {
+    if (sub1 === "+receiver-status" || (sub1 === "message" && ["get", "list", "status", "receiver-status", "info", "help"].includes(sub2))) {
       return { tier: "read", service, toolName, reason: "ding_read" };
     }
     return { tier: "outbound_send", service, toolName, reason: "ding_outbound" };
@@ -344,7 +359,7 @@ export function classifyDwsCommand(argv: readonly string[]): DwsCommandClassific
       return { tier: "outbound_send", service, toolName, reason: "mail_outbound" };
     }
     const leaf = sub3 || sub2 || sub1;
-    if (isReadVerb(leaf) || leaf === "verify") {
+    if (isReadVerb(leaf) || ["verify", "+message", "+messages", "+thread"].includes(leaf)) {
       return { tier: "read", service, toolName, reason: "mail_read" };
     }
     return { tier: "workspace_write", service, toolName, reason: "mail_workspace_write" };
