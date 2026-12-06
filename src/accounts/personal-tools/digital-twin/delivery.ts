@@ -60,6 +60,7 @@ export class TwinDelivery {
   private readonly sender:Sender;
   private stopped = false;
   private readonly work = new Set<Promise<unknown>>();
+  private readonly sendingDrafts = new Map<string, Promise<TwinDraft>>();
   private readonly instanceSends = new Map<string,Set<Promise<unknown>>>();
   private readonly invocation = new AsyncLocalStorage<{token?:string}>();
   readonly permits:TwinSendPermitSource;
@@ -242,13 +243,20 @@ export class TwinDelivery {
     },()=>taskIds);
   }
   private send(draft:TwinDraft):Promise<TwinDraft> {
+    // Coalesce concurrent sends of the same draft (e.g. decide() racing with tick()'s resumePending()
+    // while card delivery retries), so a second caller never sees status='sending' and fails the draft.
+    const existing = this.sendingDrafts.get(draft.id);
+    if (existing) return existing;
     const pending=this.sendInternal(draft).then(result=>{
       this.notifyDraft(result);
       if(result.kind===undefined&&(result.status==="sent"||result.status==="accepted")){
         try { this.store.recordAnswerContext(result.taskId,result.authority,result.text,this.now()); } catch { /* context continuity is best-effort; delivery already succeeded */ }
       }
       return result;
+    }).finally(() => {
+      if (this.sendingDrafts.get(draft.id) === pending) this.sendingDrafts.delete(draft.id);
     }),authority=draft.authority,twinId=authority.version===2?authority.twinId:authority.version===undefined&&authority.twinId===undefined&&this.store.legacyAuthorityOwned(authority.identity.ownerAccountId,draft.taskId,authority.groupId)?this.store.legacyDefaultId(authority.identity.ownerAccountId)??undefined:undefined;
+    this.sendingDrafts.set(draft.id, pending);
     if(twinId){const sends=this.instanceSends.get(twinId)??new Set<Promise<unknown>>();sends.add(pending);this.instanceSends.set(twinId,sends);void pending.then(()=>{sends.delete(pending);if(!sends.size)this.instanceSends.delete(twinId);},()=>{sends.delete(pending);if(!sends.size)this.instanceSends.delete(twinId);});}
     return pending;
   }

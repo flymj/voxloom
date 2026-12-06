@@ -1116,16 +1116,37 @@ export class GroupService implements BlobService {
     const agentKind = state.members.find(member => member.ref.kind === "agent" && sameAgent(member.ref, agent))?.agentKind;
     const prepared = await this.#prepareTurn(accountId, groupId, state, events, agent, triggerSeq, grant.body.upToSeq, controls.files, grant.body.reason);
     if (this.#closed) return;
-    let runId: string;
-    try {
-      ({ runId } = await this.#options.turns.start({ accountId, agent, input: prepared.input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq,
-        ...(agentKind === undefined ? {} : { agentKind }),
-        ...(prepared.images.length === 0 ? {} : { images: prepared.images }), ...(prepared.files.length === 0 ? {} : { files: prepared.files }) }));
-    } catch (error) {
-      if (error instanceof TurnRefused) end(error.outcome, error.reason, error.detail);
-      else end("failed", "start_failed");
-      return;
+    let runId: string | null = null;
+    const startInput = {
+      accountId, agent, input: prepared.input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq,
+      ...(agentKind === undefined ? {} : { agentKind }),
+      ...(prepared.images.length === 0 ? {} : { images: prepared.images }), ...(prepared.files.length === 0 ? {} : { files: prepared.files }),
+    };
+    // A prior turn in this same group lane that just timed out or was cancelled may still be settling inside the
+    // executor for a short moment. Retry briefly on `conversation_busy` so the queued turn is not lost needlessly.
+    const pollStep = Math.max(5, this.#options.pollMs ?? 100);
+    const busyDeadline = Date.now() + Math.min(5_000, Math.max(100, pollStep * 30));
+    for (;;) {
+      try {
+        ({ runId } = await this.#options.turns.start(startInput));
+        break;
+      } catch (error) {
+        if (error instanceof TurnRefused && error.reason === "conversation_busy" && Date.now() < busyDeadline && !this.#closed) {
+          if (this.#gone(groupId, agent)) {
+            state = this.#store.state(groupId);
+            if (state !== null && !state.deleted) end("cancelled", "removed");
+            return;
+          }
+          if (this.#stoppedSince(groupId, grant.seq)) { end("cancelled", "stopped"); return; }
+          await Bun.sleep(pollStep);
+          continue;
+        }
+        if (error instanceof TurnRefused) end(error.outcome, error.reason, error.detail);
+        else end("failed", "start_failed");
+        return;
+      }
     }
+    if (runId === null) { end("failed", "start_failed"); return; }
     const waitKey = `${groupId}|${grant.seq}`;
     let deadline = Date.now() + (this.#options.turnTimeoutMs ?? GROUP_TURN_TIMEOUT_MS);
     let cursor = 0;

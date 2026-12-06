@@ -56,7 +56,7 @@ test('definitive and ambiguous creation failures are terminal for the card', asy
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('progress is throttled by time and by an unchanged projection', async () => {
+test('progress is throttled by time and by unchanged coarse content; advances only on stage changes', async () => {
   const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
   let events: LoggedEvent[] = [event(1, { kind: 'stage', code: 'tool_batch' })];
   try {
@@ -64,25 +64,34 @@ test('progress is throttled by time and by an unchanged projection', async () =>
     now = 4_000;
     await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
     expect(port.updates).toHaveLength(1);
-    expect(port.updates[0]).toMatchObject({ flowStatus: 2 });
-    expect(port.updates[0]!.content).toContain('正在处理第 1 步');
+    expect(port.updates[0]).toMatchObject({ flowStatus: 2, content: '已收到，正在处理…\n正在查阅相关消息与资料…' });
     expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 1, updatedAt: 4_000 });
     now = 4_500;
     await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
     expect(port.updates).toHaveLength(1);
-    now = 7_000;
-    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
-    expect(port.updates).toHaveLength(1);
+    // Additional tool steps in the same coarse phase must NOT send redundant card updates.
     events = [...events, event(2, { kind: 'body.commit', outputId: 'o', text: '正在读取提交记录', purpose: 'progress' })];
     now = 10_000;
     await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
+    expect(port.updates).toHaveLength(1);
+    // Entering reply_started advances cleanly to line 3 (append-only).
+    events = [...events, event(3, { kind: 'stage', code: 'reply_started' })];
+    now = 15_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
     expect(port.updates).toHaveLength(2);
-    expect(port.updates[1]!.content).toContain('正在读取提交记录');
-    expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2 });
+    expect(port.updates[1]!.content).toBe('已收到，正在处理…\n正在查阅相关消息与资料…\n正在整理回复…');
+    // Entering awaiting_approval updates line 3 once cleanly, and skips once pending/sending.
+    now = 20_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), draftStatusForTask: () => 'awaiting_approval', now: () => now });
+    expect(port.updates).toHaveLength(3);
+    expect(port.updates[2]!.content).toBe('已收到，正在处理…\n正在查阅相关消息与资料…\n回复草稿已生成，等待主人确认后发送。');
+    now = 25_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), draftStatusForTask: () => 'pending', now: () => now });
+    expect(port.updates).toHaveLength(3);
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('host trace supplies the card with human progress', async () => {
+test('host trace supplies the card with compact coarse progress', async () => {
   const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
   const steps = [
     { seq: 1, kind: 'task.admitted', title: '任务已接收' },
@@ -93,7 +102,7 @@ test('host trace supplies the card with human progress', async () => {
     now = 4_000;
     await refreshTwinCards({ cards, port, identity, owner, taskTracePage: () => ({ steps }), taskEventsPage: () => ({ events: [] }), now: () => now });
     expect(port.updates).toHaveLength(1);
-    expect(port.updates[0]!.content.split('\n')[0]).toBe('正在搜索：CUDA EGM');
+    expect(port.updates[0]!.content).toBe('已收到，正在处理…\n正在查阅相关消息与资料…');
     expect(port.updates[0]!.flowStatus).toBe(2);
     expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2 });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
@@ -222,7 +231,7 @@ test('a trace longer than one page is read through its cursor up to the cap', as
     await refreshTwinCards({ cards, port, identity, owner, taskTracePage: page, now: () => now });
     expect(calls).toEqual([[0, 1_000], [1_000, 1_000], [2_000, 1_000]]);
     expect(port.updates).toHaveLength(1);
-    expect(port.updates[0]!.content.split('\n')[0]).toBe('正在查看文件：last.md');
+    expect(port.updates[0]!.content).toBe('已收到，正在处理…\n正在查阅相关消息与资料…');
     expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2_500 });
     const endless = (_u: string, _t: string, after: number, limit: number) => ({ steps: Array.from({ length: limit }, (_, i) => ({ seq: after + i + 1, kind: 'run.started', title: 't' })) as never, nextAfter: after + limit, hasMore: true });
     expect(readTwinTrace(endless, owner, 'task-1')).toHaveLength(5_000);

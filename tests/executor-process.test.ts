@@ -761,6 +761,29 @@ test("foreground chat can dispatch while an Agent exchange is still running", as
   } finally { slow.hold = false; }
 }, 120_000);
 
+test("the same Agent runs concurrently across direct chat, multiple Flybots groups, and separate threads without workspace_busy", async () => {
+  const { personalWorkspaceScope } = await import("../src/accounts/personal-tools/workspace-scope.ts");
+  const slow = { hold: true };
+  const f = await fixture({ script: [], slow });
+  const base = { accountId: "owner", agent: { ownerAccountId: "owner", agentId: "agent", revision: 1 }, installation: null };
+  const dispatch = (source: Parameters<typeof personalWorkspaceScope>[0]["source"], key: string) => f.server.dispatchRun({
+    input: f.input({ requestedCapabilities: ["read", "write"] }),
+    personal: f.personal(),
+    session: { key },
+    workspace: personalWorkspaceScope({ ...base, source }),
+  });
+  try {
+    const direct = await dispatch({ provider: "mcp", connectionScope: "mcp:owner", conversationId: "api:agent.agent", messageId: "m1" }, "1".repeat(64));
+    const groupA = await dispatch({ provider: "mcp", connectionScope: "mcp:owner", conversationId: "api:group.GROUP_A.0123abcd", messageId: "m2", groupChat: { groupId: "GROUP_A", grantSeq: 1 } }, "2".repeat(64));
+    const groupB = await dispatch({ provider: "mcp", connectionScope: "mcp:owner", conversationId: "api:group.GROUP_B.0123abcd", messageId: "m3", groupChat: { groupId: "GROUP_B", grantSeq: 1 } }, "3".repeat(64));
+    const thread2 = await dispatch({ provider: "mcp", connectionScope: "mcp:owner", conversationId: "api:thread-2", messageId: "m4" }, "4".repeat(64));
+    await until(() => f.llm.log.requests >= 4);
+    slow.hold = false;
+    const finals = await Promise.all([direct, groupA, groupB, thread2].map(run => finalOf(f, run.runRef)));
+    expect(finals.map(item => item.status)).toEqual(["completed", "completed", "completed", "completed"]);
+  } finally { slow.hold = false; }
+}, 120_000);
+
 test("a parked question releases its workspace lease and resume reacquires it", async () => {
   const slow = { hold: false };
   const f = await fixture({ script: [], slow, bySession: {

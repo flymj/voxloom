@@ -132,6 +132,18 @@ export interface AgentApiTwinDraftSummary {
   expiresAt: number;
 }
 
+export interface AgentApiTwinActiveRunSummary {
+  taskId: string;
+  twinId: string;
+  twinName: string;
+  agentId: string;
+  groupId: string;
+  groupName: string;
+  replyMode: "approval" | "automatic";
+  stage: string;
+  startedAt: number | null;
+}
+
 export interface AgentApiOptions {
   publicDraft?(ownerAccountId: string, agentId: string, message: string, signal: AbortSignal): Promise<{ text: string }>;
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
@@ -143,6 +155,7 @@ export interface AgentApiOptions {
   /** Owner-scoped Digital Twin reply drafts (`GET /twin-drafts`, `POST /twin-drafts/:id/decide`). */
   twinDrafts?: {
     list(owner: string): Promise<AgentApiTwinDraftSummary[]>;
+    listActive?(owner: string): Promise<AgentApiTwinActiveRunSummary[]>;
     decide(owner: string, id: string, input: { revision: number; digest: string; decision: "approve" | "reject"; text?: string | undefined }): Promise<AgentApiTwinDraftSummary>;
   };
   marketplace?: {
@@ -517,8 +530,12 @@ export class AgentApiHttp {
         const owned = this.options.context(principal).ownedAgents?.() ?? [];
         const nameByAgent = new Map(owned.map(a => [a.agentId, a.displayName]));
         const raw = await this.options.twinDrafts.list(principal.userId);
+        const rawActive = this.options.twinDrafts.listActive ? await this.options.twinDrafts.listActive(principal.userId) : [];
         const filtered = statusFilter ? raw.filter(d => d.status === statusFilter) : raw;
-        return json({ drafts: filtered.map(d => ({ ...d, agentName: nameByAgent.get(d.agentId) ?? d.twinName })) });
+        return json({
+          drafts: filtered.map(d => ({ ...d, agentName: nameByAgent.get(d.agentId) ?? d.twinName })),
+          active: rawActive.map(a => ({ ...a, agentName: nameByAgent.get(a.agentId) ?? a.twinName })),
+        });
       }
       if (head === "twin-drafts" && rest.length === 3 && action === "decide") {
         allow("POST");

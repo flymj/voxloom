@@ -508,3 +508,29 @@ test("an expired draft still allows its completed task to be acknowledged after 
     expect(acks).toBe(2);await delivery.drain();
   } finally {f.close();}
 });
+
+test("concurrent resumePending during decide() send coalesces instead of failing with twin_send_not_authorized", async () => {
+  const f=fixture("approval");
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};
+  let sends=0,release!:()=>void,started!:()=>void;
+  const gate=new Promise<void>(r=>{release=r;}),entered=new Promise<void>(r=>{started=r;});
+  const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},permits=>({send:async(identity,input)=>{
+    sends++;started();await gate;
+    const permit=permits.acquire({identity,input});
+    if(!permit?.isCurrent())return {status:"failed",reason:"twin_send_not_authorized"};
+    return {status:"accepted",messageId:"out"};
+  }}));
+  try {
+    const draft=(await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!;
+    expect(draft.status).toBe("awaiting_approval");
+    const approve=delivery.decide("owner",draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"});
+    await entered;
+    const concurrentResume=delivery.resumePending("owner",draft.id);
+    release();
+    const [a,b]=await Promise.all([approve,concurrentResume]);
+    expect(sends).toBe(1);
+    expect(a.status).toBe("accepted");
+    expect(b.status).toBe("accepted");
+    await delivery.drain();
+  } finally {release();f.close();}
+});

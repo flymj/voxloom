@@ -19,4 +19,4 @@ export type { ScheduleCommand, ScheduleDetail, ScheduleTiming, WatchInfo, WatchM
 export type { MarketplaceSkillInstallInput, MarketplaceSkillInstallResult, MarketplaceSkillPackage, MarketplaceSkillSearch, MarketplaceSkillSearchInput } from "./types.ts";
 
 export type { DutyAction, DutyGroup, DutyPatch, DutyProfile, DutyResult, DutyTwin, UnavailableDutyOrganization } from "./dingtalk-duties.ts";
-export type { TwinDraftDecisionInput, TwinDraftInfo, TwinDraftStatus } from "./types.ts";
+export type { TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, TwinDraftStatus } from "./types.ts";

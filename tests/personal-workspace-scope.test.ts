@@ -68,3 +68,26 @@ test('digital twin snapshots partition workspaces without changing legacy identi
   expect(scope({ source: { ...twinSource, digitalTwin: { ...digitalTwin, knowledge: snapshot('c'.repeat(64)) } }, installation: null })).not.toEqual(first);
   expect(scope({ source: { ...twinSource, messageId: 'm2', digitalTwin: { ...digitalTwin, knowledge: snapshot('b'.repeat(64)) } }, installation: null })).toEqual(first);
 });
+
+test('Flybots group chats and separate Agent API conversations get isolated persistent workspaces while preserving the default personal thread', () => {
+  const web = { provider: 'web' as const, connectionScope: 'web:account', conversationId: 'account', messageId: '1' };
+  const mainThread = { provider: 'mcp' as const, connectionScope: 'mcp:account', conversationId: 'api:agent.agent', messageId: 'm1' };
+  const otherThread = { provider: 'mcp' as const, connectionScope: 'mcp:account', conversationId: 'api:thread-2', messageId: 'm1' };
+  const groupA1 = { provider: 'mcp' as const, connectionScope: 'mcp:account', conversationId: 'api:group.GROUP_A.11111111', messageId: 'm1', groupChat: { groupId: 'GROUP_A', grantSeq: 1 } };
+  const groupA2 = { provider: 'mcp' as const, connectionScope: 'mcp:account', conversationId: 'api:group.GROUP_A.11111111', messageId: 'm2', groupChat: { groupId: 'GROUP_A', grantSeq: 2 } };
+  const groupB = { provider: 'mcp' as const, connectionScope: 'mcp:account', conversationId: 'api:group.GROUP_B.11111111', messageId: 'm1', groupChat: { groupId: 'GROUP_B', grantSeq: 1 } };
+
+  const personal = scope({ source: web, installation: null });
+  const mainScope = scope({ source: mainThread, installation: null });
+  const otherScope = scope({ source: otherThread, installation: null });
+  const groupAScope = scope({ source: groupA1, installation: null });
+  const groupBScope = scope({ source: groupB, installation: null });
+
+  // Main long-term direct thread preserves the legacy personal root.
+  expect(mainScope).toEqual(personal);
+  // Same group persists across turns/grants, independent of messageId/grantSeq.
+  expect(scope({ source: groupA2, installation: null })).toEqual(groupAScope);
+  // Direct chat, Group A, Group B, and another direct thread never collide with one another.
+  const keys = new Set([mainScope.contextKey, otherScope.contextKey, groupAScope.contextKey, groupBScope.contextKey]);
+  expect(keys.size).toBe(4);
+});

@@ -39,22 +39,31 @@ test("failed task collapses to a safe failure line", () => {
 const tool = (seq: number, name: string, args: Record<string, unknown>) => ({ seq, kind: "model.tool.request.completed", title: "工具请求", detail: { projected_tool_name: name, arguments: args } });
 const text = (seq: number, value: string) => ({ seq, kind: "model.text", title: "文本", detail: { text: value } });
 
-test("a usable model note is the headline and earlier beats are the recent list", () => {
+test("running trace produces a compact append-only 3-line overview without leaking internal tool chatter", () => {
   const steps = [
     { seq: 1, kind: "task.admitted", title: "任务已接收" },
     { seq: 2, kind: "run.started", title: "运行开始" },
-    text(3, "我先查一下 CUDA 的最新资料。"),
+    text(3, "命令行能用了，我先查一下 CUDA 的最新资料。"),
     tool(4, "web_search", { query: "CUDA EGM" }),
-    text(5, "资料找到了，我再核对一下文档。"),
+    text(5, "文档快捷入口被门禁拦了，我换标准只读命令再试一次。"),
     tool(6, "web_fetch", { url: "https://docs.nvidia.com/cuda/secret-path" }),
   ] as never;
-  const result = projectTwinTrace({ steps, lastSeq: 0 });
-  expect(result).toMatchObject({ title: "思考中", flowStatus: 2, lastSeq: 6 });
-  expect(result.content.split("\n")).toEqual(["资料找到了，我再核对一下文档。", "", "- 开始处理", "- 我先查一下 CUDA 的最新资料。"]);
-  expect(result.content).not.toContain("secret-path");
+  const working = projectTwinTrace({ steps, lastSeq: 0 });
+  expect(working).toMatchObject({ title: "思考中", flowStatus: 2, lastSeq: 6 });
+  expect(working.content.split("\n")).toEqual(["已收到，正在处理…", "正在查阅相关消息与资料…"]);
+  expect(working.content).not.toContain("secret-path");
+  expect(working.content).not.toContain("门禁");
+
+  const wrapping = projectTwinTrace({ steps: [...steps, { seq: 7, kind: "run.completed", title: "完成" }] as never, lastSeq: 0 });
+  expect(wrapping.content.split("\n")).toEqual(["已收到，正在处理…", "正在查阅相关消息与资料…", "正在整理回复…"]);
+  expect(wrapping.content.startsWith(working.content + "\n")).toBe(true);
+
+  const awaiting = projectTwinTrace({ steps, lastSeq: 0, awaitingApproval: true });
+  expect(awaiting.title).toBe("待确认发送");
+  expect(awaiting.content.split("\n")).toEqual(["已收到，正在处理…", "正在查阅相关消息与资料…", "回复草稿已生成，等待主人确认后发送。"]);
 });
 
-test("without a usable note the headline is derived and merges counts", () => {
+test("tool-only runs stay high-level and never expose file paths or command counts", () => {
   const steps = [
     { seq: 1, kind: "task.admitted", title: "任务已接收" },
     tool(2, "web_search", { query: "同一个问题" }),
@@ -64,13 +73,10 @@ test("without a usable note the headline is derived and merges counts", () => {
   ];
   const result = projectTwinTrace({ steps: steps as never, lastSeq: 0 });
   expect(result.flowStatus).toBe(2);
-  expect(result.content.split("\n")[0]).toBe("正在查看文件：report.md");
-  expect(result.content).toContain("- 搜索了 1 次");
-  expect(result.content).toContain("查阅了 2 个网页");
+  expect(result.content.split("\n")).toEqual(["已收到，正在处理…", "正在查阅相关消息与资料…"]);
   expect(result.content).not.toContain("/Users/owner");
-  const web = projectTwinTrace({ steps: steps.slice(0, 4) as never, lastSeq: 0 });
-  expect(web.content.split("\n")[0]).toBe("已查阅 1 个网页，正在看 docs.nvidia.com");
-  expect(web.content).not.toContain("secret-path");
+  expect(result.content).not.toContain("secret-path");
+  expect(result.content).not.toContain("report.md");
 });
 
 test("only the received line keeps flowStatus 1", () => {
@@ -78,7 +84,7 @@ test("only the received line keeps flowStatus 1", () => {
   expect(projectTwinTrace({ steps: [], lastSeq: 0 })).toMatchObject({ flowStatus: 1, content: "已收到，正在处理…", lastSeq: 0 });
 });
 
-test("event-log fallback uses the same narration", () => {
+test("event-log fallback uses the same compact 3-line progress", () => {
   const events = [
     { readSeq: 1, at: 1, source: { taskId: "t", runRound: 1, sourceSeq: 1 }, event: { kind: "stage", code: "run_started" } },
     { readSeq: 2, at: 2, source: { taskId: "t", runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "p1", purpose: "progress", text: "我先看看仓库。" } },
@@ -86,7 +92,7 @@ test("event-log fallback uses the same narration", () => {
   ] as never;
   const result = projectTwinCard({ events, lastSeq: 0, finalText: null, failed: false });
   expect(result).toMatchObject({ flowStatus: 2, lastSeq: 3 });
-  expect(result.content.split("\n")[0]).toBe("我先看看仓库。");
+  expect(result.content.split("\n")).toEqual(["已收到，正在处理…", "正在查阅相关消息与资料…"]);
 });
 
 test("trace progress redacts secrets, drops unusable notes and stays within the byte cap", () => {
