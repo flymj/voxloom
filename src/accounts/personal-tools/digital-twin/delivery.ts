@@ -66,9 +66,14 @@ export class TwinDelivery {
   constructor(private readonly store:TwinStore,private readonly consumer:TwinDeliveryConsumer,
     private readonly authority:TwinDeliveryAuthorityPort, makeSender:(source:TwinSendPermitSource)=>Sender,
     private readonly now:()=>number = Date.now,
-    private readonly ownerReceipt:(userId:string,taskId:string,key:string)=>OwnerMessageReceipt|null = ()=>null) {
+    private readonly ownerReceipt:(userId:string,taskId:string,key:string)=>OwnerMessageReceipt|null = ()=>null,
+    private readonly onDraftChanged?: (owner: string, draft: TwinDraft) => void) {
     this.permits = Object.freeze({ acquire: ({identity,input}:{identity:TwinIdentity;input:TwinSendInput}) => this.acquire(identity,input) });
     this.sender = makeSender(this.permits);
+  }
+  private notifyDraft(draft: TwinDraft | null | undefined): void {
+    if (!draft || !this.onDraftChanged) return;
+    try { this.onDraftChanged(draft.authority.identity.ownerAccountId, draft); } catch { /* observation only */ }
   }
   private track<T>(operation:()=>Promise<T>,taskIds?:()=>Iterable<string>):Promise<T> {
     if(this.stopped) return Promise.reject(Error("twin_delivery_stopped"));
@@ -82,7 +87,7 @@ export class TwinDelivery {
     return draft.expiresAt > this.now() && this.authorized(draft);
   }
   private authorized(draft:TwinDraft):boolean {
-    try { return draft.kind === "resource_notice" ? this.store.noticeCurrent(draft) && this.authority.isNoticeCurrent?.(draft) === true : this.store.deliveryCurrent(draft) && this.authority.isCurrent(draft.taskId) && this.authority.isResultCurrent(draft.taskId,draft.digest); } catch { return false; }
+    try { return draft.kind === "resource_notice" ? this.store.noticeCurrent(draft) && this.authority.isNoticeCurrent?.(draft) === true : this.store.deliveryCurrent(draft) && this.authority.isCurrent(draft.taskId) && this.authority.isResultCurrent(draft.taskId,draft.sourceDigest ?? draft.digest); } catch { return false; }
   }
   private async refreshed(draft:TwinDraft):Promise<boolean> {
     if (draft.kind === "resource_notice" || this.authority.refresh === undefined) return true;
@@ -152,6 +157,7 @@ export class TwinDelivery {
       if(!await this.refreshed(draft) || !this.authorized(draft)) {this.cancelPending(taskId);throw Error("twin_authority_changed");}
       if(prior && draft.expiresAt<=at && (draft.status==="pending" || draft.status==="awaiting_approval")) draft=this.store.transitionDelivery(draft.id,draft.revision,draft.status,"expired",at) ?? this.store.deliveryDraft(draft.id)!;
       draft=this.store.insertDelivery(draft);
+      if (draft.status === "awaiting_approval") this.notifyDraft(draft);
       this.store.recordTwinResult(taskId,"completed",actual.reason ?? null,at);
       try { await this.consumer.complete(active.conversationId,taskId,"completed"); }
       catch(error) { if(!this.valid(draft)) this.cancelPending(taskId); throw error; }
@@ -185,18 +191,27 @@ export class TwinDelivery {
     const draft=this.store.deliveryForTask(taskId);
     if(draft && (draft.status==="pending" || draft.status==="awaiting_approval")) this.store.transitionDelivery(draft.id,draft.revision,draft.status,"cancelled",this.now());
   }
-  decide(owner:string,id:string,input:{revision:number;digest:string;decision:"approve"|"reject"}):Promise<TwinDraft> {
+  decide(owner:string,id:string,input:{revision:number;digest:string;decision:"approve"|"reject";text?:string|undefined}):Promise<TwinDraft> {
     let taskId:string|undefined;
     return this.track(async()=>{
       const draft=this.store.deliveryDraft(id);
       if(!draft || draft.authority.identity.ownerAccountId!==owner || draft.status!=="awaiting_approval" || draft.revision!==input.revision || draft.digest!==input.digest || !["approve","reject"].includes(input.decision)) throw Error("twin_decision_conflict");
       taskId=draft.taskId;
+      let edit: { text: string; digest: string; sourceDigest: string } | undefined;
+      if (input.decision === "approve" && input.text !== undefined && input.text !== draft.text) {
+        if (draft.kind === "resource_notice") throw Error("twin_decision_conflict");
+        if (typeof input.text !== "string" || input.text.trim() === "" || input.text.length > 40_000) throw Error("twin_draft_text_invalid");
+        edit = { text: input.text, digest: hash(input.text), sourceDigest: draft.sourceDigest ?? draft.digest };
+      }
       if(draft.expiresAt<=this.now() || (input.decision === "approve" && !await this.refreshed(draft)) || !this.valid(draft)) {
         const next=this.store.transitionDelivery(id,draft.revision,draft.status,draft.expiresAt<=this.now()?"expired":"cancelled",this.now());
-        if(!next) throw Error("twin_decision_conflict");return next;
+        if(!next) throw Error("twin_decision_conflict");
+        this.notifyDraft(next);
+        return next;
       }
-      const next=this.store.transitionDelivery(id,draft.revision,draft.status,input.decision==="reject"?"rejected":"pending",this.now());
+      const next=this.store.transitionDelivery(id,draft.revision,draft.status,input.decision==="reject"?"rejected":"pending",this.now(),undefined,undefined,edit);
       if(!next) throw Error("twin_decision_conflict");
+      this.notifyDraft(next);
       return next.status==="pending"?this.send(next):next;
     },()=>taskId===undefined?[]:[taskId]);
   }
@@ -219,12 +234,16 @@ export class TwinDelivery {
         if(identity && JSON.stringify(draft.authority.identity)!==JSON.stringify(identity))continue;
         taskIds.add(draft.taskId);
         const target=draft.expiresAt<=this.now()?"expired":!await this.refreshed(draft) || !this.valid(draft)?"cancelled":null;
-        if(target) this.store.transitionDelivery(draft.id,draft.revision,draft.status,target,this.now());
+        if(target) {
+          const updated = this.store.transitionDelivery(draft.id,draft.revision,draft.status,target,this.now());
+          this.notifyDraft(updated);
+        }
       }
     },()=>taskIds);
   }
   private send(draft:TwinDraft):Promise<TwinDraft> {
     const pending=this.sendInternal(draft).then(result=>{
+      this.notifyDraft(result);
       if(result.kind===undefined&&(result.status==="sent"||result.status==="accepted")){
         try { this.store.recordAnswerContext(result.taskId,result.authority,result.text,this.now()); } catch { /* context continuity is best-effort; delivery already succeeded */ }
       }

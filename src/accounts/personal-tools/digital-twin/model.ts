@@ -32,6 +32,8 @@ export type TwinDraftStatus = "pending" | "awaiting_approval" | "sending" | "acc
 export interface TwinDraft {
   kind?: "resource_notice";
   id: string; taskId: string; authority: TwinDeliveryAuthority; text: string; digest: string;
+  /** Original task result SHA-256 preserved when the owner edits a draft before approving & sending. */
+  sourceDigest?: string;
   revision: number; status: TwinDraftStatus; createdAt: number; updatedAt: number;
   expiresAt: number; idempotencyKey: string; receipt?: { status: "accepted" | "sent" | "failed" | "unknown"; messageId?: string; reason?: string };
 }

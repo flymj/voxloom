@@ -83,7 +83,7 @@ export const EXECUTOR_METHODS = Object.freeze({
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
-  nativeCli: "personal.nativeCli", pluginExecute: "plugins.execute",
+  nativeCli: "personal.nativeCli", dwsGate: "personal.dwsGate", pluginExecute: "plugins.execute",
   readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config", trace: "run.trace",
   events: "run.events",
   followupRouted: "run.followupRouted",
@@ -325,6 +325,11 @@ export const linkSchemas = {
     argv: z.array(z.string().max(NATIVE_CLI_MAX_ARG_BYTES).refine(arg => !nativeCliArgTooLong(arg))).max(NATIVE_CLI_MAX_ARGV_COUNT)
       .refine(args => joinedArgvBytes(args) <= NATIVE_CLI_MAX_JOINED_ARGV_BYTES),
   }).strict(),
+  dwsGateParams: z.object({
+    runRef, stdinBase64: nativeCliStdinSchema.optional(),
+    argv: z.array(z.string().max(NATIVE_CLI_MAX_ARG_BYTES).refine(arg => !nativeCliArgTooLong(arg))).max(NATIVE_CLI_MAX_ARGV_COUNT)
+      .refine(args => joinedArgvBytes(args) <= NATIVE_CLI_MAX_JOINED_ARGV_BYTES),
+  }).strict(),
   nativeCliResult: z.object({
     status: z.enum(NATIVE_CLI_STATUSES),
     stdout: z.string().max(NATIVE_CLI_MAX_OUTPUT_BYTES), stderr: z.string().max(NATIVE_CLI_MAX_OUTPUT_BYTES),
@@ -517,6 +522,11 @@ export interface ExecutorLinkServerOptions {
    */
   nativeCli?: (
     trustedRun: { runRef: string }, cli: "dws" | "a1" | "gh", argv: string[],
+    ctx: { signal: AbortSignal; stdinBase64?: string },
+  ) => Promise<{ status: "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending"; stdout: string; stderr: string; returncode: number | null; truncated: boolean; reason: string | null }>;
+  /** Parent-owned physical DWS gate for personal `--host-env` runs (works alongside skill-only plugin snapshots). */
+  dwsGate?: (
+    trustedRun: { runRef: string }, argv: string[],
     ctx: { signal: AbortSignal; stdinBase64?: string },
   ) => Promise<{ status: "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending"; stdout: string; stderr: string; returncode: number | null; truncated: boolean; reason: string | null }>;
   /** Fresh LLM-proxy token and the proxy's current loopback origin; called on every `model.token` request. */
@@ -1150,6 +1160,23 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (options.nativeCli === undefined) throw new Error("personal_native_cli_failed");
         try {
           const result = await options.nativeCli({ runRef: p.runRef }, p.cli, p.argv, { signal: ctx.signal, ...(p.stdinBase64===undefined?{}:{stdinBase64:p.stdinBase64}) });
+          return linkSchemas.nativeCliResult.parse(result);
+        } catch (error) {
+          if (error instanceof Error && error.message === "personal_native_cli_failed") throw error;
+          throw new Error("personal_native_cli_failed");
+        }
+      },
+    });
+    channel.register(PARENT_METHODS.dwsGate, {
+      params: linkSchemas.dwsGateParams, result: linkSchemas.nativeCliResult,
+      codes: ["personal_binding_invalid", "personal_native_cli_failed"],
+      async handler(p, ctx) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null) throw new Error("personal_native_cli_failed");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new Error("personal_native_cli_failed");
+        if (options.dwsGate === undefined) throw new Error("personal_native_cli_failed");
+        try {
+          const result = await options.dwsGate({ runRef: p.runRef }, p.argv, { signal: AbortSignal.any([ctx.signal, entry.machineAbort.signal]), ...(p.stdinBase64 === undefined ? {} : { stdinBase64: p.stdinBase64 }) });
           return linkSchemas.nativeCliResult.parse(result);
         } catch (error) {
           if (error instanceof Error && error.message === "personal_native_cli_failed") throw error;

@@ -743,6 +743,7 @@ export async function startAdminConsole(options: {
   sshA2aIngress?: PersonalA2aIngress & { ownerId: string };
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
+  dwsGateHostEnv?: Readonly<Record<string, string | undefined>>;
   nativeDws?: import("../personal/native-dws-pin.ts").PersonalDwsPin;
   /** Serve the built-in browser Console/Workbench Web UI (`false` via `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1`). */
   serveWebUi?: boolean;
@@ -1457,6 +1458,7 @@ export async function startAdminConsole(options: {
         ...(options.nativeDws && options.hostEnvironment?.mode === "host" && options.registration === "closed" ? { nativeDws: options.nativeDws } : {}),
         nativeCliMultiUser: process.env.VOXLOOM_NATIVE_CLI_MULTI_USER === "1",
         ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
+        ...(options.dwsGateHostEnv === undefined ? {} : { dwsGateHostEnv: options.dwsGateHostEnv }),
         // Otherwise preserve the sole enabled account pin.
         nativeCliOwner: () => {
           const enabled = registry.accounts().listUsers().filter(user => user.enabled);
@@ -2485,8 +2487,18 @@ export async function startAdminConsole(options: {
       groupLinkHandler = createGroupLinkHandler(groups);
       const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
       const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;
+      const activeTwinHost = twinHost;
+      if (activeTwinHost) {
+        activeTwinHost.setDraftObserver((owner, draft) => agentEvents.publish(owner, { type: "twin.draft", draftId: draft.id, status: draft.status }));
+      }
       accountContext.agentApi = new AgentApiHttp({
-        ...(twinHost ? { dingTalkDuties: twinHost.instanceHttp.agentDuties } : {}),
+        ...(activeTwinHost ? {
+          dingTalkDuties: activeTwinHost.instanceHttp.agentDuties,
+          twinDrafts: {
+            list: (owner) => activeTwinHost.allDrafts(owner),
+            decide: (owner, id, input) => activeTwinHost.decideAny(owner, id, input),
+          },
+        } : {}),
         publicDraft: createPublicDraft({
           load: (ownerAccountId, agentId) => {
             if (!agentResolver?.ownsAgent(ownerAccountId, agentId)) return null;
@@ -2623,6 +2635,7 @@ export async function startAdminConsole(options: {
         service,
         context: principal => baseContextFor(principal),
         ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
+        ...(options.dwsGateHostEnv === undefined ? {} : { dwsGateHostEnv: options.dwsGateHostEnv }),
         mcpOAuth: {
           start: async (principal, serverId) => {
             const tenantPaths = prepareAccountTenant(options.paths, principal.userId).paths;
@@ -3045,6 +3058,7 @@ export async function startPersonalExecutorLink(input: {
       ...(input.supervised === true ? { heartbeat: { intervalMs: SUPERVISED_HEARTBEAT_INTERVAL_MS, missLimit: Number.POSITIVE_INFINITY } } : {}),
       parentPort: input.callbacks.parentPort, endRun: input.callbacks.endRun, readiness: input.callbacks.readiness,
       ...(input.callbacks.nativeCli !== undefined ? { nativeCli: input.callbacks.nativeCli } : {}),
+      ...(input.callbacks.dwsGate !== undefined ? { dwsGate: input.callbacks.dwsGate } : {}),
       onRunDropped: input.callbacks.onRunDropped,
       modelConfig: () => buildExecutorModelConfig(input.platformRoot),
       ...(input.onModelConfigServed === undefined ? {} : { onModelConfigServed: input.onModelConfigServed }),

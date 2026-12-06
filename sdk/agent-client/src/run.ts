@@ -299,3 +299,8 @@ export function supportsDingTalkDutyProfiles(meta: Meta): boolean {
 export function supportsDingTalkDutyOrganizations(meta: Meta): boolean {
   return supportsDingTalkDutyProfiles(meta) && meta.capabilities?.dingTalkDutyOrganizations === true;
 }
+
+/** True when the server exposes owner-scoped Digital Twin reply draft approvals (`GET /twin-drafts`). */
+export function supportsTwinDrafts(meta: Meta): boolean {
+  return meta?.capabilities?.twinDrafts === true;
+}

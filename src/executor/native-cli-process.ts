@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   NATIVE_CLI_FORWARDER_FLAG, NATIVE_CLI_MAX_REQUEST_LINE_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_ROUTE_ERROR_CODES,
-  NATIVE_CLI_SOCKET_IDLE_TIMEOUT_SECONDS, NATIVE_CLI_SOCKET_ROUTE_TIMEOUT_SECONDS, parseNativeCliRouteRequest,
-  type NativeCliRouteRequest, type NativeCliWireResult,
+  NATIVE_CLI_RUN_REF, NATIVE_CLI_SOCKET_IDLE_TIMEOUT_SECONDS, NATIVE_CLI_SOCKET_ROUTE_TIMEOUT_SECONDS,
+  parseDwsGateRouteRequest, parseNativeCliRouteRequest,
+  type DwsGateRouteRequest, type NativeCliRouteRequest, type NativeCliWireResult,
 } from "./native-cli-contract.ts";
 import { pumpDrain, pumpWrite, type NativeCliPumpSocket } from "./native-cli-pump.ts";
 
@@ -15,6 +16,7 @@ export type { NativeCliName, NativeCliRouteRequest, NativeCliStatus, NativeCliWi
 export interface NativeCliSocketServerOptions {
   socketPath: string;
   pluginRoute?(request:PluginCommandRequest,signal:AbortSignal):Promise<NativeCliWireResult>;
+  dwsGateRoute?(request: DwsGateRouteRequest, signal: AbortSignal): Promise<NativeCliWireResult>;
   /** Test override for the pre-request idle reclaim; Bun's Socket.timeout is seconds-valued. */
   idleTimeoutSeconds?: number;
   hasRun(runRef: string): boolean;
@@ -84,6 +86,17 @@ export function startNativeCliSocketServer(options: NativeCliSocketServerOptions
             void options.pluginRoute(plugin,state.controller.signal).then(
               result=>{try{respond(socket,{result});}catch{}},
               ()=>{try{respond(socket,{error:"plugin_command_refused"});}catch{}},
+            );
+            return;
+          }
+          const dwsGate = parseDwsGateRouteRequest(line);
+          if (dwsGate !== null) {
+            if (!options.dwsGateRoute) return respond(socket, { error: "dws_gate_unavailable" });
+            if (!options.hasRun(dwsGate.runRef)) return respond(socket, { error: "native_cli_run_unknown" });
+            socket.timeout(NATIVE_CLI_SOCKET_ROUTE_TIMEOUT_SECONDS);
+            void options.dwsGateRoute(dwsGate, state.controller.signal).then(
+              (result) => { try { respond(socket, { result }); } catch { /* socket gone */ } },
+              (error) => { try { respond(socket, { error: routeErrorCode(error) }); } catch { /* socket gone */ } },
             );
             return;
           }
@@ -200,4 +213,83 @@ export function materializePluginCliBin(input:{executorRoot:string;socketPath:st
     for(const [name,content] of files){const path=join(dir,name),f=lstatSync(path);if(!f.isFile()||f.isSymbolicLink()||f.nlink!==1||f.uid!==st.uid||(f.mode&0o777)!==0o555||f.size!==Buffer.byteLength(content)||readFileSync(path,"utf8")!==content)throw Error("plugin_command_refused");}
   };
   verify();return {prependPath:[dir] as readonly [string],bindingDigest,verify};
+}
+
+/**
+ * Per-run `dws` physical gate bin directory (`host-env` mode). Hardcodes the authenticated `runRef`
+ * into an immutable 0555 shim so `dws` routes through the VoxLoom parent gate even after `cd` outside
+ * the workspace, and never falls through to raw `PATH`.
+ */
+export function materializeDwsGateBin(input: { executorRoot: string; socketPath: string; bun: string; runRef: string }) {
+  if (!NATIVE_CLI_RUN_REF.test(input.runRef)) throw Error("dws_gate_refused");
+  const root = realpathSync(input.executorRoot);
+  const parent = join(root, "dws-gate-bins");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  if (lstatSync(parent).isSymbolicLink() || realpathSync(parent) !== parent || lstatSync(parent).uid !== process.getuid!()) {
+    throw Error("dws_gate_refused");
+  }
+  const dir = mkdtempSync(join(parent, `${input.runRef}-`));
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const source = fileURLToPath(new URL("../main.ts", import.meta.url));
+  const compiled = !input.bun.endsWith("/bun") && !input.bun.endsWith("/bun.exe");
+  const invocation = [input.bun, ...(compiled ? [] : [source]), NATIVE_CLI_FORWARDER_FLAG].map(quote).join(" ");
+  const content = `#!/bin/sh\nexec ${invocation} --dws-gate --cli dws --socket ${quote(input.socketPath)} --gate-run-ref ${quote(input.runRef)} --no-fallthrough -- "$@"\n`;
+  const target = join(dir, "dws");
+  writeFileSync(target, content, { flag: "wx", mode: 0o555 });
+  chmodSync(target, 0o555);
+  chmodSync(dir, 0o555);
+  const bindingDigest = "sha256:" + createHash("sha256").update(JSON.stringify({ kind: "dws_gate", runRef: input.runRef, socket: input.socketPath, content })).digest("hex");
+  const verify = () => {
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== process.getuid!() || (st.mode & 0o777) !== 0o555 || realpathSync(dir) !== dir || readdirSync(dir).length !== 1) {
+      throw Error("dws_gate_refused");
+    }
+    const f = lstatSync(target);
+    if (!f.isFile() || f.isSymbolicLink() || f.nlink !== 1 || f.uid !== st.uid || (f.mode & 0o777) !== 0o555 || f.size !== Buffer.byteLength(content) || readFileSync(target, "utf8") !== content) {
+      throw Error("dws_gate_refused");
+    }
+  };
+  verify();
+  return { prependPath: [dir] as readonly [string], bindingDigest, verify };
+}
+
+/**
+ * Executor-main assembly for `--host-env` physical `dws` gating: starts the local 0600 socket and
+ * prepends a `dws`-only no-fallthrough shim to PATH while leaving all other host CLIs (`git`, `gh`, `a1`, etc.) direct.
+ */
+export function setupExecutorDwsGate(options: {
+  executorRoot: string;
+  idleTimeoutSeconds?: number;
+  hasRun(runRef: string): boolean;
+  dwsGateRoute(request: DwsGateRouteRequest, signal: AbortSignal): Promise<NativeCliWireResult>;
+}): ExecutorNativeCliWiring {
+  const socketPath = join(options.executorRoot, "dws-gate.sock");
+  try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
+  const server = startNativeCliSocketServer({
+    socketPath,
+    ...(options.idleTimeoutSeconds === undefined ? {} : { idleTimeoutSeconds: options.idleTimeoutSeconds }),
+    hasRun: options.hasRun,
+    route: async () => { throw new Error("native_cli_run_unknown"); },
+    dwsGateRoute: options.dwsGateRoute,
+  });
+  const binDir = join(options.executorRoot, "dws-gate-bin");
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  chmodSync(binDir, 0o700);
+  const source = fileURLToPath(new URL("../main.ts", import.meta.url));
+  const compiled = !process.execPath.endsWith("/bun") && !process.execPath.endsWith("/bun.exe");
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const invocation = [process.execPath, ...(compiled ? [] : [source]), NATIVE_CLI_FORWARDER_FLAG].map(quote).join(" ");
+  const target = join(binDir, "dws");
+  writeFileSync(target, `#!/bin/sh\nexec ${invocation} --dws-gate --cli dws --socket ${quote(socketPath)} --bin ${quote(binDir)} --no-fallthrough -- "$@"\n`, { mode: 0o700 });
+  chmodSync(target, 0o700);
+  const previous = process.env.PATH ?? "";
+  process.env.PATH = previous === "" ? binDir : `${binDir}:${previous}`;
+  return {
+    binDir,
+    socketPath,
+    close: async () => {
+      process.env.PATH = previous;
+      await server.close();
+    },
+  };
 }

@@ -85,6 +85,8 @@ export class TwinHost implements TwinHttpPort {
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
   private readonly platformKnowledge: readonly { id: string; name: string }[];
+  private draftObserver: ((owner: string, draft: TwinDraft) => void) | null = null;
+  setDraftObserver(observer: ((owner: string, draft: TwinDraft) => void) | null): void { this.draftObserver = observer; }
   constructor(private readonly control: PersonalControlStore, private readonly service: Service, private readonly agents: Agents, private readonly resources?: TwinResourceAuthority, platformKnowledge: readonly { id: string; name: string }[] = [], private readonly monitorCompletion?: { complete: (input: MonitorCompletionInput) => Promise<string> }) {
     this.platformKnowledge = platformKnowledge;
     this.managed = createManagedDwsContractHost(control);
@@ -320,7 +322,7 @@ export class TwinHost implements TwinHttpPort {
     return this.control.twinInstances().listGroups(owner,twinId).flatMap(group=>{const reason=this.resourceIssues.get(group.id);return reason?[{groupId:group.id,groupName:group.name,reason}]:[];});
   }
   instanceCatchupStatus(owner:string,twinId:string) {return this.control.twinInstanceCatchup().status(owner,twinId);}
-  async instanceDecide(owner:string,twinId:string,id:string,input:{revision:number;digest:string;decision:'approve'|'reject'}) {
+  async instanceDecide(owner:string,twinId:string,id:string,input:{revision:number;digest:string;decision:'approve'|'reject';text?:string|undefined}) {
     return this.track(async()=>{
       if(this.stopping || !this.started)fail('UNAVAILABLE');
       const instance=this.control.twinInstances().get(owner,twinId),draft=this.control.digitalTwins().deliveryDraft(id),state=instance && this.existingLane(instance.identity);
@@ -472,11 +474,51 @@ export class TwinHost implements TwinHttpPort {
     const name = draft.authority.version===2 && draft.authority.twinId ? this.control.twinInstances().listGroups(owner,draft.authority.twinId).find(group=>group.id===draft.authority.groupId)?.name ?? "已移除的群" : this.control.digitalTwins().listGroups(owner).find(group => group.id === draft.authority.groupId)?.name ?? "已移除的群";
     return { id: draft.id, kind: draft.kind === "resource_notice" ? "resource_notice" as const : "task" as const, taskId: draft.kind === "resource_notice" ? null : draft.taskId, groupName: name, text: draft.text, digest: draft.digest, revision: draft.revision, status: draft.status, createdAt: draft.createdAt, updatedAt: draft.updatedAt, expiresAt: draft.expiresAt };
   }
+  private draftSummaryView(owner: string, draft: TwinDraft) {
+    if (draft.authority.identity.ownerAccountId !== owner) fail("NOT_FOUND");
+    const twinId = draft.authority.version === 2 && draft.authority.twinId ? draft.authority.twinId : null;
+    const instance = twinId ? this.control.twinInstances().get(owner, twinId) : null;
+    const name = twinId
+      ? this.control.twinInstances().listGroups(owner, twinId).find(group => group.id === draft.authority.groupId)?.name ?? "已移除的群"
+      : this.control.digitalTwins().listGroups(owner).find(group => group.id === draft.authority.groupId)?.name ?? "已移除的群";
+    return {
+      id: draft.id,
+      kind: draft.kind === "resource_notice" ? "resource_notice" as const : "task" as const,
+      taskId: draft.kind === "resource_notice" ? null : draft.taskId,
+      twinId,
+      twinName: instance?.name ?? "数字分身",
+      agentId: draft.authority.agentId,
+      groupId: draft.authority.groupId,
+      groupName: name,
+      text: draft.text,
+      digest: draft.digest,
+      revision: draft.revision,
+      status: draft.status,
+      createdAt: draft.createdAt,
+      updatedAt: draft.updatedAt,
+      expiresAt: draft.expiresAt,
+    };
+  }
+  async allDrafts(owner: string) {
+    if (this.stopping) fail("UNAVAILABLE");
+    return this.control.digitalTwins().deliveryHistory(owner, 200).map(draft => this.draftSummaryView(owner, draft));
+  }
+  async decideAny(owner: string, id: string, input: { revision: number; digest: string; decision: "approve" | "reject"; text?: string | undefined }) {
+    if (this.stopping || !this.started) fail("UNAVAILABLE");
+    const draft = this.control.digitalTwins().deliveryDraft(id);
+    if (!draft || draft.authority.identity.ownerAccountId !== owner) fail("NOT_FOUND");
+    if (draft.authority.version === 2 && draft.authority.twinId) {
+      await this.instanceDecide(owner, draft.authority.twinId, id, input);
+    } else {
+      await this.decide(owner, id, input);
+    }
+    return this.draftSummaryView(owner, this.control.digitalTwins().deliveryDraft(id) ?? draft);
+  }
   async drafts(owner: string) {
     if (this.stopping) fail("UNAVAILABLE");
     return this.control.digitalTwins().deliveryHistory(owner, 200).map(draft => this.draftView(owner, draft));
   }
-  async decide(owner: string, id: string, input: { revision: number; digest: string; decision: "approve" | "reject" }) {
+  async decide(owner: string, id: string, input: { revision: number; digest: string; decision: "approve" | "reject"; text?: string | undefined }) {
     return this.track(async () => {
     if (this.stopping || !this.started) fail("UNAVAILABLE");
     const state = this.owners.get(owner); if (!state) fail("UNAVAILABLE");
@@ -552,7 +594,7 @@ export class TwinHost implements TwinHttpPort {
         draftFor: idempotencyKey => this.control.digitalTwins().deliveryDraft(idempotencyKey),
         taskTracePage: (userId, taskId, after, limit) => this.traces.read(userId, taskId, { after, limit }),
         ...(this.service.taskEventsPage === undefined ? {} : { taskEventsPage: (userId: string, taskId: string, after: number, limit: number) => this.service.taskEventsPage!(userId, taskId, after, limit) }) });
-    }, Date.now, (userId, taskId, key) => this.service.ownerMessageReceipt?.(userId, taskId, key) ?? null);
+    }, Date.now, (userId, taskId, key) => this.service.ownerMessageReceipt?.(userId, taskId, key) ?? null, (ownerId, draft) => { try { this.draftObserver?.(ownerId, draft); } catch { /* observation only */ } });
     const listener = createManagedTwinListener(this.control, this.managed, owner, (i, group, message) => delivery.isKnownSent(i, group, message), {
       agents: this.agents, observeOwnerReply: (i, group, trigger, message) => delivery.observeOwnerReply(i, group, trigger, message),
     });

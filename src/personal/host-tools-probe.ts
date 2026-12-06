@@ -34,9 +34,9 @@ export interface HostEnvironmentInfo {
 
 function isVoxLoomShimDir(dir: string): boolean {
   const leaf = basename(dir);
-  if (leaf === "native-cli-bin" || leaf === "plugin-command-bins") return true;
+  if (leaf === "native-cli-bin" || leaf === "plugin-command-bins" || leaf === "dws-gate-bin" || leaf === "dws-gate-bins") return true;
   const parts = dir.split(/[/\\]/u);
-  return parts.includes("plugin-command-bins") || parts.includes("native-cli-bin");
+  return parts.includes("plugin-command-bins") || parts.includes("native-cli-bin") || parts.includes("dws-gate-bin") || parts.includes("dws-gate-bins");
 }
 
 function findExecutableInPathDirs(cli: string, dirs: readonly string[], platform: NodeJS.Platform): string | null {
@@ -113,7 +113,8 @@ export function hostEnvCliGuidance(detectedTools: ReadonlyArray<{ id: string; cl
     ? "未在 PATH 中检测到常用内置 CLI（dws、a1、gh、glab、gerrit）；你仍可通过 run_command 检查并使用用户本机已安装的工具。"
     : `已在本机 PATH 中检测到：${detectedTools.map((tool) => `${tool.cli}（用法技能 ${tool.id}:usage）`).join("、")}。`;
   return [
-    "本轮运行在用户本机宿主环境（--host-env）：run_command 直接继承用户的 PATH、HOME、代理变量、SSH Agent 与本地 CLI 凭证，不存在 VoxLoom CLI shim 拦截。",
+    "本轮运行在用户本机宿主环境（--host-env）：除 dws 外，run_command 直接继承用户的 PATH、HOME、代理变量、SSH Agent 与本地 CLI 凭证。",
+    "安全门禁（dws）：所有 dws 命令都会经过 VoxLoom 本地物理门禁，复用用户本机已登录的原生 dws 身份（无需在 VoxLoom Console 额外登录）。只读查询会直接执行；向钉钉群/人发消息、发邮件、发 DING、发起语音外呼、调用原始 OpenAPI（dws api）或修改群/认证配置时，会自动暂停并在 Flybots 弹出待确认卡片，等主人亲自批准后才会真正发出。严禁试图绕过 dws 门禁。",
     detectedLine,
     "如需了解 CLI 参数或子命令，可先用 skill.load 加载对应的 `<id>:usage` 技能（例如 dws:usage、github:usage、a1:usage），或直接运行 `<cli> --help`；随后直接在 run_command 中执行本机 CLI。",
     "不要要求用户运行 connect_account 或打开 VoxLoom Console 绑定账号。若某个 CLI 报错提示未登录或凭据失效，请直接告知用户运行该 CLI 的原生登录命令（如 gh auth login、a1 login、dws login / dws auth login、glab auth login）。",

@@ -134,10 +134,18 @@ export class TwinStore {
   }
   /** Compare-and-swap keeps decision targets immutable and serializes approval, reply and launch. */
   transitionDelivery(id: string, revision: number, from: TwinDraftStatus, status: TwinDraftStatus, now: number,
-    receipt?: TwinDraft["receipt"], attempt?: {token:string; pid:number; fingerprint:string; bootId:string|null; bootTime:number}): TwinDraft | null {
+    receipt?: TwinDraft["receipt"], attempt?: {token:string; pid:number; fingerprint:string; bootId:string|null; bootTime:number},
+    edit?: { text: string; digest: string; sourceDigest: string }): TwinDraft | null {
     return this.db.transaction(() => {
       const current = this.deliveryDraft(id); if (!current || current.revision !== revision || current.status !== from) return null;
-      const next: TwinDraft = { ...current, status, revision: current.revision + 1, updatedAt: now, ...(receipt ? { receipt } : {}) };
+      const next: TwinDraft = {
+        ...current,
+        ...(edit ? { text: edit.text, digest: edit.digest, sourceDigest: edit.sourceDigest } : {}),
+        status,
+        revision: current.revision + 1,
+        updatedAt: now,
+        ...(receipt ? { receipt } : {}),
+      };
       const changed = this.db.query("UPDATE twin_drafts SET status=?,revision=?,draft_json=?,attempt_token=COALESCE(?,attempt_token),attempt_owner_pid=COALESCE(?,attempt_owner_pid),attempt_owner_fingerprint=COALESCE(?,attempt_owner_fingerprint),attempt_boot_id=COALESCE(?,attempt_boot_id),attempt_boot_time=COALESCE(?,attempt_boot_time) WHERE id=? AND revision=? AND status=?")
         .run(status,next.revision,JSON.stringify(next),attempt?.token ?? null,attempt?.pid ?? null,attempt?.fingerprint ?? null,attempt?.bootId ?? null,attempt?.bootTime ?? null,id,revision,from).changes;
       return changed === 1 ? next : null;

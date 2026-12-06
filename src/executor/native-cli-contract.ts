@@ -33,6 +33,13 @@ export interface NativeCliRouteRequest {
   stdinBase64?: string;
 }
 
+export interface DwsGateRouteRequest {
+  kind: "dws_gate";
+  runRef: string;
+  argv: string[];
+  stdinBase64?: string;
+}
+
 /** The reserved role flag shared by main's dispatch, the shim exec line and the shim content probe. */
 export const NATIVE_CLI_FORWARDER_FLAG = "--personal-native-cli-forwarder";
 
@@ -142,4 +149,21 @@ export function parseNativeCliRouteRequest(line: string): NativeCliRouteRequest 
   const args = argv as string[];
   if (joinedArgvBytes(args) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES) return null;
   return { runRef, cli, argv: args, ...(record.stdinBase64===undefined?{}:{stdinBase64:record.stdinBase64}) };
+}
+
+export function parseDwsGateRouteRequest(line: string): DwsGateRouteRequest | null {
+  let value: unknown;
+  try { value = JSON.parse(line); } catch { return null; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.kind !== "dws_gate") return null;
+  if (Object.keys(record).some(key => !["kind", "runRef", "argv", "stdinBase64"].includes(key))) return null;
+  if (record.stdinBase64 !== undefined && !validNativeCliStdin(record.stdinBase64)) return null;
+  const { runRef, argv } = record;
+  if (typeof runRef !== "string" || !NATIVE_CLI_RUN_REF.test(runRef)) return null;
+  if (!Array.isArray(argv) || argv.length > NATIVE_CLI_MAX_ARGV_COUNT) return null;
+  if (argv.some((arg) => typeof arg !== "string" || nativeCliArgTooLong(arg))) return null;
+  const args = argv as string[];
+  if (joinedArgvBytes(args) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES) return null;
+  return { kind: "dws_gate", runRef, argv: args, ...(record.stdinBase64 === undefined ? {} : { stdinBase64: record.stdinBase64 }) };
 }

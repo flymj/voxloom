@@ -52,6 +52,9 @@ function outcomeMarker(result: NativeCliWireResult): string | null {
 const argv = process.argv.slice(process.argv[2] === NATIVE_CLI_FORWARDER_FLAG ? 3 : 2);
 let pluginRunRef: string | null = null;
 let bindingId: string | null = null;
+let dwsGateMode = false;
+let gateRunRef: string | null = null;
+let noFallthrough = false;
 let cli: string | null = null;
 let socket: string | null = null;
 let binDir: string | null = null;
@@ -61,15 +64,24 @@ for (let index = 0; index < argv.length; index += 1) {
   if (arg === "--") { rest.push(...argv.slice(index + 1)); break; }
   if (arg === "--plugin-run-ref") { pluginRunRef = argv[++index] ?? null; continue; }
   if (arg === "--binding-id") { bindingId = argv[++index] ?? null; continue; }
+  if (arg === "--dws-gate") { dwsGateMode = true; noFallthrough = true; continue; }
+  if (arg === "--gate-run-ref") { gateRunRef = argv[++index] ?? null; continue; }
+  if (arg === "--no-fallthrough") { noFallthrough = true; continue; }
   if (arg === "--cli") { cli = argv[++index] ?? null; continue; }
   if (arg === "--socket") { socket = argv[++index] ?? null; continue; }
   if (arg === "--bin") { binDir = argv[++index] ?? null; continue; }
   rest.push(arg);
 }
 const pluginMode=pluginRunRef!==null || bindingId!==null;
-if ((!pluginMode && !isNativeCliName(cli)) || (pluginMode && (cli===null || !/^[a-z][a-z0-9-]{0,63}$/.test(cli))) || socket === null) fail("native_cli_forwarder_args_invalid",64);
+if (dwsGateMode) {
+  if (cli !== "dws" || socket === null) fail("dws_gate_forwarder_args_invalid", 64);
+} else if ((!pluginMode && !isNativeCliName(cli)) || (pluginMode && (cli===null || !/^[a-z][a-z0-9-]{0,63}$/.test(cli))) || socket === null) {
+  fail("native_cli_forwarder_args_invalid",64);
+}
 const match = RUN_REF_FROM_CWD.exec(process.cwd());
-if (!pluginMode && match === null) fail("native_cli_run_unknown",4);
+const resolvedGateRunRef = gateRunRef ?? match?.[1] ?? null;
+if (dwsGateMode && resolvedGateRunRef === null) fail("dws_gate_run_unknown", 126);
+if (!dwsGateMode && !pluginMode && match === null) fail("native_cli_run_unknown",4);
 const sizeRefusal = nativeCliArgSizeRefusal(rest);
 if (sizeRefusal !== null) fail(`${sizeRefusal.reason}: ${sizeRefusal.message}`, 5);
 // A terminal remains interactive on PATH replay; pipes/files are captured before dispatch.
@@ -92,7 +104,9 @@ const stdinBytes = await captureStdin();
 const stdin = stdinBytes === undefined ? {} : { stdinBase64: stdinBytes.toString("base64") };
 const parsedPlugin=pluginMode?pluginCommandRequestSchema.safeParse({runRef:pluginRunRef,bindingId,argv:rest,...stdin}):null;
 if(parsedPlugin!==null&&!parsedPlugin.success)fail("plugin_command_refused",5);
-const request=parsedPlugin?.success?parsedPlugin.data:{runRef:match![1]!,cli,argv:rest,...stdin};
+const request=dwsGateMode
+  ? { kind: "dws_gate" as const, runRef: resolvedGateRunRef!, argv: rest, ...stdin }
+  : parsedPlugin?.success ? parsedPlugin.data : { runRef: match![1]!, cli, argv: rest, ...stdin };
 // A replay child re-entering the shim means a PATH loop: stop instead of spawning forever.
 if (process.env[NATIVE_CLI_FALLTHROUGH_GUARD_ENV] === "1") fail("native_cli_fallthrough_loop", 127);
 
@@ -149,6 +163,7 @@ async function fallThrough(reason: string): Promise<boolean> {
 /** Begin one PATH replay; when no real CLI exists the refusal stays visible with a shell-style 127. */
 function beginFallThrough(note: string, exitCode: number): void {
   if (settled || fallingThrough) return;
+  if (dwsGateMode || noFallthrough) { settle(dwsGateMode ? `dws_gate_refused:${note}` : note, 126); activeConn?.end(); return; }
   if(pluginMode){settle("plugin_command_refused",5);activeConn?.end();return;}
   fallingThrough = true;
   if (rest.some(arg => NATIVE_CLI_FORBIDDEN_ARG.has(arg.split("=", 1)[0]!))) { settle("native_cli_arg_forbidden", 5); return; }
@@ -192,7 +207,7 @@ Bun.connect<NativeCliPumpState>({
       const result = message.result;
       if(pluginMode && !pluginCommandResultSchema.safeParse(result).success){settle("plugin_command_refused",5);conn.end();return;}
       if (result === undefined || !(NATIVE_CLI_STATUSES as readonly string[]).includes(result.status)) { settle("native_cli_transport_invalid", 5); conn.end(); return; }
-      if (!pluginMode && result.status === "failed" && result.returncode === null && isNativeCliDeploymentGapReason(result.reason ?? "")) {
+      if (!dwsGateMode && !pluginMode && result.status === "failed" && result.returncode === null && isNativeCliDeploymentGapReason(result.reason ?? "")) {
         beginFallThrough(result.reason ?? "native_cli_unconfigured", 1);
         return;
       }
