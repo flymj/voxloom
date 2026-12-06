@@ -111,15 +111,23 @@ export function removeSeededTenant(platformPaths: VoxLoomPaths, accountId: strin
   } catch { return "kept"; }
 }
 
-export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; gitHosts?: readonly string[]; webAccessDefault?: "1" | "0" }): Record<string, string> {
+export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; gitHosts?: readonly string[]; webAccessDefault?: "1" | "0"; hostEnv?: boolean }): Record<string, string> {
   const environment: Record<string, string> = {};
-  for (const key of [
+  const personalHostEnv = options?.hostEnv === true && !accountSandboxEnabled();
+  const inherited = [
     "PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
     "VOXLOOM_A1_HTTP_PROXY", "VOXLOOM_DWS_HTTP_PROXY", "VOXLOOM_GITHUB_HTTP_PROXY", "VOXLOOM_WEB_HTTP_PROXY",
-  ]) {
+    ...(personalHostEnv ? [
+      "SSH_AUTH_SOCK", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH",
+      "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+      "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    ] : []),
+  ];
+  for (const key of inherited) {
     const value = process.env[key];
     if (value !== undefined) environment[key] = value;
   }
+  const hostHome = personalHostEnv ? (process.env.HOME?.trim() || undefined) : undefined;
   return {
     ...environment,
     ...accountIntegrationEnvironment(layout.root),
@@ -133,6 +141,7 @@ export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: 
     VOXLOOM_ACCOUNT_WORKER: "1",
     VOXLOOM_ACCOUNT_ID: layout.accountId,
     VOXLOOM_PLATFORM_ROOT: layout.platformRoot,
+    ...(personalHostEnv ? { VOXLOOM_HOST_ENV_WORKER: "1", ...(hostHome ? { VOXLOOM_HOST_HOME: hostHome } : {}) } : {}),
     [SHARED_SKILL_ROOTS_ENV]: JSON.stringify(options?.sharedSkillRoots ?? platformSharedSkillRoots(layout.platformRoot)),
     [SKILL_SOURCE_HOSTS_ENV]: JSON.stringify(options?.skillSourceHosts ?? platformSkillSourceHosts(layout.platformRoot)),
     [GIT_HOSTS_ENV]: JSON.stringify(options?.gitHosts ?? platformGitHosts(layout.platformRoot)),

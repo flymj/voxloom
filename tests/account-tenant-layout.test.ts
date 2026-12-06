@@ -26,7 +26,7 @@ import {
 } from "../src/accounts/tenant-layout.ts";
 import { BUILD_INFO } from "../src/build-info.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { readSettings, writeSettings } from "../src/config/settings.ts";
+import { DEFAULT_GIT_HOSTS, DEFAULT_SKILL_SOURCE_HOSTS, readSettings, writeSettings } from "../src/config/settings.ts";
 
 const FIRST = "11111111-1111-4111-8111-111111111111";
 const SECOND = "22222222-2222-4222-8222-222222222222";
@@ -202,8 +202,8 @@ test("whitelists the worker environment and ignores inherited path and secret ov
       VOXLOOM_ACCOUNT_ID: FIRST,
       VOXLOOM_PLATFORM_ROOT: layout.platformRoot,
       VOXLOOM_SHARED_SKILL_ROOTS: "[]",
-      VOXLOOM_SKILL_SOURCE_HOSTS: JSON.stringify(["github.com", "gitlab.com", "code.alibaba-inc.com"]),
-      VOXLOOM_GIT_HOSTS: JSON.stringify(["github.com", "gitlab.com", "code.alibaba-inc.com"]),
+      VOXLOOM_SKILL_SOURCE_HOSTS: JSON.stringify(DEFAULT_SKILL_SOURCE_HOSTS),
+      VOXLOOM_GIT_HOSTS: JSON.stringify(DEFAULT_GIT_HOSTS),
       VOXLOOM_REPO_CACHE: JSON.stringify({ maxBytes: 20 * 1024 ** 3, maxAgeDays: 30 }),
       VOXLOOM_WEB_ACCESS_DEFAULT: "1",
     });

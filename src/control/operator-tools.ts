@@ -56,6 +56,7 @@ export interface PlatformPort {
     operatorAccounts?: string[];
     webAccessEnabled?: boolean;
     gitHosts?: string[];
+    skillSourceHosts?: string[];
     workspaceWriteWithoutSandbox?: boolean;
   }): VoxLoomSettings;
   /** The platform default model, or null. */
@@ -510,6 +511,7 @@ export async function executeOperatorTool(
           ...integrations,
           webAccessEnabled: settings.webAccessEnabled,
           gitHosts: settings.gitHosts,
+          skillSourceHosts: settings.skillSourceHosts,
           workspaceWriteWithoutSandbox: settings.workspaceWriteWithoutSandbox,
         });
       }
@@ -556,6 +558,22 @@ export async function executeOperatorTool(
         }
         const settings = platform.writeSettings({ gitHosts: hosts });
         return ok({ gitHosts: settings.gitHosts });
+      }
+      case "set_skill_source_hosts": {
+        if (!Array.isArray(args.hosts) || args.hosts.length > 32) return bad("hosts must be an array of at most 32 hostnames.");
+        const hosts = (args.hosts as unknown[]).map(item => requireString(item, "hosts[]", 1, 253).trim().toLowerCase());
+        const HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u;
+        if (hosts.some(host => !HOST_RE.test(host)) || new Set(hosts).size !== hosts.length) {
+          return bad("hosts must contain unique valid lowercase hostnames.");
+        }
+        if (!confirmed) {
+          const current = platform.readSettings().skillSourceHosts;
+          return proposal(name, { hosts },
+            hosts.length === 0 ? "清空允许的技能来源主机列表" : `将允许的技能来源主机列表设为 ${hosts.join("、")}`,
+            [{ key: "skillSourceHosts", label: "允许的技能来源主机", before: current.join("、") || "空（禁止所有远程主机）", after: hosts.join("、") || "空（禁止所有远程主机）" }]);
+        }
+        const settings = platform.writeSettings({ skillSourceHosts: hosts });
+        return ok({ skillSourceHosts: settings.skillSourceHosts });
       }
       case "set_workspace_write_without_sandbox": {
         const enabled = optionalBoolean(args.enabled, "enabled");

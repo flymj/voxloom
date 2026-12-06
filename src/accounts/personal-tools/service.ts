@@ -8771,6 +8771,28 @@ export class PersonalToolsService implements PersonalHttpService {
     return { kind: "ok", skills: (payload.skills as Array<Record<string, unknown>>).map(item => ({ name: String(item.name), description: String(item.description ?? ""), level: String(item.level) })) };
   }
 
+  /** Read-only inspection of one skill in the owner's skill library (metadata, files, bounded SKILL.md; never host paths). */
+  async inspectLibrarySkill(caller: ControlPrincipal, name: string): Promise<{ kind: "ok"; skill: Record<string, unknown> } | { kind: "refused"; code: string; message: string }> {
+    if (caller.preset !== "management" || caller.anonymous === true || caller.guest === true || caller.userId === "") return { kind: "refused", code: "scope_required", message: "This operation requires a management-preset credential." };
+    const wiring = this.#admin;
+    if (wiring === null || wiring.tenant === null) return { kind: "refused", code: "unavailable", message: "Account management is unavailable." };
+    const outcome = await wiring.tenant.invoke({ userId: caller.userId, displayName: caller.displayName, preset: "management", channel: "app" }, "inspect_library_skill", { name });
+    const payload = typeof outcome.payload === "object" && outcome.payload !== null && !Array.isArray(outcome.payload) ? outcome.payload as Record<string, unknown> : {};
+    if (outcome.isError || typeof payload.name !== "string") return { kind: "refused", code: typeof payload.code === "string" ? payload.code : "not_found", message: typeof payload.message === "string" ? payload.message : "The skill could not be read." };
+    return { kind: "ok", skill: payload };
+  }
+
+  /** Read-only listing of one owned local Agent's privately installed skills, enabled pins, and inherited library skills. */
+  async agentSkills(caller: ControlPrincipal, agentId: string): Promise<{ kind: "ok"; detail: Record<string, unknown> } | { kind: "refused"; code: string; message: string }> {
+    if (caller.preset !== "management" || caller.anonymous === true || caller.guest === true || caller.userId === "") return { kind: "refused", code: "scope_required", message: "This operation requires a management-preset credential." };
+    const wiring = this.#admin;
+    if (wiring === null || wiring.tenant === null) return { kind: "refused", code: "unavailable", message: "Account management is unavailable." };
+    const outcome = await wiring.tenant.invoke({ userId: caller.userId, displayName: caller.displayName, preset: "management", channel: "app" }, "list_agent_skills", { ref: `${caller.userId}/${agentId}` });
+    const payload = typeof outcome.payload === "object" && outcome.payload !== null && !Array.isArray(outcome.payload) ? outcome.payload as Record<string, unknown> : {};
+    if (outcome.isError || typeof payload.agentId !== "string") return { kind: "refused", code: typeof payload.code === "string" ? payload.code : "not_found", message: typeof payload.message === "string" ? payload.message : "Agent skills could not be read." };
+    return { kind: "ok", detail: payload };
+  }
+
   /** The owner's current view of a Change; an undoable one is re-checked against the Agent's live revision (a moved target is stale for good). */
   #changeOf(userId: string, changeId: string): ChangeView | null {
     const view = this.#selfApprovals.change(userId, changeId);

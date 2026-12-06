@@ -14,7 +14,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { baselineLevel, type SkillAccessLevel } from "./skill-access.ts";
-import { AgentSkillStore, inspectAgentSkillPackage } from "./agent-skill-store.ts";
+import { AgentSkillStore, inspectAgentSkillPackage, type AgentSkillPackage } from "./agent-skill-store.ts";
 import { createAgentSkillSourceResolver } from "./agent-skill-source.ts";
 import { builtinSkillIndex } from "./host-skills.ts";
 import { collectionPackages, recordProvenance, resolveLibraryLink } from "./skill-library-import.ts";
@@ -37,11 +37,46 @@ export class LibraryChangedError extends Error {
 /** At most this many skills from one link in one proposal; a larger collection is narrowed with `subdirectory`. */
 export const LIBRARY_LINK_MAX_SKILLS = 16;
 
+const PREVIEW_CACHE_TTL_MS = 10 * 60_000;
+const PREVIEW_CACHE_MAX = 8;
+
+interface CachedLinkPreview {
+  key: string;
+  staging: string;
+  origin: string;
+  input: { source: string; ref?: string; subdirectory?: string };
+  provenance: Awaited<ReturnType<typeof resolveLibraryLink>>["resolved"]["provenance"];
+  expiresAt: number;
+}
+
+const previewLinkCache = new Map<string, CachedLinkPreview>();
+
+function previewCacheKey(dataRoot: string, args: LibraryLinkArgs, digests: Readonly<Record<string, string>>): string {
+  const sorted = Object.entries(digests).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([dataRoot, args.source, args.ref ?? "", args.subdirectory ?? "", sorted]);
+}
+
+function sweepPreviewLinkCache(now = Date.now()): void {
+  for (const [key, entry] of [...previewLinkCache]) {
+    if (entry.expiresAt <= now) {
+      previewLinkCache.delete(key);
+      try { rmSync(entry.staging, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
+}
+
+function hostUserHome(): string {
+  if (process.env.VOXLOOM_HOST_ENV_WORKER === "1" && process.env.VOXLOOM_ACCOUNT_SANDBOX_ACTIVE !== "1") {
+    const hostHome = process.env.VOXLOOM_HOST_HOME?.trim();
+    if (hostHome) return hostHome;
+  }
+  return homedir();
+}
+
 const resolverFor = (paths: VoxLoomPaths) => createAgentSkillSourceResolver(paths, { allowCollection: true, allowedHosts: () => effectiveSkillSourceHosts(paths) });
 
-async function inspectAll(root: string, library: SkillLibrary): Promise<Array<LibraryCandidate & { dir: string }>> {
+async function inspectAllAgainstExisting(root: string, existing: ReadonlySet<string>): Promise<Array<LibraryCandidate & { dir: string }>> {
   const builtin = new Set(builtinSkillIndex().map(skill => skill.name));
-  const existing = new Set(library.list().map(entry => entry.name));
   const found: Array<LibraryCandidate & { dir: string }> = [];
   for (const dir of collectionPackages(root)) {
     const inspected = await inspectAgentSkillPackage(dir);
@@ -54,18 +89,91 @@ async function inspectAll(root: string, library: SkillLibrary): Promise<Array<Li
   return found;
 }
 
+async function inspectAll(root: string, library: SkillLibrary): Promise<Array<LibraryCandidate & { dir: string }>> {
+  return await inspectAllAgainstExisting(root, new Set(library.list().map(entry => entry.name)));
+}
+
+/** Never exposes host filesystem paths when describing where an installed Agent skill came from. */
+export function sanitizeSkillOrigin(source: string): string {
+  const trimmed = source.trim();
+  if (trimmed === "") return "unknown";
+  if (trimmed.startsWith("vivarium:")) return "vivarium";
+  if (trimmed.startsWith("library:") || trimmed.includes("/skill-library/skills/")) return "library";
+  if (trimmed.startsWith("agent:")) return trimmed.slice(0, 120);
+  if (trimmed.startsWith("local:") || trimmed.startsWith("/") || /^[A-Za-z]:\\/u.test(trimmed)) return "local";
+  if (/^(?:https?:\/\/|git@|ssh:\/\/)/iu.test(trimmed)) {
+    // Strip credentials if any; keep host/repo summary bounded.
+    const clean = trimmed.replace(/^(https?:\/\/)[^/@]+@/iu, "$1");
+    return clean.slice(0, 200);
+  }
+  return "installed";
+}
+
 const view = ({ dir: _dir, ...candidate }: LibraryCandidate & { dir: string }): LibraryCandidate => candidate;
 
-/** What a link would install, without installing anything. */
+/** What a link would install, without installing anything. Caches a digest-pinned staging copy so approval avoids a second clone. */
 export async function previewLibraryLink(paths: VoxLoomPaths, args: LibraryLinkArgs, signal: AbortSignal): Promise<LibraryCandidate[]> {
   const library = SkillLibrary.open(paths.root);
   const link = await resolveLibraryLink(resolverFor(paths), args, { signal });
-  try { return (await inspectAll(link.resolved.path, library)).map(view); } finally { await link.resolved.cleanup?.(); }
+  try {
+    const inspected = await inspectAll(link.resolved.path, library);
+    const candidates = inspected.map(view);
+    // Cache a staging snapshot keyed by exact source + digests so approval installs instantaneously without a duplicate clone.
+    try {
+      sweepPreviewLinkCache();
+      while (previewLinkCache.size >= PREVIEW_CACHE_MAX) {
+        const oldestKey = previewLinkCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = previewLinkCache.get(oldestKey);
+        previewLinkCache.delete(oldestKey);
+        if (oldest) try { rmSync(oldest.staging, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+      const digests = Object.fromEntries(candidates.map(item => [item.name, item.digest]));
+      const key = previewCacheKey(paths.root, args, digests);
+      const prev = previewLinkCache.get(key);
+      if (prev) {
+        previewLinkCache.delete(key);
+        try { rmSync(prev.staging, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+      const staging = join(library.root, ".staging", `chat-preview-${randomUUID()}`);
+      mkdirSync(join(library.root, ".staging"), { recursive: true, mode: 0o700 });
+      cpSync(link.resolved.path, staging, { recursive: true, verbatimSymlinks: true });
+      previewLinkCache.set(key, {
+        key, staging, origin: link.origin, input: link.input, provenance: link.resolved.provenance,
+        expiresAt: Date.now() + PREVIEW_CACHE_TTL_MS,
+      });
+    } catch { /* cache is purely an optimization; installLibraryLink falls back to re-fetching */ }
+    return candidates;
+  } finally { await link.resolved.cleanup?.(); }
 }
 
 /** Installs exactly the approved skills (`expect`: name -> digest) from the link, or nothing. */
 export async function installLibraryLink(paths: VoxLoomPaths, args: LibraryLinkArgs, expect: Readonly<Record<string, string>>, options: { force: boolean; actor: string; signal: AbortSignal }): Promise<SkillLibraryEntry[]> {
   const library = SkillLibrary.open(paths.root);
+  sweepPreviewLinkCache();
+  const cacheKey = previewCacheKey(paths.root, args, expect);
+  const cached = previewLinkCache.get(cacheKey);
+  if (cached !== undefined) {
+    previewLinkCache.delete(cacheKey);
+    try {
+      const found = await inspectAll(cached.staging, library);
+      const names = Object.keys(expect);
+      if (found.length === names.length && !found.some(item => expect[item.name] !== item.digest)) {
+        const installed: SkillLibraryEntry[] = [];
+        for (const item of found) {
+          options.signal.throwIfAborted();
+          const entry = library.install({ kind: "path", path: item.dir }, { force: options.force, actor: options.actor, origin: cached.origin });
+          try { recordProvenance(library, entry, relative(cached.staging, item.dir) || ".", { input: cached.input, provenance: cached.provenance }); } catch { /* advisory */ }
+          installed.push(entry);
+        }
+        return installed;
+      }
+    } catch {
+      // Fall through to a fresh resolve on any cached staging failure.
+    } finally {
+      try { rmSync(cached.staging, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
   const link = await resolveLibraryLink(resolverFor(paths), args, { signal: options.signal });
   // The resolver's checkout may sit in service state the library will not read in place: install from the library's own staging copy.
   const staging = join(library.root, ".staging", `link-${randomUUID()}`);
@@ -140,7 +248,8 @@ function resolveHostLocalSkillDir(paths: VoxLoomPaths, rawLocalPath: string): st
   if (trimmed === "" || trimmed.length > 2048 || /[\0\r\n]/u.test(trimmed)) {
     throw new SkillLibraryError("skill_source_denied", "localPath must be a valid local directory path.");
   }
-  const expanded = trimmed === "~" ? homedir() : trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : trimmed;
+  const userHome = hostUserHome();
+  const expanded = trimmed === "~" ? userHome : trimmed.startsWith("~/") ? join(userHome, trimmed.slice(2)) : trimmed;
   if (!isAbsolute(expanded)) {
     throw new SkillLibraryError("skill_source_denied", "localPath must be an absolute path (or start with ~/).");
   }
@@ -328,7 +437,7 @@ export async function applyLibrarySkillUpdate(
     ...(resolved.subdirectory === undefined ? {} : { subdirectory: resolved.subdirectory }),
   };
   const link = await resolveLibraryLink(
-    createAgentSkillSourceResolver(paths, { allowedHosts: () => effectiveSkillSourceHosts(paths) }),
+    createAgentSkillSourceResolver(paths, { allowCollection: true, allowedHosts: () => effectiveSkillSourceHosts(paths) }),
     linkArgs,
     { signal: options.signal },
   );
@@ -346,4 +455,186 @@ export async function applyLibrarySkillUpdate(
     rmSync(staging, { recursive: true, force: true });
     await link.resolved.cleanup?.();
   }
+}
+
+function cacheLinkStaging(
+  library: SkillLibrary,
+  dataRoot: string,
+  args: LibraryLinkArgs,
+  candidates: readonly LibraryCandidate[],
+  link: Awaited<ReturnType<typeof resolveLibraryLink>>,
+): void {
+  try {
+    sweepPreviewLinkCache();
+    while (previewLinkCache.size >= PREVIEW_CACHE_MAX) {
+      const oldestKey = previewLinkCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = previewLinkCache.get(oldestKey);
+      previewLinkCache.delete(oldestKey);
+      if (oldest) try { rmSync(oldest.staging, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    const digests = Object.fromEntries(candidates.map(item => [item.name, item.digest]));
+    const key = previewCacheKey(dataRoot, args, digests);
+    const prev = previewLinkCache.get(key);
+    if (prev) {
+      previewLinkCache.delete(key);
+      try { rmSync(prev.staging, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    const staging = join(library.root, ".staging", `chat-preview-${randomUUID()}`);
+    mkdirSync(join(library.root, ".staging"), { recursive: true, mode: 0o700 });
+    cpSync(link.resolved.path, staging, { recursive: true, verbatimSymlinks: true });
+    previewLinkCache.set(key, {
+      key, staging, origin: link.origin, input: link.input, provenance: link.resolved.provenance,
+      expiresAt: Date.now() + PREVIEW_CACHE_TTL_MS,
+    });
+  } catch { /* cache is purely an optimization */ }
+}
+
+/** Preview installing skills from a link directly onto one owned Agent. Caches the resolved snapshot for fast approval. */
+export async function previewAgentSkillInstallLink(
+  paths: VoxLoomPaths,
+  agentId: string,
+  args: LibraryLinkArgs,
+  signal: AbortSignal,
+): Promise<LibraryCandidate[]> {
+  const store = new AgentSkillStore(paths.root);
+  const existing = new Set(store.list(agentId).map(entry => entry.name));
+  const link = await resolveLibraryLink(resolverFor(paths), args, { signal });
+  try {
+    const inspected = await inspectAllAgainstExisting(link.resolved.path, existing);
+    const candidates = inspected.map(view);
+    cacheLinkStaging(SkillLibrary.open(paths.root), paths.root, args, candidates, link);
+    return candidates;
+  } finally {
+    await link.resolved.cleanup?.();
+  }
+}
+
+/** Install approved skills from a link directly into one owned Agent's private store. */
+export async function installAgentSkillFromLink(
+  paths: VoxLoomPaths,
+  agentId: string,
+  args: LibraryLinkArgs,
+  expect: Readonly<Record<string, string>>,
+  options: { force: boolean; signal: AbortSignal },
+): Promise<AgentSkillPackage[]> {
+  const store = new AgentSkillStore(paths.root);
+  const existing = new Set(store.list(agentId).map(entry => entry.name));
+  const installDir = async (root: string, origin: string): Promise<AgentSkillPackage[] | null> => {
+    const found = await inspectAllAgainstExisting(root, existing);
+    const names = Object.keys(expect);
+    if (found.length !== names.length || found.some(item => expect[item.name] !== item.digest)) return null;
+    const installed: AgentSkillPackage[] = [];
+    for (const item of found) {
+      options.signal.throwIfAborted();
+      const prepared = store.stage(agentId, item.dir, { name: item.name });
+      installed.push(store.installPrepared(agentId, prepared, { force: options.force, source: origin }));
+    }
+    return installed;
+  };
+  sweepPreviewLinkCache();
+  const cacheKey = previewCacheKey(paths.root, args, expect);
+  const cached = previewLinkCache.get(cacheKey);
+  if (cached !== undefined) {
+    previewLinkCache.delete(cacheKey);
+    try {
+      const done = await installDir(cached.staging, cached.origin);
+      if (done !== null) return done;
+    } catch {
+      // Fall through to fresh resolve
+    } finally {
+      try { rmSync(cached.staging, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
+  const link = await resolveLibraryLink(resolverFor(paths), args, { signal: options.signal });
+  try {
+    const done = await installDir(link.resolved.path, link.origin);
+    if (done === null) throw new LibraryChangedError();
+    return done;
+  } finally {
+    await link.resolved.cleanup?.();
+  }
+}
+
+/** Preview installing skills from a host localPath directly onto one owned Agent (personal host-env mode only). */
+export async function previewAgentSkillInstallLocalPath(
+  paths: VoxLoomPaths,
+  agentId: string,
+  rawLocalPath: string,
+): Promise<{ canonicalPath: string; candidates: LibraryCandidate[] }> {
+  const canonicalPath = resolveHostLocalSkillDir(paths, rawLocalPath);
+  const existing = new Set(new AgentSkillStore(paths.root).list(agentId).map(entry => entry.name));
+  const candidates = (await inspectAllAgainstExisting(canonicalPath, existing)).map(view);
+  return { canonicalPath, candidates };
+}
+
+/** Install approved skills from a host localPath directly into one owned Agent's private store. */
+export async function installAgentSkillFromLocalPath(
+  paths: VoxLoomPaths,
+  agentId: string,
+  rawLocalPath: string,
+  expect: Readonly<Record<string, string>>,
+  options: { force: boolean },
+): Promise<{ canonicalPath: string; packages: AgentSkillPackage[] }> {
+  const canonicalPath = resolveHostLocalSkillDir(paths, rawLocalPath);
+  const store = new AgentSkillStore(paths.root);
+  const existing = new Set(store.list(agentId).map(entry => entry.name));
+  const found = await inspectAllAgainstExisting(canonicalPath, existing);
+  const names = Object.keys(expect);
+  if (names.length === 0 || found.length !== names.length || found.some(item => expect[item.name] !== item.digest)) {
+    throw new LibraryChangedError();
+  }
+  const packages: AgentSkillPackage[] = [];
+  for (const item of found) {
+    const prepared = store.stage(agentId, item.dir, { name: item.name });
+    packages.push(store.installPrepared(agentId, prepared, { force: options.force, source: `local:${canonicalPath}` }));
+  }
+  return { canonicalPath, packages };
+}
+
+/** Preview copying one skill from another owned Agent onto targetAgentId. */
+export async function previewAgentSkillInstallFromAgent(
+  paths: VoxLoomPaths,
+  targetAgentId: string,
+  sourceAgentId: string,
+  skillName: string,
+): Promise<LibraryCandidate> {
+  const store = new AgentSkillStore(paths.root);
+  const sourceInstalled = store.list(sourceAgentId).find(item => item.name === skillName);
+  if (sourceInstalled === undefined) throw new SkillLibraryError("skill_not_found", `The source Agent has no installed skill named ${skillName}.`);
+  const existing = new Set(store.list(targetAgentId).map(item => item.name));
+  const [found] = await inspectAllAgainstExisting(agentSkillDir(paths, sourceAgentId, skillName), existing);
+  return view(found!);
+}
+
+/** Copy one approved skill from another owned Agent onto targetAgentId. */
+export async function installAgentSkillFromOtherAgent(
+  paths: VoxLoomPaths,
+  targetAgentId: string,
+  sourceAgentId: string,
+  skillName: string,
+  expectDigest: string,
+  options: { force: boolean },
+): Promise<AgentSkillPackage> {
+  const current = await previewAgentSkillInstallFromAgent(paths, targetAgentId, sourceAgentId, skillName).catch((error: unknown) => {
+    if (error instanceof SkillLibraryError && error.code === "skill_not_found") throw new LibraryChangedError();
+    throw error;
+  });
+  if (current.digest !== expectDigest) throw new LibraryChangedError();
+  const store = new AgentSkillStore(paths.root);
+  const prepared = store.stage(targetAgentId, agentSkillDir(paths, sourceAgentId, skillName), { name: skillName });
+  return store.installPrepared(targetAgentId, prepared, { force: options.force, source: `agent:${sourceAgentId}/${skillName}` });
+}
+
+/** Preview pinning one skill from the account library onto targetAgentId. */
+export async function previewAgentSkillInstallFromLibrary(
+  paths: VoxLoomPaths,
+  targetAgentId: string,
+  skillName: string,
+): Promise<LibraryCandidate> {
+  const library = SkillLibrary.open(paths.root);
+  const entry = library.list().find(item => item.name === skillName);
+  if (entry === undefined) throw new SkillLibraryError("skill_not_found", `The skill library has no skill named ${skillName}.`);
+  const existing = new Set(new AgentSkillStore(paths.root).list(targetAgentId).map(item => item.name));
+  return { name: entry.name, description: entry.description, digest: entry.digest, level: entry.level, replaces: existing.has(entry.name) };
 }

@@ -44,12 +44,19 @@ export function hostSkillsFailure(error: unknown): { status: number; body: Recor
   if (/already installed/u.test(message)) return refuse(400, { code: "skill_exists", message: "That Skill is already installed; pass force to replace it." });
   if (code === "skill_source_denied" || /^skill_source_denied:/u.test(message)
     || /private VoxLoom state|belongs to another Agent|cannot read private service state|must use HTTPS or SSH|must be an absolute local path or HTTPS/u.test(message)) {
+    if (/symbolic link/iu.test(message)) return refuse(400, { code: "skill_source_denied", message: "That Skill directory contains a symbolic link, which is not allowed." });
+    if (/允许列表|whitelist|not allowed/iu.test(message)) return refuse(400, { code: "skill_source_denied", message: "That Skill source host is not in the allowed skill source hosts list." });
     return refuse(400, { code: "skill_source_denied", message: "That Skill source is not allowed." });
   }
   if (code === "skill_ref_not_found") return refuse(400, { code: "skill_ref_not_found", message: "That branch, tag or commit does not exist." });
   if (code === "skill_source_unreachable" || code === "skill_source_unavailable"
-    || /Skill Git command failed|Skill archive download failed|Skill archive response has no body|operation was aborted|timed? ?out|TimeoutError|AbortError/iu.test(message)
+    || /Skill Git command failed|TLS certificate|SSH host key|SSH\/Git authentication|Repository not found|Network or proxy|Skill archive download failed|Skill archive response has no body|operation was aborted|timed? ?out|TimeoutError|AbortError/iu.test(message)
     || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"))) {
+    if (/TLS certificate/iu.test(message)) return refuse(400, { code: "skill_source_unreachable", message: "TLS certificate verification failed when fetching that Skill source; try an SSH Git source (git@<host>:<owner>/<repo>)." });
+    if (/SSH host key/iu.test(message)) return refuse(400, { code: "skill_source_unreachable", message: "SSH host key verification failed; verify the host is in ~/.ssh/known_hosts." });
+    if (/SSH\/Git authentication/iu.test(message)) return refuse(400, { code: "skill_source_unreachable", message: "Git/SSH authentication failed; verify your SSH key/agent or repository access." });
+    if (/Repository not found/iu.test(message)) return refuse(400, { code: "skill_source_unreachable", message: "That Skill repository was not found or is inaccessible." });
+    if (/Network or proxy/iu.test(message)) return refuse(400, { code: "skill_source_unreachable", message: "Network or proxy error while fetching that Skill source." });
     return refuse(400, { code: "skill_source_unreachable", message: "That Skill source could not be fetched." });
   }
   if (/package (total size is too large|contains too many files)|exceeds (the \d+ MiB download limit|package limits)|download limit exceeded/u.test(message)) {
@@ -57,6 +64,10 @@ export function hostSkillsFailure(error: unknown): { status: number; body: Recor
   }
   if (code === "skill_link_invalid" || code === "skill_link_not_skill_md" || code === "skill_archive_invalid" || code === "skill_invalid"
     || /^Agent Skill (package|metadata|source|path traversal|manifest)|^Skill (Git|subdirectory)|^Invalid Skill|SKILL\.md|symbolic link|cannot be used with a/u.test(message)) {
+    if (/symbolic link/iu.test(message)) return refuse(400, { code: "skill_invalid", message: "That Skill package contains a symbolic link, which is not allowed." });
+    if (/frontmatter name is required|canonical lowercase kebab-case/iu.test(message)) return refuse(400, { code: "skill_invalid", message: "SKILL.md frontmatter requires a valid lowercase kebab-case name." });
+    if (/frontmatter description is required/iu.test(message)) return refuse(400, { code: "skill_invalid", message: "SKILL.md frontmatter requires a non-empty description." });
+    if (/must contain SKILL\.md|no SKILL\.md|未找到 SKILL\.md/iu.test(message)) return refuse(400, { code: "skill_invalid", message: "No SKILL.md was found in that Skill source or subdirectory." });
     return refuse(400, { code: "skill_invalid", message: "That is not a valid Skill package." });
   }
   return refuse(400, { code: "host_skills_failed", message: "The host skills operation failed." });

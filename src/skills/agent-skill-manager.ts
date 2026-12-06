@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { assertAgentSkillSourcePath } from "./agent-skill-source-path.ts";
 import { hostSkillsInfoInstructions } from "./skill-install-rule.ts";
+import { collectionPackages } from "./skill-library-import.ts";
 import { agentSkillRefSchema, agentSkillsSchema, idSchema, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import type { AgentSkillOperationRecord, Registry } from "../storage/registry.ts";
 import {
@@ -158,6 +159,18 @@ type InstallPrepared = {
   targetSkills: AgentSkillRef[];
 };
 
+type InstallCollectionPrepared = {
+  kind: "install_collection";
+  packages: Array<{ package: AgentSkillPreparedInstall; previousDigest: string | null }>;
+  provenance: AgentSkillSourceProvenance;
+  force: boolean;
+  enable: boolean;
+  expectedRevision: number;
+  targetSkills: AgentSkillRef[];
+};
+
+const REMOTE_COLLECTION_MAX = 16;
+
 type EnablePrepared = {
   kind: "enable";
   expectedRevision: number;
@@ -306,39 +319,90 @@ export class AgentSkillManagerService {
       const authorizedSource = resolved.provenance.kind !== "local"
         ? this.#validatedResolvedPath(resolved.path)
         : this.#authorizeSource(identity.subject_id, resolved.path);
-      const staged = this.#store.stage(identity.subject_id, authorizedSource);
-      const alreadyInstalled = this.#store.list(identity.subject_id).find(item => item.name === staged.name);
-      if (alreadyInstalled !== undefined && !parsed.force) {
-        throw new Error(`Agent Skill ${staged.name} is already installed; pass force to replace it`);
+      const isDirectSkill = lstatSync(authorizedSource).isFile() || existsSync(join(authorizedSource, "SKILL.md"));
+      if (!isDirectSkill && resolved.provenance.kind !== "upload") {
+        const dirs = collectionPackages(authorizedSource);
+        if (dirs.length > REMOTE_COLLECTION_MAX) {
+          throw new Error(`Agent Skill collection exceeds limit (max ${REMOTE_COLLECTION_MAX} skills); narrow with subdirectory`);
+        }
+        const existingByName = new Map(this.#store.list(identity.subject_id).map(item => [item.name, item] as const));
+        const seenNames = new Set<string>();
+        const preparedPackages: InstallCollectionPrepared["packages"] = [];
+        for (const dir of dirs) {
+          const staged = this.#store.stage(identity.subject_id, dir);
+          if (seenNames.has(staged.name)) throw new Error(`Agent Skill collection contains duplicate skill ${staged.name}`);
+          seenNames.add(staged.name);
+          const alreadyInstalled = existingByName.get(staged.name);
+          if (alreadyInstalled !== undefined && !parsed.force) {
+            throw new Error(`Agent Skill ${staged.name} is already installed; pass force to replace it`);
+          }
+          preparedPackages.push({
+            package: { ...staged, source: sourceLabel(resolved.provenance) },
+            previousDigest: alreadyInstalled?.digest ?? null,
+          });
+        }
+        const replacing = new Set(preparedPackages.map(item => item.package.name));
+        const targetSkills = parsed.enable
+          ? agentSkillsSchema.parse([
+            ...current.skills.filter(item => !replacing.has(item.name)),
+            ...preparedPackages.map(item => ({ name: item.package.name, digest: item.package.digest })),
+          ])
+          : [];
+        if (parsed.enable) this.#store.scope(identity.subject_id, targetSkills);
+        const prepared: InstallCollectionPrepared = {
+          kind: "install_collection",
+          packages: preparedPackages,
+          provenance: resolved.provenance,
+          force: parsed.force,
+          enable: parsed.enable,
+          expectedRevision: current.revision,
+          targetSkills,
+        };
+        receipt = this.#registry.beginAgentSkillOperation({
+          subjectId: identity.subject_id,
+          subjectRevision: identity.subject_revision,
+          sessionId: identity.session_id,
+          runId: identity.run_id,
+          callId: identity.call_id,
+          operation,
+          requestDigest: digest,
+          prepared: prepared as unknown as Record<string, unknown>,
+        });
+      } else {
+        const staged = this.#store.stage(identity.subject_id, authorizedSource);
+        const alreadyInstalled = this.#store.list(identity.subject_id).find(item => item.name === staged.name);
+        if (alreadyInstalled !== undefined && !parsed.force) {
+          throw new Error(`Agent Skill ${staged.name} is already installed; pass force to replace it`);
+        }
+        const packageForReceipt = { ...staged, source: sourceLabel(resolved.provenance) };
+        const targetSkills = parsed.enable
+          ? agentSkillsSchema.parse([
+            ...current.skills.filter(item => item.name !== staged.name),
+            { name: staged.name, digest: staged.digest },
+          ])
+          : [];
+        if (parsed.enable) this.#store.scope(identity.subject_id, targetSkills);
+        const prepared: InstallPrepared = {
+          kind: "install",
+          package: packageForReceipt,
+          provenance: resolved.provenance,
+          force: parsed.force,
+          enable: parsed.enable,
+          previousDigest: alreadyInstalled?.digest ?? null,
+          expectedRevision: current.revision,
+          targetSkills,
+        };
+        receipt = this.#registry.beginAgentSkillOperation({
+          subjectId: identity.subject_id,
+          subjectRevision: identity.subject_revision,
+          sessionId: identity.session_id,
+          runId: identity.run_id,
+          callId: identity.call_id,
+          operation,
+          requestDigest: digest,
+          prepared: prepared as unknown as Record<string, unknown>,
+        });
       }
-      const packageForReceipt = { ...staged, source: sourceLabel(resolved.provenance) };
-      const targetSkills = parsed.enable
-        ? agentSkillsSchema.parse([
-          ...current.skills.filter(item => item.name !== staged.name),
-          { name: staged.name, digest: staged.digest },
-        ])
-        : [];
-      if (parsed.enable) this.#store.scope(identity.subject_id, targetSkills);
-      const prepared: InstallPrepared = {
-        kind: "install",
-        package: packageForReceipt,
-        provenance: resolved.provenance,
-        force: parsed.force,
-        enable: parsed.enable,
-        previousDigest: alreadyInstalled?.digest ?? null,
-        expectedRevision: current.revision,
-        targetSkills,
-      };
-      receipt = this.#registry.beginAgentSkillOperation({
-        subjectId: identity.subject_id,
-        subjectRevision: identity.subject_revision,
-        sessionId: identity.session_id,
-        runId: identity.run_id,
-        callId: identity.call_id,
-        operation,
-        requestDigest: digest,
-        prepared: prepared as unknown as Record<string, unknown>,
-      });
     } finally {
       try {
         await resolved?.cleanup?.();
@@ -414,41 +478,78 @@ export class AgentSkillManagerService {
       if (!this.#registry.isHostSkillSessionCurrent(receipt.sessionId)) throw new Error("Host Skill session binding is stale");
       this.#authorize(receipt.subjectId, receipt.subjectRevision);
       if (receipt.operation === "install") {
-        const prepared = receipt.prepared as unknown as InstallPrepared;
-        if (prepared.kind !== "install") throw new Error("Agent Skill install receipt is invalid");
-        if (prepared.previousDigest !== null &&
-          (typeof prepared.previousDigest !== "string" || !/^[0-9a-f]{64}$/u.test(prepared.previousDigest))) {
-          throw new Error("Agent Skill install receipt has an invalid previous digest");
-        }
-        const observed = this.#store.list(receipt.subjectId)
-          .find(item => item.name === prepared.package.name)?.digest ?? null;
-        if (observed !== prepared.previousDigest && observed !== prepared.package.digest) {
-          throw new Error(
-            `Agent Skill ${prepared.package.name} changed since this install was prepared; refusing to overwrite a newer installation`,
-          );
-        }
-        const installed = this.#store.installPrepared(receipt.subjectId, prepared.package, {
-          force: prepared.force,
-          replay: true,
-          source: prepared.package.source,
-        });
-        let current = this.#registry.getAgent(receipt.subjectId)!;
-        if (prepared.enable) {
-          try {
-            current = this.#applySelection(receipt, prepared.expectedRevision, prepared.targetSkills);
-          } catch (error) {
+        const rawPrepared = receipt.prepared as unknown as InstallPrepared | InstallCollectionPrepared;
+        if (rawPrepared.kind === "install_collection") {
+          const existingMap = new Map(this.#store.list(receipt.subjectId).map(item => [item.name, item.digest] as const));
+          for (const item of rawPrepared.packages) {
+            const observed = existingMap.get(item.package.name) ?? null;
+            if (observed !== item.previousDigest && observed !== item.package.digest) {
+              throw new Error(
+                `Agent Skill ${item.package.name} changed since this install was prepared; refusing to overwrite a newer installation`,
+              );
+            }
+          }
+          const installedPackages: AgentSkillPackage[] = [];
+          for (const item of rawPrepared.packages) {
+            installedPackages.push(this.#store.installPrepared(receipt.subjectId, item.package, {
+              force: rawPrepared.force,
+              replay: true,
+              source: item.package.source,
+            }));
+          }
+          let current = this.#registry.getAgent(receipt.subjectId)!;
+          if (rawPrepared.enable) {
+            try {
+              current = this.#applySelection(receipt, rawPrepared.expectedRevision, rawPrepared.targetSkills);
+            } catch (error) {
+              throw new Error(`Agent Skills were installed, but enablement failed: ${errorMessage(error)}`);
+            }
+          }
+          result = {
+            collection: true,
+            installed: installedPackages.map(pkg => this.#summary(pkg, current.skills)),
+            provenance: rawPrepared.provenance,
+            enabled: rawPrepared.enable,
+            current_revision: current.revision,
+            effective: rawPrepared.enable ? "future_run" : "installed_unselected",
+          };
+        } else {
+          const prepared = rawPrepared;
+          if (prepared.kind !== "install") throw new Error("Agent Skill install receipt is invalid");
+          if (prepared.previousDigest !== null &&
+            (typeof prepared.previousDigest !== "string" || !/^[0-9a-f]{64}$/u.test(prepared.previousDigest))) {
+            throw new Error("Agent Skill install receipt has an invalid previous digest");
+          }
+          const observed = this.#store.list(receipt.subjectId)
+            .find(item => item.name === prepared.package.name)?.digest ?? null;
+          if (observed !== prepared.previousDigest && observed !== prepared.package.digest) {
             throw new Error(
-              `Agent Skill ${prepared.package.name} was installed, but enablement failed: ${errorMessage(error)}`,
+              `Agent Skill ${prepared.package.name} changed since this install was prepared; refusing to overwrite a newer installation`,
             );
           }
+          const installed = this.#store.installPrepared(receipt.subjectId, prepared.package, {
+            force: prepared.force,
+            replay: true,
+            source: prepared.package.source,
+          });
+          let current = this.#registry.getAgent(receipt.subjectId)!;
+          if (prepared.enable) {
+            try {
+              current = this.#applySelection(receipt, prepared.expectedRevision, prepared.targetSkills);
+            } catch (error) {
+              throw new Error(
+                `Agent Skill ${prepared.package.name} was installed, but enablement failed: ${errorMessage(error)}`,
+              );
+            }
+          }
+          result = {
+            installed: this.#summary(installed, current.skills),
+            provenance: prepared.provenance,
+            enabled: prepared.enable,
+            current_revision: current.revision,
+            effective: prepared.enable ? "future_run" : "installed_unselected",
+          };
         }
-        result = {
-          installed: this.#summary(installed, current.skills),
-          provenance: prepared.provenance,
-          enabled: prepared.enable,
-          current_revision: current.revision,
-          effective: prepared.enable ? "future_run" : "installed_unselected",
-        };
       } else if (receipt.operation === "enable") {
         const prepared = receipt.prepared as unknown as EnablePrepared;
         if (prepared.kind !== "enable") {

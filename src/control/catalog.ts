@@ -105,6 +105,24 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "remove_library_skill", description: "Remove one skill from the account's skill library (name from list_library_skills). Agents that were already given it keep their own copy. Cannot be undone, so it is proposed only and applied after the owner approves.", inputSchema: { type: "object", properties: {
     name: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["name"], additionalProperties: false } },
+  { name: "install_agent_skill", description: "Install one or more skills directly onto a specific owned local Agent (`ref`), optionally enabling them immediately (default enable=true). Give exactly one of: source (Git repo / tree / blob / archive / SKILL.md link, with optional gitRef and subdirectory), localPath (personal host-env mode only), fromAgent { ref, skill } (copy from another owned Agent), or librarySkill (pin a copy from the account library). Use install_library_skill instead when you want all Agents of the account to share the skill automatically. Always waits for the owner's approval with digest and level verification.", inputSchema: { type: "object", properties: {
+    ref: refProperty,
+    source: { type: "string", minLength: 1, maxLength: 2048 },
+    gitRef: { type: "string", minLength: 1, maxLength: 512, description: "Optional Git branch, tag, or commit hash for source." },
+    subdirectory: { type: "string", minLength: 1, maxLength: 1024 },
+    fromAgent: { type: "object", properties: { ref: refProperty, skill: { type: "string", minLength: 1, maxLength: 128 } }, required: ["ref", "skill"], additionalProperties: false },
+    localPath: { type: "string", minLength: 1, maxLength: 2048, description: "Personal host-env mode only: local skill directory path." },
+    librarySkill: { type: "string", minLength: 1, maxLength: 128, description: "Pin a copy of a skill already in the account library onto this Agent." },
+    enable: { type: "boolean", description: "Enable the installed skill(s) on the target Agent immediately (default true)." },
+    force: { type: "boolean", description: "Replace an existing private skill of the same name on the target Agent." },
+  }, required: ["ref"], additionalProperties: false } },
+  { name: "list_agent_skills", description: "List one owned local Agent's privately installed skills, enabled/pinned skills, and inherited account-library skills (noting any shadowed library skills). Never exposes host paths.", inputSchema: { type: "object", properties: {
+    ref: refProperty,
+  }, required: ["ref"], additionalProperties: false } },
+  { name: "remove_agent_skill", description: "Remove a privately installed skill from an owned local Agent (detaching it first if enabled). If the same skill exists in the account library, the Agent resumes using the library version. Needs owner approval.", inputSchema: { type: "object", properties: {
+    ref: refProperty,
+    name: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["ref", "name"], additionalProperties: false } },
   { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision. A first entry may be granted, and narrowing or keeping the existing audience is allowed; widening to registered/public or enabling anonymous execution needs the owner's interactive confirmation.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     audience: { type: "string", enum: ["granted", "registered", "public"] },
@@ -631,6 +649,9 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "set_git_hosts", description: "Operator only. Replace the allowed git remote host whitelist (`gitHosts`) for Agent shell commands. Requires owner confirmation.", inputSchema: { type: "object", properties: {
     hosts: { type: "array", maxItems: 32, items: { type: "string", minLength: 1, maxLength: 253 } },
   }, required: ["hosts"], additionalProperties: false } },
+  { name: "set_skill_source_hosts", description: "Operator only. Replace the allowed skill source host whitelist (`skillSourceHosts`) for Git/archive/SKILL.md skill imports. Requires owner confirmation.", inputSchema: { type: "object", properties: {
+    hosts: { type: "array", maxItems: 32, items: { type: "string", minLength: 1, maxLength: 253 } },
+  }, required: ["hosts"], additionalProperties: false } },
   { name: "set_workspace_write_without_sandbox", description: "Operator only. Allow or forbid Agent workspace writes when OS sandbox is inactive. High risk: requires owner confirmation.", inputSchema: { type: "object", properties: {
     enabled: { type: "boolean" },
   }, required: ["enabled"], additionalProperties: false } },
@@ -739,6 +760,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   create_team: "agents", update_team: "agents", delete_team: "agents", check_team: "agents",
   publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
   list_library_skills: "agents", attach_agent_skills: "agents", detach_agent_skills: "agents", inspect_library_skill: "agents", install_library_skill: "agents", update_library_skill: "agents", remove_library_skill: "agents",
+  install_agent_skill: "agents", list_agent_skills: "agents", remove_agent_skill: "agents",
   list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp", rotate_mcp_server_credentials: "mcp",
   list_loops: "loops", control_loop: "loops", get_attention_policy: "loops", set_attention_policy: "loops",
   list_schedules: "loops", create_schedule: "loops", update_schedule: "loops", pause_schedule: "loops", resume_schedule: "loops", delete_schedule: "loops", run_schedule_now: "loops",
@@ -760,7 +782,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   list_standing_approvals: "account", set_standing_approval: "account", revoke_standing_approval: "account",
   [GET_SHARED_INSTRUCTIONS]: "account", [SET_SHARED_INSTRUCTIONS]: "account",
   search: "discovery", invoke: "discovery", add_model_provider: "platform", update_model_provider: "platform", rotate_model_provider_key: "platform", remove_model_provider: "platform", add_imagegen_provider: "platform", update_imagegen_provider: "platform", rotate_imagegen_provider_key: "platform", remove_imagegen_provider: "platform", set_default_imagegen: "platform", use_discovered_local_model: "platform", connect_t_one: "platform",
-  get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_workspace_write_without_sandbox: "platform",
+  get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_skill_source_hosts: "platform", set_workspace_write_without_sandbox: "platform",
   list_users: "platform", set_user_enabled: "platform", set_channel_task_permission: "platform", list_groups: "platform", create_group: "platform",
   update_group: "platform", delete_group: "platform", list_channels: "platform", set_channel_enabled: "platform", set_channel_default_agent: "platform",
   list_installations: "platform", bind_installation: "platform", set_installation_state: "platform", set_installation_mode: "platform",
@@ -787,6 +809,8 @@ const REVERSALS: Record<string, Reversal> = {
   install_library_skill: confirm(),
   update_library_skill: confirm(),
   remove_library_skill: confirm(),
+  install_agent_skill: confirm(),
+  remove_agent_skill: confirm(),
   // Sharing and export
   export_agent_to_operator: create("lending knowledge bases to the platform"),
   withdraw_agent_export: confirm(),
@@ -873,6 +897,7 @@ const REVERSALS: Record<string, Reversal> = {
   set_integration_key: confirm(),
   set_web_access: inverse("set_web_access"),
   set_git_hosts: confirm(),
+  set_skill_source_hosts: confirm(),
   set_workspace_write_without_sandbox: confirm(),
 };
 
@@ -926,6 +951,9 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   install_library_skill: annotation("widening", BOTH),
   update_library_skill: { scope: "account" as const, effect: "widening" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   remove_library_skill: annotation("write", BOTH),
+  install_agent_skill: annotation("widening", CHAT_ONLY),
+  list_agent_skills: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  remove_agent_skill: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   submit_task: annotation("write", MCP_ONLY),
   list_teams: { scope: "account" as const, effect: "read" as const, surfaces: BOTH, firstClass: false as const },
   create_team: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
@@ -1056,6 +1084,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
     fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
   set_web_access: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   set_git_hosts: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  set_skill_source_hosts: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   set_workspace_write_without_sandbox: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   ...Object.fromEntries([
     ["list_users", "read"], ["set_user_enabled", "write"], ["set_channel_task_permission", "write"], ["list_groups", "read"], ["create_group", "write"],
@@ -1072,7 +1101,7 @@ const AREA_OF: Record<string, ControlArea> = {
   list_agent_revisions: "agents", restore_agent_revision: "agents",
   list_agent_runs: "agents", get_run_summary: "agents", test_agent: "agents",
   list_teams: "agents", create_team: "agents", update_team: "agents", delete_team: "agents", check_team: "agents",
-  list_library_skills: "skills", attach_agent_skills: "skills", detach_agent_skills: "skills", inspect_library_skill: "skills", install_library_skill: "skills", update_library_skill: "skills", remove_library_skill: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
+  list_library_skills: "skills", attach_agent_skills: "skills", detach_agent_skills: "skills", inspect_library_skill: "skills", install_library_skill: "skills", update_library_skill: "skills", remove_library_skill: "skills", install_agent_skill: "skills", list_agent_skills: "skills", remove_agent_skill: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
   list_models: "models", set_default_model: "models", add_model_provider: "models", update_model_provider: "models", rotate_model_provider_key: "models", remove_model_provider: "models", add_imagegen_provider: "models", update_imagegen_provider: "models", rotate_imagegen_provider_key: "models", remove_imagegen_provider: "models", set_default_imagegen: "models", use_discovered_local_model: "models", connect_t_one: "models",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
@@ -1087,7 +1116,7 @@ const AREA_OF: Record<string, ControlArea> = {
   list_channels: "channels", set_channel_enabled: "channels", set_channel_default_agent: "channels",
   list_installations: "installations", bind_installation: "installations", set_installation_state: "installations", set_installation_mode: "installations",
   get_platform_settings: "platform",
-  get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_workspace_write_without_sandbox: "platform",
+  get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_skill_source_hosts: "platform", set_workspace_write_without_sandbox: "platform",
   export_agent_to_operator: "exports", list_agent_exports: "exports", withdraw_agent_export: "exports", list_submitted_agent_exports: "exports", import_agent_export: "exports", reject_agent_export: "exports",
   preview_a2a_agent: "agents", import_a2a_agent: "agents", import_a2a_agent_with_key: "agents",
   refresh_a2a_agent: "agents", list_a2a_invites: "agents", revoke_a2a_invite: "agents",
@@ -1175,8 +1204,8 @@ export function chatNamespaceOf(toolName: string): string | null {
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
 export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent", "list_agent_revisions", "restore_agent_revision"]);
-/** The account's skill library and attaching its skills to an Agent: both live in the account's tenant. */
-export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_skills", "attach_agent_skills", "detach_agent_skills", "inspect_library_skill", "install_library_skill", "update_library_skill", "remove_library_skill"]);
+/** The account's skill library and attaching/installing skills on an Agent: all live in the account's tenant. */
+export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_skills", "attach_agent_skills", "detach_agent_skills", "inspect_library_skill", "install_library_skill", "update_library_skill", "remove_library_skill", "install_agent_skill", "list_agent_skills", "remove_agent_skill"]);
 /** Team definitions live inside the owner's tenant Registry. */
 export const TENANT_TEAM_TOOLS: ReadonlySet<string> = new Set(["create_team", "update_team", "delete_team"]);
 /** Conversation (installation) tools of the account's own tenant Registry. */
@@ -1194,7 +1223,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
-  "create_agent", "update_agent", "delete_agent", "restore_agent_revision", "create_team", "update_team", "delete_team", "publish_agent", "unpublish_agent", "attach_agent_skills", "detach_agent_skills", "list_library_skills", "install_library_skill", "update_library_skill", "remove_library_skill",
+  "create_agent", "update_agent", "delete_agent", "restore_agent_revision", "create_team", "update_team", "delete_team", "publish_agent", "unpublish_agent", "attach_agent_skills", "detach_agent_skills", "list_library_skills", "install_library_skill", "update_library_skill", "remove_library_skill", "install_agent_skill", "list_agent_skills", "remove_agent_skill",
   "add_mcp_server", "add_mcp_server_with_token", "add_mcp_server_with_headers", "add_stdio_mcp_server", "add_oauth_mcp_server", "start_mcp_oauth", "update_mcp_server", "remove_mcp_server", "rotate_mcp_server_credentials",
   "create_schedule", "update_schedule", "pause_schedule", "resume_schedule", "delete_schedule", "run_schedule_now",
   "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",

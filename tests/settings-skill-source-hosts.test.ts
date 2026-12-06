@@ -33,7 +33,7 @@ async function call(paths: ReturnType<typeof resolvePaths>, body: unknown, accou
 test("skillSourceHosts defaults, round-trips, normalizes case and survives unrelated patches", () => {
   const f = fixture();
   expect(readSettings(f.paths).skillSourceHosts).toEqual([...DEFAULT_SKILL_SOURCE_HOSTS]);
-  expect(DEFAULT_SKILL_SOURCE_HOSTS).toEqual(["github.com", "gitlab.com", "code.alibaba-inc.com"]);
+  expect(DEFAULT_SKILL_SOURCE_HOSTS).toEqual(["github.com", "gitlab.com", "code.alibaba-inc.com", "gitlab.alibaba-inc.com", "gitlab-sp.alibaba-inc.com"]);
   writeSettings(f.paths, { skillSourceHosts: [" GitHub.com ", "git.corp.example"] });
   expect(readSettings(f.paths).skillSourceHosts).toEqual(["github.com", "git.corp.example"]);
   writeSettings(f.paths, { webAccessEnabled: true });

@@ -7,6 +7,7 @@ import { agentSkillsSchema, type AgentDefinition, type AgentSkillRef } from "../
 import type { MarketplaceSkillInstallInput, MarketplaceSkillInstallResult, MarketplaceSkillPackage, MarketplaceSkillSearch } from "../../sdk/agent-client/src/types.ts";
 import { loadCatalog, materializePackage, searchCatalog } from "./vivarium-marketplace/marketplace.mjs";
 import type { AgentSkillPackage, AgentSkillStore } from "./agent-skill-store.ts";
+import type { SkillLibrary, SkillLibraryEntry } from "./skill-library.ts";
 
 export const DEFAULT_VIVARIUM_SOURCE = "git@code.alibaba-inc.com:luoti.mj/vivarium.git";
 
@@ -18,6 +19,11 @@ interface Target {
   bind(skills: AgentSkillRef[]): AgentDefinition;
 }
 type WithTarget = <T>(use: (target: Target) => T) => T;
+interface LibraryTarget {
+  library: SkillLibrary;
+  actor: string;
+}
+type WithLibrary = <T>(use: (target: LibraryTarget) => T) => T;
 
 function numericVersion(version: string): number[] {
   return version.split(".").map(Number);
@@ -194,5 +200,98 @@ export class VivariumMarketplace {
     const result = this.#installed(pkg, store.list(id), updated);
     if (result.installedVersion !== pkg.version) throw new AgentApiError("unavailable", "VoxLoom could not read back the installed package version.");
     return { installedVersion: result.installedVersion, enabled: result.enabled, ...(bindingError === undefined ? {} : { bindingError }) };
+  }
+
+  #installedInLibrary(pkg: Package, entries: SkillLibraryEntry[]) {
+    const prefix = this.#originPrefix(pkg.packageId);
+    const owned = entries.filter(item => item.source.startsWith(prefix));
+    const byName = new Map(owned.map(item => [item.name, item]));
+    const names = new Set(pkg.entries.map(entry => entry.entryId));
+    const conflict = entries.find(item => names.has(item.name) && !byName.has(item.name));
+    const versions = new Set(owned.map(item => item.source.slice(prefix.length).split(":")[0]!));
+    const installedVersion = versions.size === 1 ? [...versions][0]! : undefined;
+    const complete = pkg.entries.length > 0 && pkg.entries.every(entry => byName.has(entry.entryId));
+    return { prefix, byName, conflict, installedVersion, enabled: complete };
+  }
+
+  async searchLibrary(query: string, refresh: boolean, withLibrary: WithLibrary): Promise<MarketplaceSkillSearch> {
+    withLibrary(() => undefined);
+    let snapshot: Snapshot;
+    let stale = false;
+    try {
+      snapshot = await loadCatalog(this.source, { cacheDir: this.cacheDir, refresh });
+    } catch {
+      if (!refresh) throw new AgentApiError("unavailable", "The Vivarium catalog could not be read.");
+      try { snapshot = await loadCatalog(this.source, { cacheDir: this.cacheDir }); stale = true; }
+      catch { throw new AgentApiError("unavailable", "The Vivarium catalog could not be refreshed."); }
+    }
+    if (!stale && (refresh || this.#lastRead?.revision !== snapshot.revision)) {
+      this.#lastRead = { revision: snapshot.revision, date: new Date().toISOString() };
+    }
+    const packages = withLibrary(({ library }) => {
+      const entries = library.list();
+      return searchCatalog(snapshot.catalog, query).slice(0, AGENT_API_MARKETPLACE.maxPackages).map((pkg): MarketplaceSkillPackage => {
+        const status = this.#installedInLibrary(pkg, entries);
+        const reason = unsupported(pkg) ?? (status.conflict ? `Skill "${status.conflict.name}" is already in your skill library from a different source.` : undefined);
+        return {
+          packageId: pkg.packageId, kind: pkg.kind, version: pkg.version ?? "", description: pkg.description,
+          entries: pkg.entries.map(({ entryId, description }) => ({ entryId, description })),
+          ...(status.installedVersion === undefined ? {} : { installedVersion: status.installedVersion }),
+          enabled: status.enabled,
+          installable: reason === undefined,
+          ...(reason === undefined ? {} : { reason }),
+          updateAvailable: pkg.version !== null && status.installedVersion !== undefined && newerVersion(pkg.version, status.installedVersion),
+        };
+      });
+    });
+    return { source: "vivarium", revision: snapshot.revision, packages, stale,
+      ...(this.#lastRead?.revision === snapshot.revision ? { refreshedAt: this.#lastRead.date } : {}) };
+  }
+
+  async installLibrary(input: { packageId: string; revision: string }, withLibrary: WithLibrary): Promise<MarketplaceSkillInstallResult> {
+    withLibrary(() => undefined);
+    let snapshot: Snapshot;
+    try { snapshot = await loadCatalog(this.source, { cacheDir: this.cacheDir }); }
+    catch { throw new AgentApiError("unavailable", "The Vivarium catalog could not be read."); }
+    if (snapshot.revision !== input.revision) throw new AgentApiError("revision_conflict", "The catalog has changed. Refresh the marketplace and select the package again.");
+    const pkg = snapshot.catalog.packages.find(candidate => candidate.packageId === input.packageId);
+    if (pkg === undefined) throw new AgentApiError("not_found", "Marketplace package not found.");
+    const reason = unsupported(pkg);
+    if (reason !== undefined) throw new AgentApiError("invalid_request", reason);
+
+    const staging = mkdtempSync(join(tmpdir(), "voxloom-vivarium-lib-"));
+    const destination = join(staging, "package");
+    try {
+      try { await materializePackage(snapshot, pkg.packageId, destination); }
+      catch { throw new AgentApiError("unavailable", "The pinned marketplace package could not be retrieved."); }
+      return withLibrary(({ library, actor }) => {
+        const current = library.list();
+        const status = this.#installedInLibrary(pkg, current);
+        if (status.conflict !== undefined) throw new AgentApiError("revision_conflict", `Skill "${status.conflict.name}" already belongs to another source in your library.`);
+        if (pkg.version === null) throw new AgentApiError("invalid_request", "This marketplace package has no installable version.");
+        if (status.installedVersion !== undefined && newerVersion(status.installedVersion, pkg.version)) {
+          throw new AgentApiError("revision_conflict", "Your skill library already has a newer version of this package.");
+        }
+        if ([...status.byName.keys()].some(name => !pkg.entries.some(entry => entry.entryId === name))) {
+          throw new AgentApiError("revision_conflict", "This update removes installed entries. Remove those entries before upgrading.");
+        }
+        const origin = `${status.prefix}${pkg.version}:${input.revision}`;
+        for (const entry of pkg.entries) {
+          try {
+            library.install(
+              { kind: "path", path: join(destination, entryDirectory(entry)!) },
+              { force: status.byName.has(entry.entryId), actor, origin },
+            );
+          } catch {
+            throw new AgentApiError("invalid_request", `Marketplace skill "${entry.entryId}" failed VoxLoom library validation.`);
+          }
+        }
+        const after = this.#installedInLibrary(pkg, library.list());
+        if (after.installedVersion !== pkg.version) throw new AgentApiError("unavailable", "VoxLoom could not read back the installed library package version.");
+        return { installedVersion: after.installedVersion, enabled: after.enabled };
+      });
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
   }
 }

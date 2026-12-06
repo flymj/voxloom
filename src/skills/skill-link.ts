@@ -36,7 +36,7 @@ const GITHUB = "github.com";
 const CODELOAD = "codeload.github.com";
 const RAW = "raw.githubusercontent.com";
 /** Hosts whose web layout (/tree, /blob, /-/tree) is understood. */
-const WEB_HOSTS = new Set([GITHUB, "gitlab.com", "code.alibaba-inc.com"]);
+const WEB_HOSTS = new Set([GITHUB, "gitlab.com", "code.alibaba-inc.com", "gitlab.alibaba-inc.com", "gitlab-sp.alibaba-inc.com"]);
 const CONTROL = /[\u0000- \u007f]/u;
 const COMMIT = /^[0-9a-f]{40}$/u;
 const ARCHIVE = /\.(zip|tgz|tar\.gz)$/iu;
@@ -138,7 +138,8 @@ export async function resolveSkillLink(input: { source: string; ref?: string | u
     const directory = matched.remainder.slice(0, -1);
     return git(repo, { ref: matched.ref, subdirectory: directory.join("/"), ...(COMMIT.test(matched.ref) ? { commitHint: matched.ref } : {}), fallbackSkillMd: rawUrl });
   }
-  if (!WEB_HOSTS.has(host)) {
+  const hasGitLabWebPath = !WEB_HOSTS.has(host) && parts.some((part, index) => part === "-" && index >= 2 && (parts[index + 1] === "tree" || parts[index + 1] === "blob"));
+  if (!WEB_HOSTS.has(host) && !hasGitLabWebPath) {
     if (parts.at(-1) === "SKILL.md") {
       url.hash = "";
       return { kind: "skill_md", url: url.href, provenance: { kind: "raw", source: url.href } };

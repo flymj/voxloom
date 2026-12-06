@@ -12,7 +12,7 @@ test("every control tool is annotated and names are unique", () => {
     expect(["read", "write", "widening"]).toContain(tool.effect);
     expect(tool.surfaces.size).toBeGreaterThan(0);
   }
-  expect(CONTROL_TOOLS.filter(tool => tool.effect === "widening").map(tool => tool.name).sort()).toEqual(["attach_agent_skills", "install_library_skill", "publish_agent", "update_agent", "update_library_skill"]);
+  expect(CONTROL_TOOLS.filter(tool => tool.effect === "widening").map(tool => tool.name).sort()).toEqual(["attach_agent_skills", "install_agent_skill", "install_library_skill", "publish_agent", "update_agent", "update_library_skill"]);
 });
 
 test("MCP_TOOLS is the unannotated catalog in order, and the legacy path re-exports it", () => {
@@ -51,7 +51,7 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
   const [admin, knowledge] = chatControlNamespaces();
   expect(admin).toMatchObject({ namespace: "voxloom_admin", providerId: "voxloom.admin" });
   expect(knowledge).toMatchObject({ namespace: "voxloom_knowledge", providerId: "voxloom.knowledge" });
-  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "attach_agent_skills", "connect_account", "control_loop", "create_agent", "delete_agent", "export_agent_to_operator", "get_agent", "get_attention_policy", "install_library_skill", "invoke",
+  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "attach_agent_skills", "connect_account", "control_loop", "create_agent", "delete_agent", "export_agent_to_operator", "get_agent", "get_attention_policy", "install_agent_skill", "install_library_skill", "invoke",
     "list_agent_entries", "list_agent_exports", "list_agents", "list_conversations", "list_library_skills", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_library_skill", "remove_mcp_server", "search",
     "set_attention_policy", "set_conversation_mode", "set_conversation_state", "test_mcp_server", "unpublish_agent", "update_agent", "withdraw_agent_export"]);
   expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "dismiss_skill_candidate", "dream_decide", "dream_now", "dream_report", "forget_group", "forget_memory", "get_knowledge_job",
@@ -62,8 +62,8 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
 test("tenant tools are the Agent writes plus the four conversation tools, and the writes are management-only", () => {
   expect([...TENANT_TOOLS].sort()).toEqual([
     "attach_agent_skills", "create_agent", "create_team", "delete_agent", "delete_team", "detach_agent_skills",
-    "inspect_library_skill", "install_library_skill", "list_agent_revisions", "list_conversations", "list_library_skills",
-    "open_conversation", "remove_library_skill", "restore_agent_revision", "set_conversation_mode", "set_conversation_state",
+    "inspect_library_skill", "install_agent_skill", "install_library_skill", "list_agent_revisions", "list_agent_skills", "list_conversations", "list_library_skills",
+    "open_conversation", "remove_agent_skill", "remove_library_skill", "restore_agent_revision", "set_conversation_mode", "set_conversation_state",
     "update_agent", "update_library_skill", "update_team",
   ]);
   expect(TENANT_AGENT_TOOLS).toBe(TENANT_TOOLS);

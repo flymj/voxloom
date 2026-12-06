@@ -148,6 +148,7 @@ export async function installSkillCollection(calls: Array<{ args: Record<string,
     collection: true, installed, refused,
     ...(last !== null && last.enabled !== undefined ? { enabled: last.enabled, effective: last.effective } : {}),
     ...(last !== null && last.agent_revision !== undefined ? { agent_revision: last.agent_revision } : {}),
+    ...(last !== null && last.current_revision !== undefined ? { current_revision: last.current_revision } : {}),
     ...(installed.some(item => item.plugin_root_files !== undefined) ? { note: `Skills that used \${CLAUDE_PLUGIN_ROOT} carry their plugin's shared files in ${PLUGIN_ROOT_FOLDER}/ and refer to them as ${PLUGIN_ROOT_FOLDER}/... (skill-relative).` } : {}),
   };
 }

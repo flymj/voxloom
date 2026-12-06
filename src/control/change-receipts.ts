@@ -24,7 +24,7 @@ const SUMMARY: Record<string, string> = {
   add_mcp_server: "添加 MCP 服务", add_mcp_server_with_headers: "添加含密钥请求头 MCP 服务", add_stdio_mcp_server: "添加本地 stdio MCP 服务", rotate_mcp_server_credentials: "更换 MCP 服务凭据", add_oauth_mcp_server: "添加 OAuth MCP 服务", start_mcp_oauth: "发起 MCP OAuth 登录", update_mcp_server: "修改 MCP 服务配置", connect_account: "处理账号连接", control_loop: "控制持续任务", open_conversation: "打开会话",
   import_a2a_agent: "导入外部 A2A Agent", import_a2a_agent_with_key: "导入外部 A2A Agent（带密钥）",
   refresh_a2a_agent: "刷新外部 A2A Agent 信息", revoke_a2a_invite: "吊销 A2A 邀请",
-  attach_agent_skills: "为 Agent 启用技能", detach_agent_skills: "从 Agent 卸载技能", install_library_skill: "将技能安装到技能库", update_library_skill: "更新技能库技能", remove_library_skill: "从技能库删除技能",
+  attach_agent_skills: "为 Agent 启用技能", detach_agent_skills: "从 Agent 卸载技能", install_library_skill: "将技能安装到技能库", update_library_skill: "更新技能库技能", remove_library_skill: "从技能库删除技能", install_agent_skill: "为指定 Agent 安装技能", remove_agent_skill: "删除 Agent 私有技能",
   set_conversation_state: "修改会话状态", create_knowledge_base: "创建知识库", cancel_knowledge_job: "取消知识库任务", retry_knowledge_job: "重试知识库任务",
   remember: "记住一条记忆", retire_memory: "停用一条记忆", restore_memory: "恢复一条记忆", promote_skill_candidate: "采纳一份技能候选",
   propose_skill_revision: "提出一份技能修订", set_user_enabled: "修改账号启用状态", create_group: "创建账号组", set_channel_enabled: "修改渠道启用状态",
@@ -34,7 +34,7 @@ const SUMMARY: Record<string, string> = {
   delete_schedule: "删除定时任务", run_schedule_now: "立即运行定时任务",
   create_team: "创建 Agent 团队", update_team: "修改 Agent 团队", delete_team: "删除 Agent 团队",
   restore_agent_revision: "恢复 Agent 历史版本",
-  set_integration_key: "保存集成 API 密钥", set_web_access: "设置基础联网权限", set_git_hosts: "设置允许的 Git 仓库主机",
+  set_integration_key: "保存集成 API 密钥", set_web_access: "设置基础联网权限", set_git_hosts: "设置允许的 Git 仓库主机", set_skill_source_hosts: "设置允许的技能来源主机",
   set_workspace_write_without_sandbox: "设置无沙箱工作目录写入权限",
 };
 const FIELD_LABEL: Record<string, string> = {

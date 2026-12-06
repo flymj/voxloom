@@ -91,6 +91,26 @@ export function supportsLibrarySkills(meta: Meta): boolean {
   return meta?.capabilities?.librarySkills === true;
 }
 
+/** True when the server inspects individual skills in the owner's library (`skillInspect`). */
+export function supportsSkillInspect(meta: Meta): boolean {
+  return meta?.capabilities?.skillInspect === true;
+}
+
+/** True when the server lists an owned Agent's private and inherited skills (`agentSkills`). */
+export function supportsAgentSkills(meta: Meta): boolean {
+  return meta?.capabilities?.agentSkills === true;
+}
+
+/** True when the server lists and tests account MCP servers (`mcpManagement`). */
+export function supportsMcpManagement(meta: Meta): boolean {
+  return meta?.capabilities?.mcpManagement === true;
+}
+
+/** True when the server exposes allowed remote skill source hostnames (`skillSourceHosts`). */
+export function supportsSkillSourceHosts(meta: Meta): boolean {
+  return meta?.capabilities?.skillSourceHosts === true;
+}
+
 /** True when a management-preset key may decide the Agent's own configuration proposals and held MCP calls on the owner door (the `hostApprovals` capability). */
 export function supportsHostApprovals(meta: Meta): boolean {
   return meta?.capabilities?.hostApprovals === true;

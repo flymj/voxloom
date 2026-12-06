@@ -846,6 +846,16 @@ export interface AgentBackend {
   undoChange?(id: string): Promise<{ change: ChangeInfo; agentRevision: number | null }>;
   /** The skills in the owner's library an Agent can be given (revision 4, `capabilities.librarySkills`; see supportsLibrarySkills). Management-preset key. */
   listLibrarySkills?(): Promise<LibrarySkill[]>;
+  /** Full read-only inspection of one skill in the owner's library (`capabilities.skillInspect`; see supportsSkillInspect). Never returns host paths. */
+  inspectLibrarySkill?(name: string): Promise<LibrarySkillDetail>;
+  /** Owned local Agent's privately installed skills, enabled pins, and inherited library skills (`capabilities.agentSkills`; see supportsAgentSkills). */
+  listAgentSkills?(agent: AgentRef): Promise<AgentSkillsDetail>;
+  /** Account-level non-KnowLoom MCP servers (`capabilities.mcpManagement`; see supportsMcpManagement). Never returns origins or credentials. */
+  listMcpServers?(): Promise<McpServerListResult>;
+  /** Live readiness probe for one configured MCP server (`capabilities.mcpManagement`). */
+  testMcpServer?(serverId: string): Promise<McpServerTestResult>;
+  /** Allowed remote skill source hostnames (`capabilities.skillSourceHosts`; see supportsSkillSourceHosts). */
+  listSkillSourceHosts?(): Promise<SkillSourceHostsResult>;
   /** Server-configured marketplace, scoped to the selected owned Agent. Management-preset key. */
   searchMarketplaceSkills?(input: MarketplaceSkillSearchInput): Promise<MarketplaceSkillSearch>;
   installMarketplaceSkill?(input: MarketplaceSkillInstallInput): Promise<MarketplaceSkillInstallResult>;
@@ -1030,6 +1040,105 @@ export interface RunActivity { items: RunActivityItem[]; nextAfter: number; hasM
 
 /** A skill in the owner's library: never a path. `level` is its effective access level. */
 export interface LibrarySkill { name: string; description: string; level: "read" | "write" | "high" }
+
+export interface LibrarySkillDetail {
+  name: string;
+  description: string;
+  digest: string;
+  level: "read" | "write" | "high";
+  access: {
+    declared: "read" | "write" | "high" | null;
+    detected: { level: "read" | "write" | "high"; reasons?: string[] };
+    override?: "read" | "write" | "high" | null;
+    effective: "read" | "write" | "high";
+  };
+  files: string[];
+  skillMarkdown: string;
+  truncated: boolean;
+}
+
+export interface AgentInstalledSkill {
+  name: string;
+  description: string;
+  digest: string;
+  level: "read" | "write" | "high";
+  enabled: boolean;
+  source: string;
+  shadowsLibrary: boolean;
+  libraryDigestDiffers: boolean;
+}
+
+export interface AgentInheritedLibrarySkill {
+  name: string;
+  description: string;
+  level: "read" | "write" | "high";
+  active: boolean;
+  shadowedByAgent: boolean;
+}
+
+export interface AgentSkillsDetail {
+  agentId: string;
+  ref: string;
+  name: string;
+  revision: number;
+  enabled: Array<{ name: string; digest: string }>;
+  installed: AgentInstalledSkill[];
+  library: AgentInheritedLibrarySkill[];
+}
+
+export interface McpServerSummary {
+  serverId: string;
+  label: string;
+  transport: "streamable-http" | "stdio";
+  authKind: "none" | "bearer" | "headers" | "oauth";
+  readOnly: boolean;
+  timeoutMs: number;
+  credentialConfigured: boolean;
+  hasCredentials: boolean;
+  mountedAgents: string[];
+  createdAt: string;
+  allowPrivate?: boolean;
+  host?: string;
+  path?: string;
+  headerNames?: string[];
+  secretHeaderNames?: string[];
+  command?: string;
+  args?: string[];
+  envNames?: string[];
+  secretEnvNames?: string[];
+  secretFiles?: Array<{ name: string; env: string; configured: boolean }>;
+  tools?: {
+    allow?: string[];
+    deny?: string[];
+    confirm?: string[];
+    levels?: Record<string, "read" | "write" | "high">;
+  };
+  oauth?: { status: string; configured: boolean; expiresAt?: number; error?: string };
+}
+
+export interface McpServerListResult {
+  allowStdio: boolean;
+  servers: McpServerSummary[];
+}
+
+export interface McpServerTestTool {
+  name: string;
+  level: string;
+  levelSource: string;
+  description: string;
+}
+
+export interface McpServerTestResult {
+  serverId: string;
+  label: string;
+  readOnly: boolean;
+  tools: McpServerTestTool[];
+}
+
+export interface SkillSourceHostsResult {
+  hosts: string[];
+  canManage: boolean;
+}
 
 /**
  * A model an Agent can be given: `modelId` is what `create_agent` / `update_agent` take as `model`. `default`: the model an Agent created

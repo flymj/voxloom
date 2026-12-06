@@ -341,14 +341,14 @@ export type McpServerInput = McpServerConfig | McpHttpServerInput | McpStdioServ
 
 export const MAX_SKILL_ROOTS = 16;
 /** Hosts a Skill link (git, archive, raw SKILL.md) may point at; operator-configured, platform scope. */
-export const DEFAULT_SKILL_SOURCE_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com"];
+export const DEFAULT_SKILL_SOURCE_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com", "gitlab.alibaba-inc.com", "gitlab-sp.alibaba-inc.com"];
 export const MAX_SKILL_SOURCE_HOSTS = 32;
 const skillSourceHostSchema = z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u, "skill source hosts are lowercase hostnames");
 const skillSourceHostsSchema = z.array(skillSourceHostSchema).max(MAX_SKILL_SOURCE_HOSTS)
   .refine((items) => new Set(items).size === items.length, "skill source hosts must be unique");
 
 /** Hosts the Agent's shell may clone from / push to (R12); same shape and validation as the Skill source hosts. */
-export const DEFAULT_GIT_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com"];
+export const DEFAULT_GIT_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com", "gitlab.alibaba-inc.com", "gitlab-sp.alibaba-inc.com"];
 export const MAX_GIT_HOSTS = 32;
 const gitHostsSchema = z.array(skillSourceHostSchema).max(MAX_GIT_HOSTS)
   .refine((items) => new Set(items).size === items.length, "git hosts must be unique");
