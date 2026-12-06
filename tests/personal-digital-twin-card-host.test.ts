@@ -16,7 +16,7 @@ const owner = '11111111-1111-4111-8111-111111111111';
 const fields = { type: { type: 'string' }, conversation_id: { type: 'string', format: 'open_conversation_id' }, message_id: { type: 'string', format: 'open_message_id' }, sender_open_dingtalk_id: { type: 'string', format: 'open_dingtalk_id' }, content: { type: 'string' } };
 const event = (key: string, rule: string, required: string[]) => JSON.stringify({ event_key: key, rule_type: rule, required_params: required, schema: { type: 'object', properties: fields } });
 const search = JSON.stringify({ cli_path: 'chat +chat-search', availability: 'available', effect: 'read', parameters: { query: { type: 'string' }, 'page-all': { type: 'boolean' }, 'page-limit': { type: 'integer' } } });
-const reply = JSON.stringify({ cli_path: 'chat +messages-reply', availability: 'available', effect: 'write', confirmation: 'user_required', parameters: { group: { type: 'string' }, 'message-id': { type: 'string' }, content: { type: 'string' }, 'idempotency-key': { type: 'string' } } });
+const reply = JSON.stringify({ cli_path: 'chat +messages-reply', canonical_path:'chat.shortcut_messages_reply',availability: 'available', effect: 'write', confirmation: 'user_required', parameters: { group: { type: 'string' }, 'message-id': { type: 'string' }, content: { type: 'string' }, 'idempotency-key': { type: 'string' } } });
 const script = `#!/bin/sh
 case "$*" in
 *' version') printf 'Version: v1.0.62\\nCommit: 70323e1\\n' ;;

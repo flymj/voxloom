@@ -19,33 +19,30 @@ import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provide
 import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-host.ts";
 import { pluginRunScope } from "./helpers/plugin-run.ts";
 
-test.each(["normal", "v1.0.58", "v1.0.58-bad-schema", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "revoked", "live-revoke", "startup-drain", "unsupported", "transient-stop"] as const)("managed verifier and recovery: %s", async mode => {
-  const newer=mode.startsWith("v1.0.67"),classic=mode.startsWith("v1.0.58");
-  const supported=mode!=="unsupported" && mode!=="v1.0.67-wrong-commit" && !mode.endsWith("-bad-schema");
-  const version=classic ? "v1.0.58" : newer ? "v1.0.67" : "v1.0.62";
-  const commit=mode==="unsupported" ? "0000000" : mode==="v1.0.67-wrong-commit" ? "70323e1" : classic ? "1b06d010" : newer ? "63a7c4906c7dee10750011ea309b9eb78abb7eb0" : "70323e1";
+test.each(["normal", "v1.0.58", "v1.0.58-bad-schema", "v1.0.67", "rebuilt", "1.0.71-beta-1", "no-version-command", "v1.0.67-bad-schema", "revoked", "live-revoke", "startup-drain", "missing-stop-id", "transient-stop"] as const)("managed verifier and recovery: %s", async mode => {
+  const classic=mode.startsWith("v1.0.58");
+  const supported=mode!=="missing-stop-id" && !mode.endsWith("-bad-schema");
+  const version=classic ? "v1.0.58" : mode==="rebuilt" || mode==="v1.0.67" ? "v1.0.67" : mode==="1.0.71-beta-1" ? mode : "1.0.71";
+  const commit=mode==="rebuilt"?"DEADBEEF":classic?"1b06d010":mode==="v1.0.67"?"63a7c49":"3c41d40";
   const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-contract-"))), binary=join(root,"dws");
   const fields={type:{type:"string"},conversation_id:{type:"string",format:"open_conversation_id"},message_id:{type:"string",format:"open_message_id"},sender_open_dingtalk_id:{type:"string",format:"open_dingtalk_id"},content:{type:"string"}};
   const event=(key:string,rule:string,required:string[])=>JSON.stringify({event_key:key,rule_type:rule,required_params:required,schema:{type:"object",properties:fields}});
   const search=JSON.stringify({cli_path:"chat +chat-search",availability:"available",effect:"read",parameters:{query:{type:"string"},"page-all":{type:"boolean"},"page-limit":{type:"integer"}}});
-  const reply=JSON.stringify({cli_path:"chat +messages-reply",availability:"available",effect:"write",confirmation:"user_required",parameters:{group:{type:"string"},"message-id":{type:"string"},content:{type:"string"},"idempotency-key":{type:"string"}}});
-  const script=`#!/bin/sh\ncase "$*" in\n*' version') printf 'Version: v1.0.62\\nCommit: ${supported ? "70323e1" : "0000000"}\\n' ;;\n*' event schema user_im_message_receive_group --flatten') echo '${event("user_im_message_receive_group","group",["group"])}' ;;\n*' event schema user_im_message_receive_at --flatten') echo '${event("user_im_message_receive_at","at",[])}' ;;\n*' schema --cli-path chat +chat-search --compact') echo '${search}' ;;\n*' schema --cli-path chat +messages-reply --compact') echo '${reply}' ;;\n*' schema --cli-path contact user search --compact') echo '{"cli_path":"contact user search","canonical_path":"contact.search_contact_by_key_word","availability":"available","effect":"read","parameters":{"query":{"type":"string","property":"keyword"}}}' ;;\n*' contact user search --query person --format json') echo '{"result":[{"userId":"person","openDingTalkId":"D-person"}]}' ;;\n*' event consume --help') echo 'Usage: dws event consume --flatten --group' ;;\n*' event stop --help') echo 'Usage: dws event stop [subscribe_id] --yes' ;;\n*' chat +chat-search --query test --page-all --page-limit 10 -f json') echo '{"chats":[{"openConversationId":"room","name":"Room"}],"count":1,"complete":false,"hasMore":true,"partial":true,"failedCount":1,"failures":[{}]}'; exit 1 ;;\n*' event consume user_im_message_receive_group --group room --flatten') sleep 0.2; echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2 ;;\n*' event consume user_im_message_receive_at --flatten') echo '[event] ready event_key=user_im_message_receive_at bus_pid=1 subscribe_id=mention' >&2; trap 'exit 0' TERM; while :; do sleep 1; done ;;\n*' event stop group --yes') echo 'cancelled personal subscription group; personal bus still running' ;;\n*' event stop mention --yes') echo 'cancelled personal subscription mention; personal bus still running' ;;\n*) exit 8 ;; esac\n`;
+  const reply=JSON.stringify({cli_path:"chat +messages-reply",canonical_path:"chat.shortcut_messages_reply",availability:"available",effect:"write",confirmation:"user_required",parameters:{group:{type:"string"},"message-id":{type:"string"},content:{type:"string"},"idempotency-key":{type:"string"}}});
+  const script=`#!/bin/sh\ncase "$*" in\n*' version') echo called >> "$HOME/version-calls"; ${mode==="no-version-command"?"exit 9":`printf 'Version: ${version}\\nCommit: ${commit}\\n'`} ;;\n*' event schema user_im_message_receive_group --flatten') echo '${event("user_im_message_receive_group","group",["group"])}' ;;\n*' event schema user_im_message_receive_at --flatten') echo '${event("user_im_message_receive_at","at",[])}' ;;\n*' schema --cli-path chat +chat-search --compact') echo '${search}' ;;\n*' schema --cli-path chat +messages-reply --compact') echo '${reply}' ;;\n*' schema --cli-path contact user search --compact') echo '{"cli_path":"contact user search","canonical_path":"contact.search_contact_by_key_word","availability":"available","effect":"read","parameters":{"query":{"type":"string","property":"keyword"}}}' ;;\n*' contact user search --query person --format json') echo '{"result":[{"userId":"person","openDingTalkId":"D-person"}]}' ;;\n*' event consume --help') echo 'Usage: dws event consume --flatten --group' ;;\n*' event stop --help') echo 'Usage: dws event stop [subscribe_id] --yes' ;;\n*' chat +chat-search --query test --page-all --page-limit 10 -f json') echo '{"chats":[{"openConversationId":"room","name":"Room"}],"count":1,"complete":false,"hasMore":true,"partial":true,"failedCount":1,"failures":[{}]}'; exit 1 ;;\n*' event consume user_im_message_receive_group --group room --flatten') sleep 0.2; echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2 ;;\n*' event consume user_im_message_receive_at --flatten') echo '[event] ready event_key=user_im_message_receive_at bus_pid=1 subscribe_id=mention' >&2; trap 'exit 0' TERM; while :; do sleep 1; done ;;\n*' event stop group --yes') echo 'cancelled personal subscription group; personal bus still running' ;;\n*' event stop mention --yes') echo 'cancelled personal subscription mention; personal bus still running' ;;\n*) exit 8 ;; esac\n`;
   const line=(type:string,id:string,sender:string)=>JSON.stringify({type,conversation_id:"room",message_id:id,sender_open_dingtalk_id:sender,content:"hello"});
   const events=`echo '${line("user_im_message_receive_group","self","D-person")}'; echo '${line("user_im_message_receive_group","known","other")}'; echo '${line("user_im_message_receive_group","go","other")}'`;
-  const scriptWithEvents=script.replace("#!/bin/sh\n",`#!/bin/sh\nif [ -f "$HOME/probehold" ] && [ "$3" = version ]; then trap ':' TERM; echo started > "$HOME/probestarted"; while [ ! -f "$HOME/probeexit" ]; do sleep 0.05; done; echo closed > "$HOME/probeclosed"; exit 0; fi\nif [ -f "$HOME/badcontract" ] && [ "$3" = version ]; then printf 'Version: v1.0.62\\nCommit: 0000000\\n'; exit 0; fi\nif [ -f "$HOME/stopfail" ] && [ "$3" = event ] && [ "$4" = stop ]; then exit 7; fi\nif [ -f "$HOME/slowreply" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo started > "$HOME/replystarted"; sleep 10; exit 0; fi\nif [ -f "$HOME/wrongreceipt" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo '{"contractVersion":"im.message-reply.v1","conversationId":"wrong","referencedMessage":{"messageId":"go"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}'; exit 0; fi\nif [ -f "$HOME/wrongsender" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"impostor"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}'; exit 0; fi\n`)
+  const scriptWithEvents=script.replace("#!/bin/sh\n",`#!/bin/sh\nif [ -f "$HOME/probehold" ] && [ "$3 $4 $5" = "event consume --help" ]; then trap ':' TERM; echo started > "$HOME/probestarted"; while [ ! -f "$HOME/probeexit" ]; do sleep 0.05; done; echo closed > "$HOME/probeclosed"; exit 0; fi\nif [ -f "$HOME/badcontract" ] && [ "$3 $4 $5" = "event stop --help" ]; then echo 'Usage: other command'; exit 0; fi\nif [ -f "$HOME/stopfail" ] && [ "$3" = event ] && [ "$4" = stop ]; then exit 7; fi\nif [ -f "$HOME/slowreply" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo started > "$HOME/replystarted"; sleep 10; exit 0; fi\nif [ -f "$HOME/wrongreceipt" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo '{"contractVersion":"im.message-reply.v1","conversationId":"wrong","referencedMessage":{"messageId":"go"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}'; exit 0; fi\nif [ -f "$HOME/wrongsender" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"impostor"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}'; exit 0; fi\n`)
     .replace("subscribe_id=group' >&2",`subscribe_id=group' >&2; echo x >> "$HOME/windows"; ${events}; if [ -f "$HOME/burst" ]; then head -c 600000 /dev/zero; exit 0; fi; if [ -f "$HOME/failure" ]; then printf '{\\n  "error": {"operation":"event.consume.personal.subscribe", "reason":"personal_subscription_terminal_hold", "retryable":true}\\n}\\n' >&2; exit 1; fi; if [ -f "$HOME/hold" ]; then trap 'exit 0' TERM; while :; do sleep 1; done; fi`)
     .replace("subscribe_id=mention' >&2",`subscribe_id=mention' >&2; echo '${line("user_im_message_receive_at","go","other")}'`)
     .replace("echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2",`if [ -f "$HOME/missing" ]; then echo '[event] ready event_count=1 bus_pid=1' >&2; else echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2; fi`)
     .replace("*) exit 8 ;; esac",`*' chat +messages-reply --group room --message-id go --content hello --idempotency-key key --yes') echo '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"other"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}' ;;\n*' chat +messages-reply --group room --message-id go --content hello --idempotency-key '* ) while [ "$#" -gt 0 ]; do if [ "$1" = "--idempotency-key" ]; then shift; key="$1"; break; fi; shift; done; printf '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"other"},"idempotencyKey":"%s","deliveryStatus":"accepted","deliveryStatusKnown":true,"messageId":"out-id"}' "$key" ;;\n*' chat thread get') echo '{"success":true}' ;;\n*) exit 8 ;; esac`);
-  const scriptForVersion=scriptWithEvents.replace(
-    "*' version') printf 'Version: v1.0.62\\nCommit: "+(supported?"70323e1":"0000000"),
-    "*' version') printf 'Version: "+version+"\\nCommit: "+commit,
-  );
   const classicSchema={cli_path:"chat +messages-reply",canonical_path:"chat.shortcut_messages_reply",availability:"available",effect:"write",confirmation:"user_required",parameters:{
     "conversation-id":{type:"string",required:true},"message-id":{type:"string"},text:{type:"string",required:true},"idempotency-key":{type:"string"}}};
-  const fixture=classic ? scriptForVersion.replace(reply,mode==="v1.0.58-bad-schema"?reply:JSON.stringify(classicSchema))
+  const fixture=classic ? scriptWithEvents.replace(reply,JSON.stringify({...classicSchema,confirmation:mode==="v1.0.58-bad-schema"?"not_required":"user_required"}))
     .replaceAll("+messages-reply --group room --message-id go --content hello","+messages-reply --conversation-id room --message-id go --text hello")
-    : mode==="v1.0.67-bad-schema" ? scriptForVersion.replace('"page-limit":{"type":"integer"}','"page-limit":{"type":"string"}') : scriptForVersion;
+    : mode==="v1.0.67-bad-schema" ? scriptWithEvents.replace('"page-limit":{"type":"integer"}','"page-limit":{"type":"string"}')
+    : mode==="missing-stop-id" ? scriptWithEvents.replace("Usage: dws event stop [subscribe_id] --yes","Usage: dws event stop --all --yes") : scriptWithEvents;
   writeFileSync(binary,fixture); chmodSync(binary,0o700);
   const store=PersonalControlStore.open(root,{isUserEnabled:()=>true}), user="11111111-1111-4111-8111-111111111111";
   const managed=createManagedDwsContractHost(store);
@@ -69,7 +66,8 @@ test.each(["normal", "v1.0.58", "v1.0.58-bad-schema", "v1.0.67", "v1.0.67-wrong-
       const claim=store.claimProvider(user,"dws","operation");store.releaseClaim(claim);return;
     }
     const result=await managed.probeDetailed(identity,new AbortController().signal);
-    expect(result).toEqual(supported?{ok:true}:{ok:false,failure:mode.endsWith("-bad-schema")?"twin_probe_schema_mismatch":"twin_probe_version_mismatch"});
+    expect(result).toEqual(supported?{ok:true}:{ok:false,failure:mode==="missing-stop-id"?"twin_probe_commands_not_ready":"twin_probe_schema_mismatch"});
+    expect(existsSync(join(dirs.home,"version-calls"))).toBe(false);
     const claim=store.claimTwinSearch(user,generation,"test"), capture=store.claimPluginResources(claim)!;
     try {
       const promise=managed.host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:{subjectId:"person",organizationId:"org",displayName:"Alice"},purpose:"twin_search",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["chat","+chat-search","--query","test","--page-all","--page-limit","10","-f","json"]});
@@ -96,7 +94,9 @@ test.each(["normal", "v1.0.58", "v1.0.58-bad-schema", "v1.0.67", "v1.0.67-wrong-
         expect(managed.replyDialect({...identity,subjectId:"other"},selection)).toBeNull();
         expect(managed.replyDialect(identity,{...selection,dependencyBindingRef:null})).toBeNull();
       }
-      if(mode==="v1.0.67")return;
+      if(mode==="v1.0.67" || mode==="rebuilt" || mode==="no-version-command" || mode==="1.0.71-beta-1") {
+        expect(managed.replyDialect(identity,selection)).toBe("current");return;
+      }
       if(mode==="live-revoke") {
         const current=store.digitalTwins().listGroups(user).find(item=>item.id===group!.id)!;
         const captured={version:2 as const,twinId:store.digitalTwins().legacyDefaultId(user)!,identity,conversationId:"room",triggerMessageId:"go",senderId:"other",groupId:current.id,configRevision:2,groupRevision:current.revision,replyMode:current.replyMode,agentId:"agent",agentRevision:1,scopeFingerprint:current.shareScope.fingerprint};
@@ -205,6 +205,7 @@ test.each(["normal", "v1.0.58", "v1.0.58-bad-schema", "v1.0.67", "v1.0.67-wrong-
         writeFileSync(join(dirs.home,"badcontract"),"1");expect(await recovery.recoverOwner(user,new AbortController().signal)).toEqual({state:"cleanup_pending"});unlinkSync(join(dirs.home,"badcontract"));
         writeFileSync(join(dirs.home,"stopfail"),"1");expect(await recovery.recoverOwner(user,new AbortController().signal)).toEqual({state:"cleanup_pending"});unlinkSync(join(dirs.home,"stopfail"));
         expect(await recovery.recoverOwner(user,new AbortController().signal)).toEqual({state:"recovered"});
+        expect(existsSync(join(dirs.home,"version-calls"))).toBe(false);
       }
       finally {await recovery.host.shutdown();restarted.close();}
       if(revoked) expect(()=>store.finishRevoke(user,"dws",revoked.generation)).not.toThrow();
@@ -228,4 +229,14 @@ test("self mapping requires the exact subject and a unique returned open identit
   expect(parseSelfOpenId('{"result":[{"userId":"person"}]}',"person")).toBeNull();
   expect(parseSelfOpenId('{"result":[{"userId":"person","openDingTalkId":"D1","openDingtalkId":"D2"}]}',"person")).toBeNull();
   expect(parseSelfOpenId('{"result":[{"userId":"person","openDingTalkId":" D1 "}]}',"person")).toBe("D1");
+});
+
+test("version is accepted only as a previously recorded cleanup metadata intent, never issued by a new twin",async()=>{
+  const {DWS_RECORDED_CLEANUP_PROBES,isDwsTwinContractProbe}=await import("../src/accounts/personal-tools/digital-twin/contract-probes.ts");
+  expect(isDwsTwinContractProbe(["version"])).toBe(false);
+  expect(DWS_RECORDED_CLEANUP_PROBES).toContainEqual(["version"]);
+  for(const argv of [["version","--profile","other"],["event","stop","--all"],["auth","print-token"]]) {
+    expect(isDwsTwinContractProbe(argv)).toBe(false);
+    expect(DWS_RECORDED_CLEANUP_PROBES.map(item=>JSON.stringify(item))).not.toContain(JSON.stringify(argv));
+  }
 });

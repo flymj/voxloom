@@ -1,4 +1,4 @@
-import {pinnedTwinReplyDialect, acceptsTwinReplySchema, type TwinReplyDialect} from "./reply-dialect.ts";
+import {detectTwinReplyDialect, type TwinReplyDialect} from "./reply-dialect.ts";
 import { nativeDwsTwinFingerprint } from "../native-dws-host.ts";
 import { dwsSlotForIdentity } from "../dws-connections.ts";
 import {TwinStartupTimeout} from "./startup-failure.ts";
@@ -11,7 +11,7 @@ import type { TwinIdentity } from "./model.ts";
 import { DWS_CONTRACT_PROBES, DWS_GROUP_SEARCH_PROBE, DWS_GROUP_PAGE_PROBE } from "./contract-probes.ts";
 
 /** Why the fixed public contract could not be established. Coarse causes only; no probe output escapes. */
-export type TwinProbeFailure = "twin_probe_cancelled" | "twin_probe_not_connected" | "twin_probe_commands_not_ready" | "twin_probe_claim_busy" | "twin_probe_claim_failed" | "twin_probe_execution_failed" | "twin_probe_timeout" | "twin_probe_authority_invalid" | "twin_probe_version_mismatch" | "twin_probe_schema_mismatch";
+export type TwinProbeFailure = "twin_probe_cancelled" | "twin_probe_not_connected" | "twin_probe_commands_not_ready" | "twin_probe_claim_busy" | "twin_probe_claim_failed" | "twin_probe_execution_failed" | "twin_probe_timeout" | "twin_probe_authority_invalid" | "twin_probe_schema_mismatch";
 export type TwinProbeOutcome = {ok:true} | {ok:false;failure:TwinProbeFailure};
 
 
@@ -31,27 +31,28 @@ function acceptsGroupSearch(output: string, command:GroupSearchCommand="+chat-se
   } catch { return false; }
 }
 
-type ContractIssue = "version" | "commands" | "schema";
-/** Classify the pinned public contract. Version and schema are separate causes so callers can tell a stale binary from a changed surface. */
-function contractIssue(outputs: string[]): ContractIssue | null {
+type CheckedContract = { dialect:TwinReplyDialect } | { failure:"twin_probe_commands_not_ready"|"twin_probe_schema_mismatch" };
+/** Read the advertised operations of the pinned executable. Only this complete proof can
+ * authorize a listener, write or targeted stop. Search-only proofs never enter this cache. */
+function checkFullContract(outputs: readonly string[]): CheckedContract {
+  const invalid={failure:"twin_probe_schema_mismatch"} as const;
+  if(outputs.length!==DWS_CONTRACT_PROBES.length)return invalid;
+  const [consume,stop,group,at,search,reply,self]=outputs;
   try {
-    const dialect=pinnedTwinReplyDialect(outputs[0]!);
-    if (!dialect) return "version";
-    if (!["event consume", "--flatten", "--group"].every(x => outputs[1]!.includes(x)) || !["event stop", "subscribe_id", "--yes"].every(x => outputs[2]!.includes(x))) return "commands";
-    for (const [index,key,rule,required] of [[3,"user_im_message_receive_group","group",["group"]],[4,"user_im_message_receive_at","at",[]]] as const) {
-      const data=JSON.parse(outputs[index]!); const fields=data?.schema?.properties;
-      if (data?.event_key!==key || data?.rule_type!==rule || JSON.stringify(data?.required_params)!==JSON.stringify(required) || data?.schema?.type!=="object") return "schema";
+    if (!["event consume", "--flatten", "--group"].every(x => consume!.includes(x)) || !["event stop", "subscribe_id", "--yes"].every(x => stop!.includes(x))) return {failure:"twin_probe_commands_not_ready"};
+    for (const [output,key,rule,required] of [[group,"user_im_message_receive_group","group",["group"]],[at,"user_im_message_receive_at","at",[]]] as const) {
+      const data=JSON.parse(output!); const fields=data?.schema?.properties;
+      if (data?.event_key!==key || data?.rule_type!==rule || JSON.stringify(data?.required_params)!==JSON.stringify(required) || data?.schema?.type!=="object") return invalid;
       for(const [name,format] of [["conversation_id","open_conversation_id"],["message_id","open_message_id"],["sender_open_dingtalk_id","open_dingtalk_id"]] as const)
-        if(fields?.[name]?.type!=="string" || fields[name].format!==format) return "schema";
-      if(fields?.type?.type!=="string" || fields?.content?.type!=="string") return "schema";
+        if(fields?.[name]?.type!=="string" || fields[name].format!==format) return invalid;
+      if(fields?.type?.type!=="string" || fields?.content?.type!=="string") return invalid;
     }
-    if(!acceptsGroupSearch(outputs[5]!)) return "schema";
-    if(!acceptsTwinReplySchema(dialect,outputs[6]!)) return "schema";
-    const contact=JSON.parse(outputs[7]!);
-    return contact?.cli_path==="contact user search" && contact?.canonical_path==="contact.search_contact_by_key_word" && contact?.availability==="available" && contact?.effect==="read" && contact?.parameters?.query?.type==="string" ? null : "schema";
-  } catch { return "schema"; }
+    if(!acceptsGroupSearch(search!))return invalid;
+    const dialect=detectTwinReplyDialect(reply!);if(!dialect)return invalid;
+    const contact=JSON.parse(self!);
+    return contact?.cli_path==="contact user search" && contact?.canonical_path==="contact.search_contact_by_key_word" && contact?.availability==="available" && contact?.effect==="read" && contact?.parameters?.query?.type==="string" ? {dialect} : invalid;
+  } catch {return invalid;}
 }
-function accepts(outputs: string[]): boolean { return contractIssue(outputs) === null; }
 
 /** Managed DWS resolver: only exact subject rows and one distinct open ID. */
 export function parseSelfOpenId(stdout:string,subject:string):string|null {
@@ -143,11 +144,9 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
         }
         outputs.push(result.stdout);
       }
-      const issue=contractIssue(outputs);
-      if(issue==="version") return failed("twin_probe_version_mismatch");
-      if(issue==="commands") return failed("twin_probe_commands_not_ready");
-      if(issue==="schema") return failed("twin_probe_schema_mismatch");
-      verified.set(key,pinnedTwinReplyDialect(outputs[0]!)!); return {ok:true};
+      const checked=checkFullContract(outputs);
+      if("failure" in checked)return failed(checked.failure);
+      verified.set(key,checked.dialect); return {ok:true};
     } catch (error) {
       if(error instanceof TwinDwsGrantUnavailable)return failed("twin_probe_commands_not_ready");
       if(error===claimBusy && claimBusy) throw claimBusy;
@@ -220,8 +219,8 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
           if(source()!==key || result.cleanup!=="confirmed" || result.authority!=="valid" || result.processStatus!=="completed" || result.returncode!==0 || result.truncated)return {state:"cleanup_pending"};
           outputs.push(result.stdout);
         }
-        if(!accepts(outputs))return {state:"cleanup_pending"};
-        verified.set(key,pinnedTwinReplyDialect(outputs[0]!)!);
+        const checked=checkFullContract(outputs);if("failure" in checked)return {state:"cleanup_pending"};
+        verified.set(key,checked.dialect);
         for(const item of restored.claims) {
           const captured=store.claimPluginResources(item.claim);
           if(!captured || JSON.stringify(captured.selection)!==JSON.stringify(capture.selection))return {state:"cleanup_pending"};

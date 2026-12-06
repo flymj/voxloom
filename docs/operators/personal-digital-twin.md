@@ -16,7 +16,7 @@
 
 ## 前提与设置
 
-数字分身支持受管 DWS v1.0.62（`70323e1486e64b1ca823fa2bd9c48b9b07f88519`）和 v1.0.67（`63a7c4906c7dee10750011ea309b9eb78abb7eb0`）。两个版本都必须通过命令与数据格式检查。以部署中捕获的受管二进制路径、SHA-256 和私有凭据 generation 为准；宿主 PATH 上的版本不能证明兼容。启动还要求同一私有 profile 有联系人搜索权限，能以认证 `userId` 找到唯一的 `openDingTalkId`；缺失、歧义或拒绝时会在接收消息和模型执行前降级。`organizationId` 是 corpId，`subjectId` 是 userId，profile selector 为 `corpId:userId`；事件发送人使用单独映射的 openDingTalkId。不要依赖显示名判断本人。
+群值守通过 DWS 声明的命令与数据格式判断兼容性。启用值守要求事件订阅、定向取消订阅、身份查询和群回复通过兼容检查，群搜索可独立启用。回复支持 `--group` / `--content` 和较早的 `--conversation-id` / `--text`。两种格式都要支持指定原消息、幂等键和用户确认。兼容检查绑定到引擎实际使用的二进制与已验证的组织和账号。启动还要求同一私有 profile 有联系人搜索权限，能以认证 `userId` 找到唯一的 `openDingTalkId`；缺失、歧义或拒绝时会在接收消息和模型执行前降级。`organizationId` 是 corpId，`subjectId` 是 userId，profile selector 为 `corpId:userId`；事件发送人使用单独映射的 openDingTalkId。不要依赖显示名判断本人。
 
 在个人 Console 进入「数字分身」列表；尚未连接 DWS 或没有 Agent 时，可从该页完成连接与创建。新建分身后选择本人拥有且启用的 Agent，保存配置，再按群名搜索并明确选择候选，分别配置共享资源、发送模式，最后启用群和分身。搜索结果不会自动选中或开启；同名群应核对候选信息。配置和新群默认关闭。群共享技能、插件和 MCP 的计划由服务端生成，检查预览后单独确认；群成员及所有者本人均受该范围约束。Bash、本地文件、构建和测试不需要第三方帐号身份。MCP 工具写操作的审批独立于群共享授权及回复审批。
 
