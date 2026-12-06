@@ -75,15 +75,24 @@ const STRICT_READ_VERBS = new Set([
   "list-groups", "list-conversations", "search-groups", "conversation-info", "list-members",
   "list-by-time", "query-send-status", "read-status", "read-list", "download-media",
   "+chat-search", "+chat-messages",
+  // Read-only shortcuts & domain queries across doc, sheet, drive, minutes, calendar, todo, contact, aisearch, aitable
+  "review", "recent", "cover", "detail", "latest", "action-items", "audio-memo", "formula-verify",
+  "today", "tomorrow", "week", "busy", "suggest-time", "suggestion",
+  "created-todos", "due-today", "overdue",
+  "by-mobile", "dept-members", "lookup", "me", "org", "resolve-dept", "team",
+  "ask", "entity", "behavior", "enterprise", "person",
 ]);
 
 const STRICT_READ_PREFIXES = ["list-", "get-", "search-", "query-", "view-", "show-", "read-", "find-", "fetch-", "download-", "export-", "check-", "describe-"];
+const STRICT_READ_SUFFIXES = ["-get", "-list", "-read", "-search", "-info", "-history", "-status", "-download", "-preview", "-csv"];
+const NON_READ_OVERRIDES = new Set(["show-gridline", "export-submit", "download-overwrite", "+summary"]);
 
 const OUTBOUND_KEYWORDS = new Set([
   "send", "reply", "reply-all", "forward", "combine-forward", "forward-topic",
   "send-by-bot", "send-by-webhook", "send-card", "update-card", "recall", "recall-by-bot",
   "add-emoji", "add-text-emotion", "set-pin-msg", "set-top-msg",
   "remind", "urge", "notify", "ding", "dial", "call", "outbound", "broadcast", "push",
+  "+share-doc", "+grant-and-share", "+upload-and-notify", "+friend-request-send",
 ]);
 
 const WORKSPACE_SERVICES = new Set([
@@ -96,14 +105,18 @@ const READ_MOSTLY_SERVICES = new Set(["contact", "aisearch", "devdoc", "live"]);
 
 function isReadVerb(verb: string): boolean {
   if (!verb) return false;
-  if (STRICT_READ_VERBS.has(verb)) return true;
-  return STRICT_READ_PREFIXES.some((prefix) => verb.startsWith(prefix));
+  if (NON_READ_OVERRIDES.has(verb)) return false;
+  const normalized = verb.startsWith("+") ? verb.slice(1) : verb;
+  if (!normalized || NON_READ_OVERRIDES.has(normalized)) return false;
+  if (STRICT_READ_VERBS.has(verb) || STRICT_READ_VERBS.has(normalized)) return true;
+  if (STRICT_READ_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return true;
+  return STRICT_READ_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
 }
 
 function isOutboundVerb(verb: string): boolean {
   if (!verb) return false;
   if (OUTBOUND_KEYWORDS.has(verb)) return true;
-  return verb.startsWith("send-") || verb.startsWith("+messages-send") || verb.startsWith("+messages-reply") || verb.startsWith("+messages-update");
+  return verb.startsWith("send-") || verb.startsWith("+messages-send") || verb.startsWith("+messages-reply") || verb.startsWith("+messages-update") || verb.endsWith("-send") || verb.endsWith("-notify");
 }
 
 /**
@@ -220,26 +233,78 @@ export function classifyDwsCommand(argv: readonly string[]): DwsCommandClassific
     if (sub1 === "chmod" || sub1 === "data-auth") {
       return { tier: "escape_hatch", service, toolName, reason: "chat_auth_mutation" };
     }
-    if (["list-groups", "list-conversations", "list", "ls", "search", "search-groups", "conversation-info", "info", "get", "members", "list-members", "+chat-search", "+chat-messages", "help"].includes(sub1)) {
+    if ([
+      "list-groups", "list-conversations", "list-all-conversations", "list-top-conversations",
+      "list", "ls", "search", "search-groups", "search-common",
+      "conversation-info", "info", "get", "members", "list-members",
+      "+chat-search", "+chat-messages", "help",
+    ].includes(sub1)) {
       return { tier: "read", service, toolName, reason: "chat_read" };
     }
     if (sub1 === "message" || sub1 === "messages" || sub1 === "msg") {
-      if (["list", "ls", "list-by-time", "search", "get", "query-send-status", "read-status", "read-list", "download-media", "download", "info", "help"].includes(sub2)) {
+      if (
+        !isOutboundVerb(sub2)
+        && (
+          [
+            "list", "ls", "list-all", "list-by-ids", "list-by-sender", "list-by-time",
+            "list-emotion-replies", "list-favorites", "list-focused", "list-mentions",
+            "list-pin-msg", "list-topic-replies", "list-unread-conversations",
+            "search", "search-advanced", "get", "query-send-status",
+            "read-status", "read-list", "download-media", "download", "info", "help",
+          ].includes(sub2)
+          || sub2.startsWith("list-")
+          || sub2.startsWith("search-")
+          || sub2.startsWith("query-")
+          || sub2.startsWith("read-")
+          || sub2.startsWith("download-")
+          || sub2.startsWith("get-")
+        )
+      ) {
         return { tier: "read", service, toolName, reason: "chat_message_read" };
       }
       return { tier: "outbound_send", service, toolName, reason: "chat_message_outbound" };
     }
     if (sub1 === "group" || sub1 === "groups") {
-      if (["list", "ls", "get", "info", "search", "members", "list-members", "help"].includes(sub2)) {
+      if (sub2 === "members") {
+        if (sub3 === "" || ["list", "ls", "list-by-ids", "get", "info", "search", "help"].includes(sub3)) {
+          return { tier: "read", service, toolName, reason: "chat_group_members_read" };
+        }
+        return { tier: "outbound_send", service, toolName, reason: "chat_group_members_outbound" };
+      }
+      if (sub2 === "notice") {
+        if (sub3 === "" || ["get", "list", "ls", "info", "view", "show", "help"].includes(sub3)) {
+          return { tier: "read", service, toolName, reason: "chat_group_notice_read" };
+        }
+        return { tier: "outbound_send", service, toolName, reason: "chat_group_notice_outbound" };
+      }
+      if ([
+        "list", "ls", "list-all", "list-my-groups", "list-join-validations",
+        "get", "get-by-group-id", "bots", "info", "search", "list-members", "help",
+      ].includes(sub2)) {
         return { tier: "read", service, toolName, reason: "chat_group_read" };
       }
       return { tier: "outbound_send", service, toolName, reason: "chat_group_outbound" };
     }
     if (sub1 === "bot" || sub1 === "robot" || sub1 === "webhook") {
-      if (["list", "ls", "get", "info", "status", "help"].includes(sub2)) {
+      if (["list", "ls", "get", "info", "status", "find", "search", "help"].includes(sub2)) {
         return { tier: "read", service, toolName, reason: "chat_bot_read" };
       }
       return { tier: "outbound_send", service, toolName, reason: "chat_bot_outbound" };
+    }
+    if (sub1 === "category") {
+      if (["list", "list-conversations", "get", "info", "help"].includes(sub2)) {
+        return { tier: "read", service, toolName, reason: "chat_category_read" };
+      }
+      return { tier: "outbound_send", service, toolName, reason: "chat_category_outbound" };
+    }
+    if (sub1 === "group-role") {
+      if (["list", "query-user", "get", "info", "help"].includes(sub2)) {
+        return { tier: "read", service, toolName, reason: "chat_group_role_read" };
+      }
+      return { tier: "outbound_send", service, toolName, reason: "chat_group_role_outbound" };
+    }
+    if (sub1 === "text" && ["translate", "help"].includes(sub2)) {
+      return { tier: "read", service, toolName, reason: "chat_text_read" };
     }
     if (sub1 === "file" || sub1 === "media") {
       if (["download", "get", "info", "list", "help"].includes(sub2)) {
@@ -258,7 +323,7 @@ export function classifyDwsCommand(argv: readonly string[]): DwsCommandClassific
 
   // DING urgent messages
   if (service === "ding") {
-    if (sub1 === "message" && ["get", "list", "status", "info", "help"].includes(sub2)) {
+    if (sub1 === "message" && ["get", "list", "status", "receiver-status", "info", "help"].includes(sub2)) {
       return { tier: "read", service, toolName, reason: "ding_read" };
     }
     return { tier: "outbound_send", service, toolName, reason: "ding_outbound" };
@@ -279,7 +344,7 @@ export function classifyDwsCommand(argv: readonly string[]): DwsCommandClassific
       return { tier: "outbound_send", service, toolName, reason: "mail_outbound" };
     }
     const leaf = sub3 || sub2 || sub1;
-    if (isReadVerb(leaf)) {
+    if (isReadVerb(leaf) || leaf === "verify") {
       return { tier: "read", service, toolName, reason: "mail_read" };
     }
     return { tier: "workspace_write", service, toolName, reason: "mail_workspace_write" };

@@ -211,6 +211,10 @@ export class TwinReceipts {
   if(!this.isUserEnabled(owner))return [];
   return this.db.query<{task_id:string;identity_json:string;conversation_id:string;message_id:string;sender_id:string;group_id:string;revoked_at:number|null},[string,string]>("SELECT a.task_id,a.identity_json,a.conversation_id,a.message_id,json_extract(r.requester_json,'$.subject_id') AS sender_id,json_extract(r.source_json,'$.digitalTwin.groupId') AS group_id,r.revoked_at FROM twin_instance_active a JOIN twin_instances i ON i.id=a.twin_id JOIN personal_requests r ON r.request_id=a.task_id WHERE i.owner=? AND a.twin_id=? ORDER BY a.task_id").all(owner,twinId).map(row=>({taskId:row.task_id,identity:JSON.parse(row.identity_json),conversationId:row.conversation_id,messageId:row.message_id,senderId:row.sender_id,groupId:row.group_id,revoked:row.revoked_at!==null}));
  }
+ hasPendingTrigger(owner:string,twinId:string,now:number):boolean {
+  if(!this.isUserEnabled(owner))return false;
+  return !!this.db.query(`SELECT 1 FROM twin_instance_triggers t JOIN twin_instances i ON i.id=t.twin_id JOIN twin_groups g ON g.id=t.group_id AND g.twin_id=i.id WHERE i.owner=? AND i.id=? AND i.enabled=1 AND i.archived_at IS NULL AND g.enabled=1 AND g.host_execution_authorized=1 AND t.expires_at>? AND (t.claim_until IS NULL OR t.claim_until<=?) AND NOT EXISTS(SELECT 1 FROM twin_instance_active a WHERE a.twin_id=t.twin_id AND a.identity_json=t.identity_json AND a.conversation_id=t.conversation_id) LIMIT 1`).get(owner,twinId,now,now);
+ }
  context(owner:string,twinId:string,identity:TwinIdentity,conversationId:string):TwinMessage[] {
   if(owner!==identity.ownerAccountId || !this.isUserEnabled(owner))return [];
   const ident=JSON.stringify({ownerAccountId:owner,organizationId:identity.organizationId,subjectId:identity.subjectId,generation:identity.generation});

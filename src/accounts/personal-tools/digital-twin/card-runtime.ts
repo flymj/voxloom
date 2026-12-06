@@ -50,6 +50,8 @@ export interface TwinCardRefreshDeps extends TwinCardDeps {
   owner: string;
   taskTracePage?: TwinTracePage;
   taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => TwinCardEvents;
+  /** Optional lookup so a task waiting for owner approval shows a clean "awaiting approval" line instead of spinning. */
+  draftStatusForTask?: (taskId: string) => string | null;
   throttleMs?: number;
 }
 
@@ -86,16 +88,20 @@ export async function refreshTwinCards(deps: TwinCardRefreshDeps): Promise<void>
   for (const card of deps.cards.active(deps.owner)) {
     if (card.state !== "active" || card.bizId === null || JSON.stringify(card.identity)!==JSON.stringify(deps.identity)) continue;
     if (now() - card.updatedAt < throttle) continue;
+    const draftStatus = deps.draftStatusForTask?.(card.taskId) ?? null;
+    if (draftStatus === "pending" || draftStatus === "sending" || draftStatus === "sent" || draftStatus === "accepted") continue;
+    const awaitingApproval = draftStatus === "awaiting_approval";
     let snapshot;
     try {
       // The host trace carries tool names and short human titles; it is the primary progress source.
       const steps = tracePage === undefined ? [] : readTwinTrace(tracePage, deps.owner, card.taskId);
-      if (steps.length > 0) snapshot = projectTwinTrace({ steps, lastSeq: 0 });
-      else if (eventPage !== undefined) snapshot = projectTwinCard({ events: eventPage(deps.owner, card.taskId, 0, 1_000).events, lastSeq: 0, finalText: null, failed: false });
+      if (steps.length > 0) snapshot = projectTwinTrace({ steps, lastSeq: 0, awaitingApproval });
+      else if (eventPage !== undefined) snapshot = projectTwinCard({ events: eventPage(deps.owner, card.taskId, 0, 1_000).events, lastSeq: 0, finalText: null, failed: false, awaitingApproval });
       else continue;
     } catch { continue; }
     const contentDigest = digest(snapshot.content);
-    if (snapshot.lastSeq === card.lastEventSeq && contentDigest === card.contentDigest) continue;
+    // Skip any update whose rendered coarse content has not changed, so DingTalk never receives redundant streaming diffs.
+    if (contentDigest === card.contentDigest) continue;
     try {
       const receipt = await deps.port.updateCard(deps.identity, { twinId: card.twinId, conversationId: card.conversationId, triggerMessageId: card.triggerMessageId, idempotencyKey: `card:${card.taskId}`, bizId: card.bizId, content: snapshot.content, flowStatus: snapshot.flowStatus }, AbortSignal.timeout(30_000));
       if (receipt.status === "updated") deps.cards.progress(card.taskId, contentDigest, snapshot.lastSeq, now());
@@ -124,21 +130,28 @@ export function twinCardFailureReason(result: { status: string; reason?: string 
   return null;
 }
 
-/** Settle cards left active by a terminal fact whose task is no longer active (for example after a restart). */
+/** Settle cards left active by a terminal fact or suppressed draft whose task is no longer active. */
 export async function settleTwinCards(deps: {
   cards: TwinCardStore;
   owner: string;
   identity?: TwinIdentity;
   activeTaskIds: ReadonlySet<string>;
   facts: (taskId: string) => readonly { status: string; reason: string | null }[];
+  draftStatusForTask?: (taskId: string) => string | null;
   fail: (taskId: string, reason: string) => Promise<boolean>;
 }): Promise<void> {
   for (const card of deps.cards.active(deps.owner)) {
     if (deps.identity && JSON.stringify(card.identity)!==JSON.stringify(deps.identity)) continue;
     if (card.state !== "active" || card.bizId === null || deps.activeTaskIds.has(card.taskId)) continue;
     const fact = deps.facts(card.taskId).at(-1);
-    if (!fact || (fact.status !== "failed" && fact.status !== "cancelled")) continue;
-    await deps.fail(card.taskId, fact.reason ?? fact.status);
+    if (fact && (fact.status === "failed" || fact.status === "cancelled")) {
+      await deps.fail(card.taskId, fact.reason ?? fact.status);
+      continue;
+    }
+    const draftStatus = deps.draftStatusForTask?.(card.taskId) ?? null;
+    if (draftStatus === "rejected" || draftStatus === "cancelled" || draftStatus === "expired") {
+      await deps.fail(card.taskId, draftStatus);
+    }
   }
 }
 

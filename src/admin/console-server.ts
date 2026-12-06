@@ -2490,12 +2490,14 @@ export async function startAdminConsole(options: {
       const activeTwinHost = twinHost;
       if (activeTwinHost) {
         activeTwinHost.setDraftObserver((owner, draft) => agentEvents.publish(owner, { type: "twin.draft", draftId: draft.id, status: draft.status }));
+        activeTwinHost.setActivityObserver((owner, taskId) => agentEvents.publish(owner, { type: "twin.draft", draftId: taskId, status: "pending" }));
       }
       accountContext.agentApi = new AgentApiHttp({
         ...(activeTwinHost ? {
           dingTalkDuties: activeTwinHost.instanceHttp.agentDuties,
           twinDrafts: {
             list: (owner) => activeTwinHost.allDrafts(owner),
+            listActive: (owner) => activeTwinHost.activeRuns(owner),
             decide: (owner, id, input) => activeTwinHost.decideAny(owner, id, input),
           },
         } : {}),

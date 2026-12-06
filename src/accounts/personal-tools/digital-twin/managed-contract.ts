@@ -183,6 +183,13 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
       const slot=dwsSlotForIdentity(store,identity);
       const account=store.currentBinding(identity.ownerAccountId,slot,identity.generation);
       if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) return null;
+      // Check the selection-scoped self cache before acquiring an exclusive DWS operation claim so
+      // steady-state catch-up ticks never contend with concurrent card updates or sends.
+      const currentCapture = new PluginRegistry(store.plugins()).capture("dws");
+      if (currentCapture?.commandsReady) {
+        const cachedFast = selfCache.get(identityKey(currentCapture.selection, identity));
+        if (cachedFast) return cachedFast;
+      }
       claim=store.claimTwinSelf(identity.ownerAccountId,identity.generation);
       const capture=store.claimPluginResources(claim); if(!capture?.commandsReady) return null;
       new PluginRegistry(store.plugins()).resolveDependencies(capture.selection);

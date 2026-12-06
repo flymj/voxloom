@@ -280,6 +280,56 @@ test("a run that exceeds the timeout is cancelled and ends failed", async () => 
   expect(h.log(groupId).at(-1)).toMatchObject({ type: "turn.ended", body: { outcome: "failed", reason: "timeout" } });
 });
 
+test("the same Agent runs concurrently across two different groups with independent conversation ids, and retries transient conversation_busy on start", async () => {
+  const h = harness(() => "hold");
+  const replies = new Map<string, string | null>();
+  const startedConversations: string[] = [];
+  let busyAttempts = 0;
+  const service = new GroupService({
+    store: h.store,
+    directory: { agent: (_a, ref) => ({ ref, name: "Builder", kind: "local", enabled: true }), accountLabel: () => "alice", accountEnabled: () => true },
+    turns: {
+      start: async (input) => {
+        if (startedConversations.length === 2 && busyAttempts < 2) {
+          busyAttempts += 1;
+          throw new TurnRefused("unavailable", "conversation_busy");
+        }
+        startedConversations.push(input.conversation);
+        const runId = `run-${startedConversations.length}`;
+        replies.set(runId, null);
+        return { runId };
+      },
+      poll: async (_a, runId, cursor) => {
+        const text = replies.get(runId) ?? null;
+        return text !== null ? { state: "done", cursor, deltas: [], status: "completed", text } : { state: "running", cursor, deltas: [] };
+      },
+      cancel: async () => {},
+    },
+    pollMs: 5,
+  });
+  const g1 = service.create(ALICE, { name: "Group 1", agents: [BUILDER] }).groupId;
+  const g2 = service.create(ALICE, { name: "Group 2", agents: [BUILDER] }).groupId;
+  service.post(ALICE, g1, { eventId: "event-conc-0001", text: "@Builder first" });
+  service.post(ALICE, g2, { eventId: "event-conc-0002", text: "@Builder second" });
+  // Both groups must start the same Agent concurrently before either finishes.
+  const deadline = Date.now() + 2_000;
+  while (startedConversations.length < 2 && Date.now() < deadline) await Bun.sleep(5);
+  expect(startedConversations).toHaveLength(2);
+  expect(new Set(startedConversations).size).toBe(2);
+  replies.set("run-1", "reply from group 1");
+  replies.set("run-2", "reply from group 2");
+  await service.idle();
+  // Next turn hits two transient `conversation_busy` errors (e.g. settling cancel) and recovers cleanly.
+  service.post(ALICE, g1, { eventId: "event-conc-0003", text: "@Builder follow-up" });
+  const deadline2 = Date.now() + 2_000;
+  while (startedConversations.length < 3 && Date.now() < deadline2) await Bun.sleep(5);
+  expect(busyAttempts).toBe(2);
+  replies.set("run-3", "recovered reply");
+  await service.idle();
+  expect(h.log(g1).filter(e => e.type === "turn.ended").map(e => e.body.outcome)).toEqual(["replied", "replied"]);
+  expect(h.log(g2).filter(e => e.type === "turn.ended").map(e => e.body.outcome)).toEqual(["replied"]);
+});
+
 test("a refused or removed Agent: a mention of an Agent no longer a member is not addressed; the log never has a hole", async () => {
   const h = harness(() => "ok");
   const { groupId } = h.create();

@@ -805,6 +805,19 @@ export interface TwinDraftInfo {
   expiresAt: number;
 }
 
+export interface TwinActiveRunInfo {
+  taskId: string;
+  twinId: string;
+  twinName: string;
+  agentId: string;
+  agentName: string;
+  groupId: string;
+  groupName: string;
+  replyMode: "approval" | "automatic";
+  stage: string;
+  startedAt: number | null;
+}
+
 export interface TwinDraftDecisionInput {
   revision: number;
   digest: string;
@@ -818,6 +831,8 @@ export interface AgentBackend {
   dingTalkDuties?(agent: AgentRef, action: import("./dingtalk-duties.ts").DutyAction): Promise<import("./dingtalk-duties.ts").DutyResult>;
   /** List pending & recent Digital Twin reply drafts for the owner (`capabilities.twinDrafts`). */
   listTwinDrafts?(options?: { status?: TwinDraftStatus }): Promise<TwinDraftInfo[]>;
+  /** List both pending/recent Digital Twin reply drafts and currently running background group tasks (`capabilities.twinDrafts`). */
+  listTwinState?(options?: { status?: TwinDraftStatus }): Promise<{ drafts: TwinDraftInfo[]; active: TwinActiveRunInfo[] }>;
   /** Approve (optionally with edited text) or reject a pending Digital Twin reply draft (`capabilities.twinDrafts`). */
   decideTwinDraft?(draftId: string, input: TwinDraftDecisionInput): Promise<TwinDraftInfo>;
   /** Owner-only text draft with the selected Agent's model, public skills and profile. It has no tools, run or conversation. */

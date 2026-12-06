@@ -19,6 +19,7 @@ const covers=(w:TwinCatchupWindow,b:TwinHistoryBatch)=>w.from<=b.from&&w.to>=b.t
  * must call start after an owner transitions from ineligible to eligible. */
 export class SharedTwinCatchupRunner {
  private timer:ReturnType<typeof setInterval>|undefined;
+ private nudgeTimer:ReturnType<typeof setTimeout>|undefined;
  private running:Promise<void>|undefined;
  private controller:AbortController|undefined;
  private stopped=true;
@@ -30,13 +31,22 @@ export class SharedTwinCatchupRunner {
   if(!Number.isSafeInteger(this.budgetMs)||this.budgetMs<1||this.budgetMs>30_000)throw Error('catchup_budget_invalid');
  }
  scheduled():boolean{return this.timer!==undefined;}
- private clearTimer(){if(this.timer!==undefined)clearInterval(this.timer);this.timer=undefined;}
+ private clearTimer(){if(this.timer!==undefined)clearInterval(this.timer);this.timer=undefined;if(this.nudgeTimer!==undefined)clearTimeout(this.nudgeTimer);this.nudgeTimer=undefined;}
  private eligible():boolean{try{return this.port.eligible(this.owner);}catch{return false;}}
  start():void{
   if(this.stopped&&this.running)return; // stop must join before a new lifetime.
   if(!this.eligible()){this.clearTimer();this.controller?.abort();return;}
   this.stopped=false;if(this.timer!==undefined)return;
   this.timer=setInterval(()=>{void this.runOnce();},30_000);this.timer.unref?.();void this.runOnce();
+ }
+ /** Coalesced one-shot wakeup so real-time triggers do not sit waiting for the 30s periodic timer. */
+ nudge(delayMs=2_200):void{
+  if(this.stopped||!this.eligible())return;
+  if(this.timer===undefined){this.start();return;}
+  if(this.nudgeTimer!==undefined)return;
+  const delay=Math.max(100,Math.min(10_000,Math.trunc(delayMs)));
+  this.nudgeTimer=setTimeout(()=>{this.nudgeTimer=undefined;void this.runOnce();},delay);
+  this.nudgeTimer.unref?.();
  }
  runOnce():Promise<void>{
   if(this.stopped)return this.running??Promise.resolve();
@@ -58,6 +68,7 @@ export class SharedTwinCatchupRunner {
   return planHistoryBatch(current);
  }
  private async run(signal:AbortSignal):Promise<void>{
+  const MAX_BACKLOG_SLICES=12;
   const groups=new Map<string,TwinCatchupWindow[]>();
   for(const w of this.port.windows(this.owner,this.now())){
    if(w.identity.ownerAccountId!==this.owner)continue;
@@ -67,24 +78,36 @@ export class SharedTwinCatchupRunner {
   for(let offset=0;offset<keys.length;offset++){
    if(signal.aborted||this.stopped||!this.eligible())break;
    const index=(start+offset)%keys.length;this.nextGroup=(index+1)%keys.length;
-   const batch=this.plan(groups.get(keys[index]!)!);if(!batch)continue;
-   if(!batch.members.some(w=>this.current(w)&&covers(w,batch)))continue;
-   try{
-    const result=await this.port.read(batch,signal);
+   const groupKey=keys[index]!;
+   let currentWindows=groups.get(groupKey)!;
+   let prevTo=-Infinity;
+   for(let slice=0;slice<MAX_BACKLOG_SLICES;slice++){
     if(signal.aborted||this.stopped||!this.eligible())break;
-    if(result.complete!==true){for(const w of batch.members)this.report(w,'catchup_incomplete');continue;}
-    if(!Array.isArray(result.records)||!Array.isArray(result.messageIds)||typeof result.self!=='string'||!result.self)throw Error('catchup_unavailable');
-    if(!batch.members.some(w=>this.current(w)&&covers(w,batch))){for(const w of batch.members)this.report(w,'catchup_unavailable');continue;}
-    for(const w of batch.members){
+    const batch=this.plan(currentWindows);if(!batch)break;
+    if(slice>0&&batch.to<=prevTo)break;
+    if(!batch.members.some(w=>this.current(w)&&covers(w,batch)))break;
+    let committedAny=false;
+    try{
+     const result=await this.port.read(batch,signal);
      if(signal.aborted||this.stopped||!this.eligible())break;
-     if(!this.current(w)||!covers(w,batch))continue;
-     try{
-      if(w.kind==='baseline'){
-       if(w.from===batch.from&&w.to===batch.to&&baselineFullyCovered(w,batch.from,batch.to))this.port.commitBaseline(w,result.messageIds,this.now());
-      }else if(memberCoveredThrough(w,batch.from,batch.to)!==null)this.port.commitMessages(w,batch,result.records,result.self,this.now());
-     }catch{this.report(w,'catchup_commit_conflict');}
-    }
-   }catch(error){if(!signal.aborted&&!this.stopped){log('warn','digital-twin','catchup_cycle_failed',{reason:error instanceof Error&&/^[a-z0-9_]{1,64}$/i.test(error.message)?error.message:'unclassified'});for(const w of batch.members)this.report(w,'catchup_unavailable');}}
+     if(result.complete!==true){for(const w of batch.members)this.report(w,'catchup_incomplete');break;}
+     if(!Array.isArray(result.records)||!Array.isArray(result.messageIds)||typeof result.self!=='string'||!result.self)throw Error('catchup_unavailable');
+     if(!batch.members.some(w=>this.current(w)&&covers(w,batch))){for(const w of batch.members)this.report(w,'catchup_unavailable');break;}
+     for(const w of batch.members){
+      if(signal.aborted||this.stopped||!this.eligible())break;
+      if(!this.current(w)||!covers(w,batch))continue;
+      try{
+       if(w.kind==='baseline'){
+        if(w.from===batch.from&&w.to===batch.to&&baselineFullyCovered(w,batch.from,batch.to)){this.port.commitBaseline(w,result.messageIds,this.now());committedAny=true;}
+       }else if(memberCoveredThrough(w,batch.from,batch.to)!==null){this.port.commitMessages(w,batch,result.records,result.self,this.now());committedAny=true;}
+      }catch{this.report(w,'catchup_commit_conflict');}
+     }
+    }catch(error){if(!signal.aborted&&!this.stopped){log('warn','digital-twin','catchup_cycle_failed',{reason:error instanceof Error&&/^[a-z0-9_]{1,64}$/i.test(error.message)?error.message:'unclassified'});for(const w of batch.members)this.report(w,'catchup_unavailable');}break;}
+    if(!committedAny||this.now()-batch.to<5_000)break;
+    prevTo=batch.to;
+    currentWindows=this.port.windows(this.owner,this.now()).filter(w=>w.identity.ownerAccountId===this.owner&&key(w)===groupKey);
+    if(!currentWindows.length)break;
+   }
   }
   if(!this.eligible())this.clearTimer();
  }
