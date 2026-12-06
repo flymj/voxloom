@@ -415,6 +415,8 @@ export type AccountEvent =
   | { type: "watch.changed"; seq: number; at: number; watchId: string; status: WatchStatus }
   /** A background Watch triggered, expired or failed (`capabilities.watches`). */
   | { type: "watch.triggered"; seq: number; at: number; watchId: string; status: WatchStatus; title: string; ownerAccountId: string; agentId: string; conversationId: string | null }
+  /** Digital twin reply draft entered approval or settled (`capabilities.twinDrafts`); re-read `listTwinDrafts()`. */
+  | { type: "twin.draft"; seq: number; at: number; draftId: string; status: TwinDraftStatus }
   /** SDK 1.4.27 (`capabilities.conversationWake`): the engine began a turn in a conversation by itself to wake the Agent; attach to `runId` (`run`/`conversation` handles, `events(runId)`). */
   | { type: "conversation.run_started"; seq: number; at: number; conversationId: string; ownerAccountId: string; agentId: string; runId: string; origin: "wake" };
 /**
@@ -782,9 +784,42 @@ export interface QcaOutboundReport {
   text?: string;
 }
 
+export type TwinDraftStatus = "pending" | "awaiting_approval" | "sending" | "accepted" | "sent" | "rejected" | "cancelled" | "expired" | "failed" | "unknown";
+
+export interface TwinDraftInfo {
+  id: string;
+  kind: "task" | "resource_notice";
+  taskId: string | null;
+  twinId: string | null;
+  twinName: string;
+  agentId: string;
+  agentName: string;
+  groupId: string;
+  groupName: string;
+  text: string;
+  digest: string;
+  revision: number;
+  status: TwinDraftStatus;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+export interface TwinDraftDecisionInput {
+  revision: number;
+  digest: string;
+  decision: "approve" | "reject";
+  /** Optional owner-edited reply text when approving (`decision === "approve"`). */
+  text?: string;
+}
+
 export interface AgentBackend {
   /** Manage an owned Agent's external DingTalk group duties through the management preset. See supportsDingTalkDuties. */
   dingTalkDuties?(agent: AgentRef, action: import("./dingtalk-duties.ts").DutyAction): Promise<import("./dingtalk-duties.ts").DutyResult>;
+  /** List pending & recent Digital Twin reply drafts for the owner (`capabilities.twinDrafts`). */
+  listTwinDrafts?(options?: { status?: TwinDraftStatus }): Promise<TwinDraftInfo[]>;
+  /** Approve (optionally with edited text) or reject a pending Digital Twin reply draft (`capabilities.twinDrafts`). */
+  decideTwinDraft?(draftId: string, input: TwinDraftDecisionInput): Promise<TwinDraftInfo>;
   /** Owner-only text draft with the selected Agent's model, public skills and profile. It has no tools, run or conversation. */
   draftPublicReply?(input: { agent: AgentRef; message: string }, options?: { signal?: AbortSignal }): Promise<{ text: string }>;
   registerQcaOutbound?(target: QcaOutboundTarget): Promise<void>;

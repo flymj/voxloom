@@ -260,6 +260,8 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
   };
 
   // 2. First recurring occurrence delivers ("Done.") -> delivered / accepted / notify.
+  const convBeforeNotify = (await sdk.conversations!()).find(item => item.id === convId)!;
+  expect(convBeforeNotify.runCount).toBe(1);
   const t1 = nextDue();
   const run1 = await service.admitScheduledTask(USER_A, { scheduleId: sched.scheduleId, scheduledFor: t1, agent, input: "periodic check" });
   const done1 = await waitRunTerminal(sdk, run1.request.requestId);
@@ -269,8 +271,12 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
   expect(done1.delivery).toMatchObject({ state: "accepted", resentAfterUnknown: false });
   expect(service.schedules().occurrence(sched.scheduleId, t1)?.deliveryOutcome).toBe("delivered");
   expect((await sdk.schedules!())[0]!.lastDeliveryOutcome).toBe("delivered");
+  const convAfterNotify = (await sdk.conversations!()).find(item => item.id === convId)!;
+  expect(convAfterNotify.runCount).toBe(2);
+  expect(convAfterNotify.lastActivityAt).toBeGreaterThanOrEqual(convBeforeNotify.lastActivityAt);
 
   // 3. Second occurrence produces the same "Done." -> repeatSuppression suppresses it -> suppressed / silent!
+  //    Must NOT advance conversation runCount or lastActivityAt (would trigger ghost unread dots in clients).
   const t2 = nextDue();
   const run2 = await service.admitScheduledTask(USER_A, { scheduleId: sched.scheduleId, scheduledFor: t2, agent, input: "periodic check" });
   const done2 = await waitRunTerminal(sdk, run2.request.requestId);
@@ -280,8 +286,11 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
   expect(service.schedules().occurrence(sched.scheduleId, t2)?.deliveryOutcome).toBe("suppressed");
   const trace2 = await service.trace(USER_A, run2.request.requestId, { after: 0, limit: 200 });
   expect(trace2.steps.some((step: { kind: string }) => step.kind === "attention.suppressed")).toBe(true);
+  const convAfterSuppressed = (await sdk.conversations!()).find(item => item.id === convId)!;
+  expect(convAfterSuppressed.runCount).toBe(2);
+  expect(convAfterSuppressed.lastActivityAt).toBe(convAfterNotify.lastActivityAt);
 
-  // 4. NO_REPLY occurrence -> silent / suppressed.
+  // 4. NO_REPLY occurrence -> silent / suppressed (still does not advance conversation activity).
   const t3 = nextDue();
   const run3 = await service.admitScheduledTask(USER_A, { scheduleId: sched.scheduleId, scheduledFor: t3, agent, input: "NOREPLY-MARK" });
   const done3 = await waitRunTerminal(sdk, run3.request.requestId);
@@ -289,6 +298,9 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
   expect(done3.outcomeKind).toBe("silent");
   expect(done3.delivery).toMatchObject({ state: "suppressed", resentAfterUnknown: false });
   expect(service.schedules().occurrence(sched.scheduleId, t3)?.deliveryOutcome).toBe("silent");
+  const convAfterNoReply = (await sdk.conversations!()).find(item => item.id === convId)!;
+  expect(convAfterNoReply.runCount).toBe(2);
+  expect(convAfterNoReply.lastActivityAt).toBe(convAfterNotify.lastActivityAt);
 
   // 5. Quiet hours occurrence (distinct content STREAM so not repeat-suppressed) -> deferred / silent!
   service.schedules().attention().setPolicy("schedule", sched.scheduleId, USER_A, {
@@ -302,13 +314,18 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
   expect(service.schedules().occurrence(sched.scheduleId, t4)?.deliveryOutcome).toBe("deferred");
   const trace4 = await service.trace(USER_A, run4.request.requestId, { after: 0, limit: 200 });
   expect(trace4.steps.some((step: { kind: string }) => step.kind === "attention.deferred")).toBe(true);
+  const convAfterDeferred = (await sdk.conversations!()).find(item => item.id === convId)!;
+  expect(convAfterDeferred.runCount).toBe(2);
+  expect(convAfterDeferred.lastActivityAt).toBe(convAfterNotify.lastActivityAt);
 
-  // 6. Active HOLD routine run in thread-1 must NOT mark conversation busy or block user's interactive turn!
+  // 6. Active HOLD routine run in thread-1 must NOT mark conversation busy, advance runCount/lastActivityAt, or block user's interactive turn!
   const t5 = nextDue();
   const holdRun = await service.admitScheduledTask(USER_A, { scheduleId: sched.scheduleId, scheduledFor: t5, agent, input: "HOLD periodic" });
   const convList = await sdk.conversations!();
   const threadRow = convList.find(item => item.id === convId)!;
   expect(threadRow.busy).toBe(false);
+  expect(threadRow.runCount).toBe(2);
+  expect(threadRow.lastActivityAt).toBe(convAfterNotify.lastActivityAt);
 
   const userTurnDuringRoutine = await sdk.startRun({ agent: agentRef, input: "user message while routine runs", conversation: convId, idempotencyKey: randomUUID() });
   const userTurnDone = await waitRunTerminal(sdk, userTurnDuringRoutine.taskId);

@@ -73,6 +73,7 @@ import { bootstrapBuiltinPlugins, stageBuiltinPlugins, type BuiltinBootstrapResu
 import { createNativeDwsHost, attachNativeDwsHost } from "./native-dws-host.ts";
 import { discoverNativeDwsProfiles } from "./native-dws-profiles.ts";
 import { hostEnvCliGuidance, type HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
+import { classifyDwsCommand, executeHostDwsBinary, formatDwsApprovalSummary } from "../../personal/dws-gate.ts";
 import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
 import { taskFiles, taskFilesIdentity } from "./task-files.ts";
@@ -375,6 +376,11 @@ export interface PersonalExecutorCallbacks {
    */
   nativeCli?: (
     trustedRun: { runRef: string }, cli: "dws" | "a1" | "gh", argv: string[],
+    ctx: { signal: AbortSignal; stdinBase64?: string },
+  ) => Promise<NativeCliOutcome>;
+  /** Parent-owned physical DWS gate for personal `--host-env` runs. */
+  dwsGate?: (
+    trustedRun: { runRef: string }, argv: string[],
     ctx: { signal: AbortSignal; stdinBase64?: string },
   ) => Promise<NativeCliOutcome>;
 }
@@ -854,6 +860,10 @@ export interface PersonalToolsServiceOptions {
   trace?: false;
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
+  /** Resolved host environment (`PATH`, `HOME`, etc.) used by the parent-side DWS physical gate in `--host-env` mode. */
+  dwsGateHostEnv?: Readonly<Record<string, string | undefined>>;
+  /** Test seam: override the real native `dws` executable invoked by the parent-side DWS gate. */
+  dwsGateBinaryOverride?: string;
   nativeDws?: import("../../personal/native-dws-pin.ts").PersonalDwsPin;
 }
 
@@ -1025,6 +1035,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
   readonly #hostEnvironment: PersonalToolsServiceOptions["hostEnvironment"];
+  readonly #dwsGateHostEnv: Readonly<Record<string, string | undefined>> | undefined;
+  readonly #dwsGateBinaryOverride: string | undefined;
   #delegated: DelegatedActionBroker | null = null;
   readonly #runEventLog: RunEventLog;
   #twinHost: TwinHost | null = null;
@@ -1242,6 +1254,8 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#sharedMcp = options.sharedMcp;
     this.#sharedPlugins = options.sharedPlugins;
     this.#hostEnvironment = options.hostEnvironment;
+    this.#dwsGateHostEnv = options.dwsGateHostEnv;
+    this.#dwsGateBinaryOverride = options.dwsGateBinaryOverride;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
     this.#twinSoleOwner = typeof options.nativeCliOwner === "function" ? options.nativeCliOwner : null;
     this.#nativeCliMultiUser = options.nativeCliMultiUser === true;
@@ -1853,6 +1867,108 @@ export class PersonalToolsService implements PersonalHttpService {
         if(tracked.final!==null)this.#retryCleanup(tracked);
         if (authorize !== undefined && !authorize()) return this.#workbenchCommandRevoked();
         this.#note(tracked, "native_cli.finished", `${cli} 原生命令${result.status === "completed" ? "完成" : "未完成"}`, { cli, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started, stdout_bytes: Buffer.byteLength(result.stdout), stderr_bytes: Buffer.byteLength(result.stderr) }, result.status === "completed" ? "info" : "error");
+        return result;
+      }),
+      dwsGate: ({ runRef }, argv, ctx) => this.#trackCallback(async () => {
+        let tracked = this.#byRunRef.get(runRef);
+        if (!tracked) {
+          if (this.#releasedRunRefs.has(runRef)) throw new Error("native_cli_run_unknown");
+          await Promise.allSettled([...this.#tracked.values()].map((t) => t.dispatching));
+          tracked = this.#byRunRef.get(runRef);
+        }
+        if (this.#shutdownStarted) throw new Error("personal_tools_unavailable");
+        if (!tracked) throw new Error("personal_binding_invalid");
+        if (this.#revoked(tracked)) throw new Error("personal_request_revoked");
+        if (tracked.final !== null) throw new Error("native_cli_run_unknown");
+        if (tracked.dryRun === true) {
+          this.#recordDryRunBlocked(tracked, {
+            tool: "dws",
+            category: "plugin",
+            args_summary: summarizeDryRunArgs({ argv }),
+            reason: "dry_run_blocked",
+          });
+          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "dry_run_blocked" };
+        }
+        if (this.#currentHostEnvironment()?.mode !== "host" || this.#executor?.mode !== "local" || tracked.target?.dedicated) {
+          return { status: "failed", stdout: "", stderr: "[VoxLoom DWS 门禁] 当前运行模式不支持宿主原生 dws 门禁。\n", returncode: 126, truncated: false, reason: "dws_gate_unavailable" };
+        }
+        const userId = principalAccountId(tracked.authority);
+        if (!this.#nativeCliMultiUser && this.#ownerPin() !== userId) {
+          return { status: "failed", stdout: "", stderr: "[VoxLoom DWS 门禁] 仅单用户本机模式允许通过原生 dws 门禁。\n", returncode: 126, truncated: false, reason: "native_cli_requires_single_user_local_mode" };
+        }
+        const storedRequest = this.#store.readRequest(userId, tracked.requestId);
+        const isDigitalTwin = storedRequest.source.provider === "digital_twin";
+        const classification = classifyDwsCommand(argv);
+
+        // Digital twin runs: strictly READ-ONLY via dws. Outbound replies MUST go through twin_drafts approval gate.
+        if (isDigitalTwin && classification.tier !== "read") {
+          this.#note(tracked, "dws_gate.blocked", `已拦截数字分身的 dws 外部发送/写操作：dws ${classification.toolName}`, {
+            tier: classification.tier, tool: classification.toolName, reason: classification.reason, source: "digital_twin",
+          }, "warn");
+          return {
+            status: "failed",
+            stdout: "",
+            stderr: `[VoxLoom DWS 门禁已拦截] 数字分身运行中禁止直接通过 dws 执行发送消息或写操作（命令：dws ${classification.toolName}）。如需回复当前钉钉群，请直接输出最终回复内容，系统将按群策略进入数字分身审批门禁交由主人确认后发出。\n`,
+            returncode: 126,
+            truncated: false,
+            reason: "dws_gate_twin_blocked",
+          };
+        }
+
+        // Interactive / routine / group runs: gate outbound sends and escape hatches (e.g. `dws api`, auth/config mutations, unknown commands)
+        // behind an explicit Flybots owner approval card (`level: "high"`, `reason: "external_send"`, no standing approval bypass).
+        if (!isDigitalTwin && (classification.tier === "outbound_send" || classification.tier === "escape_hatch")) {
+          const argsSummary = formatDwsApprovalSummary(argv, classification);
+          this.#note(tracked, "dws_gate.approval_requested", `等待主人确认 DWS 外部发送/高风险操作：dws ${classification.toolName}`, {
+            tier: classification.tier, tool: classification.toolName, reason: classification.reason,
+          }, "warn");
+          const outcome = await this.#confirmMcpTool({
+            runRef: tracked.requestId,
+            serverId: "dws",
+            tool: classification.toolName,
+            argsSummary,
+            level: "high",
+            reason: "external_send",
+            signal: ctx.signal,
+          });
+          if (outcome !== "approved") {
+            this.#note(tracked, "dws_gate.denied", outcome === "rejected" ? "主人拒绝了该 DWS 外部发送命令" : "等待主人确认该 DWS 命令已超时", {
+              tier: classification.tier, tool: classification.toolName, outcome,
+            }, "warn");
+            return {
+              status: "failed",
+              stdout: "",
+              stderr: outcome === "rejected"
+                ? `[VoxLoom DWS 门禁已拦截] 主人已拒绝执行该外部发送/高风险命令（dws ${classification.toolName}），未发送任何内容。\n`
+                : `[VoxLoom DWS 门禁已拦截] 等待主人确认超时（dws ${classification.toolName}），命令未执行。\n`,
+              returncode: 126,
+              truncated: false,
+              reason: outcome === "rejected" ? "dws_gate_rejected" : "dws_gate_expired",
+            };
+          }
+          if (tracked.final !== null || tracked.retired || this.#revoked(tracked)) {
+            return { status: "cancelled", stdout: "", stderr: "", returncode: null, truncated: false, reason: "dws_gate_cancelled" };
+          }
+          this.#note(tracked, "dws_gate.approved", `主人已批准执行 DWS 命令：dws ${classification.toolName}`, {
+            tier: classification.tier, tool: classification.toolName,
+          }, "info");
+        }
+
+        const started = Date.now();
+        this.#note(tracked, "dws_gate.started", `通过本机原生 dws 执行：dws ${classification.toolName}`, {
+          tier: classification.tier, tool: classification.toolName, argument_count: argv.length,
+        });
+        const result = await executeHostDwsBinary({
+          argv,
+          ...(ctx.stdinBase64 === undefined ? {} : { stdinBase64: ctx.stdinBase64 }),
+          signal: ctx.signal,
+          deadlineAt: tracked.deadlineAt,
+          env: this.#dwsGateHostEnv ?? process.env,
+          ...(this.#dwsGateBinaryOverride === undefined ? {} : { binaryOverride: this.#dwsGateBinaryOverride }),
+        });
+        this.#note(tracked, "dws_gate.finished", `dws ${classification.toolName} 执行${result.status === "completed" ? "完成" : "未完成"}`, {
+          tier: classification.tier, tool: classification.toolName, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started,
+        }, result.status === "completed" ? "info" : "warn");
         return result;
       }),
     };
@@ -5889,7 +6005,7 @@ export class PersonalToolsService implements PersonalHttpService {
         input: wire,
         workspace: this.#workspaceForRequest(tracked, request),
         // Host-env runs use host binaries directly without CLI shims; isolated/legacy bridge gets native bridge guidance when live.
-        ...(hostEnvRun ? { nativeCliGuidance: hostEnvCliGuidance(this.#currentHostEnvironment()!.detectedTools) } : nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : sharedScope!==null ? {nativeCliGuidance:"本轮通过已授权插件命令使用群共享身份，可自行查阅命令帮助并选择工具，不受旧版 personal_tools 动作清单限制。a1 的仓库与 MR 命令在 a1 repo 下（例如 a1 repo mr view / diff），具体参数以本机帮助为准。结果回原群，不使用发起人的个人帐号。"} : {}),
+        ...(hostEnvRun ? { nativeCliGuidance: hostEnvCliGuidance(this.#currentHostEnvironment()!.detectedTools) } : request.source.provider === "digital_twin" && this.#currentHostEnvironment()?.mode === "host" ? { nativeCliGuidance: "安全门禁（数字分身）：本轮运行中 dws 命令经过物理只读门禁，仅允许执行只读查询（例如查群历史、通讯录、文档阅读），严禁通过 dws 直接发消息、发邮件、发 DING 或执行写操作（物理拦截）。请直接将你要回复当前钉钉群的内容作为最终答案输出，系统会按群策略提交到 Flybots 审批门禁交由主人确认后再发出。" } : nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : sharedScope!==null ? {nativeCliGuidance:"本轮通过已授权插件命令使用群共享身份，可自行查阅命令帮助并选择工具，不受旧版 personal_tools 动作清单限制。a1 的仓库与 MR 命令在 a1 repo 下（例如 a1 repo mr view / diff），具体参数以本机帮助为准。结果回原群，不使用发起人的个人帐号。"} : {}),
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
           // Legacy wrappers leave the policy only where their native replacement actually serves this user.

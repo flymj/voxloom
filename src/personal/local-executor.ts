@@ -63,6 +63,8 @@ export function executorCommand(layout: Pick<LocalExecutorLayout, "executorRoot"
 const HOST_ENV_VOXLOOM_ALLOWLIST = new Set([
   "VOXLOOM_EXECUTOR_MODE",
   "VOXLOOM_HOST_ENV",
+  "VOXLOOM_DWS_GATE",
+  "VOXLOOM_DISABLE_DWS_SEATBELT",
   "VOXLOOM_CODING_EXECUTOR",
   "VOXLOOM_DWS_BINARY",
   "VOXLOOM_DWS_SHA256",
@@ -102,6 +104,7 @@ export function executorEnvironment(
     environment.HOME = source.HOME ?? homedir();
     environment.VOXLOOM_EXECUTOR_MODE = "local";
     environment.VOXLOOM_HOST_ENV = "1";
+    environment.VOXLOOM_DWS_GATE = source.VOXLOOM_DWS_GATE === "0" ? "0" : "1";
     environment[EXECUTOR_LIFELINE_ENV] = "stdin";
     return environment;
   }

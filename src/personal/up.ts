@@ -15,6 +15,7 @@ import { ExecutorModelSync, executorModelConfigDigest } from "../executor/model-
 import { Registry } from "../storage/registry.ts";
 import { acquireInstanceLock, InstanceLockHeld, type InstanceLock } from "./instance-lock.ts";
 import { personalDwsPin } from "./native-dws-pin.ts";
+import { wrapCommandWithMacOsDwsSeatbelt } from "./dws-gate.ts";
 import { resolveHostEnv } from "./host-env.ts";
 import { inspectHostEnvironment } from "./host-tools-probe.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
@@ -211,13 +212,15 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       // Personal mode has no `serve`: the nightly Dream and hourly memory hygiene run here (feature `personal-memory`).
       memoryUpkeep: true,
       ...(nativeDws ? { nativeDws } : {}),
+      ...(hostEnv ? { dwsGateHostEnv: resolvedEnv } : {}),
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile, modelSync } }),
     });
     const origin = host.origin;
     if (layout !== null) {
-      supervisor = new ExecutorSupervisor({ command: executorCommand(layout), env: executorEnvironment(resolvedEnv, { hostEnv }), isLive: () => host!.executorLive() });
+      const execCmd = hostEnv ? wrapCommandWithMacOsDwsSeatbelt(executorCommand(layout), resolvedEnv) : executorCommand(layout);
+      supervisor = new ExecutorSupervisor({ command: execCmd, env: executorEnvironment(resolvedEnv, { hostEnv }), isLive: () => host!.executorLive() });
       // The executor reads its model configuration (providers and models) once, when it starts. A provider added while we run (the
       // add_model_provider Change, the Console, the CLI) would otherwise stay invisible to it until up is restarted: replace the child, but
       // only when no run is held. Replacing it would end its runs (`executor_disconnected`); tasks parked on a question keep their

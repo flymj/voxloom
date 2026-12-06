@@ -13,7 +13,7 @@ import { pluginDispatchParamsSchema } from "./link-server.ts";
 import { MAX_FRAME_BYTES } from "./link-protocol.ts";
 import type { FollowupRoute } from "../runtime/conversation-followups.ts";
 import { createSkillCache, SkillFetchError, type SkillCache, type SkillScopeWire } from "./skill-fetch.ts";
-import { materializePluginCliBin } from "./native-cli-process.ts";
+import { materializeDwsGateBin, materializePluginCliBin, setupExecutorDwsGate } from "./native-cli-process.ts";
 /**
  * `voxloom agent-executor --data-dir <executorRoot> --link <socketPath> --secret-file <path>`
  *
@@ -316,6 +316,7 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
   pluginSnapshot: PluginRunSnapshot | null;
   pluginResources: PreparedPluginRunResources | null;
   pluginBin: ReturnType<typeof materializePluginCliBin> | null;
+  dwsGateBin: ReturnType<typeof materializeDwsGateBin> | null;
   pluginIdentity: {runId:string;clientRequestId:string;sessionId:string} | null;
   pluginResourceDigest: string | null;
   nativeCliGuidance: string | null;
@@ -430,8 +431,10 @@ export function watchExecutorLifeline(environment: Readonly<Record<string, strin
 export async function runAgentExecutor(argv: readonly string[]): Promise<number> {
   const fatal = (code: string, exit: number): number => { process.stderr.write(`agent-executor: ${code}\n`); return exit; };
   const hostEnv = process.env.VOXLOOM_EXECUTOR_MODE === "local" && process.env.VOXLOOM_HOST_ENV === "1";
+  const dwsGateEnabled = hostEnv && process.env.VOXLOOM_DWS_GATE !== "0";
   let relay: ModelRelay | null = null;
   let nativeCli: ReturnType<typeof setupExecutorNativeCli> | null = null;
+  let dwsGate: ReturnType<typeof setupExecutorDwsGate> | null = null;
   let host: RuntimeHost | null = null;
   let workspaceBindings: ExecutorWorkspaceBindings | null = null;
   try {
@@ -490,12 +493,19 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const hostProcessPath = {forRun(context:{runId:string;clientRequestId:string;sessionId:string}) {
       const record=byClient.get(context.clientRequestId);
       if(!record) {if(revokedPluginClients.has(context.clientRequestId))throw Error("plugin_command_refused");return null;}
-      if(record.pluginSnapshot===null || record.pluginBin===null)return null;
-      if(channel===null || channel.isClosed || record.final || record.cancelled || (record.deadlineAt !== null && record.deadlineAt<=Date.now()))throw Error("plugin_command_refused");
-      if(record.runtimeRunId!==null && record.runtimeRunId!==context.runId)throw Error("plugin_command_refused");
-      if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==context.runId || record.pluginIdentity.clientRequestId!==context.clientRequestId || record.pluginIdentity.sessionId!==context.sessionId))throw Error("plugin_command_refused");
+      const hasPlugin = record.pluginSnapshot !== null && record.pluginBin !== null;
+      const hasDwsGate = record.dwsGateBin !== null;
+      if(!hasPlugin && !hasDwsGate)return null;
+      if(channel===null || channel.isClosed || record.final || record.cancelled || (record.deadlineAt !== null && record.deadlineAt<=Date.now()))throw Error(hasPlugin ? "plugin_command_refused" : "dws_gate_refused");
+      if(record.runtimeRunId!==null && record.runtimeRunId!==context.runId)throw Error(hasPlugin ? "plugin_command_refused" : "dws_gate_refused");
+      if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==context.runId || record.pluginIdentity.clientRequestId!==context.clientRequestId || record.pluginIdentity.sessionId!==context.sessionId))throw Error(hasPlugin ? "plugin_command_refused" : "dws_gate_refused");
       record.pluginIdentity??={...context};record.runtimeRunId??=context.runId;
-      record.pluginBin.verify();return {prependPath:record.pluginBin.prependPath,bindingDigest:record.pluginBin.bindingDigest};
+      if (hasPlugin) {
+        record.pluginBin!.verify();
+        return {prependPath:record.pluginBin!.prependPath,bindingDigest:record.pluginBin!.bindingDigest};
+      }
+      record.dwsGateBin!.verify();
+      return { prependPath: record.dwsGateBin!.prependPath, bindingDigest: record.dwsGateBin!.bindingDigest };
     }};
 
     // ---- step trace (debugging only): the executor's own root never appears in a step, and an older parent without
@@ -690,6 +700,21 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         return linkSchemas.nativeCliResult.parse(await channel.call(PARENT_METHODS.nativeCli, { ...request, runRef: run.runRef }, { result: linkSchemas.nativeCliResult, signal }));
       },
     });
+    dwsGate = dwsGateEnabled ? setupExecutorDwsGate({
+      executorRoot: paths.root,
+      hasRun: (runRef: string) => nativeRun(runRef) !== undefined,
+      dwsGateRoute: async (request, signal) => {
+        if (channel === null || channel.isClosed) throw new Error("native_cli_link_closed");
+        const run = nativeRun(request.runRef);
+        if (!run || run.final || run.cancelled || (run.deadlineAt !== null && run.deadlineAt <= Date.now())) throw new Error("native_cli_run_unknown");
+        run.dwsGateBin?.verify();
+        return linkSchemas.nativeCliResult.parse(await channel.call(
+          PARENT_METHODS.dwsGate,
+          { runRef: run.runRef, argv: request.argv, ...(request.stdinBase64 === undefined ? {} : { stdinBase64: request.stdinBase64 }) },
+          { result: linkSchemas.nativeCliResult, signal },
+        ));
+      },
+    }) : null;
 
     // The Runtime starts after the link is up and the model config is written (below); link handlers wait for it.
     const hostReady = Promise.withResolvers<RuntimeHost>();
@@ -1169,7 +1194,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           }
           const now = Date.now();
           const record: RunRecord = {
-            pluginSnapshot,pluginResources,pluginBin:null,pluginIdentity:null,pluginResourceDigest:null,
+            pluginSnapshot,pluginResources,pluginBin:null,dwsGateBin:null,pluginIdentity:null,pluginResourceDigest:null,
             runRef: p.runRef, kind: p.personal === null ? "general" : "personal",
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: p.personal.deadlineAt === null ? null : Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), continuation: null, parkedVersion: null, runtimeRunId: null, taskId: null,
@@ -1185,6 +1210,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
               record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});
             }
             preparations.delete((p as {pluginPreparationId:string}).pluginPreparationId);
+          }
+          if (dwsGate !== null) {
+            record.dwsGateBin = materializeDwsGateBin({ executorRoot: paths.root, socketPath: dwsGate.socketPath, bun: process.execPath, runRef: p.runRef });
           }
           runs.set(p.runRef, record);
           try {
@@ -1456,6 +1484,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     return fatal("executor_failed", EXECUTOR_EXIT.failed);
   } finally {
     workspaceBindings?.close();
+    await dwsGate?.close();
     await nativeCli?.close();
     relay?.stop();
     const closing = host?.close();

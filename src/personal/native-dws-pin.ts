@@ -16,7 +16,7 @@ export function personalDwsPin(options: {
   const signatures = platform === "linux" ? ["7f454c46"] : ["feedface","feedfacf","cefaedfe","cffaedfe","cafebabe","bebafeca","cafebabf","bfbafeca"];
   const directories = new Set([...options.path.split(delimiter), join(options.home ?? homedir(), ".local", "bin")]);
   for (const directory of directories) {
-    if (!isAbsolute(directory) || directory.split("/").some(name => name === "native-cli-bin" || name === "plugin-command-bins")) continue;
+    if (!isAbsolute(directory) || directory.split("/").some(name => name === "native-cli-bin" || name === "plugin-command-bins" || name === "dws-gate-bin" || name === "dws-gate-bins")) continue;
     let path: string;
     try { path = realpathSync(join(directory, "dws")); } catch { continue; }
     const pin = verifyFixedFile({path, executable:true, canonical:true});

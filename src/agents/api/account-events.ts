@@ -42,6 +42,8 @@ export type AccountEventBody =
   | { type: "change.settled"; changeId: string; state: Exclude<AccountChangeState, "pending"> }
   | { type: "watch.changed"; watchId: string; status: string }
   | { type: "watch.triggered"; watchId: string; status: string; title: string; ownerAccountId: string; agentId: string; conversationId: string | null }
+  /** `capabilities.twinDrafts`: a digital twin reply draft entered approval or settled; re-read `GET /twin-drafts`. */
+  | { type: "twin.draft"; draftId: string; status: string }
   /** `capabilities.conversationWake`: a run began in a conversation without the client having started it (`origin: "wake"`, the Agent was woken by finished background work): attach to `runId`. */
   | { type: "conversation.run_started"; conversationId: string; ownerAccountId: string; agentId: string; runId: string; origin: "wake" };
 

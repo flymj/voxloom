@@ -1,4 +1,6 @@
 import { dutyAction, type AgentDuties } from "../../accounts/personal-tools/digital-twin/agent-duties.ts";
+import { twinDecisionInput } from "../../accounts/personal-tools/digital-twin/http.ts";
+import type { TwinDraftStatus } from "../../accounts/personal-tools/digital-twin/model.ts";
 import type { VivariumMarketplace } from "../../skills/vivarium-marketplace.ts";
 import { createHash } from "node:crypto";
 import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
@@ -112,6 +114,24 @@ export interface AgentApiMcpServerSummary {
   oauth?: { status: string; configured: boolean; expiresAt?: number | undefined; error?: string | undefined } | undefined;
 }
 
+export interface AgentApiTwinDraftSummary {
+  id: string;
+  kind: "task" | "resource_notice";
+  taskId: string | null;
+  twinId: string | null;
+  twinName: string;
+  agentId: string;
+  groupId: string;
+  groupName: string;
+  text: string;
+  digest: string;
+  revision: number;
+  status: TwinDraftStatus;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+
 export interface AgentApiOptions {
   publicDraft?(ownerAccountId: string, agentId: string, message: string, signal: AbortSignal): Promise<{ text: string }>;
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
@@ -120,6 +140,11 @@ export interface AgentApiOptions {
   /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
   context(principal: McpPrincipal): AgentListContext;
   dingTalkDuties?: AgentDuties;
+  /** Owner-scoped Digital Twin reply drafts (`GET /twin-drafts`, `POST /twin-drafts/:id/decide`). */
+  twinDrafts?: {
+    list(owner: string): Promise<AgentApiTwinDraftSummary[]>;
+    decide(owner: string, id: string, input: { revision: number; digest: string; decision: "approve" | "reject"; text?: string | undefined }): Promise<AgentApiTwinDraftSummary>;
+  };
   marketplace?: {
     service: VivariumMarketplace;
     withTarget: (principal: McpPrincipal, agentId: string, authorized: () => boolean) => Parameters<VivariumMarketplace["search"]>[2];
@@ -299,6 +324,10 @@ export function toAgentApiError(error: unknown): AgentApiError {
       default: return new AgentApiError("unavailable", "The Agent cannot run this request now.");
     }
   }
+  if (error instanceof Error) {
+    if (error.message === "twin_decision_conflict") return new AgentApiError("revision_conflict", "The draft has already changed or expired.", "twin_decision_conflict");
+    if (error.message === "twin_draft_text_invalid") return new AgentApiError("invalid_request", "Draft text must be non-empty.", "twin_draft_text_invalid");
+  }
   return new AgentApiError("internal_error", "The operation could not be completed.");
 }
 
@@ -425,7 +454,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
@@ -478,6 +507,31 @@ export class AgentApiHttp {
       if (rest.length === 1 && head === "agents") {
         allow("GET");
         return json({ agents: listAgentPayloads(this.options.context(principal), principal) });
+      }
+      if (head === "twin-drafts" && rest.length === 1) {
+        allow("GET");
+        queryOf(url, ["status"]);
+        if (principal.preset !== "management" || principal.anonymous || principal.guest) throw new AgentApiError("scope_required", "Digital twin drafts require the owner's management credential.");
+        if (!this.options.twinDrafts) throw new AgentApiError("unavailable", "Digital twin drafts are not enabled on this VoxLoom engine.");
+        const statusFilter = url.searchParams.get("status");
+        const owned = this.options.context(principal).ownedAgents?.() ?? [];
+        const nameByAgent = new Map(owned.map(a => [a.agentId, a.displayName]));
+        const raw = await this.options.twinDrafts.list(principal.userId);
+        const filtered = statusFilter ? raw.filter(d => d.status === statusFilter) : raw;
+        return json({ drafts: filtered.map(d => ({ ...d, agentName: nameByAgent.get(d.agentId) ?? d.twinName })) });
+      }
+      if (head === "twin-drafts" && rest.length === 3 && action === "decide") {
+        allow("POST");
+        queryOf(url, []);
+        if (principal.preset !== "management" || principal.anonymous || principal.guest) throw new AgentApiError("scope_required", "Deciding digital twin drafts requires the owner's management credential.");
+        if (!this.options.twinDrafts) throw new AgentApiError("unavailable", "Digital twin drafts are not enabled on this VoxLoom engine.");
+        if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(id)) throw new AgentApiError("not_found", "Draft not found.");
+        const parsed = twinDecisionInput.safeParse(await this.body(request, ["revision", "digest", "decision", "text"]));
+        if (!parsed.success) throw new AgentApiError("invalid_request", "Invalid twin draft decision.");
+        const decided = await this.options.twinDrafts.decide(principal.userId, id, parsed.data);
+        const owned = this.options.context(principal).ownedAgents?.() ?? [];
+        const agentName = owned.find(a => a.agentId === decided.agentId)?.displayName ?? decided.twinName;
+        return json({ draft: { ...decided, agentName } });
       }
       if (isMemoryRoute(rest)) {
         const ctx = this.options.context(principal);
@@ -1384,22 +1438,50 @@ export class AgentApiHttp {
       const id = apiThreadOf(request.source, principal.userId);
       if (id !== null) { const runs = groups.get(id); if (runs === undefined) groups.set(id, [request]); else runs.push(request); }
     }
-    const conversations: Array<Record<string, unknown>> = [];
-    for (const [id, runs] of groups) { // newest first: Map order is the order of each conversation's newest run
-      if (conversations.length >= limit) break;
-      const newest = runs[0]!, oldest = runs[runs.length - 1]!;
-      const latestInteractive = runs.find(run => run.source.provider !== "routine");
-      const firstInteractive = runs.findLast(run => run.source.provider !== "routine");
-      const first = firstInteractive === undefined ? null : await service.task(principal.userId, firstInteractive.requestId);
-      const busyView = latestInteractive === undefined ? null : (latestInteractive === firstInteractive ? first : await service.task(principal.userId, latestInteractive.requestId));
+    const views = new Map<string, Awaited<ReturnType<PersonalToolsService["task"]>>>();
+    const viewOf = async (requestId: string) => {
+      const cached = views.get(requestId);
+      if (cached !== undefined) return cached;
+      const loaded = await service.task(principal.userId, requestId);
+      views.set(requestId, loaded);
+      return loaded;
+    };
+    // Silent proactive runs (NO_REPLY / suppressed / deferred / merged) and still-running background routines that
+    // have not asked for approval/input are hidden in clients' conversation views; counting them in runCount /
+    // lastActivityAt would light up phantom unread dots whenever a scheduled patrol runs with nothing to report.
+    const isHiddenProactive = async (request: ReturnType<PersonalToolsService["apiConversationRequests"]>[number]): Promise<boolean> => {
+      const proactive = request.source.provider === "routine" || request.source.schedule !== undefined || request.source.watch !== undefined;
+      if (!proactive) return false;
+      const view = await viewOf(request.requestId);
+      if (request.source.provider === "routine" && (view.status === "queued" || view.status === "running")) return true;
+      if (view.outcomeKind === "silent" && isTerminalTask(view.status)) {
+        const peerShown = (service.peerRepliesOf?.(principal.userId, request.requestId).length ?? 0) > 0;
+        const steers = service.chatSteers(principal.userId, request.requestId);
+        if (!peerShown && steers.length === 0) return true;
+      }
+      return false;
+    };
+    const conversations: Array<{ id: string; agent: { ownerAccountId: string; agentId: string }; title: string; runCount: number; createdAt: number; lastActivityAt: number; busy: boolean }> = [];
+    for (const [id, runs] of groups) {
+      const visible: typeof runs = [];
+      for (const run of runs) {
+        if (!(await isHiddenProactive(run))) visible.push(run);
+      }
+      if (visible.length === 0) continue;
+      const newest = visible[0]!, oldest = visible[visible.length - 1]!;
+      const latestInteractive = visible.find(run => run.source.provider !== "routine");
+      const firstInteractive = visible.findLast(run => run.source.provider !== "routine");
+      const first = firstInteractive === undefined ? null : await viewOf(firstInteractive.requestId);
+      const busyView = latestInteractive === undefined ? null : await viewOf(latestInteractive.requestId);
       conversations.push({
         id, agent: { ownerAccountId: oldest.agent.ownerAccountId, agentId: oldest.agent.agentId },
         title: first === null ? "" : [...stripRenderedContext(first.input)].slice(0, AGENT_API_LIMITS.conversationTitleMaxChars).join(""),
-        runCount: runs.length, createdAt: oldest.createdAt, lastActivityAt: newest.createdAt,
+        runCount: visible.length, createdAt: oldest.createdAt, lastActivityAt: newest.createdAt,
         busy: busyView !== null && !isTerminalTask(busyView.status),
       });
     }
-    return json({ conversations });
+    conversations.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    return json({ conversations: conversations.slice(0, limit) });
   }
 
   /** The newest `limit` runs of one conversation, oldest first. */
