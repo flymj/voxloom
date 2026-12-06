@@ -28,6 +28,13 @@ const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 
 const ctx = (callId = "call-1") => ({ signal: new AbortController().signal, deadlineAt: Date.now() + 30_000, runId: "run-1", callId });
 const caller: ControlPrincipal = { userId: A, displayName: "a", preset: "management", channel: "app" };
 
+/** True while `pending` has not settled: the call is parked, not merely slow. */
+const stillParked = async (pending: Promise<unknown>): Promise<boolean> => {
+  const marker = Symbol("parked");
+  const raced = await Promise.race([pending.then(() => "settled" as const), Bun.sleep(50).then(() => marker)]);
+  return raced === marker;
+};
+
 /** The owner worker: revision CAS, classification, acknowledgement. `beforeApply` runs just before an acknowledged write (to move the revision). */
 function fakeWorker(initial: Parameters<typeof classifyAgentChange>[0] & { revision: number }, beforeApply?: () => void) {
   const state = { def: structuredClone(initial) as typeof initial, writes: [] as Array<{ patch: Record<string, unknown>; acknowledged: string[]; revision: number }> };
@@ -119,16 +126,21 @@ describe("agent_self.update_config under a standing approval", () => {
   test("approve_always applies the card and grants the scope; the next same-kind change applies with a receipt and no card", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    // No grant yet, so this one becomes a card: the call that proposed it parks until the owner answers.
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     expect(approval).toMatchObject({ state: "pending", standingEligible: true });
+    expect(await stillParked(call)).toBe(true);
+    expect(f.worker.state.writes).toEqual([]);
     const after = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve_always");
     expect(after.selfApprovals![0]).toMatchObject({ state: "applied" });
+    expect(await call).toMatchObject({ agent_revision: 2, effective: "future_run", changed: ["modelId"] });
     expect(f.worker.state.writes).toHaveLength(1);
     const grants = f.service.standingApprovals(A);
     expect(grants).toHaveLength(1);
     expect(grants[0]).toMatchObject({ tool: "update_config", agentId: f.agent.agentId, ownerAccountId: A, revokedAt: null, sourceApprovalId: approval.approvalId });
-    // The next model switch applies directly: an applied receipt with the revision undo, and no pending card.
+    // The next model switch applies directly, without a decision and without parking: an applied receipt with the revision undo, and no pending card.
     const result = await self.invoke("update_config", { expected_revision: 2, patch: { modelId: "fixture.model" } }, ctx("c2"));
     expect(result).toEqual({ agent_revision: 3, effective: "future_run", changed: ["modelId"] });
     expect(f.worker.state.writes).toHaveLength(2);
@@ -159,34 +171,56 @@ describe("agent_self.update_config under a standing approval", () => {
     const grant = f.service.setStandingApproval(A, { agentId: f.agent.agentId, tool: "update_config" });
     await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
     expect(f.service.revokeStandingApproval(A, grant.standingId)).toBe(true);
-    const result = await self.invoke("update_config", { expected_revision: 2, patch: { thinkingEffort: "high" } }, ctx("c2"));
-    expect(result).toMatchObject({ status: "awaiting_user_approval", needs_approval: ["thinkingEffort"] });
+    const call = self.invoke("update_config", { expected_revision: 2, patch: { thinkingEffort: "high" } }, ctx("c2"));
+    await until(() => f.service.changesOfRun(A, id).some(change => change.state === "pending"));
+    expect(await stillParked(call)).toBe(true);
     expect(f.worker.state.writes).toHaveLength(1);
     expect((await f.service.task(A, id)).status).toBe("waiting_for_approval");
+    // The owner's refusal ends the hold; the revoked grant wrote nothing on its own.
+    const approval = (await f.service.task(A, id)).selfApprovals!.find(item => item.state === "pending")!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(await call).toMatchObject({ status: "rejected", effective: "future_run", needs_approval: ["thinkingEffort"] });
+    expect(f.worker.state.writes).toHaveLength(1);
   });
 
   test("an instructions or knowledge-base change still parks under a standing grant (never widens authority)", async () => {
     const f = fixture();
     const { id, self } = await f.start();
     f.service.setStandingApproval(A, { agentId: f.agent.agentId, tool: "update_config" });
-    for (const [patch, field] of [[{ instructions: "New procedure." }, "instructions"], [{ knowloomKbs: ["kb-new"] }, "knowloomKbs"]] as const) {
-      const result = await self.invoke("update_config", { expected_revision: 1, patch }, ctx(`c-${field}`));
-      expect(result).toMatchObject({ status: "awaiting_user_approval", needs_approval: [field] });
-    }
+    const calls = ([[{ instructions: "New procedure." }, "instructions"], [{ knowloomKbs: ["kb-new"] }, "knowloomKbs"]] as const)
+      .map(([patch, field]) => ({ field, call: self.invoke("update_config", { expected_revision: 1, patch }, ctx(`c-${field}`)) }));
+    await until(() => f.service.changesOfRun(A, id).filter(change => change.state === "pending").length === 2);
+    for (const entry of calls) expect(await stillParked(entry.call), entry.field).toBe(true);
     expect(f.worker.state.writes).toEqual([]);
     expect((await f.service.task(A, id)).selfApprovals!.every(item => item.state === "pending")).toBe(true);
+    // Both holds end with the owner's refusal, and each call comes back with the field it was waiting on.
+    for (;;) {
+      const pending = (await f.service.task(A, id)).selfApprovals!.find(item => item.state === "pending");
+      if (pending === undefined) break;
+      await f.service.decideApproval(A, id, pending.approvalId, pending.revision, "reject");
+    }
+    const results = await Promise.all(calls.map(entry => entry.call));
+    expect(results[0]).toMatchObject({ status: "rejected", effective: "future_run", needs_approval: ["instructions"] });
+    expect(results[1]).toMatchObject({ status: "rejected", effective: "future_run", needs_approval: ["knowloomKbs"] });
+    expect(f.worker.state.writes).toEqual([]);
   });
 
   test("a revision that moved before the auto-apply fails closed to a card and writes nothing", async () => {
     const f = fixture(() => f.worker.bump());
     const { id, self } = await f.start();
     f.service.setStandingApproval(A, { agentId: f.agent.agentId, tool: "update_config" });
-    const result = await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
-    expect(result).toMatchObject({ status: "awaiting_user_approval" });
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).some(change => change.state === "pending"));
+    expect(await stillParked(call)).toBe(true);
     expect(f.worker.state.writes).toEqual([]);
     const states = (await f.service.task(A, id)).selfApprovals!.map(item => item.state);
     expect(states).toContain("stale");
     expect(states).toContain("pending");
+    // The card is the owner's to answer; refusing it leaves the moved revision exactly as it was.
+    const approval = (await f.service.task(A, id)).selfApprovals!.find(item => item.state === "pending")!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(await call).toMatchObject({ status: "rejected", effective: "future_run" });
+    expect(f.worker.state.writes).toEqual([]);
   });
 });
 
@@ -198,13 +232,19 @@ describe("a group chat turn never takes a standing approval", () => {
     const { id, self, admin } = await f.startGroupTurn();
     expect(admin).toBeNull();
     f.service.setStandingApproval(A, { agentId: f.agent.agentId, tool: "update_config" });
-    const result = await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
-    expect(result).toMatchObject({ status: "awaiting_user_approval", needs_approval: ["modelId"] });
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
+    expect(await stillParked(call)).toBe(true);
     expect(f.worker.state.writes).toEqual([]);
     const task = await f.service.task(A, id);
     expect(task.status).toBe("waiting_for_approval");
     expect(task.selfApprovals![0]).toMatchObject({ state: "pending" });
     expect(f.service.changesOfRun(A, id).filter(change => change.state === "applied")).toEqual([]);
+    // The card is the owner's own to answer, and their refusal still writes nothing.
+    const approval = task.selfApprovals![0]!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(await call).toMatchObject({ status: "rejected", effective: "future_run", needs_approval: ["modelId"] });
+    expect(f.worker.state.writes).toEqual([]);
   });
 
   test("a group turn held for an approval reads as waiting through the group port (the run is not cancelled), and the owner's decision through the run door releases it", async () => {
@@ -212,12 +252,15 @@ describe("a group chat turn never takes a standing approval", () => {
     const { id, self } = await f.startGroupTurn();
     const port = createGroupTurnPort({ service: f.service, agents: { list: () => [], get: () => null } });
     expect(await port.poll(A, id, 0)).toMatchObject({ state: "running" });
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     expect(await port.poll(A, id, 0)).toMatchObject({ state: "waiting", kind: "approval" });
     expect((await f.service.task(A, id)).status).toBe("waiting_for_approval"); // parked like any personal run
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
     expect(f.worker.state.writes).toHaveLength(1); // the owner's approval, not a standing grant, applied it
+    expect(await call).toMatchObject({ agent_revision: 2, effective: "future_run", changed: ["modelId"] });
+    await until(async () => (await port.poll(A, id, 0)).state === "running");
     expect(await port.poll(A, id, 0)).toMatchObject({ state: "running" });
   });
 

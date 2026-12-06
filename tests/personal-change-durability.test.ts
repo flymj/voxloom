@@ -20,6 +20,7 @@ import { PARK_TTL_MS } from "../src/accounts/personal-tools/park-store.ts";
 import type { AdminExecutionPort } from "../src/accounts/personal-tools/admin-protocol.ts";
 import type { SelfRestoreAgent, SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
 import type { SelfExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
+import { CHANGE_DECIDED_MESSAGES } from "../src/accounts/personal-tools/self-protocol.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { AgentApiHttp } from "../src/agents/api/http.ts";
 import { ok, type ControlPrincipal } from "../src/control/catalog.ts";
@@ -136,6 +137,15 @@ function filesUnder(dir: string): Array<{ path: string; bytes: Buffer }> {
   return out;
 }
 
+/**
+ * A model-origin Change now holds the call that proposed it, and a hold cannot outlive its run. Ending the run settles that call
+ * as `cancelled` and leaves the Change itself pending in the inbox, which is exactly the record a later process has to decide.
+ */
+async function endRunWithParkedCall(f: ReturnType<typeof fixture>, parked: Promise<unknown>): Promise<void> {
+  f.held.await.resolve({ status: "completed" });
+  await parked;
+}
+
 describe("restart: model-origin Changes", () => {
   test("retrying a persisted pre-upgrade create reuses its approval and the Agent API applies it once", async () => {
     const f = fixture({ realTenant: true });
@@ -147,9 +157,12 @@ describe("restart: model-origin Changes", () => {
       workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }],
       serviceProfile: { portrait: "research", specialty: "Research", tagline: "Review", intro: "Investigate", example: "Review docs", strengths: ["Search", "Review"] },
     };
-    expect(await run.admin.invoke("invoke", { tool: "create_agent", args }, ctx())).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+    const proposed = run.admin.invoke("invoke", { tool: "create_agent", args }, ctx());
+    await until(() => first.changesOfRun(A, run.id).length === 1);
     const [original] = first.changesOfRun(A, run.id);
     expect(original).toMatchObject({ tool: "voxloom_admin.create_agent", state: "pending" });
+    // The run ends before the process does: the call that proposed the Change is settled, the persisted Change stays pending.
+    await endRunWithParkedCall(f, proposed);
     first.close();
 
     // Version 1 stores the frozen patch as JSON. The pre-upgrade AdminPort inserted limits before workspaceDirectories.
@@ -173,13 +186,13 @@ describe("restart: model-origin Changes", () => {
         principal: { userId: A, displayName: "Owner", preset: "management", channel: "chat" },
         ownerInteractive: true, currentAgent: { ownerAccountId: A, agentId: f.agent.agentId },
         tenant: f.tenant, usable: async () => true, context: () => null, receipt: () => {},
-        confirm: (agentId, change) => {
+        confirm: async (agentId, change) => {
           approvalId = approvals.create({ userId: A, requestId: run.id, ownerAccountId: A, agentId, tool: "voxloom_admin.create_agent", change }).approvalId;
-          return {};
+          return { status: "applied" };
         },
       });
       const retry = async (input: Record<string, unknown>) => {
-        expect(await port.invoke("invoke", { tool: "create_agent", args: input }, ctx())).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+        expect(await port.invoke("invoke", { tool: "create_agent", args: input }, ctx())).toMatchObject({ ok: true, payload: { status: "applied" } });
         return approvalId;
       };
       expect(await retry(args)).toBe(original!.changeId);
@@ -205,10 +218,13 @@ describe("restart: model-origin Changes", () => {
     const f = fixture();
     const first = f.boot();
     const { id, self } = await f.start(first);
-    await self.invoke("update_config", widen, ctx());
+    const proposed = self.invoke("update_config", widen, ctx());
+    await until(() => first.changesOfRun(A, id).length === 1);
     const [before] = first.changesOfRun(A, id);
     expect(before).toMatchObject({ state: "pending", origin: "model" });
     expect(before!.expiresAt - before!.createdAt).toBe(PARK_TTL_MS);
+    // The run ends on its own: its call is settled as cancelled and the Change stays waiting for the owner.
+    await endRunWithParkedCall(f, proposed);
     const second = f.restart();
     // Visible again: by id, in the list, and in the run's changes; same frozen proposal and digest.
     const after = second.change(A, before!.changeId)!;
@@ -235,8 +251,10 @@ describe("restart: model-origin Changes", () => {
     const f = fixture();
     const first = f.boot();
     const { id, self } = await f.start(first);
-    await self.invoke("update_config", widen, ctx());
+    const proposed = self.invoke("update_config", widen, ctx());
+    await until(() => first.changesOfRun(A, id).length === 1);
     const [c] = first.changesOfRun(A, id);
+    await endRunWithParkedCall(f, proposed);
     const second = f.restart();
     f.state.def = { ...f.state.def, revision: f.state.def.revision + 1 };
     expect(await second.decideChange(A, c!.changeId, "approve")).toMatchObject({ state: "stale", undoable: false });
@@ -247,8 +265,10 @@ describe("restart: model-origin Changes", () => {
     const f = fixture();
     const first = f.boot();
     const { id, self } = await f.start(first);
-    await self.invoke("update_config", widen, ctx());
+    const proposed = self.invoke("update_config", widen, ctx());
+    await until(() => first.changesOfRun(A, id).length === 1);
     const [c] = first.changesOfRun(A, id);
+    await endRunWithParkedCall(f, proposed);
     const second = f.restart();
     const bad = await f.route(second, "POST", `/changes/${c!.changeId}`, { decision: "approve", digest: "0".repeat(64) });
     expect([bad.status, (await bad.json() as { code: string }).code]).toEqual([409, "confirmation_mismatch"]);
@@ -262,9 +282,12 @@ describe("restart: model-origin Changes", () => {
     const f = fixture();
     const service = f.boot();
     const { id, self } = await f.start(service);
-    await self.invoke("update_config", widen, ctx());
+    const proposed = self.invoke("update_config", widen, ctx());
+    await until(() => service.changesOfRun(A, id).length === 1);
     expect((await service.task(A, id)).status).toBe("waiting_for_approval"); // while the run lives, it is the run that waits
     f.held.await.resolve({ status: "completed" });
+    // The hold cannot outlive the run: the call that proposed the Change is settled as cancelled, and the Change itself stays pending.
+    expect(await proposed).toMatchObject({ status: "cancelled", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.cancelled });
     await until(async () => (await service.task(A, id)).status !== "waiting_for_approval");
     const ended = await service.task(A, id);
     expect(ended.status).toBe("completed");
@@ -277,7 +300,9 @@ describe("restart: model-origin Changes", () => {
     const f = fixture();
     const first = f.boot();
     const { id, self } = await f.start(first);
-    await self.invoke("update_config", widen, ctx());
+    // The call stays parked on its Change: a Console restart loses the in-memory hold together with the run, which is what interrupts it.
+    self.invoke("update_config", widen, ctx());
+    await until(() => first.changesOfRun(A, id).length === 1);
     const second = f.restart();
     const view = await second.task(A, id);
     expect(view.status).toBe("failed");
@@ -291,13 +316,18 @@ describe("restart: model-origin Changes", () => {
     const f = fixture();
     const first = f.boot();
     const run = await f.start(first);
-    await run.self.invoke("update_config", widen, ctx());
+    const proposed = run.self.invoke("update_config", widen, ctx());
+    await until(() => first.changesOfRun(A, run.id).length === 1);
     const [c] = first.changesOfRun(A, run.id);
     await first.decideChange(A, c!.changeId, "reject");
-    await run.self.invoke("update_config", { expected_revision: 1, patch: { thinkingEffort: "medium", modelId: "fixture.other" } }, ctx("call-2"));
+    expect(await proposed).toMatchObject({ status: "rejected", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.rejected });
+    const second = run.self.invoke("update_config", { expected_revision: 1, patch: { thinkingEffort: "medium", modelId: "fixture.other" } }, ctx("call-2"));
+    await until(() => first.changesOfRun(A, run.id).length === 2);
     await first.cancelTask(A, run.id);
-    const second = f.restart();
-    expect(second.changesOfRun(A, run.id).map(x => x.state)).toEqual(["rejected", "expired"]);
+    // Cancelling the run expires its pending Change and settles the call parked on it.
+    expect(await second).toMatchObject({ status: "cancelled", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.cancelled });
+    const restarted = f.restart();
+    expect(restarted.changesOfRun(A, run.id).map(x => x.state)).toEqual(["rejected", "expired"]);
     expect(f.state.writes).toBe(0);
   });
 });
@@ -307,8 +337,10 @@ describe("expiry, retention and caps", () => {
     const f = fixture();
     const first = f.boot();
     const { id, self } = await f.start(first);
-    await self.invoke("update_config", widen, ctx());
+    const proposed = self.invoke("update_config", widen, ctx());
+    await until(() => first.changesOfRun(A, id).length === 1);
     const [c] = first.changesOfRun(A, id);
+    await endRunWithParkedCall(f, proposed);
     const second = f.restart();
     setSystemTime(new Date(c!.expiresAt - 1000));
     expect(second.sweepChanges()).toBe(0);
@@ -436,7 +468,9 @@ describe("reply codes", () => {
     const f = fixture();
     const first = f.boot();
     const { id, self } = await f.start(first);
-    await self.invoke("update_config", widen, ctx());
+    // The call stays parked on its Change, so the run is still live (and still waiting) when the code is read and when the process goes away.
+    self.invoke("update_config", widen, ctx());
+    await until(() => first.changesOfRun(A, id).length === 1);
     const code = (await first.channelTaskOutcome(A, id)).selfConfirmation!.code;
     expect(first.hasPendingSelfCode(A, id, code)).toBe(true);
     const second = f.restart();

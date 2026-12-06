@@ -417,7 +417,7 @@ test("self-context, account-awareness, and admin-port adapt cleanly to host-env 
     tenant: null,
     currentAgent: { ownerAccountId: "11111111-1111-4111-8111-111111111111", agentId: "assistant" },
     usable: async () => true,
-    confirm: () => ({}),
+    confirm: async () => ({ status: "applied" }),
     receipt: () => {},
     excludeTools: new Set(["connect_account"]),
   });

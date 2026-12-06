@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { AdminExecutionPort } from "../src/accounts/personal-tools/admin-protocol.ts";
 import type { SelfExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
-import { AWAITING_APPROVAL_MESSAGE } from "../src/accounts/personal-tools/self-protocol.ts";
+import { CHANGE_DECIDED_MESSAGES } from "../src/accounts/personal-tools/self-protocol.ts";
 import { ok, type ControlPrincipal } from "../src/control/catalog.ts";
 import type { PlatformPort } from "../src/control/operator-tools.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -85,10 +85,17 @@ describe("model door: search, invoke and a secret field", () => {
   test("invoke add_model_provider is always pending with fields; the model gets fixed text; nothing is written", async () => {
     const f = fixture();
     const run = await f.start();
-    const answer = await run.admin.invoke("invoke", { tool: "add_model_provider", args }, ctx());
-    expect(answer).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE } });
+    // The call waits for the owner: while it waits the Change is pending with its secret field and nothing has been written.
+    const call = run.admin.invoke("invoke", { tool: "add_model_provider", args }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const [change] = f.service.changesOfRun(A, run.id);
     expect(change).toMatchObject({ origin: "model", tool: "voxloom_operator.add_model_provider", tier: "confirm", state: "pending", fields: [{ name: "apiKey", secret: true }] });
+    expect(f.stored().providers).toEqual([]);
+    expect(f.seen.applyCalls).toBe(0);
+    // The owner refuses: the parked call resumes with the host's own fixed text, carrying no approval handle.
+    await f.service.decideChange(A, change!.changeId, "reject");
+    const answer = await call;
+    expect(answer).toMatchObject({ ok: true, payload: { status: "rejected", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.rejected } });
     expect(JSON.stringify(answer)).not.toContain(change!.changeId);
     expect(JSON.stringify(answer)).not.toContain(change!.digest);
     expect(f.stored().providers).toEqual([]);
@@ -132,10 +139,15 @@ describe("model door: search, invoke and a secret field", () => {
     const direct = await run.admin.invoke("list_models", {}, ctx());
     expect(direct).toMatchObject({ ok: true });
     expect(await run.admin.invoke("invoke", { tool: "list_models" }, ctx())).toEqual(direct);
-    const confirmDirect = await run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
-    const confirmInvoked = await run.admin.invoke("invoke", { tool: "forget_memory", args: { candidateId: "m2", expectedRevision: 2 } }, ctx());
-    expect(confirmDirect).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
-    expect(confirmInvoked).toEqual(confirmDirect);
+    // The confirm tier holds both doors until the owner answers; neither is applied in the meantime.
+    const confirmDirect = run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
+    const confirmInvoked = run.admin.invoke("invoke", { tool: "forget_memory", args: { candidateId: "m2", expectedRevision: 2 } }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 2);
+    expect(f.service.changesOfRun(A, run.id)).toMatchObject([{ state: "pending" }, { state: "pending" }]);
+    for (const change of f.service.changesOfRun(A, run.id)) await f.service.decideChange(A, change.changeId, "reject");
+    const decided = await confirmDirect;
+    expect(decided).toMatchObject({ ok: true, payload: { status: "rejected", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.rejected } });
+    expect(await confirmInvoked).toEqual(decided);
     // limits became a chat key (426dd922), so refuse a field the chat surface still leaves to its own tool.
     const refusedDirect = await run.admin.invoke("update_agent", { ref: `${A}/x`, expectedRevision: 1, skills: [] }, ctx());
     expect(refusedDirect).toMatchObject({ ok: false, code: "invalid_arguments" });
@@ -153,16 +165,18 @@ describe("model door: search, invoke and a secret field", () => {
 });
 
 describe("deciding a Change with fields", () => {
+  /** Proposes the Change and leaves the model's call parked on it; every test settles that call before it ends. */
   const propose = async (f: ReturnType<typeof fixture>) => {
     const run = await f.start();
-    await run.admin.invoke("invoke", { tool: "add_model_provider", args }, ctx());
+    const call = run.admin.invoke("invoke", { tool: "add_model_provider", args }, ctx());
+    await until(() => f.service.changesOfRun(A, run.id).length === 1);
     const [change] = f.service.changesOfRun(A, run.id);
-    return { run, change: change! };
+    return { run, change: change!, call };
   };
 
   test("no other door approves it: run approval, chat reply code, and approve without or with wrong fields", async () => {
     const f = fixture();
-    const { run, change } = await propose(f);
+    const { run, change, call } = await propose(f);
     const approval = (await f.service.task(A, run.id)).selfApprovals![0]!;
     await expect(f.service.decideApproval(A, run.id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "fields_required" });
     await expect(f.service.decideChange(A, change.changeId, "approve")).rejects.toMatchObject({ code: "fields_required" });
@@ -174,22 +188,31 @@ describe("deciding a Change with fields", () => {
     expect(f.stored().providers).toEqual([]);
     expect(f.seen.applyCalls).toBe(0);
     expect(await f.service.decideSelfConfirmation(A, run.id, "000000", "approve")).toBe("unknown");
+    // Only the app door decides it: a plain rejection ends the wait and the model's call resumes with it.
+    await f.service.decideChange(A, change.changeId, "reject");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "rejected" } });
+    expect(f.stored().providers).toEqual([]);
+    expect(f.seen.applyCalls).toBe(0);
   });
 
   test("a reply code cannot approve it either: needs_app, and the Change stays pending", async () => {
     const f = fixture();
-    const { run, change } = await propose(f);
+    const { run, change, call } = await propose(f);
     const outcome = await f.service.channelTaskOutcome(A, run.id);
     expect(outcome.selfConfirmation).toMatchObject({ needsFields: true });
     expect(await f.service.decideSelfConfirmation(A, run.id, outcome.selfConfirmation!.code, "approve")).toBe("needs_app");
     expect(f.service.change(A, change.changeId)).toMatchObject({ state: "pending" });
     expect(f.seen.applyCalls).toBe(0);
+    await f.service.decideChange(A, change.changeId, "reject");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "rejected" } });
+    expect(f.seen.applyCalls).toBe(0);
   });
 
   test("reject needs no fields and writes nothing", async () => {
     const f = fixture();
-    const { change } = await propose(f);
+    const { change, call } = await propose(f);
     expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected" });
+    expect(await call).toMatchObject({ ok: true, payload: { status: "rejected", message: CHANGE_DECIDED_MESSAGES.rejected } });
     expect(f.stored().providers).toEqual([]);
   });
 
@@ -198,13 +221,15 @@ describe("deciding a Change with fields", () => {
     const spies = (["log", "error", "warn", "info"] as const).map(name => spyOn(console, name).mockImplementation((...a: unknown[]) => { logs.push(a.map(String).join(" ")); }));
     try {
       const f = fixture();
-      const { run, change } = await propose(f);
+      const { run, change, call } = await propose(f);
       const done = await f.service.decideChange(A, change.changeId, "approve", { apiKey: CANARY });
+      const answer = await call;
+      expect(answer).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run", message: CHANGE_DECIDED_MESSAGES.applied } });
       expect(done).toMatchObject({ state: "applied", fields: [{ name: "apiKey", secret: true }], undoable: false });
       const provider = f.stored().providers.find(p => p.providerId === "openai")!;
       expect(provider).toMatchObject({ apiKey: CANARY, models: ["gpt-4o", "gpt-4o-mini"], sharedModels: ["gpt-4o", "gpt-4o-mini"] });
       expect(f.stored().defaultModel).toEqual({ providerId: "openai", model: "gpt-4o" });
-      const seen = await everything(f, run.id, [logs, f.service.change(A, change.changeId), done]);
+      const seen = await everything(f, run.id, [logs, f.service.change(A, change.changeId), done, answer]);
       expect(seen).not.toContain(CANARY);
       expect(seen).not.toContain("CANARY");
       // Used once: a replay is not possible.
@@ -216,10 +241,12 @@ describe("deciding a Change with fields", () => {
 
   test("an executor error that echoes the key is scrubbed: the Change fails and the value is nowhere", async () => {
     const f = fixture({ echoKey: true });
-    const { run, change } = await propose(f);
+    const { run, change, call } = await propose(f);
     const done = await f.service.decideChange(A, change.changeId, "approve", { apiKey: CANARY });
+    const answer = await call;
     expect(done.state).toBe("failed");
-    expect(await everything(f, run.id, [done])).not.toContain(CANARY);
+    expect(answer).toMatchObject({ ok: true, payload: { status: "failed", message: CHANGE_DECIDED_MESSAGES.failed } });
+    expect(await everything(f, run.id, [done, answer])).not.toContain(CANARY);
   });
 });
 

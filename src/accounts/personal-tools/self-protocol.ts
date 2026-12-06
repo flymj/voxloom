@@ -62,6 +62,19 @@ export class SelfExecutionError extends Error {
   constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number; reason?: "no_conversation_source" | "scheduled_run" | "legacy_source" | "not_shared_identity_owner" | "source_audience_changed"; supported?: ("task_page" | "conversation" | "initiator" | "agent_thread")[] }) { super(code); this.name = "SelfExecutionError"; }
 }
 
+/** How a Change the model proposed ended: the owner's decision, or its expiry / cancellation. */
+export const CHANGE_DECIDED_STATUSES = ["applied", "rejected", "expired", "stale", "failed", "cancelled"] as const;
+export type ChangeDecidedStatus = typeof CHANGE_DECIDED_STATUSES[number];
+/** Host-fixed text for each ending; never model- or user-supplied. */
+export const CHANGE_DECIDED_MESSAGES: Record<ChangeDecidedStatus, string> = {
+  applied: "所有者已确认，变更已写入，对之后的运行生效。",
+  rejected: "所有者拒绝了这项变更，未做任何修改。不要重复提交；需要时请先问清所有者想要什么。",
+  expired: "这项变更在确认前已过期，未做任何修改。需要时重新提出，并先说明为什么需要它。",
+  stale: "确认时目标已被修改，变更未写入。请读取当前状态后重新提出。",
+  failed: "所有者已确认，但执行失败，未写入。",
+  cancelled: "任务已取消，这项变更未写入。",
+};
+
 export const ownerMessageArgsSchema = z.object({ text: z.string().min(1).max(16000).refine(s => s.trim().length > 0 && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(s)), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/) }).strict();
 export const ownerMessageResultSchema = z.object({ status: z.enum(["accepted", "unknown", "failed"]), reason: z.string().max(128).optional() }).strict();
 export const selfDescribeArgsSchema = z.object({}).strict();
@@ -87,9 +100,11 @@ export const proposeDeleteAgentArgsSchema = z.object({
   ref: z.string().min(3).max(200),
   reason: z.string().trim().min(1).max(2000),
 }).strict();
-export const lifecycleProposalResultSchema = z.object({
-  state: z.literal("pending"), expiresAt: z.number(),
-}).strict();
+export const lifecycleProposalResultSchema = z.union([
+  z.object({ state: z.literal("pending"), expiresAt: z.number() }).strict(),
+  /** The proposing call waits for the owner, so this is what it normally gets: the decision, or the ending that replaced it. */
+  z.object({ state: z.enum(CHANGE_DECIDED_STATUSES), message: z.string().max(400) }).strict(),
+]);
 /** Only these Agent fields may be changed by the Agent itself; every other key is rejected. */
 export const SELF_CONFIG_KEYS = ["displayName", "serviceProfile", "instructions", "modelId", "backupModelId", "thinkingEffort", "knowloomKbs", "mcpServers"] as const;
 export const selfConfigPatchSchema = agentCreateObjectSchema
@@ -278,19 +293,21 @@ const selfUpdateConfigAppliedSchema = z.object({
   changed: z.array(z.enum(SELF_CONFIG_KEYS)).min(1).max(SELF_CONFIG_KEYS.length),
 }).strict();
 /**
- * A capability-widening change is NOT written. The human owner decides in the task page; nothing here is, or carries,
- * an approval handle: the model has no way to approve.
+ * What the call that proposed a Change gets back once the owner decided it (or it ended without a decision). The proposing call
+ * waits for this, so the model never works on what it does not have yet; it carries no approval handle.
  */
-export const selfAwaitingApprovalSchema = z.object({
-  status: z.literal("awaiting_user_approval"),
-  effective: z.literal("after_user_approval"),
+export const selfChangeDecidedSchema = z.object({
+  status: z.enum(CHANGE_DECIDED_STATUSES),
+  effective: z.literal("future_run"),
   /** Host-fixed text; never model- or user-supplied. */
   message: z.string().max(400),
-  /** The Agent fields (or `skills`) whose change waits for the owner. */
+  /** The Agent fields (or `skills`) the owner decided. */
   needs_approval: z.array(z.string().max(64)).min(1).max(16),
+  /** The refusing tool's own code, when the confirmed call failed. */
+  failure_code: z.string().max(64).optional(),
 }).strict();
-export const selfUpdateConfigResultSchema = z.union([selfUpdateConfigAppliedSchema, selfAwaitingApprovalSchema]);
-export const AWAITING_APPROVAL_MESSAGE = "该变更会扩大 Agent 的能力，尚未写入。已请求所有者在任务页确认（10 分钟内有效）；在确认之前不要声称已生效，也不要重复提交相同的变更。";
+export type SelfChangeDecided = z.output<typeof selfChangeDecidedSchema>;
+export const selfUpdateConfigResultSchema = z.union([selfUpdateConfigAppliedSchema, selfChangeDecidedSchema]);
 const iso = z.string().min(20).max(40);
 export const scheduleCreateResultSchema = z.object({
   schedule_id: scheduleId, next_run_at: iso.nullable(), summary: z.string().max(400), destination: scheduleDestinationViewSchema, revision: z.number().int().min(1),
@@ -363,7 +380,6 @@ export const watchResultSchemas = {
 } as const;
 export const selfResultSchema = z.union([ownerMessageResultSchema, selfDescribeResultSchema, selfUpdateConfigResultSchema, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, runInBackgroundResultSchema, watchCreateResultSchema, watchListResultSchema, watchGetResultSchema, watchCancelResultSchema, watchResolveResultSchema, dingTalkMessageResultSchema, twinContextResultSchema, memorySearchResultSchema, memoryGetResultSchema, memoryNoteResultSchema, groupShareResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
-export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;
 
 export type SkillsOperation = "info" | "list" | "install" | "enable";

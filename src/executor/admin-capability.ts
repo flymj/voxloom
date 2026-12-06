@@ -38,7 +38,7 @@ function chatToolParameters(spec: ReturnType<typeof chatControlNamespaces>[numbe
 }
 
 export const ADMIN_PROVIDER_ID: string = chatControlNamespaces()[0]!.providerId;
-export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。voxloom_operator.*（平台账号、账号组、渠道、平台会话与默认模型）只有平台 operator 账号的运行才有，同样先读「关于你自己」里的平台管理一行。不在列表里的管理工具（例如添加模型提供方）先用 voxloom_admin.search 查找，再用 voxloom_admin.invoke 调用。密钥（API key 等）永远不是参数，也不要让用户在对话里发送，由用户在应用或 Console 的确认表单里填写。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
+export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。voxloom_operator.*（平台账号、账号组、渠道、平台会话与默认模型）只有平台 operator 账号的运行才有，同样先读「关于你自己」里的平台管理一行。不在列表里的管理工具（例如添加模型提供方）先用 voxloom_admin.search 查找，再用 voxloom_admin.invoke 调用。密钥（API key 等）永远不是参数，也不要让用户在对话里发送，由用户在应用或 Console 的确认表单里填写。写操作前先向用户确认意图。需要本人确认的变更：先在回复里说明为什么需要它、它会改什么，再调用工具；这次调用会一直等到本人确认（或确认超时）才返回，返回的 status（applied / rejected / expired / stale / failed / cancelled）才是真实结果，在此之前不要继续做依赖它的后续步骤，也不要重复提交。";
 
 export interface AdminCapabilityRun {
   runRef: string;

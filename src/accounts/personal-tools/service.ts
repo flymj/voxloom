@@ -170,7 +170,7 @@ import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { classifiedItems, updateAgentConfig, type SelfRestoreAgent, type SelfUpdateAgent } from "./self-config.ts";
 import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
-import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, type SelfApprovalErrorCode, SelfApprovals, type ChangeUndo, type ChangeView, type ToolUndo, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
+import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, type SelfApprovalErrorCode, SelfApprovals, type ChangeUndo, type ChangeView, type ToolUndo, type FrozenSelfChange, type SelfApprovalState, type SelfApprovalView } from "./self-approvals.ts";
 import { StandingApprovals, standingAutoAppliable, standingConfigAutoAppliable, standingToolKey, canonicalStandingView, parseStandingSetArgs, STANDING_CONTROL_TOOLS, type StandingApprovalView } from "./standing-approvals.ts";
 import { StandingStore } from "./standing-store.ts";
 import { SHARED_INSTRUCTIONS_TOOLS } from "./shared-instructions.ts";
@@ -185,7 +185,7 @@ import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memor
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, WATCH_OPERATIONS, type McpOperation, type WatchOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
-import { AWAITING_APPROVAL_MESSAGE, SELF_CONFIG_KEYS, type SelfAwaitingApproval, type SelfUpdateConfigResult } from "./self-protocol.ts";
+import { CHANGE_DECIDED_MESSAGES, SELF_CONFIG_KEYS, type ChangeDecidedStatus, type SelfUpdateConfigResult } from "./self-protocol.ts";
 import { proposeCreateAgentArgsSchema, proposeDeleteAgentArgsSchema } from "./self-protocol.ts";
 import { assertAgentWorkspacePathAllowed } from "../../workspaces/agent-workspaces.ts";
 import { resolveShareSource } from "../../groups/share-path.ts";
@@ -207,6 +207,8 @@ const RECONCILE_BOUND_MS = 30_000;
  */
 export const LOCAL_EXECUTOR_WAIT_MS = 20_000;
 const LOCAL_EXECUTOR_POLL_MS = 100;
+/** How often a call parked on a Change looks at the record's own expiry. */
+const CHANGE_HOLD_POLL_MS = 1_000;
 /** The slow pass that admits pending wakes (a finished run and a new wake also trigger one at once). */
 const WAKE_TICK_MS = 3_000;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
@@ -384,6 +386,18 @@ export interface PersonalHostOptions {
   hostCapabilities?: inProcess.HostCapabilityProvider[];
 }
 type Final = "completed" | "failed" | "cancelled";
+/** What a call that proposed a Change gets once the Change has ended (the owner's decision, expiry or cancellation). */
+interface ChangeSettled {
+  /** A standing approval applied it directly: nothing was asked and nothing waited. */
+  standingApplied: boolean;
+  status: ChangeDecidedStatus;
+  /** The Agent revision the applied write produced, when it produced one. */
+  revision?: number;
+  /** The refusing tool's own code when the confirmed call failed. */
+  failureCode?: string;
+  /** The confirm-tier fields the owner was asked about. */
+  fields: string[];
+}
 // Runtime-authored guard reasons only: a failed task may carry bounded evidence,
 // while ordinary failures and completion-gate rejections never publish a body.
 const PARTIAL_FINAL_REASONS = new Set(["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence"]);
@@ -1031,6 +1045,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #inProcess: NonNullable<PersonalExecutionWiring["inProcessForTests"]> | null;
   readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
   readonly #byRunRef = new Map<string, Tracked>();
+  /** Calls parked on a model-origin Change they proposed, by Change id. In-memory by nature: a hold does not survive a restart. */
+  readonly #changeHolds = new Map<string, Array<{ requestId: string; settle(result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string }): void }>>();
   /** Finished-then-dropped runs: a lingering shell child must fail closed, never fall through to ambient credentials. */
   readonly #releasedRunRefs = new Set<string>();
   readonly #isUserEnabled: (userId: string) => boolean;
@@ -5614,7 +5630,8 @@ export class PersonalToolsService implements PersonalHttpService {
               const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId: "", origin: "model", tool: "agent_self.propose_create_agent",
                 change: { kind: "agent_create", expectedRevision: 0, patch, items, ...(a.placement === undefined ? {} : { placement: a.placement }) } });
               this.#note(tracked, "task.self_approval", "Agent 提议创建新 Agent，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, expires_at: approval.expiresAt }, "warn");
-              return { state: "pending" as const, expiresAt: approval.expiresAt };
+              const settled = await this.#holdChange(tracked, approval);
+              return { state: settled.status, message: CHANGE_DECIDED_MESSAGES[settled.status] };
             }
             const parsed = proposeDeleteAgentArgsSchema.safeParse(args);
             if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
@@ -5628,7 +5645,8 @@ export class PersonalToolsService implements PersonalHttpService {
             const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId: ref.agentId, origin: "model", tool: "agent_self.propose_delete_agent",
               change: { kind: "agent_delete", expectedRevision: revision, patch: { ref: parsed.data.ref, reason: parsed.data.reason }, items } });
             this.#note(tracked, "task.self_approval", "Agent 提议销毁一个 Agent，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, expires_at: approval.expiresAt }, "warn");
-            return { state: "pending" as const, expiresAt: approval.expiresAt };
+            const settled = await this.#holdChange(tracked, approval);
+            return { state: settled.status, message: CHANGE_DECIDED_MESSAGES[settled.status] };
           }
           if (operation === "update_config") {
             // Every outcome leaves a keys-only receipt note: no values, no ids beyond the new revision.
@@ -5639,7 +5657,16 @@ export class PersonalToolsService implements PersonalHttpService {
                 resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(execution.paths, ownerAccountId, modelId); },
                 ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
               });
-              if ("pending" in result) return await this.#proposeSelfChange(tracked, live(), "update_config", result.pending);
+              if ("pending" in result) {
+                const settled = await this.#proposeAndAwaitSelfChange(tracked, live(), "update_config", result.pending);
+                // Applied (by the owner's decision or by a standing grant) reads exactly like a direct write.
+                if (settled.status === "applied" && settled.revision !== undefined) {
+                  tracked.latestRevision = settled.revision;
+                  return { agent_revision: settled.revision, effective: "future_run" as const, changed: SELF_CONFIG_KEYS.filter(key => Object.hasOwn(result.pending.patch, key)) };
+                }
+                return { status: settled.status, effective: "future_run" as const, message: CHANGE_DECIDED_MESSAGES[settled.status], needs_approval: settled.fields,
+                  ...(settled.failureCode === undefined ? {} : { failure_code: settled.failureCode }) };
+              }
               tracked.latestRevision = result.agent_revision;
               this.#note(tracked, "task.self_management", "Agent 配置已更新，对之后的运行生效", { operation: "update_config", outcome: "applied", agent_revision: result.agent_revision, changed: result.changed });
               return result;
@@ -5746,23 +5773,29 @@ export class PersonalToolsService implements PersonalHttpService {
             currentFiles: () => tracked.input?.files ?? [],
             usable: () => this.#selfUsable(tracked),
             record: facts => this.#recordModelChange(tracked, accountId, facts),
-            // The port reads the returned marker: a standing match applies the change with the same receipt as a manual
-            // approval, so the model is told "applied", not "awaiting". Parking still happens synchronously before the first
-            // await; a park failure is surfaced (never silently swallowed) so the model is not left believing a card exists.
-            confirm: (agentId, change) => {
+            // The port waits for the owner: a Change the model proposed holds this call until it is decided, so the model never
+            // carries on with work that assumes the owner already agreed. A standing match applies the change at once (no card,
+            // nothing waited); a park failure is surfaced, never silently swallowed.
+            confirm: async (agentId, change) => {
               const operation = change.kind === "agent_create" ? "voxloom_admin.create_agent" : change.kind === "agent_delete" ? "voxloom_admin.delete_agent" : "voxloom_admin.update_agent";
-              const standingApplied = this.#standingWillApply(tracked, accountId, agentId, operation, change);
-              void this.#proposeSelfChange(tracked, live(), operation, change, agentId, accountId)
-                .catch(() => this.#note(tracked, "task.self_management", "变更停放失败，未写入；也没有生成确认卡片，请重试。", { operation, outcome: "park_failed" }, "warn"));
-              return standingApplied ? { standingApplied: true } : {};
+              try {
+                const settled = await this.#proposeAndAwaitSelfChange(tracked, live(), operation, change, agentId, accountId);
+                return { ...(settled.standingApplied ? { standingApplied: true as const } : {}), status: settled.status, ...(settled.failureCode === undefined ? {} : { failureCode: settled.failureCode }) };
+              } catch {
+                this.#note(tracked, "task.self_management", "变更停放失败，未写入；也没有生成确认卡片，请重试。", { operation, outcome: "park_failed" }, "warn");
+                throw new Error("change_not_parked");
+              }
             },
-            proposeControl: (proposal, expectedRevision) => {
+            proposeControl: async (proposal, expectedRevision) => {
               const operation = chatOperationName(proposal.tool);
               const change: FrozenSelfChange = { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] };
-              const standingApplied = this.#standingWillApply(tracked, accountId, proposal.agentId ?? "", operation, change);
-              void this.#proposeSelfChange(tracked, live(), operation, change, proposal.agentId ?? "", accountId)
-                .catch(() => this.#note(tracked, "task.self_management", "变更停放失败，未写入；也没有生成确认卡片，请重试。", { operation, outcome: "park_failed" }, "warn"));
-              return standingApplied ? { standingApplied: true } : {};
+              try {
+                const settled = await this.#proposeAndAwaitSelfChange(tracked, live(), operation, change, proposal.agentId ?? "", accountId);
+                return { ...(settled.standingApplied ? { standingApplied: true as const } : {}), status: settled.status, ...(settled.failureCode === undefined ? {} : { failureCode: settled.failureCode }) };
+              } catch {
+                this.#note(tracked, "task.self_management", "变更停放失败，未写入；也没有生成确认卡片，请重试。", { operation, outcome: "park_failed" }, "warn");
+                throw new Error("change_not_parked");
+              }
             },
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
               { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
@@ -6205,6 +6238,8 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   async #persistAndRetire(tracked: Tracked, final: Final, reason: string): Promise<void> {
+    // Nothing parked on a Change of this run can be answered any more: the run is over, so those calls end as cancelled.
+    this.#settleTaskChangeHolds(tracked.requestId, "cancelled");
     if (final === "failed" && tracked.diagnosticReason !== null) reason = tracked.diagnosticReason;
     tracked.retired = true;
     this.#fenceTracked(tracked);
@@ -6882,6 +6917,8 @@ export class PersonalToolsService implements PersonalHttpService {
     for (const { userId, requestId } of this.#selfApprovals.pendingRuns()) {
       try { if (this.#store.readRequest(userId, requestId).revokedAt !== null) this.#selfApprovals.expireTask(requestId); }
       catch (error) { if (error instanceof PersonalControlError && error.code === "NOT_FOUND") this.#selfApprovals.expireTask(requestId); }
+      // A Change the sweep ended is no longer waiting: the call parked on it is told so (it polls the record's own expiry too).
+      this.#settleEndedChangeHolds(requestId);
     }
     return expired;
   }
@@ -7924,30 +7961,26 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /**
-   * A self change the worker refused to write without the owner's acknowledgement becomes an approval of this task. The result
-   * the model gets is fixed host text: no approval id, no token, and no path from the model to approve. A standing approval the owner
-   * granted for exactly this scope (D5) applies the frozen change directly instead — same receipt and undo as a manual approval, no card.
+   * A self change the worker refused to write without the owner's acknowledgement becomes an approval of this task, and the call that
+   * proposed it WAITS for the owner's decision. The model therefore never carries on with work that assumes the owner already agreed,
+   * and the decision resumes this very call with what actually happened. A standing approval the owner granted for exactly this scope
+   * (D5) applies the frozen change directly instead — same receipt and undo as a manual approval, no card, nothing waited.
    */
   /** A turn the Agent API group chat granted (`source.groupChat`); fails closed when the request cannot be read. */
   #isGroupChatRun(tracked: Tracked): boolean {
     try { return this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source.groupChat !== undefined; } catch { return true; }
   }
-  /** Whether {@link #proposeSelfChange} will auto-apply this change under a standing approval (same predicate, no side effect). */
-  #standingWillApply(tracked: Tracked, ownerAccountId: string, agentId: string, operation: string, change: FrozenSelfChange): boolean {
-    if (this.#isGroupChatRun(tracked)) return false;
-    const userId = this.#requesterUserId(tracked);
-    const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
-    return userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null;
-  }
 
-  async #proposeSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange, agentId: string = request.agent.agentId, ownerAccountId: string = request.agent.ownerAccountId): Promise<SelfAwaitingApproval | SelfUpdateConfigResult | { status: "applied" }> {
+  async #proposeAndAwaitSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange, agentId: string = request.agent.agentId, ownerAccountId: string = request.agent.ownerAccountId): Promise<ChangeSettled> {
     const userId = this.#requesterUserId(tracked);
     const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
     // The decider must be the owner (a shared run never auto-applies), the scope concrete, and the shape low-risk; anything else parks.
     // A group chat turn never takes a standing approval: other members' text steers it, and no standing grant is scoped to a group yet.
     if (!this.#isGroupChatRun(tracked) && userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
       const applied = await this.#applyStandingChange(tracked, operation, change, agentId, ownerAccountId);
-      if (applied !== null) return applied;
+      if (applied !== null) {
+        return { standingApplied: true, status: "applied", ...("agent_revision" in applied ? { revision: applied.agent_revision } : {}), fields: [] };
+      }
     }
     let labels = new Map<string, string>();
     if (change.items.some(item => item.field === "mcpServers")) {
@@ -7957,7 +7990,74 @@ export class PersonalToolsService implements PersonalHttpService {
       change: { ...change, items: annotateMcpApprovalItems(change.items, id => labels.get(id)) } });
     const fields = [...new Set(change.items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
     this.#note(tracked, "task.self_approval", "Agent 提议的变更会扩大它的能力，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, fields, expires_at: approval.expiresAt }, "warn");
-    return { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needs_approval: fields };
+    return { standingApplied: false, fields, ...(await this.#holdChange(tracked, approval)) };
+  }
+
+  /**
+   * Parks the call that proposed `approval` until the owner decides it or it ends. The run says it is waiting while this holds; the
+   * owner's decision resumes the same call with the real outcome, so nothing is resumed by a message the user has to type.
+   * A hold does not survive a restart: the run is gone, and the Change stays in the inbox to be decided there.
+   */
+  #holdChange(tracked: Tracked, approval: SelfApprovalView): Promise<{ status: ChangeDecidedStatus; revision?: number; failureCode?: string }> {
+    return new Promise((resolve) => {
+      let done = false;
+      const hold = {
+        requestId: tracked.requestId,
+        settle: (result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string }): void => {
+          if (done) return;
+          done = true;
+          clearInterval(poll);
+          const held = this.#changeHolds.get(approval.approvalId);
+          if (held !== undefined) {
+            const next = held.filter(entry => entry !== hold);
+            if (next.length === 0) this.#changeHolds.delete(approval.approvalId); else this.#changeHolds.set(approval.approvalId, next);
+          }
+          resolve(result);
+          if (!this.#hasPendingWait(tracked)) void this.#emitRunStatus(tracked, "running");
+        },
+      };
+      // The record's own expiry is the authority; a short poll notices it without holding a timer for the whole window.
+      const poll = setInterval(() => { if (Date.now() >= approval.expiresAt) hold.settle({ status: "expired" }); }, CHANGE_HOLD_POLL_MS);
+      (poll as { unref?: () => void }).unref?.();
+      // Several calls may propose the same Change (a retry while it waits): every one of them waits for the one decision.
+      const held = this.#changeHolds.get(approval.approvalId);
+      if (held === undefined) this.#changeHolds.set(approval.approvalId, [hold]); else held.push(hold);
+      void this.#emitRunStatus(tracked, "waiting_approval");
+    });
+  }
+
+  /** Ends the hold on a Change with what actually became of it. A Change nobody holds any more is ignored. */
+  #settleChangeHold(changeId: string, result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string }): void {
+    const held = this.#changeHolds.get(changeId);
+    if (held === undefined) return;
+    this.#changeHolds.delete(changeId);
+    for (const hold of held) hold.settle(result);
+  }
+
+  /** Ends every hold of a run (cancelled, revoked, or the run itself ended): nothing was written and nobody is left waiting. */
+  #settleTaskChangeHolds(requestId: string, status: ChangeDecidedStatus = "cancelled"): void {
+    for (const [changeId, held] of [...this.#changeHolds]) {
+      const mine = held.filter(hold => hold.requestId === requestId);
+      if (mine.length === 0) continue;
+      const rest = held.filter(hold => hold.requestId !== requestId);
+      if (rest.length === 0) this.#changeHolds.delete(changeId); else this.#changeHolds.set(changeId, rest);
+      for (const hold of mine) hold.settle({ status });
+    }
+  }
+
+  #hasChangeHold(requestId: string): boolean {
+    for (const held of this.#changeHolds.values()) if (held.some(hold => hold.requestId === requestId)) return true;
+    return false;
+  }
+
+  /** Ends the holds of a run whose Changes the store no longer lists as waiting; a Change still waiting keeps its hold. */
+  #settleEndedChangeHolds(requestId: string): void {
+    for (const [changeId, held] of [...this.#changeHolds]) {
+      if (!held.some(hold => hold.requestId === requestId)) continue;
+      const state = this.#selfApprovals.stateOf(changeId);
+      if (state === null || state === "pending" || state === "approved") continue;
+      this.#settleChangeHold(changeId, { status: state === "applied" ? "applied" : state === "rejected" ? "rejected" : state === "expired" ? "expired" : state === "stale" ? "stale" : "failed" });
+    }
   }
 
   /**
@@ -7996,6 +8096,10 @@ export class PersonalToolsService implements PersonalHttpService {
     if (owner !== userId) fail("CONFLICT");
     let apply;
     try { apply = this.#selfApprovals.decide(userId, taskId, approvalId, expectedRevision, decision, fields, placement); } catch (error) {
+      // A record that is no longer waiting has ended: the call parked on it is told so. One that still waits keeps its hold, so the
+      // owner can decide it again with the revision it has now.
+      const ended = this.#selfApprovals.stateOf(approvalId);
+      if (ended === "expired") this.#settleChangeHold(approvalId, { status: "expired" });
       if (error instanceof SelfApprovalError) fail(selfApprovalFailure(error.code));
       throw error;
     }
@@ -8006,11 +8110,14 @@ export class PersonalToolsService implements PersonalHttpService {
     const runLive = liveRun !== undefined && liveRun.final === null;
     if (apply === null) {
       if (runLive) this.#note(ids, "approval.rejected", "你拒绝了 Agent 提议的变更，未做任何修改", { approval: approvalId }, "warn");
+      this.#settleChangeHold(approvalId, { status: "rejected" });
       return guarded(() => this.#view(userId, taskId));
     }
     const done = await this.#runApproved(userId, apply, fields);
     const { outcome, revision } = done;
     this.#selfApprovals.finish(apply.approvalId, outcome, finishDetail(done, runLive ? {} : { runEnded: true }));
+    // The call that proposed this Change resumes with what actually happened; nothing else has to be told.
+    this.#settleChangeHold(apply.approvalId, { status: outcome, ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
     if (!runLive) return guarded(() => this.#view(userId, taskId));
     if (apply.control !== undefined) {
       this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
@@ -8443,6 +8550,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.authorityPark !== undefined && tracked.roundClosed) return true;
     if (this.#waiters?.pending(tracked.requestId) != null) return true;
     if (this.#mcpApprovals.hasPending(tracked.requestId)) return true;
+    if (this.#hasChangeHold(tracked.requestId)) return true;
     return false;
   }
 
@@ -8868,6 +8976,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async #cancelAfterRevoke(userId: string, taskId: string): Promise<void> {
     this.#selfApprovals.expireTask(taskId);
     this.#mcpApprovals.expireTask(taskId);
+    this.#settleTaskChangeHolds(taskId, "cancelled");
     this.#note({ userId, requestId: taskId }, "task.cancel_requested", "你取消了任务", undefined, "warn");
     this.#waiters?.rejectAll(taskId, ownerRevoked);
     const tracked = this.#tracked.get(taskId);

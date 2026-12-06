@@ -108,11 +108,12 @@ describe("agent_self.update_config", () => {
     ["a model change", { modelId: "fixture.other" }, "modelId"],
     ["a thinking effort increase", { thinkingEffort: "high" }, "thinkingEffort"],
     ["a knowledge base addition", { knowloomKbs: ["kb-new"] }, "knowloomKbs"],
-  ])("%s writes nothing, returns awaiting approval without any approval handle, and shows the host-rendered diff", async (_name, patch, field) => {
+  ])("%s writes nothing while it waits, shows the host-rendered diff, and answers the proposing call with the decision and no approval handle", async (_name, patch, field) => {
     const f = fixture();
     const { id, self } = await f.start();
-    const result = await self.invoke("update_config", { expected_revision: 1, patch: { displayName: "Mixed", ...patch } }, ctx());
-    expect(result).toMatchObject({ status: "awaiting_user_approval", effective: "after_user_approval", needs_approval: [field] });
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { displayName: "Mixed", ...patch } }, ctx());
+    // The Change exists and the call that proposed it waits: nothing is written until the owner decides.
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     expect(f.worker.state.writes).toEqual([]);
     const task = await f.service.task(A, id);
     expect(task.status).toBe("waiting_for_approval");
@@ -124,17 +125,25 @@ describe("agent_self.update_config", () => {
     expect(approval.items.find(item => item.field === "displayName")).toMatchObject({ tier: "direct", before: "Assistant", after: "Mixed" });
     expect(approval.expiresAt - approval.createdAt).toBe(SELF_APPROVAL_TTL_MS);
     expect(personalTaskSchema.safeParse(task).success).toBe(true);
-    // The model sees no id or token anywhere in what it gets back or in the trace.
-    expect(JSON.stringify(result)).not.toContain(approval.approvalId);
+    // No value reaches the trace while it waits.
     expect(JSON.stringify(await f.notes(id)).includes("Mixed")).toBe(false);
+    // The owner's decision resumes the very call that proposed it; what the model gets back names the fields, never an id or token.
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    const result = await call;
+    expect(result).toMatchObject({ status: "rejected", effective: "future_run", needs_approval: [field] });
+    expect(JSON.stringify(result)).not.toContain(approval.approvalId);
+    expect(f.worker.state.writes).toEqual([]);
   });
 
   test("approve by the owner writes the frozen patch with the frozen confirm keys, source self and the approver as actor", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other", thinkingEffort: "high", displayName: "N" } }, ctx());
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other", thinkingEffort: "high", displayName: "N" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
+    expect(f.worker.state.writes).toEqual([]);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     const after = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(await call).toMatchObject({ agent_revision: 2, effective: "future_run" });
     expect(f.worker.state.writes).toEqual([{ patch: { modelId: "fixture.other", thinkingEffort: "high", displayName: "N" }, acknowledged: ["modelId", "thinkingEffort"], actor: A, revision: 2 }]);
     expect(after.selfApprovals![0]).toMatchObject({ state: "applied" });
     expect(after.status).not.toBe("waiting_for_approval");
@@ -147,9 +156,11 @@ describe("agent_self.update_config", () => {
   test("reject writes nothing", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     const after = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(await call).toMatchObject({ status: "rejected", effective: "future_run", needs_approval: ["modelId"] });
     expect(after.selfApprovals![0]).toMatchObject({ state: "rejected" });
     expect(f.worker.state.writes).toEqual([]);
     await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision + 1, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
@@ -159,10 +170,13 @@ describe("agent_self.update_config", () => {
   test("an expired approval cannot be approved and nothing is written", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     setSystemTime(new Date(approval.expiresAt + 1));
     await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+    // The proposing call is told the Change ended without a decision.
+    expect(await call).toMatchObject({ status: "expired", effective: "future_run" });
     expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "expired" });
     expect(f.worker.state.writes).toEqual([]);
   });
@@ -170,19 +184,26 @@ describe("agent_self.update_config", () => {
   test("a stale approval revision is refused", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision + 5, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(f.worker.state.writes).toEqual([]);
+    // The refused decision decided nothing: the Change still waits, and the owner's real decision settles the call that proposed it.
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(await call).toMatchObject({ status: "rejected" });
     expect(f.worker.state.writes).toEqual([]);
   });
 
   test("the Agent changed meanwhile: approving fails closed with a stale outcome and writes nothing", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     f.worker.bump();
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     const after = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(await call).toMatchObject({ status: "stale", effective: "future_run" });
     expect(after.selfApprovals![0]).toMatchObject({ state: "stale" });
     expect(after.selfApprovals![0]!.outcome).toContain("已被修改");
     expect(f.worker.state.writes).toEqual([]);
@@ -191,18 +212,33 @@ describe("agent_self.update_config", () => {
   test("only the owner of the task can decide; another account sees nothing", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     await expect(f.service.decideApproval(B, id, approval.approvalId, approval.revision, "approve")).rejects.toBeDefined();
     expect(f.worker.state.writes).toEqual([]);
     expect(f.service.task(B, id)).rejects.toBeDefined();
+    // The foreign refusal decided nothing: the owner's own decision still settles the call that proposed it.
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(await call).toMatchObject({ status: "rejected" });
+    expect(f.worker.state.writes).toEqual([]);
   });
 
   test("the same pending change is not duplicated", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    for (let i = 0; i < 3; i += 1) await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx(`c${i}`));
+    const args = { expected_revision: 1, patch: { modelId: "fixture.other" } };
+    const calls = [self.invoke("update_config", args, ctx("c0"))];
+    await until(() => f.service.changesOfRun(A, id).length === 1);
+    calls.push(self.invoke("update_config", args, ctx("c1")), self.invoke("update_config", args, ctx("c2")));
+    // Every call is parked on the one Change (each one notes its proposal before it holds).
+    await until(async () => (await f.notes(id)).filter(step => step.kind === "task.self_approval").length === 3);
     expect((await f.service.task(A, id)).selfApprovals).toHaveLength(1);
+    const approval = (await f.service.task(A, id)).selfApprovals![0]!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    for (const call of calls) expect(await call).toMatchObject({ status: "rejected" });
+    expect((await f.service.task(A, id)).selfApprovals).toHaveLength(1);
+    expect(f.worker.state.writes).toEqual([]);
   });
 });
 
@@ -359,12 +395,13 @@ describe("control_tool approvals through the service", () => {
     const { id } = await f.start();
     const admin = f.stubState.admin;
     expect(admin).not.toBeNull();
-    const out = await admin!.invoke("publish_agent", publishArgs, ctx());
-    expect(out).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["受众"] } });
+    const call = admin!.invoke("publish_agent", publishArgs, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     expect(published).toEqual([]);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     expect(approval).toMatchObject({ kind: "control_tool", state: "pending" });
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run", needsApproval: ["受众"] } });
     expect(published).toEqual([1]);
     expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "applied" });
   });
@@ -376,9 +413,11 @@ describe("control_tool approvals through the service", () => {
     const { id } = await f.start();
     const admin = f.stubState.admin;
     expect(admin).not.toBeNull();
-    await admin!.invoke("publish_agent", publishArgs, ctx());
+    const call = admin!.invoke("publish_agent", publishArgs, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "rejected", effective: "future_run" } });
     expect(published).toEqual([]);
     expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "rejected" });
   });
@@ -392,12 +431,13 @@ describe("control_tool approvals through the service", () => {
     const { id } = await f.start();
     const admin = f.stubState.admin;
     expect(admin).not.toBeNull();
-    const out = await admin!.invoke("delete_group", { groupId: "g1" }, ctx());
-    expect(out).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["账号组 研发"] } });
+    const call = admin!.invoke("delete_group", { groupId: "g1" }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     expect(deleted).toEqual([]);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     expect(approval).toMatchObject({ kind: "control_tool", state: "pending" });
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "applied", effective: "future_run", needsApproval: ["账号组 研发"] } });
     expect(deleted).toEqual(["g1"]);
     expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "applied" });
   });
@@ -410,10 +450,12 @@ describe("control_tool approvals through the service", () => {
     f.service.setAdmin({ tenant: null, isOperator: () => operator,
       context: principal => ({ principal, ownedAgents: () => [], service: {}, ...(principal.operator === true ? { platform } : {}) }) as never });
     const { id } = await f.start();
-    await f.stubState.admin!.invoke("delete_group", { groupId: "g1" }, ctx());
+    const call = f.stubState.admin!.invoke("delete_group", { groupId: "g1" }, ctx());
+    await until(() => f.service.changesOfRun(A, id).length === 1);
     const approval = (await f.service.task(A, id)).selfApprovals![0]!;
     operator = false;
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(await call).toMatchObject({ ok: true, payload: { status: "failed", effective: "future_run" } });
     expect(deleted).toEqual([]);
     expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "failed" });
   });

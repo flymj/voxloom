@@ -359,14 +359,18 @@ describe("running state", () => {
 });
 
 describe("approval cards", () => {
-  const propose = (f: ReturnType<typeof fixture>, patch: Record<string, unknown>, callId: string) => f.state.self!.invoke("update_config", { expected_revision: 1, patch }, ctx(callId));
+  // The proposing call waits for the owner, so it is started and the card is read from what the coordinator delivers meanwhile.
+  const propose = async (f: ReturnType<typeof fixture>, requestId: string, patch: Record<string, unknown>, callId: string) => {
+    void f.state.self!.invoke("update_config", { expected_revision: 1, patch }, ctx(callId));
+    await until(async () => ((await f.service.task(A, requestId)).selfApprovals ?? []).length === 1);
+  };
 
   test("a self-configuration approval is delivered once as a card with host-rendered items; a second one does not change the status", async () => {
     const f = fixture();
     const c = new ChannelTaskCoordinator(f.ports());
     const { intakeId, requestId } = await f.start(c);
     await f.tick(c, 2); f.drain();
-    await propose(f, { modelId: "fixture.other", displayName: "Renamed" }, "c1");
+    await propose(f, requestId, { modelId: "fixture.other", displayName: "Renamed" }, "c1");
     await f.tick(c, 2);
     const sent = f.drain();
     expect(statuses(sent).map(s => s.state)).toEqual(["waiting_for_approval"]);
@@ -384,7 +388,7 @@ describe("approval cards", () => {
     await f.tick(c, 3);
     expect(f.drain()).toEqual([]);
     // a second approval while still waiting: a second card, the status row untouched (still sent, not re-queued)
-    await propose(f, { knowloomKbs: ["kb-1"] }, "c2");
+    await propose(f, requestId, { knowloomKbs: ["kb-1"] }, "c2");
     await f.tick(c, 2);
     const later = f.drain();
     expect(cards(later)).toHaveLength(1);
@@ -428,7 +432,9 @@ describe("the owner's decision", () => {
     const f = fixture();
     const c = new ChannelTaskCoordinator(f.ports());
     const { intakeId, requestId } = await f.start(c);
-    await f.state.self!.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other", displayName: "Renamed" } }, ctx());
+    // The proposing call waits for the owner's decision; the card is what the coordinator delivers while it waits.
+    void f.state.self!.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other", displayName: "Renamed" } }, ctx());
+    await until(async () => ((await f.service.task(A, requestId)).selfApprovals ?? []).length === 1);
     await f.tick(c, 2); f.drain();
     const approval = (await f.service.task(A, requestId)).selfApprovals![0]!;
     const decide = (over: Record<string, unknown> = {}) => f.ledger.submitDecision({ requestId, approvalId: approval.approvalId, userId: A, conversationId: "priv", decision: "approve", expectedRevision: approval.revision, ...over } as never);

@@ -250,7 +250,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", properties: {}, additionalProperties: false },
       },
       update_config: {
-        description: "修改你自己的配置（仅所有者、仅交互式任务可用）。先调用 describe 获取当前版本，把它作为 expected_revision 传入；patch 只能包含 displayName、serviceProfile、instructions、modelId、thinkingEffort、knowloomKbs、mcpServers 中的字段，至少一个。修改只对之后的新运行生效，不影响当前这次运行。会扩大能力的变更（更换模型、提高思考强度、新增知识库、新增挂载 MCP 服务）不会立即写入：返回 status=awaiting_user_approval，由所有者在任务页确认，确认前不要声称已生效。其余变更返回新的 agent_revision 与 changed；原样转述给用户。",
+        description: "修改你自己的配置（仅所有者、仅交互式任务可用）。先调用 describe 获取当前版本，把它作为 expected_revision 传入；patch 只能包含 displayName、serviceProfile、instructions、modelId、thinkingEffort、knowloomKbs、mcpServers 中的字段，至少一个。修改只对之后的新运行生效，不影响当前这次运行。会扩大能力的变更（更换模型、提高思考强度、新增知识库、新增挂载 MCP 服务）不会立即写入：先在回复里说明为什么需要它、它会改什么，再调用本工具；这次调用会一直等到所有者在任务页确认（或确认超时）才返回，返回的 status（applied / rejected / expired / stale / failed / cancelled）才是真实结果，在此之前不要继续做依赖它的后续步骤，也不要重复提交。其余变更返回新的 agent_revision 与 changed；原样转述给用户。",
         parameters: {
           type: "object", additionalProperties: false, required: ["expected_revision", "patch"],
           properties: {
@@ -271,7 +271,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         },
       },
       propose_create_agent: {
-        description: "提案创建一个新 Agent（所有者批准后才创建）。默认包：limits 2/2/1800/600/200，工作目录为它自己的 per-Agent home；modelId 省略时沿用提案者当前模型。可选 workspaceRoot 必须位于账号 projects/ 或 agent-homes/ 子树。返回 approvalId/code/state/expiresAt，原样转述给用户并说明等待批准；不要声称已创建。placement：只能填应用在说明里列出的机器名；省略则在本引擎上创建。",
+        description: "提案创建一个新 Agent（所有者批准后才创建）。默认包：limits 2/2/1800/600/200，工作目录为它自己的 per-Agent home；modelId 省略时沿用提案者当前模型。可选 workspaceRoot 必须位于账号 projects/ 或 agent-homes/ 子树。先在回复里说明为什么需要这个 Agent、它会做什么，再调用本工具；这次调用会一直等到所有者批准（或批准超时）才返回，返回的 state 才是真实结果，在此之前不要继续做依赖它的后续步骤，也不要声称已创建。placement：只能填应用在说明里列出的机器名；省略则在本引擎上创建。",
         parameters: { type: "object", additionalProperties: false, required: ["name"], properties: {
           placement: { type: "string", minLength: 1, maxLength: 80, description: "placement: only a machine name the application listed for you; omit to create on this engine" },
           name: { type: "string", minLength: 1, maxLength: 80 }, instructions: { type: "string", maxLength: 64000 },
