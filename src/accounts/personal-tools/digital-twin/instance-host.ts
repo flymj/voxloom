@@ -41,7 +41,7 @@ interface Host {
 }
 type ResourceAuthority=Pick<TwinResourceAuthority,'prepare'|'current'>;
 type Search=ManagedTwinDwsPort['searchGroups'];
-const PROBE_FAILURES={twin_probe_cancelled:'UNAVAILABLE',twin_probe_not_connected:'twin_dws_not_connected',twin_probe_commands_not_ready:'twin_dws_not_ready',twin_probe_claim_busy:'twin_dws_busy',twin_probe_claim_failed:'twin_dws_busy',twin_probe_timeout:'twin_dws_command_failed',twin_probe_execution_failed:'twin_dws_command_failed',twin_probe_authority_invalid:'twin_dws_authority_invalid',twin_probe_version_mismatch:'twin_contract_unavailable',twin_probe_schema_mismatch:'twin_contract_unavailable'} as const satisfies Record<TwinProbeFailure,string>;
+const PROBE_FAILURES={twin_probe_cancelled:'UNAVAILABLE',twin_probe_not_connected:'twin_dws_not_connected',twin_probe_commands_not_ready:'twin_dws_not_ready',twin_probe_claim_busy:'twin_dws_busy',twin_probe_claim_failed:'twin_dws_busy',twin_probe_timeout:'twin_dws_command_failed',twin_probe_execution_failed:'twin_dws_command_failed',twin_probe_authority_invalid:'twin_dws_authority_invalid',twin_probe_schema_mismatch:'twin_contract_unavailable'} as const satisfies Record<TwinProbeFailure,string>;
 function identity(control:PersonalControlStore,owner:string,bound?:TwinIdentity):TwinIdentity {
  if (bound) {
   if (bound.ownerAccountId !== owner) fail('CONFLICT');

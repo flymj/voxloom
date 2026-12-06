@@ -19,7 +19,7 @@ import { TaskParkStore } from "./park-store.ts";
 import { ChangeStore } from "./change-store.ts";
 import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TWIN_DELIVERY_SCHEMA, TWIN_NOTICE_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { groupSearchArgv, validGroupSearchCursor } from "./digital-twin/group-search-page.ts";
-import { DWS_CONTRACT_PROBES } from "./digital-twin/contract-probes.ts";
+import { DWS_CONTRACT_PROBES, DWS_RECORDED_CLEANUP_PROBES } from "./digital-twin/contract-probes.ts";
 import {twinReplyArgv,type TwinReplyDialect} from "./digital-twin/reply-dialect.ts";
 import type { TwinSendInput } from "./digital-twin/dws-port.ts";
 import { probeProcessGroup, readBootIdentity, readProcessIdentity } from "./process-evidence.ts";
@@ -2159,7 +2159,7 @@ export class PersonalControlStore {
     if(snapshot.kind==="twin_stop" || snapshot.kind==="twin_cleanup_probe") {
       const claim=this.#claim(owner.claim), intent=this.#intent(owner);
       const sub=this.#db.query<{subscription_id:string;stopped_at:number|null},[string]>("SELECT subscription_id,stopped_at FROM personal_twin_stream_subscriptions WHERE ticket=?").get(owner.claim.ticket);
-      if(!owner.claim.kind || (snapshot.kind==="twin_cleanup_probe" && (!owner.claim.cleanupOnly || !DWS_CONTRACT_PROBES.some(argv=>snapshotHash(argv)===snapshot.argvHash))) || claim.generation!==snapshot.generation || !sub || sub.stopped_at!==null || sub.subscription_id!==snapshot.subscriptionId || intent.cancel || intent.closed_at!==null || (intent.phase!=="armed" && intent.phase!=="spawned")) fail("CONFLICT");
+      if(!owner.claim.kind || (snapshot.kind==="twin_cleanup_probe" && (!owner.claim.cleanupOnly || !DWS_RECORDED_CLEANUP_PROBES.some(argv=>snapshotHash(argv)===snapshot.argvHash))) || claim.generation!==snapshot.generation || !sub || sub.stopped_at!==null || sub.subscription_id!==snapshot.subscriptionId || intent.cancel || intent.closed_at!==null || (intent.phase!=="armed" && intent.phase!=="spawned")) fail("CONFLICT");
       return intent;
     }
     this.#capturedAuthority(owner.claim);
