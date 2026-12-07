@@ -238,6 +238,29 @@ test("4 cancel while waiting: cancelled, zero driver calls, nothing left waiting
   f.clean(done, after);
 }, 60_000);
 
+test("4b cancelling a task cancels the background watches it created and publishes the change", async () => {
+  const f = await fixture({ scripts: { "MARK-4B": [create("MARK-4B")] } });
+  const created = await f.service.createTask(A, f.input("MARK-4B"));
+  const id = created.request.requestId;
+  await f.until(id, waitingApproval);
+  const events: Array<{ type: string; watchId?: string; status?: string }> = [];
+  f.service.setWatchObserver((_userId, event) => events.push(event as never));
+  const { record } = f.service.watches().create({
+    userId: A, ownerAccountId: A, agentId: created.request.agent.agentId,
+    title: "等待中的后台监控",
+    probe: { kind: "agent_check", instruction: "check" },
+    onWake: { message: "report", includePayload: false },
+    destination: { kind: "task_page" },
+    createdFromRequestId: id,
+  });
+  await f.service.cancelTask(A, id);
+  await f.until(id, (v) => v.status === "cancelled");
+  expect(f.service.watches().get(A, record.watchId)?.status).toBe("cancelled");
+  expect(f.service.watches().get(A, record.watchId)?.nextCheckAt).toBeNull();
+  expect(events.some((e) => e.type === "watch.changed" && e.watchId === record.watchId && e.status === "cancelled")).toBe(true);
+  f.service.setWatchObserver(null);
+}, 60_000);
+
 test("5 absent account denies the captured run; activation permits a fresh admission", async () => {
   const f = await fixture({ scripts: { "MARK-5": [SEARCH] }, connect: [] });
   const created = await f.service.createTask(A, f.input("MARK-5"));

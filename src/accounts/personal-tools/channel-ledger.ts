@@ -974,6 +974,17 @@ export class ChannelTaskLedger {
     });
   }
 
+  requeueIntake(owner: string, intakeId: string): void {
+    const who = ident(owner);
+    const id = uuid(intakeId);
+    this.#tx((now) => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.claim_owner !== who || row.state !== "claimed") fail("CONFLICT");
+      this.#db.query("UPDATE intake SET state='queued',claim_owner=NULL,claimed_at=NULL,updated_at=? WHERE intake_id=?").run(now, id);
+    });
+  }
+
   claimIntake(owner: string, options: { limit: number; staleAfterMs: number }): ClaimedIntake[] {
     const who = ident(owner);
     const o = obj(options, ["limit", "staleAfterMs"]);

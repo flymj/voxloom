@@ -775,6 +775,19 @@ export class PersonalWatchStore {
     return settled ?? this.get(userId, watchId)!;
   }
 
+  /** Active watches the cancelled task created end with it; watches from other tasks are untouched. */
+  cancelForRequest(userId: string, requestId: string, now = Date.now()): WatchRecord[] {
+    const rows = this.#db
+      .query<WatchRow, [number, string, string]>(`
+        UPDATE personal_watches
+        SET status = 'cancelled', next_check_at = NULL, last_probe_summary = '所属任务已取消，监控随之关闭', updated_at = ?
+        WHERE user_id = ? AND created_from_request_id = ? AND status = 'active'
+        RETURNING *
+      `)
+      .all(now, userId, requestId);
+    return rows.map(rowToRecord);
+  }
+
   cancelForAgent(userId: string, ownerAccountId: string, agentId: string, now = Date.now()): number {
     const res = this.#db.query(`
       UPDATE personal_watches

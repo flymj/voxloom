@@ -2920,6 +2920,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#agentCalls?.onParentFinished(parent.userId, taskId, true),
       this.#cancelRunningDescendants(parent.userId, taskId),
     ]);
+    this.#cancelWatchesOfRequest(parent.userId, taskId);
     if (reason === "interrupted_by_restart") {
       const store = this.#store.collaboration();
       for (const call of store.activeChildren(taskId)) this.#agentCalls?.settleLost(call.callId, reason);
@@ -9154,6 +9155,15 @@ export class PersonalToolsService implements PersonalHttpService {
     // Children this task called are cancelled with it (best effort; the coordinator swallows their failures).
     try { await this.#agentCalls?.cancelChildrenOf(initiator, taskId); } catch { /* cancellation is best effort */ }
     await this.#cancelRunningDescendants(initiator, taskId);
+    this.#cancelWatchesOfRequest(userId, taskId);
+  }
+  /** Background watches the task created end with the task; a settled watch must never keep probing or waking. */
+  #cancelWatchesOfRequest(userId: string, requestId: string): void {
+    try {
+      for (const watch of this.#store.watches().cancelForRequest(userId, requestId)) {
+        this.#watchObserver?.(userId, { type: "watch.changed", watchId: watch.watchId, status: "cancelled" });
+      }
+    } catch { /* watch cancellation is best effort */ }
   }
   /** A child's later loop generation has a new request id; cover it on cancellation and natural parent termination. */
   async #cancelRunningDescendants(initiator: string, taskId: string): Promise<void> {
