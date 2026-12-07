@@ -445,6 +445,99 @@ describe("Mode B (agent_check), self-watch security & NO_REPLY silence", () => {
     expect(done.status).toBe("completed");
     expect(store.get("u1", watchId)?.nextCheckAt).toBeNull();
   });
+
+  test("agent_check prompt requires ending the watch and closing spawned resources when the target is terminal", async () => {
+    const db = new Database(":memory:");
+    const store = new PersonalWatchStore(db);
+    const now = 1_700_000_000_000;
+    const admitted: WatchWakeAdmission[] = [];
+    const host = new PersonalWatchHost({
+      store,
+      admit: async (_userId, input) => {
+        admitted.push(input);
+        return { requestId: `req-${admitted.length}` };
+      },
+      isUserEnabled: () => true,
+      loadAgent: () => makeAgent(),
+      now: () => now,
+    });
+    store.create({
+      userId: "u1",
+      ownerAccountId: "u1",
+      agentId: "agent-1",
+      title: "等所有者完成登录",
+      probe: { kind: "agent_check", instruction: "检查登录是否完成" },
+      cadence: { initialDelaySeconds: 10, intervalSeconds: 10, backoff: "fixed" },
+      onWake: { message: "告知用户登录结果", includePayload: false },
+      destination: { kind: "agent_thread", conversationId: "conv-1" },
+      createdFromRequestId: "req-origin",
+      now,
+    });
+    await host.tick(now + 10_000);
+    expect(admitted.length).toBe(1);
+    const prompt = admitted[0]!.input;
+    expect(prompt).toContain("必须传 outcome=\"done\" 立即结束监控");
+    expect(prompt).toContain("关闭仅为它打开的浏览器会话/窗口");
+    expect(prompt).toContain("不得再弹窗");
+  });
+});
+
+describe("Watch lifecycle follows its originating task", () => {
+  test("cancelForRequest cancels only that task's active watches and disarms them durably", async () => {
+    const db = new Database(":memory:");
+    const store = new PersonalWatchStore(db);
+    const now = 1_700_000_000_000;
+    const make = (requestId: string, title: string) => store.create({
+      userId: "u1",
+      ownerAccountId: "u1",
+      agentId: "agent-1",
+      title,
+      probe: { kind: "agent_check", instruction: "check" },
+      cadence: { initialDelaySeconds: 10, intervalSeconds: 10, backoff: "fixed" },
+      onWake: { message: "report", includePayload: false },
+      destination: { kind: "task_page" },
+      createdFromRequestId: requestId,
+      now,
+    }).record;
+    const mine = make("req-A", "本任务的监控");
+    const settled = make("req-A", "已完成的监控");
+    store.resolveFromAgent("u1", settled.watchId, { outcome: "done", now });
+    const other = make("req-B", "别的任务的监控");
+    const stranger = store.create({
+      userId: "u2",
+      ownerAccountId: "u2",
+      agentId: "agent-1",
+      title: "别人的监控",
+      probe: { kind: "agent_check", instruction: "check" },
+      onWake: { message: "report", includePayload: false },
+      destination: { kind: "task_page" },
+      createdFromRequestId: "req-A",
+      now,
+    }).record;
+
+    const cancelled = store.cancelForRequest("u1", "req-A", now + 1_000);
+    expect(cancelled.map((row) => row.watchId)).toEqual([mine.watchId]);
+    expect(store.get("u1", mine.watchId)?.status).toBe("cancelled");
+    expect(store.get("u1", mine.watchId)?.nextCheckAt).toBeNull();
+    expect(store.get("u1", settled.watchId)?.status).toBe("completed");
+    expect(store.get("u1", other.watchId)?.status).toBe("active");
+    expect(store.get("u2", stranger.watchId)?.status).toBe("active");
+
+    const admitted: WatchWakeAdmission[] = [];
+    const host = new PersonalWatchHost({
+      store,
+      admit: async (_userId, input) => {
+        admitted.push(input);
+        return { requestId: `req-${admitted.length}` };
+      },
+      isUserEnabled: () => true,
+      loadAgent: () => makeAgent(),
+      now: () => now + 60_000,
+    });
+    await host.tick(now + 60_000);
+    expect(admitted.some((entry) => entry.watchId === mine.watchId)).toBe(false);
+    expect(store.cancelForRequest("u1", "req-A", now + 2_000)).toEqual([]);
+  });
 });
 
 describe("Generic MCP async receipt heuristic (vendor-agnostic)", () => {

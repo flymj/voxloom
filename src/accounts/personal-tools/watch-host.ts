@@ -184,7 +184,9 @@ function buildAgentCheckPrompt(watch: WatchRecord, checkNumber: number): string 
     "   - 若目标已完成、失败或不再需要等待：传 outcome=\"done\"，然后用清晰简洁的话向用户汇报结果（及后续动作）。",
     "   - 若任务仍在进行中且无重要状态变化：传 outcome=\"continue\"，然后最终回复只输出 NO_REPLY（不要附带其他文字），保持对话安静。",
     "   - 若任务仍在进行中但需要用户介入（例如需要确认或输入）：传 outcome=\"continue\"，并直接向用户说明需要做什么。",
-    `2. 达到触发或完成条件后的后续要求：${watch.onWake.message}`,
+    "   - 目标已终态（成功/失败/取消），或等待的前提已消失（会话、浏览器窗口、任务已关闭，或所有者已拒绝/不再需要）：必须传 outcome=\"done\" 立即结束监控，不得继续等待；若只是暂时不可观测，在 summary 里说明并缩短后续检查。",
+    `2. 传 outcome="done" 时，同一轮内收掉本监控派生的资源：关闭仅为它打开的浏览器会话/窗口（如 agent-browser close --session <name>）、取消它的子监控；结束后不得再弹窗、再探针或再发提醒。`,
+    `3. 达到触发或完成条件后的后续要求：${watch.onWake.message}`,
   ].join("\n");
 }
 

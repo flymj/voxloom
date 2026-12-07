@@ -453,7 +453,28 @@ export class ChannelTaskCoordinator {
       this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "schedule_changed" });
       return;
     }
+    if (this.#conversationHasUserWork(intake, origin.userId)) {
+      this.#p.ledger.requeueIntake(this.#owner, intake.intakeId);
+      return;
+    }
     await this.#proceed(intake, { principal: { kind: "account", accountId: origin.userId }, requester: { kind: "schedule", scheduleId: origin.scheduleId } }, text, false);
+  }
+
+  #conversationHasUserWork(intake: IntakeView, userId: string): boolean {
+    const ordinary = (candidate: IntakeView): boolean => !candidate.scheduleOrigin && !candidate.loopOrigin && candidate.intakeId !== intake.intakeId;
+    const key = conversationKeyOf(intake);
+    const delivered = (candidate: IntakeView): boolean => {
+      const keys = this.#p.ledger.listDeliveries({ intakeId: candidate.intakeId }).map(d => d.dedupeKey);
+      if (keys.includes("result") || keys.includes("failure")) return true;
+      const stream = this.#p.ledger.streamRecord(this.#latestStreamId(candidate.intakeId));
+      return candidate.provider !== "workbench" && stream !== null && stream.terminalVersion !== null;
+    };
+    if ([...this.#watch.values()].some(w => ordinary(w.intake) && conversationKeyOf(w.intake) === key && !TERMINAL.has(w.last ?? "") && !delivered(w.intake))) return true;
+    if (this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "queued" }).some(c => ordinary(c) && conversationKeyOf(c) === key)) return true;
+    if (this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "claimed" }).some(c => ordinary(c) && conversationKeyOf(c) === key)) return true;
+    if (this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "settled" }).some(c => ordinary(c) && c.outcome === "task" && c.userId === userId && conversationKeyOf(c) === key && !delivered(c))) return true;
+    const lane = conversationLaneKey(intake, { principal: { kind: "account", accountId: userId }, requester: { kind: "channel_member", sender: intake.sender, accountId: userId } });
+    return this.#p.followups?.lanes().includes(lane) === true;
   }
 
   /** Reserve a loop for an explicit authenticated Workbench request after normal admission checks. */
@@ -812,7 +833,13 @@ export class ChannelTaskCoordinator {
           }
           continue;
         }
-        if (row.scheduleOrigin) await this.#scheduled(row, row.text); else await this.#handle(row, row.text, row.images);
+        if (row.scheduleOrigin) {
+          await this.#scheduled(row, row.text);
+          if (this.#p.ledger.getIntake(row.intakeId)?.outcome !== null) continue;
+          this.#p.ledger.requeueIntake(this.#owner, row.intakeId);
+          continue;
+        }
+        await this.#handle(row, row.text, row.images);
       } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
     }
   }

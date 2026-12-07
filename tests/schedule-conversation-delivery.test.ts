@@ -10,6 +10,7 @@ import { PersonalControlStore } from '../src/accounts/personal-tools/control-sto
 import { ChannelTaskLedger, type IntakeView } from '../src/accounts/personal-tools/channel-ledger.ts';
 import { ScheduleAdmissionPending, ScheduleConversationDelivery, scheduleStreamFence } from '../src/accounts/personal-tools/schedule-conversation.ts';
 import { ChannelTaskCoordinator } from '../src/accounts/personal-tools/channel-coordinator.ts';
+import { ConversationFollowupStore } from '../src/accounts/personal-tools/conversation-followups.ts';
 import { scheduleDestinationSchema } from '../src/accounts/personal-tools/schedule-store.ts';
 import { runScheduleOperation } from '../src/accounts/personal-tools/self-schedule.ts';
 import { RunEventLog } from '../src/accounts/personal-tools/run-events/log-store.ts';
@@ -32,6 +33,7 @@ function fixture(kind: 'direct' | 'group' = 'direct', pacing = false) {
   let control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   let ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
   let store = control.schedules();
+  const followups = ConversationFollowupStore.open(join(root, 'control', 'conversation-followups.sqlite')); cleanups.push(() => followups.close());
   const agent = { agentId: 'agent', revision: 1, enabled: true, kind: 'local' } as AgentDefinition;
   const installation = { installationId: 'installation', provider: 'dingtalk', connectionId: 'connection', conversationId: 'conversation-1234', agentId: 'agent', enabled: true, state: 'active', bindingEpoch: 1, groupShareMode: 'account', shareSourceAccountId: A } as ConversationInstallation;
   const connection = { connectionId: 'connection', provider: 'dingtalk', clientId: 'app', robotCode: 'fake-robot', enabled: true } as ChannelConnection;
@@ -45,7 +47,8 @@ function fixture(kind: 'direct' | 'group' = 'direct', pacing = false) {
   const submitOrigin = (userId = A, subjectKind: "staff" | "open" = "staff") => {
     const { intakeId } = ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId: 'installation', conversationId: installation.conversationId, conversationKind: kind,
       messageId: randomUUID(), ingressRobotCode: 'fake-robot', sender: { clientId: 'app', corpId: 'corp', subjectKind, subjectId: userId === A ? 'staff-a' : 'staff-b', displayName: 'Owner' }, agentOwnerId: A, agentId: 'agent', agentRevision: 1, text: 'schedule here' });
-    ledger.claimIntakeById('origin', intakeId); ledger.settleIntake('origin', intakeId, { outcome: 'task', userId, requestId: randomUUID() });
+    ledger.claimIntakeById('origin', intakeId); const originRequestId = randomUUID(); ledger.settleIntake('origin', intakeId, { outcome: 'task', userId, requestId: originRequestId });
+    ledger.enqueueDelivery({ intakeId, requestId: originRequestId, dedupeKey: 'result', kind: 'result', audience: 'initiator', targetKind: 'direct', text: 'origin answer' });
     const intake = ledger.getIntake(intakeId)!;
     return { source: { provider: 'dingtalk' as const, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId,
       installation: { installationId: intake.installationId, hostAccountId: A, conversationKind: kind } }, agent: { ownerAccountId: A, agentId: 'agent', revision: 1 } };
@@ -72,7 +75,7 @@ function fixture(kind: 'direct' | 'group' = 'direct', pacing = false) {
   const sinks = new Map<string, ParentEventSink>();
   const tasks = {
     admitChannelTask: async (_userId: string, input: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }) => {
-      admissions.push(input); const requestId = randomUUID();
+      admissions.push(input); const requestId = (input as { requestId?: string }).requestId ?? randomUUID();
       sinks.set(requestId, new ParentEventSink({ log, taskId: requestId, userId: A, isTerminal: () => false }));
       return { request: { requestId } };
     },
@@ -80,7 +83,7 @@ function fixture(kind: 'direct' | 'group' = 'direct', pacing = false) {
     recordChannelStep: () => {}, replyChannelTask: async () => { throw new Error('unexpected reply'); }, cancelTask: async () => {},
     channelSessionPartition: () => kind === 'group' ? 'a'.repeat(64) : null,
   };
-  const coordinator = () => new ChannelTaskCoordinator({ ledger, schedules: conversations, tasks: tasks as never, resolveSender: facts.resolveSender,
+  const coordinator = () => new ChannelTaskCoordinator({ ledger, followups, schedules: conversations, tasks: tasks as never, resolveSender: facts.resolveSender,
     admission: () => ({ allowed: true }), loadAgent: () => agent, policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
     streaming: { modeInput: () => ({ producerSupported: true, connectionTemplateConfigured: true, verdict: { verifiedAt: 1, connectionId: 'connection', templateId: 'template', createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1, notes: '' } }),
       sink: ({ taskId }) => sinks.get(taskId) ?? null, producerDrained: () => true, readPage: (taskId, after, limit) => log.readPage(taskId, after, limit), terminal: taskId => log.terminal(taskId) } });
@@ -110,7 +113,7 @@ function fixture(kind: 'direct' | 'group' = 'direct', pacing = false) {
     activePumps.push(p); p.start(); cleanups.push(() => p.stop()); return p;
   };
   const restart = () => { for (const pump of activePumps.splice(0)) pump.stop(); control.close(); ledger.close(); control = PersonalControlStore.open(root, { isUserEnabled: () => true }); ledger = ChannelTaskLedger.open(root); store = control.schedules(); conversations = new ScheduleConversationDelivery({ ledger, store, ...facts }); c = coordinator(); };
-  return { clock, attentionTraces, get store() { return store; }, get ledger() { return ledger; }, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, otherConversation, restart,
+  return { clock, attentionTraces, get store() { return store; }, get ledger() { return ledger; }, followups, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, otherConversation, restart,
     send: async () => { tick(); await flush(); await Bun.sleep(0); }, outcome: (schedule: Awaited<ReturnType<typeof create>>) => store.listRuns(A, schedule.scheduleId, 1)[0] };
 }
 
@@ -652,4 +655,71 @@ describe('pacing policy: proactive results earn attention', () => {
     f.restart();
     expect(f.ledger.pendingStreamIds()).toEqual([]);
   });
+});
+
+test('a routine yields while the conversation has live user work, then runs once the user task ends', async () => {
+  const f = fixture('direct'), s = await f.create();
+  const { intakeId: userIntakeId } = f.ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId: 'installation',
+    conversationId: f.installation.conversationId, conversationKind: 'direct', messageId: randomUUID(), ingressRobotCode: 'fake-robot',
+    sender: { clientId: 'app', corpId: 'corp', subjectKind: 'staff', subjectId: 'staff-a', displayName: 'Owner' },
+    agentOwnerId: A, agentId: 'agent', agentRevision: 1, text: 'user is working' });
+  f.ledger.claimIntakeById('user-origin', userIntakeId);
+  const userRequestId = randomUUID();
+  f.ledger.settleIntake('user-origin', userIntakeId, { outcome: 'task', userId: A, requestId: userRequestId });
+  f.state.status = 'running';
+  const before = f.admissions.length;
+  f.store.materializeDue(s.nextRunAt!);
+  const admit = () => f.conversations.admitOccurrence(s.userId, { scheduleId: s.scheduleId, scheduledFor: s.nextRunAt!, agent: f.request.agent, input: s.message }, intakeId => f.c.admitScheduleIntake(intakeId));
+  await expect(admit()).rejects.toBeInstanceOf(ScheduleAdmissionPending);
+  const routineIntake = f.ledger.findScheduleIntake(s.scheduleId, s.nextRunAt!)!;
+  expect(routineIntake.requestId).toBeNull();
+  expect(f.ledger.getIntake(routineIntake.intakeId)?.state).toBe('queued');
+  expect(f.admissions.length).toBe(before);
+  expect(f.outcome(s)?.deliveryOutcome ?? 'pending').toBe('pending');
+  await f.c.tick();
+  expect(f.ledger.getIntake(routineIntake.intakeId)?.outcome ?? null).toBeNull();
+  expect(f.ledger.getIntake(routineIntake.intakeId)?.state).toBe('queued');
+  await expect(admit()).rejects.toBeInstanceOf(ScheduleAdmissionPending);
+  expect(f.admissions.length).toBe(before);
+  f.ledger.enqueueDelivery({ intakeId: userIntakeId, requestId: userRequestId, dedupeKey: 'result', kind: 'result', audience: 'conversation', targetKind: 'conversation', text: 'user answer' });
+  const requestId = await admit();
+  expect(typeof requestId).toBe('string');
+  expect(f.admissions.length).toBe(before + 1);
+});
+
+test('a routine yields to queued user messages of the same conversation but not to another conversation', async () => {
+  const f = fixture('direct'), s = await f.create();
+  const submitUser = (conversationId: string, installationId = 'installation') => f.ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId,
+    conversationId, conversationKind: 'direct', messageId: randomUUID(), ingressRobotCode: 'fake-robot',
+    sender: { clientId: 'app', corpId: 'corp', subjectKind: 'staff', subjectId: 'staff-a', displayName: 'Owner' },
+    agentOwnerId: A, agentId: 'agent', agentRevision: 1, text: 'pending user message' }).intakeId;
+  const elsewhere = submitUser('other-conversation', 'other-installation');
+  f.store.materializeDue(s.nextRunAt!);
+  const admit = () => f.conversations.admitOccurrence(s.userId, { scheduleId: s.scheduleId, scheduledFor: s.nextRunAt!, agent: f.request.agent, input: s.message }, intakeId => f.c.admitScheduleIntake(intakeId));
+  expect(typeof await admit()).toBe('string');
+  expect(f.ledger.getIntake(elsewhere)?.state).toBe('queued');
+  const second = await f.create();
+  const here = submitUser(f.installation.conversationId);
+  f.store.materializeDue(second.nextRunAt!);
+  const admitSecond = () => f.conversations.admitOccurrence(second.userId, { scheduleId: second.scheduleId, scheduledFor: second.nextRunAt!, agent: f.request.agent, input: second.message }, intakeId => f.c.admitScheduleIntake(intakeId));
+  await expect(admitSecond()).rejects.toBeInstanceOf(ScheduleAdmissionPending);
+  expect(f.ledger.findScheduleIntake(second.scheduleId, second.nextRunAt!)?.requestId ?? null).toBeNull();
+  expect(f.ledger.getIntake(here)?.state).toBe('queued');
+});
+
+test('requeueIntake returns only the owner\u2019s claimed row to queued and refuses anything else', () => {
+  const f = fixture('direct');
+  const { intakeId } = f.ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId: 'installation',
+    conversationId: f.installation.conversationId, conversationKind: 'direct', messageId: randomUUID(), ingressRobotCode: 'fake-robot',
+    sender: { clientId: 'app', corpId: 'corp', subjectKind: 'staff', subjectId: 'staff-a', displayName: 'Owner' },
+    agentOwnerId: A, agentId: 'agent', agentRevision: 1, text: 'routine body' });
+  expect(() => f.ledger.requeueIntake('someone', intakeId)).toThrow();
+  f.ledger.claimIntakeById('owner', intakeId);
+  expect(() => f.ledger.requeueIntake('someone', intakeId)).toThrow();
+  f.ledger.requeueIntake('owner', intakeId);
+  const row = f.ledger.getIntake(intakeId)!;
+  expect(row.state).toBe('queued');
+  expect(f.ledger.claimIntakeById('owner', intakeId)?.text).toBe('routine body');
+  f.ledger.settleIntake('owner', intakeId, { outcome: 'rejected', reason: 'schedule_changed' });
+  expect(() => f.ledger.requeueIntake('owner', intakeId)).toThrow();
 });
