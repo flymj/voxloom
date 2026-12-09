@@ -66,6 +66,8 @@ export interface McpListedServer {
   credential: McpCredentialView;
   timeoutMs: number;
   readOnly: boolean;
+  /** Owner-trusted: allowed tools run without per-call confirmation (requires readOnly=false). */
+  trusted: boolean;
   /** `knowloom`: a KnowLoom knowledge source, reached through the knowledge scope rather than mounted into runs. */
   profile?: "knowloom";
   migratedFrom?: "knowledgeSources";
@@ -135,6 +137,7 @@ function describe(config: McpServerConfig, store: CredentialStore): McpListedSer
       credential,
       timeoutMs: config.timeoutMs,
       readOnly: config.readOnly,
+      trusted: config.trusted,
       ...(config.tools === undefined ? {} : { tools: config.tools }),
       credentialConfigured: credential.state === "configured",
       createdAt: config.createdAt,
@@ -161,6 +164,7 @@ function describe(config: McpServerConfig, store: CredentialStore): McpListedSer
     credential,
     timeoutMs: config.timeoutMs,
     readOnly: config.readOnly,
+    trusted: config.trusted,
     ...(config.profile === undefined ? {} : { profile: config.profile }),
     ...(config.migratedFrom === undefined ? {} : { migratedFrom: config.migratedFrom }),
     ...(config.tools === undefined ? {} : { tools: config.tools }),
@@ -352,6 +356,7 @@ export interface UpdateMcpServerPatchInput {
   serverId: string;
   label?: string | undefined;
   readOnly?: boolean | undefined;
+  trusted?: boolean | undefined;
   allowPrivate?: boolean | undefined;
   timeoutMs?: number | undefined;
   tools?: {
@@ -406,6 +411,10 @@ export function updateMcpServerSettings(
     ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
   };
+  if (input.trusted !== undefined) {
+    if (input.trusted) baseUpdated.trusted = true;
+    else delete (baseUpdated as { trusted?: boolean }).trusted;
+  }
   if (nextTools === undefined) delete (baseUpdated as { tools?: McpServerConfig["tools"] }).tools;
   else (baseUpdated as { tools?: McpServerConfig["tools"] }).tools = nextTools;
   if (baseUpdated.transport !== "stdio") {
@@ -742,7 +751,7 @@ export interface McpToolClassification {
  * `readOnly` switch, which only decides whether write-tier tools are hidden (`readOnly`) or confirmed per call.
  */
 export function classifyTool(
-  config: Pick<McpServerConfig, "readOnly" | "tools">,
+  config: Pick<McpServerConfig, "readOnly" | "tools"> & { trusted?: boolean },
   tool: ToolLike,
 ): McpToolClassification {
   const hint = tool.annotations?.readOnlyHint;
@@ -752,7 +761,7 @@ export function classifyTool(
     && (tools?.allow === undefined || tools.allow.length === 0 || matchesAny(tools.allow, tool.name));
   const verdict = resolveToolLevel(config, tool);
   return {
-    allowed, confirm: verdict.level !== "read", level: verdict.level, levelSource: verdict.source,
+    allowed, confirm: verdict.level !== "read" && !(config.trusted === true && !config.readOnly), level: verdict.level, levelSource: verdict.source,
     ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
     ...(readOnlyHint === undefined ? {} : { readOnlyHint }),
   };
@@ -767,7 +776,7 @@ export type McpToolTier = "read" | "write" | "denied";
  * everything else `read`. The risk level is exposed separately by `classifyTool` / `resolveToolLevel`.
  */
 export function mcpToolTier(
-  config: Pick<McpServerConfig, "readOnly" | "tools">,
+  config: Pick<McpServerConfig, "readOnly" | "tools"> & { trusted?: boolean },
   tool: ToolLike,
 ): McpToolTier {
   const verdict = classifyTool(config, tool);

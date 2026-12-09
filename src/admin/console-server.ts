@@ -1810,6 +1810,7 @@ export async function startAdminConsole(options: {
             return raw === undefined ? null : accounts.getA2aAccessToken(raw, audience);
           },
           resolveAgent: (userId, ref) => resolver?.get(userId, ref) ?? null,
+          onApprovalNeeded: notice => agentEvents.publish(notice.ownerAccountId, { type: "a2a.approval", taskId: notice.taskId, ownerAccountId: notice.ownerAccountId, approvals: notice.approvals }),
           publishedAgent: (agentId, audience) => {
             for (const row of catalog?.rows() ?? []) {
               if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || (!row.a2aPublished && audience !== options.sshA2aIngress?.origin)) continue;
@@ -2576,6 +2577,7 @@ export async function startAdminConsole(options: {
                     transport: "stdio" as const,
                     authKind: "none" as const,
                     readOnly: server.readOnly,
+                    trusted: server.trusted,
                     timeoutMs: server.timeoutMs,
                     credentialConfigured: server.credentialConfigured,
                     hasCredentials,
@@ -2606,6 +2608,7 @@ export async function startAdminConsole(options: {
                   transport: "streamable-http" as const,
                   authKind: server.auth.kind,
                   readOnly: server.readOnly,
+                  trusted: server.trusted,
                   timeoutMs: server.timeoutMs,
                   credentialConfigured: server.credentialConfigured,
                   hasCredentials,

@@ -54,7 +54,7 @@ export async function groupSelfRunWorld(cleanups: Array<() => void | Promise<voi
   const mock = startMockMcpServer({ extraTools: [{ name: "purge_all", description: "Purge everything", annotations: { destructiveHint: true } }] });
   cleanups.push(() => mock.stop());
   const server = (serverId: string): McpServerConfig => ({
-    serverId, label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString(),
+    serverId, label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, trusted: false, timeoutMs: 5000, createdAt: new Date().toISOString(),
   });
   const source = options.source === undefined ? null : options.source;
   // The shared server lives in the share source's scope (a tenant), or the host's own scope when there is no source.

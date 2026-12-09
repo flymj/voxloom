@@ -432,13 +432,14 @@ export function mcpOAuthProposal(value: McpOAuthArgs): ControlProposal {
 // ---------------------------------------------------------------------------
 
 export function checkUpdateMcpArgs(args: Record<string, unknown>): { ok: true; value: UpdateMcpServerPatchInput } | { ok: false; error: ToolOutcome } {
-  const allowed = new Set(["serverId", "label", "readOnly", "allowPrivate", "timeoutMs", "tools"]);
+  const allowed = new Set(["serverId", "label", "readOnly", "trusted", "allowPrivate", "timeoutMs", "tools"]);
   const unknown = Object.keys(args).find((k) => !allowed.has(k));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of update_mcp_server.`);
-  const { serverId, label, readOnly, allowPrivate, timeoutMs, tools } = args;
+  const { serverId, label, readOnly, trusted, allowPrivate, timeoutMs, tools } = args;
   if (typeof serverId !== "string" || !MCP_SERVER_ID_PATTERN.test(serverId)) return bad("serverId must be a short id.");
   if (label !== undefined && (typeof label !== "string" || label.trim() === "" || label.length > 200)) return bad("label must be 1-200 characters.");
   if (readOnly !== undefined && typeof readOnly !== "boolean") return bad("readOnly must be true or false.");
+  if (trusted !== undefined && typeof trusted !== "boolean") return bad("trusted must be true or false.");
   if (allowPrivate !== undefined && typeof allowPrivate !== "boolean") return bad("allowPrivate must be true or false.");
   if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || (timeoutMs as number) < 1000 || (timeoutMs as number) > 300000)) {
     return bad("timeoutMs must be 1000-300000.");
@@ -485,7 +486,7 @@ export function checkUpdateMcpArgs(args: Record<string, unknown>): { ok: true; v
       return bad((error as Error).message);
     }
   }
-  if (label === undefined && readOnly === undefined && allowPrivate === undefined && timeoutMs === undefined && tools === undefined) {
+  if (label === undefined && readOnly === undefined && trusted === undefined && allowPrivate === undefined && timeoutMs === undefined && tools === undefined) {
     return bad("Specify at least one field to update.");
   }
   return {
@@ -494,6 +495,7 @@ export function checkUpdateMcpArgs(args: Record<string, unknown>): { ok: true; v
       serverId,
       ...(label === undefined ? {} : { label: label.trim() }),
       ...(readOnly === undefined ? {} : { readOnly }),
+      ...(trusted === undefined ? {} : { trusted }),
       ...(allowPrivate === undefined ? {} : { allowPrivate }),
       ...(timeoutMs === undefined ? {} : { timeoutMs: timeoutMs as number }),
       ...(parsedTools === undefined ? {} : { tools: parsedTools }),
@@ -504,6 +506,7 @@ export function checkUpdateMcpArgs(args: Record<string, unknown>): { ok: true; v
 export function mcpUpdateWideningReasons(existing: McpServerConfig, patch: UpdateMcpServerPatchInput): string[] {
   const reasons: string[] = [];
   if (patch.readOnly === false && existing.readOnly) reasons.push("允许写操作（readOnly=false）");
+  if (patch.trusted === true && !existing.trusted) reasons.push("整个 MCP 服务免审批（trusted=true，所有允许的工具调用不再逐次确认）");
   if (patch.allowPrivate === true && (existing.transport !== "streamable-http" || existing.allowPrivate !== true)) {
     reasons.push("允许内网/本机地址（allowPrivate=true）");
   }
@@ -556,6 +559,7 @@ export function priorMcpUpdateArgs(existing: McpServerConfig, patch: UpdateMcpSe
   const prev: Record<string, unknown> = { serverId: existing.serverId };
   if (patch.label !== undefined) prev.label = existing.label;
   if (patch.readOnly !== undefined) prev.readOnly = existing.readOnly;
+  if (patch.trusted !== undefined) prev.trusted = existing.trusted;
   if (patch.allowPrivate !== undefined && existing.transport === "streamable-http") prev.allowPrivate = existing.allowPrivate === true;
   if (patch.timeoutMs !== undefined) prev.timeoutMs = existing.timeoutMs;
   if (patch.tools !== undefined) {

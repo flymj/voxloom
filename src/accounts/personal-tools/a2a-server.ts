@@ -29,6 +29,12 @@ import { checkOutboundUrl } from "./net-policy.ts";
 
 export interface A2aClientIdentity { tokenId: string; userId: string; agents: AgentGrantRef[] }
 export interface A2aPublishedAgent { ownerAccountId: string; view: PersonalAgentView }
+/** What the owner must decide before a parked inbound task can continue. No confirmation codes: those stay owner-private. */
+export interface A2aApprovalNotice {
+  taskId: string;
+  ownerAccountId: string;
+  approvals: Array<{ kind: "mcp_tool" | "personal_action"; tool: string; serverId: string; level: "write" | "high"; argsSummary: string; reason?: "destructive" | "external_send" }>;
+}
 export interface A2aInboundServerOptions {
   /** Public base URL (canonical origin) the Card advertises. */
   origin: string;
@@ -39,6 +45,11 @@ export interface A2aInboundServerOptions {
   authenticate: (request: Request, origin: string) => A2aClientIdentity | null;
   /** The enabled account's published local Agent with this id, if any. */
   publishedAgent: (agentId: string, origin: string) => A2aPublishedAgent | null;
+  /**
+   * Called once per parked task when it first waits for the owner's approval. The exporter surfaces the decision
+   * locally through it; without it the peer only sees AUTH_REQUIRED and nobody knows a task is stuck.
+   */
+  onApprovalNeeded?: (notice: A2aApprovalNotice) => void;
   privateCardOrigin?: string;
   now?: () => number;
   /** How long a publishedAgent lookup is reused (it scans tenant registries). 0 disables the cache. */
@@ -265,6 +276,8 @@ interface FollowContext {
   committed?: Set<string>;
   /** A resumed loop: a request that is "unknown" to the service after a restart will not come back, so it ends the task. */
   adopted?: boolean;
+  /** This process already told the owner what this parked task is waiting for. */
+  approvalNotified?: boolean;
 }
 interface Follower { done: Promise<void>; kick: () => void }
 type Outcome = "terminal" | "parked" | null;
@@ -587,6 +600,7 @@ export class A2aInboundServer {
 
   get service(): PersonalToolsService { return this.#options.service; }
   get store(): A2aInboundStore { return this.#options.store; }
+  notifyApprovalNeeded(notice: A2aApprovalNotice): void { try { this.#options.onApprovalNeeded?.(notice); } catch { /* an observer must not break the wire */ } }
   get now(): number { return this.#now(); }
   get origin(): string { return this.#options.origin; }
   get pollMs(): number { return this.#options.pollMs ?? 300; }
@@ -925,7 +939,7 @@ class Projector implements AgentExecutor {
     switch (event.kind) {
       case "status":
         if (event.code === "running") this.#state(c, TaskState.TASK_STATE_WORKING);
-        else if (event.code === "waiting_approval" || event.code === "waiting_account") this.#state(c, TaskState.TASK_STATE_AUTH_REQUIRED, TEXT.approval);
+        else if (event.code === "waiting_approval" || event.code === "waiting_account") this.#approval(c);
         return null;
       case "stage":
         c.lastState = TaskState.TASK_STATE_WORKING;
@@ -954,7 +968,7 @@ class Projector implements AgentExecutor {
     switch (view.status) {
       case "waiting_for_approval":
       case "waiting_for_account":
-        this.#state(c, TaskState.TASK_STATE_AUTH_REQUIRED, TEXT.approval);
+        this.#approval(c, view);
         return null;
       case "running":
         if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED || c.lastState === TaskState.TASK_STATE_INPUT_REQUIRED) this.#state(c, TaskState.TASK_STATE_WORKING); // answered in the Console: no A2A request saw the reply
@@ -979,6 +993,38 @@ class Projector implements AgentExecutor {
     // SUBMITTED never follows WORKING; INPUT_REQUIRED is reported only by the question event.
     c.lastState = state;
     this.#status(c.sink, c.taskId, c.contextId, state, text === undefined ? undefined : agentMessage(c.taskId, c.contextId, [textPart(text)]));
+  }
+
+  /**
+   * AUTH_REQUIRED with the pending decisions attached (never the owner's confirmation codes), and the owner told
+   * once per parked task. Without the payload the peer cannot show what it is waiting for and the task looks stuck.
+   */
+  #approval(c: FollowContext, known?: PersonalTaskView): void {
+    let view = known;
+    if (view === undefined) {
+      void this.server.service.task(c.userId, c.requestId)
+        .then(v => { this.#approval(c, v); })
+        .catch(() => { this.#approval(c, { approvals: [] } as unknown as PersonalTaskView); });
+      return;
+    }
+    const pending: A2aApprovalNotice["approvals"] = [
+      ...(view.approvals ?? []).filter(a => a.state === "pending").map(a => ({
+        kind: "personal_action" as const, tool: a.actionId, serverId: a.provider, level: "write" as const,
+        argsSummary: `${a.targetSummary} ${a.effectSummary}`.trim(),
+      })),
+      ...(view.mcpApprovals ?? []).filter(a => a.state === "pending").map(a => ({
+        kind: "mcp_tool" as const, tool: a.tool, serverId: a.serverId, level: a.level, argsSummary: a.argsSummary,
+        ...(a.reason === undefined ? {} : { reason: a.reason }),
+      })),
+    ];
+    if (c.approvalNotified !== true && pending.length > 0) {
+      c.approvalNotified = true;
+      this.server.notifyApprovalNeeded({ taskId: c.taskId, ownerAccountId: c.userId, approvals: pending });
+    }
+    if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED) return;
+    c.lastState = TaskState.TASK_STATE_AUTH_REQUIRED;
+    this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_AUTH_REQUIRED,
+      agentMessage(c.taskId, c.contextId, [textPart(TEXT.approval), dataPart({ kind: "approval_required", approvals: pending })]));
   }
 
   #artifact(c: FollowContext, outputId: string, text: string, committed: Set<string>): void {

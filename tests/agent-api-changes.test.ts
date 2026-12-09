@@ -157,6 +157,25 @@ test("a control-plane proposal becomes a pending change and approving re-execute
   expect(late.body.change.state).toBe("stale");
 });
 
+test("the MCP catalog projects trusted; enabling it waits for the owner, disabling is direct", async () => {
+  const f = await setup();
+  const added = (await change(f, "add_mcp_server", mcp("srv-trust"))).body.change;
+  expect((await decide(f, added.changeId, added.digest)).body.change.state).toBe("applied");
+  const listed = (await f.api(f.token, "GET", "/mcp-servers")).body.servers.find((s: { serverId: string }) => s.serverId === "srv-trust");
+  expect(listed).toMatchObject({ serverId: "srv-trust", readOnly: false, trusted: false });
+  const enabling = await change(f, "update_mcp_server", { serverId: "srv-trust", trusted: true });
+  expect(enabling.status).toBe(201);
+  const c = enabling.body.change;
+  expect(c).toMatchObject({ tool: "update_mcp_server", tier: "confirm", state: "pending" });
+  expect(JSON.stringify(c.items)).toContain("免审批");
+  expect((await f.api(f.token, "GET", "/mcp-servers")).body.servers.find((s: { serverId: string }) => s.serverId === "srv-trust").trusted).toBe(false);
+  expect((await decide(f, c.changeId, c.digest)).body.change).toMatchObject({ state: "applied" });
+  expect((await f.api(f.token, "GET", "/mcp-servers")).body.servers.find((s: { serverId: string }) => s.serverId === "srv-trust").trusted).toBe(true);
+  const disabling = await change(f, "update_mcp_server", { serverId: "srv-trust", trusted: false });
+  expect(disabling.body.change).toMatchObject({ tier: "direct", state: "applied" });
+  expect((await f.api(f.token, "GET", "/mcp-servers")).body.servers.find((s: { serverId: string }) => s.serverId === "srv-trust").trusted).toBe(false);
+});
+
 test("presets, ownership and the catalog scope: usage key, other account, MCP-only and read tools, operator tools", async () => {
   const f = await setup();
   const usage = await (await f.cookieCall(f.alice, "/api/auth/v1/tokens", "POST", { scope: "mcp", preset: "usage" })).json() as { token: string };

@@ -200,6 +200,7 @@ const mcpServerCommonShape = {
   label: z.string().trim().min(1).max(200),
   timeoutMs: z.number().int().min(1_000).max(300_000).default(DEFAULT_MCP_TIMEOUT_MS),
   readOnly: z.boolean().default(true),
+  trusted: z.boolean().optional().default(false),
   tools: z
     .object({
       allow: mcpToolPatternsSchema.optional(),
@@ -261,6 +262,9 @@ const mcpServerSchema = z
     z.discriminatedUnion("transport", [mcpStreamableHttpServerSchema, mcpStdioServerSchema]),
   )
   .superRefine((server, context) => {
+    if (server.trusted && server.readOnly) {
+      context.addIssue({ code: "custom", message: "a trusted MCP server requires readOnly=false" });
+    }
     if (server.transport === "stdio") {
       const secrets = new Set(server.secretEnvNames ?? []);
       for (const name of Object.keys(server.env ?? {})) {
@@ -303,6 +307,7 @@ function knowledgeSourceAsMcpServer(source: KnowledgeSourceSetting, createdAt: s
     auth: { kind: "bearer" },
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
     readOnly: true,
+    trusted: false,
     profile: "knowloom",
     migratedFrom: "knowledgeSources",
     createdAt,
