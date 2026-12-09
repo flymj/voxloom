@@ -549,7 +549,7 @@ test.skipIf(!featureEnabled("a2a"))("symmetric dual-peer A2A flow: preview, secr
   expect(gatewayTexts.length).toBeGreaterThan(0);
 }, 120_000);
 
-test("direct kind: a2a chat preserves remoteContextId across turns and bridges input-required reply + cancel over pinned TLS", async () => {
+test("direct kind: a2a chat preserves context, resumes after remote approval or input, and cancels over pinned TLS", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-a2a-direct-peer-")));
   tempDirs.push(dir);
   const { cert, key, pin } = makeSelfSignedCert(dir);
@@ -557,6 +557,7 @@ test("direct kind: a2a chat preserves remoteContextId across turns and bridges i
   const receivedContexts: string[] = [];
   const cancelledIds: string[] = [];
   const holding = new Map<string, () => void>();
+  let approveRemote!: () => Promise<void>;
   let markHoldStarted!: () => void;
   const holdStarted = new Promise<void>(resolve => { markHoldStarted = resolve; });
   class DirectPeerExecutor implements AgentExecutor {
@@ -594,6 +595,19 @@ test("direct kind: a2a chat preserves remoteContextId across turns and bridges i
 
       if (text.startsWith("ASK")) {
         bus.publish(status(TaskState.TASK_STATE_INPUT_REQUIRED, "Need clarification?"));
+        bus.finished();
+        return;
+      }
+      if (text === "APPROVE remotely") {
+        const callContext = defaultServerCallContextBuilder({ headers: {}, extensions: undefined, user: undefined });
+        approveRemote = async () => {
+          const task = await store.load(ctx.taskId, callContext);
+          expect(task?.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+          const completed = status(TaskState.TASK_STATE_COMPLETED, "Approved on the remote peer");
+          if (completed.kind !== "statusUpdate") throw new Error("expected status update");
+          await store.save({ ...task!, status: completed.data.status }, callContext);
+        };
+        bus.publish(status(TaskState.TASK_STATE_AUTH_REQUIRED, "Waiting for the remote owner"));
         bus.finished();
         return;
       }
@@ -727,6 +741,21 @@ test("direct kind: a2a chat preserves remoteContextId across turns and bridges i
     expect(askView.question).toBe("Need clarification?");
     await client.reply(askRun.run.taskId, { expectedRevision: askView.revision, message: "clarified answer" });
     expect(await askRun.text()).toContain("clarified answer");
+
+    // Remote approval resumes the same task without sending another message.
+    const sendsBeforeApproval = receivedContexts.length;
+    const approvalRun = await run(client, { agent: ref, input: "APPROVE remotely" }, { signal: AbortSignal.timeout(8_000) });
+    const approvalTaskId = approvalRun.run.taskId;
+    let approvalView = await client.getRun(approvalTaskId);
+    for (let i = 0; i < 60 && ["queued", "running"].includes(approvalView.status); i++) {
+      await Bun.sleep(25);
+      approvalView = await client.getRun(approvalTaskId);
+    }
+    expect(approvalView.status).toBe("waiting_for_approval");
+    await approveRemote();
+    expect(await approvalRun.text()).toBe("Approved on the remote peer");
+    expect((await client.getRun(approvalTaskId)).status).toBe("completed");
+    expect(receivedContexts.length).toBe(sendsBeforeApproval + 1);
 
     // Cancel running A2A task propagates cancelTask to peer.
     const holdRun = await run(client, { agent: ref, input: "HOLD wait" });
