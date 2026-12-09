@@ -4,7 +4,7 @@
 export const API_BASE_PATH = "/api/agent/v1";
 export const API_MAJOR = 1;
 /** The contract revision this SDK was written against; a server may report a higher or lower one. */
-export const API_REVISION = 4;
+export const API_REVISION = 5;
 
 /** Closed error code set of v1: removing or renaming one needs v2, additions bump the revision. */
 export const ERROR_CODES = [
@@ -17,7 +17,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal", "user.steer", "peer.reply"] as const;
 export const SSE_EVENT_NAMES = { run: "run", error: "error" } as const;
 /** Account event stream (`GET /events`, `capabilities.accountEvents`): frame types, as the server's contract lists them. */
-export const ACCOUNT_EVENT_TYPES = ["agent.changed", "change.pending", "change.settled", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"] as const;
+export const ACCOUNT_EVENT_TYPES = ["a2a.approval", "agent.changed", "change.pending", "change.settled", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"] as const;
 export const ACCOUNT_EVENT_CONTROL_TYPES = ["ready", "reset"] as const;
 /** Conversation ids: the server refuses anything else with invalid_request. */
 export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;

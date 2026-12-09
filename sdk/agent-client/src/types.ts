@@ -402,6 +402,8 @@ export interface EngineIdentityInfo {
  */
 export type AccountEvent =
   | { type: "agent.changed"; seq: number; at: number; ownerAccountId: string; agentId: string; /** The new revision; null when the Agent is gone from the caller's Agent list (deleted, disabled or no longer granted). */ revision: number | null }
+  /** An inbound A2A task parked waiting for the owner's approval; decide it in the Console. `approvals` never carries confirmation codes. */
+  | { type: "a2a.approval"; seq: number; at: number; taskId: string; ownerAccountId: string; approvals: Array<{ kind: "mcp_tool" | "personal_action"; tool: string; serverId: string; level: "write" | "high"; argsSummary: string; reason?: "destructive" | "external_send" }> }
   | { type: "models.changed"; seq: number; at: number }
   | { type: "group.changed"; seq: number; at: number; groupId: string }
   | { type: "group.activity"; seq: number; at: number; groupId: string; /** The group's own sequence of the logged event (`seq` is the account cursor). */ groupSeq: number }
@@ -1142,6 +1144,7 @@ export interface McpServerSummary {
   transport: "streamable-http" | "stdio";
   authKind: "none" | "bearer" | "headers" | "oauth";
   readOnly: boolean;
+  trusted: boolean;
   timeoutMs: number;
   credentialConfigured: boolean;
   hasCredentials: boolean;

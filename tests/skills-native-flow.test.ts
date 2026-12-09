@@ -461,6 +461,7 @@ describe("Agent API native Skills & MCP endpoints + Vivarium library target", ()
       transport: "streamable-http",
       authKind: "bearer",
       readOnly: true,
+      trusted: false,
       timeoutMs: 15000,
       credentialConfigured: true,
       hasCredentials: true,

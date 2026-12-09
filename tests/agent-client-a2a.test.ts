@@ -389,3 +389,48 @@ test("the SDK's context renderer equals the server's, including backtick fences"
   for (const [input, context] of cases) expect(renderRunInput(input, context)).toBe(serverRender(input, context));
   expect(renderRunInput("x", [{ kind: "note", label: "n", text: "a ``` b" }])).toContain("````\na ``` b\n````");
 });
+
+// ================================================================ AUTH_REQUIRED payload
+test("AUTH_REQUIRED carries the pending decisions: status event with approvals, view approvals read-only, no confirmation codes", async () => {
+  const notice = [
+    { kind: "mcp_tool", tool: "send_message", serverId: "dingtalk", level: "write", argsSummary: "group=研发群 text=hello", reason: "external_send" },
+    { kind: "personal_action", tool: "a1", serverId: "personal", level: "write", argsSummary: "create_mr repo=x" },
+  ];
+  const authMsg = { messageId: "auth-1", role: "ROLE_AGENT", parts: [{ text: "等待所有者在 Console 中确认" }, { data: { kind: "approval_required", approvals: notice } }] };
+  const parked = task("TASK_STATE_AUTH_REQUIRED", {}, { message: authMsg });
+  const p = peer({ streaming: false, rpc: (_c, id) => result(id, parked) });
+  const view = await p.backend.getRun("t1");
+  expect(view.status).toBe("waiting_for_approval");
+  expect(view.approvals).toHaveLength(2);
+  expect(view.approvals[0]).toMatchObject({ state: "pending", targetSummary: "dingtalk · send_message", effectSummary: "group=研发群 text=hello" });
+  expect(view.approvals[1]).toMatchObject({ state: "pending", targetSummary: "a1", effectSummary: "create_mr repo=x" });
+  expect(JSON.stringify(view.approvals)).not.toContain("\"code\"");
+  const events: unknown[] = [];
+  const controller = new AbortController();
+  try {
+    for await (const { event } of p.backend.events("t1", { signal: controller.signal })) {
+      events.push(event);
+      if (Array.isArray((event as { approvals?: unknown }).approvals)) controller.abort();
+    }
+  } catch (error) { expect((error as Error).name).toBe("AbortError"); }
+  expect(events[0]).toMatchObject({ kind: "status", code: "waiting_for_approval" });
+  const carrier = events.find(event => Array.isArray((event as { approvals?: unknown }).approvals));
+  expect(carrier).toBeDefined();
+  expect((carrier as { approvals: unknown[] }).approvals).toHaveLength(2);
+  expect(JSON.stringify(events)).toContain("等待所有者在 Console 中确认");
+  expect(JSON.stringify(events)).not.toContain("confirmation");
+});
+
+test("a bare AUTH_REQUIRED without payload still maps to waiting_for_approval with empty approvals", async () => {
+  const p = peer({ streaming: false, rpc: (_c, id) => result(id, task("TASK_STATE_AUTH_REQUIRED")) });
+  expect(await p.backend.getRun("t1")).toMatchObject({ status: "waiting_for_approval", approvals: [] });
+  const controller = new AbortController();
+  const seen: unknown[] = [];
+  try {
+    for await (const { event } of p.backend.events("t1", { signal: controller.signal })) {
+      seen.push(event);
+      if (seen.length >= 1) controller.abort();
+    }
+  } catch (error) { expect((error as Error).name).toBe("AbortError"); }
+  expect(seen).toEqual([{ kind: "status", code: "waiting_for_approval" }]);
+});

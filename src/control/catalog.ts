@@ -237,10 +237,10 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "start_mcp_oauth", description: "Start a localhost PKCE OAuth browser authorization flow for an already-added OAuth MCP server and return the HTTPS authorizationUrl for the owner to open.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
-  { name: "update_mcp_server", description: "Update an existing MCP server's label, timeoutMs, readOnly, allowPrivate, or tools policy (allow, deny, confirm, levels). Widening permissions (readOnly=false, allowPrivate=true, widening tools) waits for the owner's confirmation; narrowing or renaming is direct and undoable.", inputSchema: { type: "object", properties: {
+  { name: "update_mcp_server", description: "Update an existing MCP server's label, timeoutMs, readOnly, trusted, allowPrivate, or tools policy (allow, deny, confirm, levels). trusted=true runs every allowed tool without per-call confirmation (requires readOnly=false). Widening permissions (readOnly=false, trusted=true, allowPrivate=true, widening tools) waits for the owner's confirmation; narrowing or renaming is direct and undoable.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
-    readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
+    readOnly: { type: "boolean" }, trusted: { type: "boolean" }, allowPrivate: { type: "boolean" },
     timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
     tools: { type: ["object", "null"], properties: {
       allow: { type: ["array", "null"], maxItems: 128, items: { type: "string", minLength: 1, maxLength: 128 } },

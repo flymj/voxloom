@@ -84,6 +84,28 @@ export function errorFromStatus(status: number): AgentApiError {
 
 export interface ProjectedEvent { event: RunEvent }
 
+/** One pending decision of an AUTH_REQUIRED status message, as the peer's owner must decide it. Never a confirmation code. */
+export interface A2aPendingApproval { kind: "mcp_tool" | "personal_action"; tool: string; serverId: string; level: "write" | "high"; argsSummary: string; reason?: "destructive" | "external_send" }
+
+/** The `approval_required` data part of an AUTH_REQUIRED message: the pending decisions, bounded and whitelisted. */
+export function approvalsOfParts(parts: readonly A2aPart[] | undefined): A2aPendingApproval[] {
+  const data = dataOfParts(parts);
+  if (data.kind !== "approval_required" || !Array.isArray(data.approvals)) return [];
+  const out: A2aPendingApproval[] = [];
+  for (const raw of data.approvals.slice(0, 32)) {
+    if (!isRecord(raw)) continue;
+    const kind = raw.kind === "mcp_tool" || raw.kind === "personal_action" ? raw.kind : null;
+    const tool = typeof raw.tool === "string" ? raw.tool.slice(0, 200) : "";
+    const serverId = typeof raw.serverId === "string" ? raw.serverId.slice(0, 200) : "";
+    if (kind === null || tool === "" || serverId === "") continue;
+    const level = raw.level === "high" ? "high" : "write";
+    const argsSummary = typeof raw.argsSummary === "string" ? raw.argsSummary.slice(0, 2_000) : "";
+    const reason = raw.reason === "destructive" || raw.reason === "external_send" ? raw.reason : undefined;
+    out.push({ kind, tool, serverId, level, argsSummary, ...(reason === undefined ? {} : { reason }) });
+  }
+  return out;
+}
+
 /**
  * Turns task snapshots and stream frames into neutral run events, de-duplicating against everything it has already
  * produced, so feeding it the same snapshot again (or a re-subscribed stream) adds nothing. Order within one feed:
@@ -133,6 +155,10 @@ export function createProjector() {
         const text = textOfParts(message.parts);
         const data = dataOfParts(message.parts);
         if (state === "TASK_STATE_INPUT_REQUIRED") { if (text !== "") out.push({ kind: "question", text }); }
+        else if (state === "TASK_STATE_AUTH_REQUIRED") {
+          const approvals = approvalsOfParts(message.parts);
+          if (text !== "" || approvals.length > 0) out.push({ kind: "status", code: "waiting_for_approval", ...(text === "" ? {} : { text }), ...(approvals.length === 0 ? {} : { approvals }) });
+        }
         else if (state === "TASK_STATE_WORKING" || state === "TASK_STATE_SUBMITTED") {
           if (typeof data.stage === "string") out.push({ kind: "stage", code: data.stage });
           else out.push(...commit(typeof message.messageId === "string" && message.messageId !== "" ? message.messageId : `progress-${seenMessages.size + anonymous.size}`, text, true));

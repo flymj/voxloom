@@ -616,7 +616,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         const updated = service.updateMcpServerSettings(principal.userId, checked.value);
         return ok({
           serverId: updated.serverId, label: updated.label, transport: updated.transport,
-          readOnly: updated.readOnly, timeoutMs: updated.timeoutMs, tools: updated.tools ?? null,
+          readOnly: updated.readOnly, trusted: updated.trusted, timeoutMs: updated.timeoutMs, tools: updated.tools ?? null,
         });
       }
       case "add_mcp_server": {

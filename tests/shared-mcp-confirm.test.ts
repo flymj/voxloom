@@ -189,7 +189,7 @@ test("reply parsing strips a leading @mention, including one with spaces in the 
 
 const server = (): McpServerConfig => ({
   serverId: "crm", label: "CRM", url: "https://crm.example.test/mcp", transport: "streamable-http" as const,
-  auth: { kind: "bearer" as const }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString(),
+  auth: { kind: "bearer" as const }, readOnly: false, trusted: false, timeoutMs: 5000, createdAt: new Date().toISOString(),
 });
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: false, tools: [{ name: "submit", tier: "write" as const }] }] };
 

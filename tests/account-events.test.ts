@@ -33,6 +33,18 @@ test("an account never sees another account's events", () => {
   expect(seen).toHaveLength(1);
 });
 
+test("a parked inbound task's approval reaches the owner as a management-only a2a.approval event", () => {
+  const hub = new AccountEventHub();
+  const usage = (type: string): boolean => !(ACCOUNT_EVENTS.managementOnly as readonly string[]).includes(type);
+  const live: AccountEvent[] = [];
+  hub.subscribe("owner", null, usage, event => live.push(event));
+  hub.publish("owner", { type: "a2a.approval", taskId: "t1", ownerAccountId: "owner", approvals: [{ kind: "mcp_tool", tool: "docs_write", serverId: "docs", level: "write", argsSummary: "path=notes.md" }] });
+  expect(live).toEqual([]);
+  const replay = hub.subscribe("owner", hub.head("owner") - 1, any, () => {}).initial;
+  expect(replay.map(event => event.type)).toContain("a2a.approval");
+  expect(replay.find(event => event.type === "a2a.approval")).toMatchObject({ taskId: "t1", ownerAccountId: "owner" });
+  expect((ACCOUNT_EVENTS.eventTypes as readonly string[])).toContain("a2a.approval");
+});
 test("a cursor older than the ring, from the future or from another process gets one reset and no replay", () => {
   let now = 1_000_000;
   const hub = new AccountEventHub(() => now);

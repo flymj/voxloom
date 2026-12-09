@@ -34,7 +34,7 @@ test("the contract describes group chat and its reasons carried in details.toolC
   expect(contract.groups.conversationPattern).toBe("^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$");
 });
 
-test("the revision 4 contract lists the closed error set and owner routes", () => {
+test("the revision 5 contract lists the closed error set and owner routes", () => {
   const contract = buildAgentApiContract();
   expect(contract.errors.map(item => item.code)).toEqual([
     "confirmation_mismatch", "confirmation_required", "conversation_busy", "events_expired", "idempotency_conflict", "internal_error", "invalid_request", "method_not_allowed", "not_found",
@@ -43,7 +43,11 @@ test("the revision 4 contract lists the closed error set and owner routes", () =
   expect(contract.routes.filter(route => !route.auth).map(route => route.path)).toEqual(["/meta"]);
   expect(contract.runViewKeys).toContain("taskId");
   expect(contract.runViewKeys).toContain("conversation");
-  expect(contract.revision).toBe(4);
+  expect(contract.revision).toBe(5);
+  // Revision 5: an inbound A2A task parked for approval is announced to the owner as a management-only event.
+  expect(contract.accountEvents.eventTypes).toContain("a2a.approval");
+  expect(contract.accountEvents.managementOnly).toContain("a2a.approval");
+  expect(contract.accountEvents.keys["a2a.approval"]).toEqual(["approvals", "ownerAccountId", "taskId"]);
   expect(contract.capabilities.management).toBe(true);
   // V2: Changes and owner-door host approvals ride on revision 4 with no new error code.
   expect(contract.capabilities).toMatchObject({ changes: true, hostApprovals: true });

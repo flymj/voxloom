@@ -151,11 +151,13 @@ async function fixture() {
     "vlu_token-none": { tokenId: "tok-none", userId: USER, agents: [] },
   };
   let server: A2aInboundServer | null = null;
+  const approvalNotices: Array<{ taskId: string; ownerAccountId: string; approvals: Array<{ kind: string; tool: string; serverId: string; level: string; argsSummary: string }> }> = [];
   const makeServer = (base: string) => new A2aInboundServer({
     origin: base, service, store: service.a2aInbound(), publishedTtlMs: 0, pollMs: 40, watchMs: 100,
     authenticate: request => tokens[/^Bearer (\S+)$/u.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""] ?? null,
     resolveAgent: () => view(),
     publishedAgent: id => id === agent.agentId && published.value ? { ownerAccountId: USER, view: view() } : null,
+    onApprovalNeeded: notice => { approvalNotices.push(notice); },
   });
   const http = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, fetch: async request => (await server!.handle(request)) ?? new Response("nope", { status: 404 }) });
   cleanups.push(() => http.stop(true));
@@ -191,7 +193,7 @@ async function fixture() {
     throw new Error("timeout: " + (await service.task(USER, id)).status);
   };
   const inbound = service.a2aInbound();
-  return { service, side, agent, scripts, hold, seen, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens, restart };
+  return { service, side, agent, scripts, hold, seen, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens, restart, approvalNotices };
 }
 
 const kindOf = (ev: StreamResponse): string => {
@@ -740,4 +742,35 @@ test("27 the same first messageId sent concurrently: one task, one personal task
   expect(b.id).toBe(a.id);
   expect(f.inbound.listForToken("tok-a", { limit: 50 })).toHaveLength(1);
   expect((await f.service.tasks(USER, 50)).length).toBe(1);
+}, 60_000);
+
+test("28 an approval parked task announces what is pending: owner notice + approval data on the AUTH_REQUIRED status", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  let approved = false;
+  let authStatus: StreamResponse | undefined;
+  let id = "";
+  for await (const ev of client.sendMessageStream(f.request(f.message("MARK-8 write something")))) {
+    if (ev.payload?.$case === "task") id = ev.payload.value.id;
+    if (!approved && kindOf(ev) === "status:TASK_STATE_AUTH_REQUIRED") {
+      approved = true;
+      authStatus = ev;
+      const requestId = f.inbound.get(id)!.requestId!;
+      const waiting = await f.until(requestId, v => v.status === "waiting_for_approval" && v.approvals.some(a => a.state === "pending"));
+      const decision = waiting.approvals.find(a => a.state === "pending")!;
+      await f.service.decideApproval(USER, requestId, decision.approvalId, decision.revision, "approve");
+    }
+  }
+  expect(approved).toBe(true);
+  expect(f.approvalNotices.length).toBe(1);
+  expect(f.approvalNotices[0]).toMatchObject({ ownerAccountId: USER, taskId: id });
+  expect(f.approvalNotices[0]!.approvals.length).toBeGreaterThanOrEqual(1);
+  const status = authStatus?.payload?.$case === "statusUpdate" ? authStatus.payload.value.status : undefined;
+  const data = (status?.message?.parts ?? []).find(p => p.content?.$case === "data")?.content;
+  expect(data?.$case).toBe("data");
+  const payload = data?.$case === "data" ? data.value as { kind?: string; approvals?: unknown[] } : {};
+  expect(payload.kind).toBe("approval_required");
+  expect(Array.isArray(payload.approvals)).toBe(true);
+  expect((payload.approvals as unknown[]).length).toBeGreaterThanOrEqual(1);
+  expect(JSON.stringify(payload)).not.toContain("code");
 }, 60_000);

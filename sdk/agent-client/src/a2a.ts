@@ -1,13 +1,13 @@
 import { renderRunInput } from "./context-render.ts";
 import { AgentApiError } from "./errors.ts";
-import { createProjector, errorFromRpc, errorFromStatus, isRecord, runStatusOf, stateName, textOfParts } from "./a2a-wire.ts";
+import { approvalsOfParts, createProjector, errorFromRpc, errorFromStatus, isRecord, runStatusOf, stateName, textOfParts } from "./a2a-wire.ts";
 import type { A2aTask } from "./a2a-wire.ts";
 import { readSse } from "./sse.ts";
 import type { AgentBackend, AgentInfo, ConversationHistory, EventsOptions, LoggedRunEvent, Meta, PublicAgentProfile, RunEvent, RunView, StartRunInput } from "./types.ts";
 import { abortError, sleep } from "./util.ts";
 
 // An A2A peer (JSON-RPC over HTTP + SSE, protocol 1.0) as an AgentBackend, at A2A's capability level: committed bodies
-// only (no token deltas), questions through INPUT_REQUIRED, no approvals, files or bundles. The entry is `@voxloom/agent-client/a2a`.
+// only (no token deltas), questions through INPUT_REQUIRED, approvals shown but decided by the peer's owner (never here), no files or bundles. The entry is `@voxloom/agent-client/a2a`.
 
 export { renderRunInput } from "./context-render.ts";
 
@@ -189,6 +189,14 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
     if (note.input === "") note.input = inputOf(task);
     const artifacts = (task.artifacts ?? []).map(item => textOfParts(item.parts)).filter(text => text !== "");
     const resultText = artifacts.at(-1) ?? (state === "TASK_STATE_COMPLETED" ? textOfParts(message?.parts) : "");
+    // AUTH_REQUIRED: the peer's owner decides; the items are shown read-only (no approvalId can decide them here).
+    const approvals = state === "TASK_STATE_AUTH_REQUIRED"
+      ? approvalsOfParts(message?.parts).map((item, index) => ({
+          approvalId: `a2a:${task.id}:${index}`, state: "pending",
+          targetSummary: item.kind === "mcp_tool" ? `${item.serverId} · ${item.tool}` : item.tool,
+          effectSummary: item.argsSummary,
+        }))
+      : [];
     return {
       taskId: task.id, status: runStatusOf(state), revision: note.revision,
       title: note.input.slice(0, 80), input: note.input,
@@ -197,7 +205,7 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
       question: state === "TASK_STATE_INPUT_REQUIRED" ? textOfParts(message?.parts) || null : null,
       result: state === "TASK_STATE_COMPLETED" ? { text: resultText, completedAt: stamp(task.status?.timestamp, Date.now()) } : null,
       attention: null, attentionSource: null, team: null, collaboration: null,
-      approvals: [], selfApprovals: [], mcpApprovals: [], cancellationRequested: false,
+      approvals, selfApprovals: [], mcpApprovals: [], cancellationRequested: false,
       conversation: note.conversation,
     };
   }

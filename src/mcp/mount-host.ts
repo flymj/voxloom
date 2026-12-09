@@ -219,7 +219,7 @@ export function createMcpMountHost(options: {
     try {
       const handle = await pending;
       webConfigs.set(owner, { serverId: WEB_ACCESS_SERVER_NAME, label: "网页搜索与读取", url: handle.url,
-        transport: "streamable-http", auth: { kind: "none" }, timeoutMs: 30000, readOnly: true,
+        transport: "streamable-http", auth: { kind: "none" }, timeoutMs: 30000, readOnly: true, trusted: false,
         tools: { allow: ["web_search", "web_fetch"] }, createdAt: new Date().toISOString() });
     } catch (error) { webServers.delete(owner); throw error; }
   };

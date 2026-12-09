@@ -55,6 +55,7 @@ test("reading a legacy settings file exposes the sources as knowloom-profile MCP
     auth: { kind: "bearer" },
     timeoutMs: 30_000,
     readOnly: true,
+    trusted: false,
     profile: "knowloom",
     migratedFrom: "knowledgeSources",
     createdAt: expect.any(String),
