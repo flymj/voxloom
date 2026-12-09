@@ -345,12 +345,16 @@ export class A2aDirectRunner {
       entry.streaming = card?.capabilities?.streaming === true;
       const request = { tenant: "", message, configuration: undefined, metadata: undefined };
       if (entry.streaming) {
-        const iterator = entry.client.sendMessageStream(request, { signal })[Symbol.asyncIterator]();
-        for (;;) {
-          const next = await iterator.next();
-          if (next.done === true || entry.done || signal.aborted) break;
-          await this.#applyEvent(entry, next.value);
+        const streamAbort = new AbortController();
+        const stream = entry.client.sendMessageStream(request, { signal: AbortSignal.any([signal, streamAbort.signal]) });
+        for await (const event of stream) {
+          if (entry.done || signal.aborted) return;
+          await this.#applyEvent(entry, event);
           if (entry.done || entry.waiting) return;
+          if (this.#store.get(entry.requestId)?.state === "waiting_for_approval") {
+            streamAbort.abort();
+            break;
+          }
         }
         if (!entry.done && !entry.waiting && !signal.aborted && entry.taskId !== null) {
           await this.#poll(entry);
@@ -479,6 +483,10 @@ export class A2aDirectRunner {
     switch (state) {
       case TaskState.TASK_STATE_SUBMITTED:
       case TaskState.TASK_STATE_WORKING: {
+        if (this.#store.get(entry.requestId)?.state === "waiting_for_approval") {
+          this.#store.setState(entry.requestId, "running", { now: this.#now() });
+          await this.#emit(entry, { kind: "status", code: "running" });
+        }
         const stage = typeof data.stage === "string" && (STAGE_CODES as readonly string[]).includes(data.stage)
           ? data.stage as StageCode : null;
         if (stage !== null && stage !== entry.lastStage) {
@@ -499,7 +507,11 @@ export class A2aDirectRunner {
         return;
       }
       case TaskState.TASK_STATE_AUTH_REQUIRED:
-        await this.#finish(entry, "failed", null, "remote_auth_required");
+        // Unlike a question, approval is resolved on the remote peer, so keep following the task.
+        if (this.#store.get(entry.requestId)?.state !== "waiting_for_approval") {
+          this.#store.setState(entry.requestId, "waiting_for_approval", { now: this.#now() });
+          await this.#emit(entry, { kind: "status", code: "waiting_approval" });
+        }
         return;
       case TaskState.TASK_STATE_COMPLETED: {
         const joined = this.#joinedArtifacts(entry);
