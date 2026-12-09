@@ -90,6 +90,7 @@ export interface AgentApiMcpServerSummary {
   transport: "streamable-http" | "stdio";
   authKind: "none" | "bearer" | "headers" | "oauth";
   readOnly: boolean;
+  trusted: boolean;
   timeoutMs: number;
   credentialConfigured: boolean;
   hasCredentials: boolean;
