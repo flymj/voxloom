@@ -163,7 +163,7 @@ for (const changed of [true, false]) test(changed ? "resume refreshes remote MCP
   const options = { extraTools: [{ name: "get_quote", annotations: { readOnlyHint: true, destructiveHint: false } }] };
   const mock = startMockMcpServer(options); cleanups.push(() => mock.stop());
   const tenant = prepareAccountTenant(world.paths, SOURCE);
-  const config: McpServerConfig = { serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() };
+  const config: McpServerConfig = { serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, trusted: false, timeoutMs: 5000, createdAt: new Date().toISOString() };
   writeSettings(tenant.paths, { mcpServers: [config] }); CredentialStore.open(tenant.paths.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
   const mount = createMcpMountHost({ paths: world.paths, credentials: CredentialStore.open(world.paths.credentialsFile) }); cleanups.push(() => mount.close());
   let live = true, dispatches = 0, pinChecks = 0;
@@ -238,7 +238,7 @@ test("shared MCP reaches the real mount, requires owner approval for writes, and
   const world = await sharedPluginWorld(cleanups);
   const mock = startMockMcpServer(); cleanups.push(() => mock.stop());
   const tenant = prepareAccountTenant(world.paths, SOURCE);
-  const config: McpServerConfig = { serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() };
+  const config: McpServerConfig = { serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, trusted: false, timeoutMs: 5000, createdAt: new Date().toISOString() };
   writeSettings(tenant.paths, { mcpServers: [config] });
   CredentialStore.open(tenant.paths.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
   const host = createMcpMountHost({ paths: world.paths, credentials: CredentialStore.open(world.paths.credentialsFile) });
