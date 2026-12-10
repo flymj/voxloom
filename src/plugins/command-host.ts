@@ -81,7 +81,7 @@ interface PrivateLaunch {
     cleanup(): Promise<void>;
     armed: boolean;
     consumed: boolean;
-    verifyNative?: () => void;
+    verifyNative?: () => void | Promise<void>;
     saturated?: boolean;
     intent?: PersonalProcessIntent;
     result?: PersonalProcessOutcome;
@@ -176,7 +176,7 @@ export class PluginCommandHost {
             if (!principal || !request.identity || principal.organizationId !== request.identity.organizationId || principal.subjectId !== request.identity.subjectId)
                 throw Error('plugin_launch_refused');
         }
-        const native=prepareBoundNativeDwsLaunch(this.store,request,provider,policy);
+        const native=await prepareBoundNativeDwsLaunch(this.store,request,provider,policy);
         if (native) {
             // Only a private, claim-bound execution ticket leaves preparation. Native HOME and
             // executable never enter plugin adapters, runtime command previews or credential scans.
@@ -290,7 +290,12 @@ export class PluginCommandHost {
         try {
             this.#assert(state.request);
             this.#registry.resolveDependencies(state.request.selection);
-            state.verifyNative?.();
+            const verified=state.verifyNative?.();
+            if(verified) {
+                await verified;
+                this.#assert(state.request);
+                this.#registry.resolveDependencies(state.request.selection);
+            }
             intent = arm();
             state.intent = intent;
             state.armed = true;

@@ -1,6 +1,7 @@
 import {dwsConnections,dwsSlotForIdentity} from '../dws-connections.ts';
 import {mayReadTwinContext} from './passive-observation.ts';
 import {makeAgentDuties,type AgentDuties} from './agent-duties.ts';
+import {createDwsRecovery} from './dws-recovery.ts';
 import type {PersonalControlStore} from '../control-store.ts';
 import {fail} from '../control-validation.ts';
 import {TwinInstanceService} from './instance-service.ts';
@@ -187,14 +188,17 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
  let stopping=false,stopPromise:Promise<void>|null=null;const jobs=new Set<Promise<unknown>>();
  const track=<T>(work:()=>Promise<T>):Promise<T>=>{if(stopping)return Promise.reject(Error('twin_instance_host_stopped'));const job=Promise.resolve().then(work);jobs.add(job);void job.then(()=>jobs.delete(job),()=>jobs.delete(job));return job;};
  const agentDuties=makeAgentDuties(instances,service,owner=>dwsConnections(control,owner),authorizeUpdateGroup,authorizeSaveConfig);
+ const recovery=createDwsRecovery(control);
  return {
   agentDuties:(...args)=>track(async()=>{
    args[3](); // Ownership is checked before touching the OS profile list, and checked again after discovery.
    // A user returning from DWS login must be able to refresh a previously incomplete
    // directory immediately. Successful listings keep the ordinary shared, short cache.
-   const retryDirectory = args[2].kind === "list" && control.nativeDwsCatalogIncomplete(args[0]);
+   const [owner,agent,action,assertOwner]=args;
+   if(action.kind==='diagnose'||action.kind==='login'||action.kind==='loginStatus'||action.kind==='cancelLogin')return recovery.run(owner,agent,action,assertOwner);
+   const retryDirectory = action.kind === "list" && (action.refresh || control.nativeDwsCatalogIncomplete(owner));
    await control.refreshNativeDwsProfiles(args[0],retryDirectory ? 0 : 30_000);
-   const result=await agentDuties(...args);
+   const result=await agentDuties(owner,agent,action,assertOwner);
    if(result.kind!=="list" || !control.nativeDwsCatalogIncomplete(args[0]))return result;
    const unavailable=control.nativeDwsUnavailableOrganizations(args[0]);
    return {...result,organizationCatalogIncomplete:true as const,...(unavailable.length?{unavailableOrganizations:unavailable}:{})};
@@ -203,7 +207,7 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
   saveConfig:(owner,id,input)=>track(()=>saveConfig(owner,id,input)),
   saveConfiguration:(owner,id,input)=>track(async()=>{const before=instances.get(owner,id);if(!before||before.revision!==input.expectedRevision)fail('CONFLICT');const instanceInput={expectedRevision:input.expectedRevision,...(input.name===undefined?{}:{name:input.name}),...(input.agentId===undefined?{}:{agentId:input.agentId}),...(input.enabled===undefined?{}:{enabled:input.enabled}),...(input.defaultAliases===undefined?{}:{defaultAliases:input.defaultAliases}),...(input.additionalInstructions===undefined?{}:{additionalInstructions:input.additionalInstructions})};await authorizeSaveConfig(owner,id,instanceInput,async()=>{const patches=new Map(input.groups.map(group=>[group.id,group]));for(const group of instances.listGroups(owner,id)){const patch=patches.get(group.id);if(patch)assertMonitorMode(owner,group,patch);if((input.enabled??before.enabled)&&(patch?.enabled??group.enabled))await authorizeUpdateGroup(owner,id,group.id,{expectedRevision:patch?.expectedRevision??group.revision,enabled:true,...(patch?{monitorEnabled:patch.monitorEnabled,monitorAction:patch.monitorAction}:{})});}});return service.saveConfiguration(owner,id,input);}),
   archive:(owner,id,input)=>track(()=>service.archive(owner,id,input)),delete:(owner,id,input)=>track(()=>service.delete(owner,id,input)),search:(owner,id,q)=>track(()=>service.search(owner,id,q)),selectGroups:(owner,id,ids)=>track(()=>service.selectGroups(owner,id,ids)),groups:(owner,id)=>track(()=>service.groups(owner,id)),updateGroup:(owner,id,gid,input)=>track(()=>updateGroup(owner,id,gid,input)),catalog:(owner,id)=>track(()=>service.catalog(owner,id)),status:(owner,id)=>track(()=>service.status(owner,id)),drafts:(owner,id)=>track(()=>service.drafts(owner,id)),telemetry:(owner,id)=>track(()=>service.telemetry(owner,id)),monitorRetry:(owner,id,eid,input)=>track(()=>service.monitorRetry(owner,id,eid,input)),decide:(owner,id,did,input)=>track(()=>service.decide(owner,id,did,input)),sharePlan:(owner,id,gid,input)=>track(()=>service.sharePlan(owner,id,gid,input)),confirmShare:(owner,id,gid,input)=>track(()=>service.confirmShare(owner,id,gid,input)),
-  stop:()=>{if(stopPromise)return stopPromise;stopping=true;service.stop();planners.clear();return stopPromise=Promise.allSettled([...jobs]).then(()=>{});},
+  stop:()=>{if(stopPromise)return stopPromise;stopping=true;recovery.close();service.stop();planners.clear();return stopPromise=Promise.allSettled([...jobs]).then(()=>{});},
  };
 }
 /** Production uses the managed DWS path with exact instance search authority, reusing the composition's contract host so a running listener's verification counts. */

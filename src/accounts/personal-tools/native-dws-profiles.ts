@@ -4,6 +4,7 @@
 export interface NativeDwsProfileFact { corpId: string; userId: string; organizationName?: string; userName?: string }
 export type { DwsDirectoryIssue as NativeDwsUnavailableReason } from "./native-dws-directory-issues.ts";
 import type { DwsDirectoryIssue as NativeDwsUnavailableReason } from "./native-dws-directory-issues.ts";
+import { dwsCliContract } from "./dws-cli-contract.ts";
 export interface NativeDwsUnavailableProfile extends Pick<NativeDwsProfileFact,"corpId"|"userId"|"organizationName"> { reason?:NativeDwsUnavailableReason }
 export interface NativeDwsInventory { verified: readonly NativeDwsProfileFact[]; unverified: readonly NativeDwsUnavailableProfile[] }
 export interface NativeDwsProfileHost { readonly ownerAccountId: string; listProfiles(): Promise<NativeDwsInventory | readonly NativeDwsProfileFact[]> }
@@ -64,8 +65,9 @@ function statusReason(status:Record<string,unknown>,p:NativeDwsProfileFact,now:n
 /** Profile list reads the local token slots. It does not make a contact/directory request.
  * DWS can refresh only the selected session during the optional auth-status call.
  * Neither result attests permission to search, listen or write; the operation itself still checks its grant and exact selector. */
-export async function discoverNativeDwsProfiles(run:NativeDwsDiscoveryCommand):Promise<NativeDwsInventory> {
-  const signal=AbortSignal.timeout(12_000);
+export async function discoverNativeDwsProfiles(run:NativeDwsDiscoveryCommand,version?:string|null,abort?:AbortSignal):Promise<NativeDwsInventory> {
+  const timeout=AbortSignal.timeout(12_000);
+  const signal=abort?AbortSignal.any([timeout,abort]):timeout;
   let rows:Record<string,unknown>[],profiles:NativeDwsProfileFact[];
   try {
     const doc=output(await run(["profile","list","--format","json"],signal));
@@ -76,13 +78,18 @@ export async function discoverNativeDwsProfiles(run:NativeDwsDiscoveryCommand):P
   }catch{return invalid();}
   const reasons:Array<NativeDwsUnavailableReason|null>=profiles.map(()=>"timeout");
   const now=Date.now(),pending:number[]=[];
+  const orgOnly=dwsCliContract(version)==="organization";
+  const counts=new Map<string,number>();
+  for(const {corpId} of profiles)counts.set(corpId,(counts.get(corpId)??0)+1);
   for(const [i,p] of profiles.entries()){
     const row=rows[i]!,selector=p.corpId+":"+p.userId;
-    if(row.profile!==undefined && row.profile!==selector){reasons[i]="identity_mismatch";continue;}
+    // An organization-only selector cannot attest a user if multiple accounts share it.
+    if(orgOnly && counts.get(p.corpId)!==1){reasons[i]="identity_mismatch";continue;}
+    if(row.profile!==undefined && row.profile!==selector && !(orgOnly && row.profile===p.corpId)){reasons[i]="identity_mismatch";continue;}
     if(row.status==="revoked"){reasons[i]="session_expired";continue;}
     // No remote round trip for a canonical, active locally signed-in row. An expired
     // access token still permits using the exact profile when its refresh token is usable.
-    if(row.profile===selector) {
+    if(!orgOnly && row.profile===selector) {
       const access=expiry(row.expiresAt),refresh=future(row.refreshExpAt,now);
       const active=row.status==="active" && ((access!==null && access>now) || refresh);
       // 0.58 reports expired for an expired access token even when this exact
@@ -98,7 +105,7 @@ export async function discoverNativeDwsProfiles(run:NativeDwsDiscoveryCommand):P
     while(!signal.aborted && next<pending.length) {
       const i=pending[next++]!,p=profiles[i]!;
       let raw;
-      try {raw=await run(["auth","status","--profile",p.corpId+":"+p.userId,"--format","json"],signal);}
+      try {raw=await run(["auth","status","--profile",orgOnly?p.corpId:p.corpId+":"+p.userId,"--format","json"],signal);}
       catch(error){reasons[i]=errorKind(error,signal);continue;}
       try {reasons[i]=statusReason(output(raw),p,Date.now());}catch{reasons[i]="unexpected_response";}
     }

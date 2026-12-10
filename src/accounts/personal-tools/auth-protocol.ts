@@ -1,4 +1,5 @@
 export { parseA1AuthorizationOutput, validateA1Callback, type A1AuthorizationChallenge, type A1CallbackFields } from "../../../plugins/a1/auth/protocol.ts";
+import { dwsCliContract } from "./dws-cli-contract.ts";
 
 /** Owner-only device prompt; not evidence of authentication. */
 export type DwsAuthorizationChallenge = Readonly<{
@@ -97,9 +98,29 @@ function boxRow(line: string): string {
   return trimAsciiSpaces(framed.slice(1, -1));
 }
 
-/** Only the observed DWS 1.0.62 device prompt. No success/identity/refresh inference. */
+/** Only observed DWS device prompts. No success/identity/refresh inference. */
 export function parseDwsAuthorizationOutput(version: string, output: string): DwsAuthorizationChallenge {
-  const lines = outputLines(version, "1.0.62", output);
+  requireContract(dwsCliContract(version));
+  const lines = outputLines(version, version, output);
+  if(lines.length===14 && lines[13]==="")lines.pop();
+  if(lines.length===13){
+    requireContract(lines[0]==="● Step 1: Requesting device authorization code..." && lines[11]==="● Step 2: Waiting for user authorization...");
+    requireContract([1,4,7,10].every(i=>lines[i]===""));
+    requireContract(lines[5]==="  Authorization link (code included):" && lines[8]==="  Link for entering the code manually:");
+    const verificationCompleteUrl=lines[6]!,verificationUrl=lines[9]!;
+    const userCode=capture(lines[2],/^  authorization code: +(\S+)$/);
+    token(userCode,128);
+    const complete=officialQuery(verificationCompleteUrl,DEVICE_BASE,["caller","callerUmt","user_code"]);
+    const manual=officialQuery(verificationUrl,DEVICE_BASE,["caller","callerUmt"]);
+    requireContract(complete.get("user_code")===userCode && complete.get("caller")==="dws" && manual.get("caller")==="dws");
+    const callerUmt=manual.get("callerUmt");
+    token(callerUmt,4096);
+    requireContract(complete.get("callerUmt")===callerUmt);
+    const expiresInSeconds=Number(capture(lines[3],/^  Authorization code will expire in ([1-9]\d{0,5}) seconds\.$/));
+    const pollIntervalSeconds=Number(capture(lines[12],/^  \(polling every ([1-9]\d{0,5}) seconds\)$/));
+    requireContract(pollIntervalSeconds<=expiresInSeconds);
+    return Object.freeze({verificationUrl,verificationCompleteUrl,userCode,expiresInSeconds,pollIntervalSeconds});
+  }
   // Observed DWS ends in two LFs; tolerate 0–2 only after a complete polling line.
   if (lines.length === 17 && lines[16] === "") lines.pop();
   requireContract(lines.length === 16);

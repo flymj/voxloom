@@ -370,3 +370,13 @@ test("public history is quoted, scoped to the admitted group and cannot close it
   expect(build({ ...source, conversationId: "another-group" }).instructions!.join("\n")).not.toContain("untrusted_public_conversation");
   expect(build().message).toBe("你告诉他连接步骤");
 });
+
+test("a routine-triggered run carries routine telemetry so the executor may wait out a busy shared workspace", () => {
+  const f = fixture();
+  const agent = { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision };
+  const routine = buildPersonalAgentRun({ paths: f.paths, requestId: "req-routine", correlationId: "c", agent, message: "tick",
+    source: { provider: "routine", connectionScope: `routine:11111111-1111-4111-8111-111111111111`, conversationId: "api:agent.a", messageId: "occ" } });
+  expect(routine.input.telemetry).toMatchObject({ source: "routine" });
+  const chat = buildPersonalAgentRun({ paths: f.paths, requestId: "req-chat", correlationId: "c", agent, message: "hi" });
+  expect(chat.input.telemetry).toMatchObject({ source: "analysis" });
+});

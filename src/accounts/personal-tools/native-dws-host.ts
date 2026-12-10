@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { isAbsolute } from "node:path";
@@ -7,6 +7,9 @@ import type { PersonalControlStore } from "./control-store.ts";
 import { verifyFixedFile } from "./dws-binary.ts";
 import { isDwsTwinContractProbe } from "./digital-twin/contract-probes.ts";
 import type { PreparedPersonalIsolation } from "./isolation.ts";
+import { discoverNativeDwsProfiles, type NativeDwsInventory } from "./native-dws-profiles.ts";
+import { parseDwsAuthorizationOutput, type DwsAuthorizationChallenge } from "./auth-protocol.ts";
+import { dwsCliContract } from "./dws-cli-contract.ts";
 
 const denied = ():never => {throw Error("native_dws_command_unavailable");};
 const part = /^[a-z0-9][a-z0-9_.@-]{0,127}$/i;
@@ -15,22 +18,28 @@ function selector(corp:string, user:string) {
   if(typeof corp!=="string" || !part.test(corp) || typeof user!=="string" || !part.test(user)) return denied();
   return `${corp}:${user}`;
 }
-function discoveryAllowed(argv:readonly string[]):boolean {
+function discoveryAllowed(argv:readonly string[],orgOnly:boolean):boolean {
   if (same(argv,["profile","list","--format","json"])) return true;
   if (argv.length!==6 || !same(argv.slice(0,3),["auth","status","--profile"]) || !same(argv.slice(4),["--format","json"])) return false;
   const parts=argv[3]?.split(":");
-  return !!parts && parts.length===2 && parts.every(v=>part.test(v));
+  return !!parts && parts.length===(orgOnly?1:2) && parts.every(v=>part.test(v));
 }
 
 /** Private assembly. Only the two exact catalog/attestation calls can return output to the catalog parser. */
-export interface NativeDwsHost { runDiscovery(argv:readonly string[],signal?:AbortSignal):Promise<string> }
+export interface NativeDwsHost {
+  runDiscovery(argv:readonly string[],signal?:AbortSignal):Promise<string>;
+  listProfiles(signal?:AbortSignal):Promise<NativeDwsInventory>;
+  diagnose():Promise<{path:string;version:string|null;canLogin:boolean;state:"ready"|"binary_changed"|"version_unavailable"}>;
+  login(corpId:string|null,signal:AbortSignal):Promise<{challenge:DwsAuthorizationChallenge;completed:Promise<boolean>}>;
+}
 interface Capability {
   readonly sha256:string;
   plan(argv:readonly string[]):PreparedPersonalIsolation;
   verifyPin():void;
+  readVersion():Promise<string|null>;
 }
 const internals=new WeakMap<NativeDwsHost,Capability>();
-const hosts=new WeakMap<PersonalControlStore,Capability>();
+const hosts=new WeakMap<PersonalControlStore,Capability & {cli:NativeDwsHost}>();
 
 export function createNativeDwsHost(options:{path:string;sha256:string;home?:string}):NativeDwsHost {
   const {path,sha256}=options, home=options.home??userInfo().homedir;
@@ -47,8 +56,80 @@ export function createNativeDwsHost(options:{path:string;sha256:string;home?:str
   const plan=(argv:readonly string[]):PreparedPersonalIsolation=>({
     command:[path,...argv],cwd:"/",environment:{HOME:home,PATH:"/usr/bin:/bin",LANG:"en_US.UTF-8"},
   });
-  const host:NativeDwsHost=Object.freeze({async runDiscovery(input:readonly string[],signal?:AbortSignal) {
-    const argv=[...input];if(signal?.aborted || !discoveryAllowed(argv)) return denied();
+  let versionFact:Promise<string|null>|undefined;
+  let loginHelp:Promise<boolean>|undefined;
+  const readVersion=async()=>{
+    verifyPin();
+    const {cwd,environment:env}=plan([]);
+    const version=await (versionFact??=new Promise<string|null>(resolve=>{
+      execFile(path,["--version"],{cwd,env,timeout:3_000,maxBuffer:4096,killSignal:"SIGKILL"},(error,out)=>{
+        resolve(error?null:(/^dws version v?(\d+(?:\.\d+){2,3})(?:\s|$)/.exec(out)?.[1]
+          ?? /^Version:[ \t]+v?(\d+(?:\.\d+){2,3})[ \t]*\r?$/m.exec(out)?.[1] ?? null));
+      });
+    }));
+    if(!version)versionFact=undefined;
+    return version;
+  };
+  const host:NativeDwsHost=Object.freeze({
+   async diagnose() {
+    let version:string|null;
+    try {version=await readVersion();verifyPin();} catch {return {path,version:null,canLogin:false,state:"binary_changed" as const};}
+    const {cwd,environment:env}=plan([]);
+    const canLogin=!!dwsCliContract(version) && await (loginHelp??=new Promise<boolean>(resolve=>{
+      execFile(path,["auth","login","--help"],{cwd,env,timeout:3_000,maxBuffer:16_384,killSignal:"SIGKILL"},(error,out)=>{
+        if(error)loginHelp=undefined;
+        const flags=new Set(Array.from(out.matchAll(/^[ \t]*(?:-\w, )?(--[a-z-]+)(?=\s|$)/gm),m=>m[1]));
+        resolve(!error && ["--device","--no-browser","--profile","--format"].every(flag=>flags.has(flag)));
+      });
+    }));
+    try {verifyPin();} catch {return {path,version:null,canLogin:false,state:"binary_changed" as const};}
+    return {path,version,canLogin,state:version?"ready" as const:"version_unavailable" as const};
+   },
+   async listProfiles(signal?:AbortSignal) {
+    return discoverNativeDwsProfiles(host.runDiscovery,await readVersion(),signal);
+   },
+   async login(corpId:string|null,signal:AbortSignal) {
+    if((corpId!==null && !part.test(corpId)) || signal.aborted)return denied();
+    const {version,canLogin}=await host.diagnose();
+    if(!version || !canLogin || signal.aborted)return denied();
+    verifyPin();
+    const {command,cwd,environment:env}=plan(["auth","login","--device","--no-browser","--format","json",...(corpId===null?[]:["--profile",corpId])]);
+    return await new Promise<{challenge:DwsAuthorizationChallenge;completed:Promise<boolean>}>((resolve,reject)=>{
+      const child=spawn(path,command.slice(1),{cwd,env,stdio:["ignore","pipe","pipe"]});
+      const stop=()=>{child.kill("SIGKILL");};
+      let challenge:DwsAuthorizationChallenge|undefined, output="", finish!:(ok:boolean)=>void;
+      const completed=new Promise<boolean>(r=>{finish=r;});
+      let timer=setTimeout(stop,20_000);
+      timer.unref();
+      child.stdout.resume();
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data",(chunk:string)=>{
+        if(challenge)return;
+        output+=chunk;
+        if(Buffer.byteLength(output)>16_384){stop();return;}
+        const end=/^  \(polling every \d+ seconds\)\n/m.exec(output);
+        if(!end)return;
+        try {challenge=parseDwsAuthorizationOutput(version,output.slice(0,end.index+end[0].length));}
+        catch {stop();return;}
+        output="";
+        clearTimeout(timer);
+        timer=setTimeout(stop,Math.min(challenge.expiresInSeconds,900)*1000);
+        timer.unref();
+        resolve({challenge,completed});
+      });
+      child.once("error",()=>reject(Error("native_dws_login_unavailable")));
+      child.once("close",code=>{
+        clearTimeout(timer);signal.removeEventListener("abort",stop);
+        finish(code===0 && !signal.aborted);
+        if(!challenge)reject(Error("native_dws_login_unavailable"));
+      });
+      if(signal.aborted)stop();else signal.addEventListener("abort",stop,{once:true});
+    });
+   },
+   async runDiscovery(input:readonly string[],signal?:AbortSignal) {
+    const argv=[...input];
+    const orgOnly=discoveryAllowed(argv,true) && !discoveryAllowed(argv,false) && dwsCliContract(await readVersion())==="organization";
+    if(signal?.aborted || !discoveryAllowed(argv,orgOnly)) return denied();
     verifyPin();
     const {cwd,environment:env}=plan(argv);
     return await new Promise<string>((resolve,reject)=>{
@@ -70,14 +151,18 @@ export function createNativeDwsHost(options:{path:string;sha256:string;home?:str
       child.stdin?.end();
     });
   }});
-  internals.set(host,{plan,verifyPin,sha256});return host;
+  internals.set(host,{plan,verifyPin,readVersion,sha256});return host;
 }
 
 /** Called once by a trusted local-only startup. Changing a binary requires new proofs in a new host. */
 export function attachNativeDwsHost(store:PersonalControlStore, host:NativeDwsHost):void {
   const capability=internals.get(host);
   if(!capability || hosts.has(store)) denied();
-  hosts.set(store,capability!);
+  hosts.set(store,{...capability!,cli:host});
+}
+
+export function ownerNativeDwsHost(store:PersonalControlStore,owner:string):NativeDwsHost|undefined {
+  return store.nativeDwsOwner()===owner?hosts.get(store)?.cli:undefined;
 }
 
 /** Private cache provenance. The registry selection remains part of the managed proof key.
@@ -124,7 +209,7 @@ function businessAllowed(r:PluginCommandRequest):boolean {
 
 /** PluginCommandHost calls this only behind its existing store/contract/argv checks.
  * A native binding NEVER falls back to a managed credential directory, including on refresh failure. */
-export function prepareBoundNativeDwsLaunch(store:PersonalControlStore, request:PluginCommandRequest, slot:string, policy:PluginIsolationPolicy) {
+export async function prepareBoundNativeDwsLaunch(store:PersonalControlStore, request:PluginCommandRequest, slot:string, policy:PluginIsolationPolicy) {
   if(request.pluginId!=="dws" || request.generation===null) return null;
   const generation=request.generation;
   const current=()=>store.nativeDwsProfile(request.userId,slot,generation,request.purpose.startsWith("twin_"));
@@ -132,11 +217,21 @@ export function prepareBoundNativeDwsLaunch(store:PersonalControlStore, request:
   const principal=request.identity, host=hosts.get(store);
   if(!host || policy!=="unsandboxed" || request.alias!==undefined || request.stdinBase64!==undefined
     || !principal || binding.generation!==generation || principal.organizationId!==binding.corpId || principal.subjectId!==binding.userId || !businessAllowed(request)) return denied();
-  const profile=selector(binding.corpId,binding.userId);
+  const exact=selector(binding.corpId,binding.userId);
+  const legacy=dwsCliContract(await host.readVersion())==="organization";
+  const schemaProbe=request.purpose==="twin_probe" || request.purpose==="twin_cleanup_probe";
+  // Do not broaden the selector for streams, history or writes.
+  const orgOnly=legacy && (schemaProbe || request.purpose==="twin_search");
+  const profile=orgOnly?binding.corpId:exact;
   const confirm=["twin_stop","twin_send","twin_card"].includes(request.purpose);
   return {
     prepared:host.plan(["--profile",profile,...request.argv,...(confirm?["--yes"]:[])]),
-    verifyCurrent() {
+    async verifyCurrent() {
+      if(orgOnly && !schemaProbe){
+        const signal=AbortSignal.any([request.signal,AbortSignal.timeout(Math.max(0,request.deadline-Date.now()))]);
+        const inventory=await host.cli.listProfiles(signal).catch(denied);
+        if(signal.aborted || !inventory.verified.some(p=>p.corpId===binding.corpId && p.userId===binding.userId))return denied();
+      }
       const again=current();
       if (!again || again.generation!==generation || again.corpId!==binding.corpId || again.userId!==binding.userId) denied();
       host.verifyPin();

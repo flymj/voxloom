@@ -235,6 +235,7 @@ import { registryWorkbenchOpener } from "../control/installation-writes.ts";
 import { executeTenantTool } from "../control/tenant-tools.ts";
 import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModelChoices, listTenantModels, withReasoningProfiles } from "../mcp/inbound/models.ts";
+import { detectHostAcpModels, isAcpModelId, type HostAcpLookupOptions } from "../personal/acp-models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
 import { MCP_INBOUND_PATH, MCP_MAX_REQUEST_BYTES, TENANT_AGENT_TOOLS } from "../control/catalog.ts";
 import type { SelfRestoreAgent, SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
@@ -1134,6 +1135,14 @@ export async function startAdminConsole(options: {
     && options.accountWorker !== true
     && !consoleLocalExecutionDisabled
     && readSettings(options.paths).isolation.mode !== "dedicated_executors";
+  const hostAcpLookup = (): HostAcpLookupOptions => ({
+    enabled: isHostEnvMode() && options.executor?.mode === "local",
+    ...(options.dwsGateHostEnv === undefined ? {} : { env: options.dwsGateHostEnv }),
+  });
+  const hostAcpPresets = () => {
+    const lookup = hostAcpLookup();
+    return lookup.enabled ? detectHostAcpModels(lookup.env ?? process.env).map((entry) => entry.preset) : [];
+  };
   // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
   const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true, allowStdio: isHostEnvMode(), audit: createMcpAuditSink(registry) });
   const mcpOAuth = new McpOAuthLoopbackManager();
@@ -1283,7 +1292,9 @@ export async function startAdminConsole(options: {
         memoryModelFor: (ownerAccountId, agentId) => {
           const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId, agentId, revision: 0 });
           const configured = definition === null ? null : definition.memoryModelId ?? definition.modelId;
-          return configured === null ? null : resolveAgentRuntimeModel(options.paths, { ownerAccountId, agentId }, configured);
+          if (configured === null || isAcpModelId(configured)) return null;
+          const resolved = resolveAgentRuntimeModel(options.paths, { ownerAccountId, agentId }, configured);
+          return isAcpModelId(resolved) ? null : resolved;
         },
         isWorkbenchShareLive: (request, delegation) => {
           if (request.source.conversationId.startsWith("roomtask:")) return workbenchRooms.liveDelegation(request, delegation);
@@ -1505,7 +1516,7 @@ export async function startAdminConsole(options: {
           isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
           agents: userId => resolver.list(userId),
           loadAgent: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
-          resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },
+          resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId, hostAcpLookup()); },
         });
         scheduleHost.start();
         service.setWatchObserver((userId, event) => agentEvents.publish(userId, event));
@@ -1516,7 +1527,7 @@ export async function startAdminConsole(options: {
           enqueueWake: (userId, input) => service.enqueueWatchWake(userId, input),
           isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
           loadAgent: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
-          resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },
+          resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId, hostAcpLookup()); },
           onEvent: (userId, event) => agentEvents.publish(userId, event),
         });
         watchHost.start();
@@ -1788,7 +1799,7 @@ export async function startAdminConsole(options: {
       accountContext.personal = new PersonalHttp({ origin, allowOrigin: request => originAllowed(request, origin, loopback), auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         ...(twinHost === null ? {} : { twin: twinHost, twinInstances: twinHost.instanceHttp }),
         agents: userId => agentResolver!.list(userId),
-        models: userId => listTenantModels(options.paths, userId),
+        models: userId => listTenantModels(options.paths, userId, hostAcpPresets()),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         ownedAgentRecord: (userId, agentId) => {
           if (!agentResolver!.ownsAgent(userId, agentId)) return null;
@@ -2067,7 +2078,7 @@ export async function startAdminConsole(options: {
               withdraw: (userId: string, exportId: string) => agentExports.withdraw(userId, exportId),
             } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
-            ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
+            ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId, hostAcpPresets()), knowledge: {
               list: async (userId: string) => await listVisibleKnowledge(visibleKnowledgeContextFor(userId)),
               query: async (userId: string, ref: string, question: string) =>
                 await queryVisibleKnowledge(visibleKnowledgeContextFor(userId), ref, question),
@@ -2672,7 +2683,7 @@ export async function startAdminConsole(options: {
         deliveryAdapters: () => channelLedger === null ? [] : [createChannelDeliveryAdapter({ ledger: channelLedger }), createStreamDeliveryAdapter({ ledger: channelLedger }),
           createScheduleDeliveryAdapter({ store: service.schedules(), ledger: channelLedger })],
         models: async principal => {
-          const rows = listTenantModelChoices(options.paths, principal.userId);
+          const rows = listTenantModelChoices(options.paths, principal.userId, hostAcpPresets());
           // The effort profiles come from the Runtime; without it the list still works, just without effort choices.
           const profiles = await admin.modelReasoningProfiles().catch(() => ({}));
           return withReasoningProfiles(rows, profiles);

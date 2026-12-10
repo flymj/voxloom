@@ -21,15 +21,23 @@ const groupPatch = z.unknown().transform((value, ctx) => {
   return patch;
 });
 
-export const dutyAction = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("list") }).strict(),
+const recoveryAction = z.discriminatedUnion("kind", [
+  z.object({kind:z.literal("diagnose")}).strict(),
+  z.object({kind:z.literal("login"),targetId:id.optional()}).strict(),
+  z.object({kind:z.literal("loginStatus"),sessionId:id}).strict(),
+  z.object({kind:z.literal("cancelLogin"),sessionId:id}).strict(),
+]);
+const groupAction = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("list"), refresh:z.literal(true).optional() }).strict(),
   z.object({ kind: z.literal("create"), profileId: z.string().regex(/^dws-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/).optional() }).strict(),
   z.object({ kind: z.literal("search"), twinId: id, query: twinSearchInput.shape.query }).strict(),
   z.object({ kind: z.literal("bind"), twinId: id, candidateId: id }).strict(),
   z.object({ kind: z.literal("toggleTwin"), twinId: id, expectedRevision: revision, enabled: z.boolean() }).strict(),
   z.object({ kind: z.literal("configure"), twinId: id, groupId: id, expectedRevision: revision, patch: groupPatch }).strict(),
 ]);
+export const dutyAction=z.union([groupAction,recoveryAction]);
 export type DutyAction = z.output<typeof dutyAction>;
+export type RecoveryAction = z.output<typeof recoveryAction>;
 
 function projectGroup(g: Awaited<ReturnType<TwinInstancesHttpPort["groups"]>>[number]) {
   return { id: g.id, name: g.name, enabled: g.enabled, revision: g.revision, instructions: g.instructions,
@@ -53,7 +61,7 @@ export function makeAgentDuties(
   authorizeGroup: (...args: Parameters<Service["updateGroup"]>) => Promise<void>,
   authorizeInstance: (...args: Parameters<Service["saveConfig"]>) => Promise<void>,
 ) {
-  return async (owner: string, agentId: string, action: DutyAction, ownedAgentName: () => string) => {
+  return async (owner: string, agentId: string, action: z.output<typeof groupAction>, ownedAgentName: () => string) => {
     // Synchronous checks and the following store effect must remain in the same
     // turn. Console can reassign a twin to another Agent during a DWS probe.
     const name = ownedAgentName();
@@ -119,4 +127,7 @@ export function makeAgentDuties(
     return { kind: "changed" } as const;
   };
 }
-export type AgentDuties = ReturnType<typeof makeAgentDuties>;
+export type AgentDuties = (owner:string,agentId:string,action:DutyAction,ownedAgentName:()=>string)=>Promise<
+  Awaited<ReturnType<ReturnType<typeof makeAgentDuties>>> |
+  Awaited<ReturnType<ReturnType<typeof import("./dws-recovery.ts").createDwsRecovery>["run"]>>
+>;

@@ -609,11 +609,16 @@
       "search",
       "bind",
       "toggleTwin",
-      "configure"
+      "configure",
+      "diagnose",
+      "login",
+      "loginStatus",
+      "cancelLogin"
     ],
     "capability": "dingTalkDuties",
     "organizationCapability": "dingTalkDutyOrganizations",
     "profileCapability": "dingTalkDutyProfiles",
+    "recoveryCapability": "dingTalkDutyRecovery",
     "scope": "management"
   },
   "errorBody": {
