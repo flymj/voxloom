@@ -2,6 +2,8 @@
  * Agent API v1 constants (design 2026-11-14-self-contained-agent-design.md D3-D5). The generated contract
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
+import { CONTACT_CODE_PREFIX, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
+
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
 export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true } as const;
@@ -48,6 +50,17 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/group-invitations/preview", auth: true },
   { method: "POST", path: "/group-invitations/accept", auth: true },
   { method: "POST", path: "/group-invitations/decline", auth: true },
+  { method: "GET", path: "/contacts", auth: true },
+  { method: "GET", path: "/contacts/:id", auth: true },
+  { method: "DELETE", path: "/contacts/:id", auth: true },
+  { method: "POST", path: "/contacts/:id/accept", auth: true },
+  { method: "POST", path: "/contacts/:id/decline", auth: true },
+  { method: "POST", path: "/contacts/connect", auth: true },
+  { method: "POST", path: "/contacts/preview", auth: true },
+  { method: "POST", path: "/contacts/sync", auth: true },
+  { method: "GET", path: "/contacts/invites", auth: true },
+  { method: "POST", path: "/contacts/invites", auth: true },
+  { method: "DELETE", path: "/contacts/invites/:id", auth: true },
   { method: "GET", path: "/presence", auth: true },
   { method: "PUT", path: "/presence", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/controls", auth: true },
@@ -332,10 +345,10 @@ export const AGENT_API_PEER_REPLIES = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["a2a.approval", "agent.changed", "change.pending", "change.settled", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  eventTypes: ["a2a.approval", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["a2a.approval", "change.pending", "change.settled", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
-  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
+  managementOnly: ["a2a.approval", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],
@@ -640,6 +653,43 @@ export const AGENT_API_GROUP_PEOPLE = {
   ownerPresenceKeys: ["accountId", "since", "state", "unit"],
   qcaPresenceKeys: ["agent", "ownerReachable", "since", "state", "unit"],
   limits: { postsPerMinute: 20, blobDailyBytesPerEngine: 268_435_456 },
+} as const;
+/**
+ * Contacts between people on different engines (`capabilities.contacts`, C1 of Flybots design 2026-12-10-p2p-contacts.md). A person's client asks
+ * THEIR engine for a contact card (one copyable code with a one-time secret) and hands it to the other person out of band. The other person's
+ * client asks THEIR engine to connect with it: that engine calls the inviter's engine over its public A2A listener (pinned TLS, every call signed
+ * with the calling engine's key, `/api/contact-link/v1`). The inviter accepts or declines; either side removes. A contact grants nothing yet.
+ */
+export const AGENT_API_CONTACTS = {
+  capability: "contacts",
+  codePrefix: CONTACT_CODE_PREFIX,
+  limits: {
+    defaultDays: CONTACT_LIMITS.defaultDays, maxDays: CONTACT_LIMITS.maxDays, noteMaxChars: CONTACT_LIMITS.noteMaxChars, openInvitesMax: CONTACT_LIMITS.openInvitesMax,
+    failuresMax: CONTACT_LIMITS.failuresMax, pendingInMax: CONTACT_LIMITS.pendingInMax, contactsMax: CONTACT_LIMITS.contactsMax, syncMs: CONTACT_LIMITS.syncMs,
+  },
+  createInviteFields: ["expiresInDays", "note"],
+  createdInviteKeys: ["code", "expiresAt", "inviteId"],
+  inviteViewKeys: ["createdAt", "expired", "expiresAt", "inviteId", "state"],
+  inviteViewOptionalKeys: ["note"],
+  inviteStates: ["open", "revoked", "used"],
+  previewFields: ["allowPrivate", "code"],
+  previewKeys: ["existing", "peer", "privateAddress"],
+  previewOptionalKeys: ["note"],
+  connectFields: ["allowPrivate", "code"],
+  contactViewKeys: ["contactId", "createdAt", "direction", "peer", "state", "updatedAt"],
+  contactViewOptionalKeys: ["endedBy", "note", "noticePending"],
+  peerKeys: ["displayName", "engineFingerprint"],
+  states: [...CONTACT_STATES],
+  directions: ["in", "out"],
+  endedBy: ["them", "you"],
+  /** The distinct reasons a contact call is refused with (`details.toolCode`). */
+  reasons: [...CONTACT_REASONS],
+  link: {
+    path: CONTACT_LINK_PATH,
+    auth: { scheme: "VoxContact", version: "v1", windowMs: CONTACT_LIMITS.authWindowMs },
+    routes: ["GET /contacts/:id", "POST /contacts/:id/notice", "POST /requests"],
+    peerStates: ["active", "declined", "pending", "removed"],
+  },
 } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 

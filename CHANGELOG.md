@@ -13,6 +13,26 @@ when `--notes` is omitted.
   peer (CPU starvation, machine sleep) no longer ends runs as `executor_disconnected`. A dead peer still closes the socket or exits;
   external/dedicated executors and `serve` keep the heartbeat close. The supervised link also pings once a minute instead of every 2 s (executor) and 5 s (engine).
 
+### Contacts with people on other engines (`capabilities.contacts`, SDK 1.5.1)
+
+- New: a person can become a standing, two-way contact of a person on another engine (C1 of Flybots design `docs/design/2026-12-10-p2p-contacts.md`). `POST /contacts/invites`
+  mints a contact card: one copyable `vxc1_` code with the engine's public A2A address and certificate pin, its engine id and key, the account and its name, and a
+  one-time secret (only its digest is kept). The other person's client previews the card (`POST /contacts/preview`, local, nothing sent) and connects
+  (`POST /contacts/connect`); their engine calls the inviter's engine and proves the secret. The inviter sees a `pending_in` request with the name and the
+  engine fingerprint and accepts or declines (`POST /contacts/:id/accept|decline`); either side removes (`DELETE /contacts/:id`). Using the card of someone
+  whose own request is waiting accepts that request. `GET /contacts`, `GET /contacts/:id`, `POST /contacts/sync`, `GET /contacts/invites`, `DELETE /contacts/invites/:id`.
+- The contact link (`/api/contact-link/v1` on the public A2A listener: `POST /requests`, `GET /contacts/:id`, `POST /contacts/:id/notice`) needs no bearer: every
+  call is signed by the calling engine's Ed25519 key (`VoxContact v1`, its own scheme and payload, never valid on the group link), inside a 5 minute window,
+  with a nonce that cannot be replayed. A peer engine's key is learned with the first request and pinned; a card naming a known engine under another key is
+  refused (`engine_key_mismatch`). A card locks after 10 wrong secrets. A private (LAN) address on a card needs `allowPrivate`, as for group invitations.
+- An engine without a public address can still use cards: it asks the inviter's engine about its request every 60 s, and `POST /contacts/sync` asks about its
+  active contacts too. A change one side cannot deliver at once is kept (`noticePending`) and retried.
+- New account event `contact.changed {contactId}` (management preset). Store: `<data>/contacts/contacts.db`. A contact grants nothing yet: which Agents a
+  contact may see and call is C2.
+- SDK 1.5.1: `supportsContacts`, `listContacts`, `getContact`, `createContactInvite`, `contactInvites`, `revokeContactInvite`, `previewContactCard`,
+  `connectContact`, `acceptContact`, `declineContact`, `removeContact`, `syncContacts`, types `ContactView`, `ContactInviteView`, `ContactCardPreview`, constants
+  `CONTACT_STATES`, `CONTACT_REASONS`, `CONTACT_INVITE_STATES`, `CONTACT_CODE_PREFIX`. Wiring: `docs/contacts-client-wiring.md`.
+
 ### Agent API: the other Agent answers in its own voice (`capabilities.peerReplies`, SDK 1.4.28)
 
 - `agent_call.call` and `agent_call.submit` take `reply: "direct" | "private"`. In an interactive app conversation (an Agent API conversation turn of the user's own Agent, call depth 1, attached, not a dry run) the default is
