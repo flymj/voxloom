@@ -6,14 +6,38 @@ import { llmGateway } from "@aerie/agent-core";
 import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { PROVISIONS_STATE_FILE, readProvisionsStateRoot, readSharedProvisionsRoot, resolveDefaultModel, resolveProvisionedModelId } from "../../config/provisions.ts";
+import type { AcpModelPreset } from "../../personal/acp-models.ts";
 import { McpToolError } from "./tools.ts";
 
 const MAX_MODELS = 128;
 
-export function listTenantModels(platformPaths: VoxLoomPaths, userId: string): Array<Record<string, unknown>> {
+function acpModelRows(acpModels: readonly AcpModelPreset[]) {
+  return acpModels.map((preset) => ({
+    modelId: preset.modelId as string,
+    label: preset.label,
+    providerId: "acp",
+    upstreamModel: preset.id as string | null,
+    capabilities: preset.supportsImageInput
+      ? ["text_generation", "streaming", "tool_use", "image_input"]
+      : ["text_generation", "streaming", "tool_use"],
+    supportsVision: preset.supportsImageInput as boolean | undefined,
+    supportsPdf: false as boolean | undefined,
+    shared: true,
+  }));
+}
+
+export function listTenantModels(
+  platformPaths: VoxLoomPaths,
+  userId: string,
+  acpModels: readonly AcpModelPreset[] = [],
+): Array<Record<string, unknown>> {
+  const tenant = prepareAccountTenant(platformPaths, userId).paths;
+  const modelsFile = join(tenant.root, "runtime", "runtime-models.json");
+  if (!existsSync(modelsFile) && acpModels.length > 0) {
+    return acpModelRows(acpModels);
+  }
   try {
-    const tenant = prepareAccountTenant(platformPaths, userId).paths;
-    const config = JSON.parse(readFileSync(join(tenant.root, "runtime", "runtime-models.json"), "utf8")) as { catalog?: unknown };
+    const config = JSON.parse(readFileSync(modelsFile, "utf8")) as { catalog?: unknown };
     if (typeof config.catalog !== "object" || config.catalog === null || Array.isArray(config.catalog)) throw new Error("Invalid model catalog");
     const catalog = config.catalog as Record<string, unknown>;
     for (const value of Object.values(catalog)) {
@@ -35,7 +59,7 @@ export function listTenantModels(platformPaths: VoxLoomPaths, userId: string): A
         if (id !== null) shared.add(id);
       }
     }
-    return Object.entries(catalog).slice(0, MAX_MODELS).flatMap(([modelId, value]) => {
+    const rows = Object.entries(catalog).slice(0, MAX_MODELS).flatMap(([modelId, value]) => {
       if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
       const row = value as Record<string, unknown>;
       const providerId = typeof row.provider === "string" ? row.provider
@@ -54,6 +78,14 @@ export function listTenantModels(platformPaths: VoxLoomPaths, userId: string): A
         shared: shared.has(modelId),
       }];
     });
+    const seen = new Set(rows.map((row) => String(row.modelId)));
+    for (const acpRow of acpModelRows(acpModels)) {
+      const id = String(acpRow.modelId);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      rows.push(acpRow);
+    }
+    return rows;
   } catch { throw new McpToolError("unavailable", "The model catalog is unavailable; retry after the account model configuration is ready."); }
 }
 
@@ -68,16 +100,33 @@ export interface ModelCapabilitiesView {
   source: "user" | "probed" | "inferred";
 }
 
-export function listTenantModelChoices(platformPaths: VoxLoomPaths, userId: string): Array<{
+export function listTenantModelChoices(
+  platformPaths: VoxLoomPaths,
+  userId: string,
+  acpModels: readonly AcpModelPreset[] = [],
+): Array<{
   modelId: string;
   label: string;
   default: boolean;
   capabilities: ModelCapabilitiesView;
 }> {
-  // No catalog yet means no model was added yet (a fresh install): an empty list, which is what an app shows as "add a model first".
+  // No catalog yet means no model was added yet (a fresh install): an empty list (unless host ACP CLIs are detected).
   // A catalog that exists but cannot be read is still `unavailable`.
-  if (!existsSync(join(prepareAccountTenant(platformPaths, userId).paths.root, "runtime", "runtime-models.json"))) return [];
-  const rows = listTenantModels(platformPaths, userId);
+  const modelsFile = join(prepareAccountTenant(platformPaths, userId).paths.root, "runtime", "runtime-models.json");
+  if (!existsSync(modelsFile)) {
+    if (acpModels.length === 0) return [];
+    return acpModels.map((preset) => ({
+      modelId: preset.modelId,
+      label: preset.label,
+      default: false,
+      capabilities: {
+        imageInput: preset.supportsImageInput,
+        pdfInput: false,
+        source: "inferred" as const,
+      },
+    }));
+  }
+  const rows = listTenantModels(platformPaths, userId, acpModels);
   let defaultModelId: string | null = null;
   try {
     const tenant = prepareAccountTenant(platformPaths, userId).paths;

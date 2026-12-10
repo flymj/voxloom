@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { parseDwsAuthorizationOutput } from "../src/accounts/personal-tools/auth-protocol.ts";
 import {
   createDwsDevicePromptParser, parseDwsGetSelf, parseDwsLoginResult, parseDwsProfileList,
 } from "../src/accounts/personal-tools/dws-protocol.ts";
@@ -37,6 +38,17 @@ describe("real DWS 1.0.62 trace", () => {
     expect(parser.challenge()).toEqual(CHALLENGE);
   });
 
+  test("native recovery validates the unboxed device challenge and matching URL fields", () => {
+    const text = read("01-login.stderr.txt").split("\n").slice(0, 13).join("\n");
+    expect(parseDwsAuthorizationOutput("1.0.62", text)).toEqual(CHALLENGE);
+    for (const bad of [
+      text.replace(UMT, "different"),
+      text.replace("user_code=WXYZ-1234", "user_code=DIFFERENT"),
+      text.replace("login.dingtalk.com", "fake.invalid"),
+      text.replace("caller=dws", "caller=dws&caller=dws"),
+    ]) expect(() => parseDwsAuthorizationOutput("1.0.62", bad)).toThrow("Unsupported authorization contract.");
+  });
+
   test("device prompt parses byte by byte with the same result", () => {
     const parser = createDwsDevicePromptParser();
     for (const char of read("01-login.stderr.txt")) {
@@ -62,7 +74,8 @@ describe("real DWS 1.0.62 trace", () => {
     expect(raw.currentProfile).toBe("CORP_A:USER_A");
     expect(raw.profiles).toHaveLength(1);
     expect(raw.profiles[0]?.isCurrent).toBe(true);
-    const selected = { corpId: "CORP_A", userId: "USER_A", selector: "CORP_A:USER_A" };
+    const selected = { corpId: "CORP_A", userId: "USER_A", selector: "CORP_A:USER_A",
+      organizationName: "<redacted-text-1:S>", userName: "<redacted-text-2:S>" };
     expect(parseDwsProfileList(text)).toEqual({ ok: true, profiles: [selected], selected });
   });
 

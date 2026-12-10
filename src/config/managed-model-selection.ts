@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { readManagedModelBindings } from "../accounts/provision-connection.ts";
+import { isAcpModelId } from "../personal/acp-models.ts";
 
 /**
  * Stored in an Agent's `modelId` when the creator did not name a model: the Agent follows
@@ -43,6 +44,9 @@ export function assertManagedModelSelection(
       }
     }
   }
+  if (selection.memoryModelId && isAcpModelId(selection.memoryModelId)) {
+    throw Error("platform_model_unavailable");
+  }
   if (!existsSync(join(root, "runtime/platform-model-projection.json"))) return;
   if (existsSync(join(root, "runtime/platform-model-migration.pending.json")))
     throw Error("platform_models_pending");
@@ -55,11 +59,14 @@ export function assertManagedModelSelection(
     );
     for (const id of [
       // A local Agent that follows the platform default stores a sentinel, not a catalog id.
+      // Local ACP runtime models (`acp:<preset>`) are resolved at dispatch time in host-env mode.
       !selection.kind || selection.kind === "local"
-        ? selection.modelId === PLATFORM_DEFAULT_MODEL_ID ? null : selection.modelId
+        ? selection.modelId === PLATFORM_DEFAULT_MODEL_ID || (selection.modelId && isAcpModelId(selection.modelId))
+          ? null
+          : selection.modelId
         : null,
       selection.memoryModelId,
-      selection.backupModelId,
+      selection.backupModelId && isAcpModelId(selection.backupModelId) ? null : selection.backupModelId,
     ]) {
       if (!id) continue;
       const model = config.catalog?.[id];

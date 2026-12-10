@@ -71,7 +71,6 @@ import type { PluginDispatch } from "../../executor/link-server.ts";
 import type { StoredPluginPackage } from "../../plugins/model.ts";
 import { bootstrapBuiltinPlugins, stageBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
 import { createNativeDwsHost, attachNativeDwsHost } from "./native-dws-host.ts";
-import { discoverNativeDwsProfiles } from "./native-dws-profiles.ts";
 import { hostEnvCliGuidance, type HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 import { classifyDwsCommand, executeHostDwsBinary, formatDwsApprovalSummary } from "../../personal/dws-gate.ts";
 import { createDwsProviderRuntime } from './provider-runtime.ts';
@@ -117,6 +116,7 @@ import { AGENT_CALL_ERROR_CODES, AgentCallError, agentCallInvocationSchema, agen
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
 import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, modelTakesImages, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
+import { isAcpModelId, type HostAcpLookupOptions } from "../../personal/acp-models.ts";
 import { PersonalControlError, PersonalControlStore, type PersonalRunScope } from "./control-store.ts";
 import { catalogAction, fail, guarded, shareLevelOfAction } from "./control-validation.ts";
 import { preparePersonalAction } from "./actions.ts";
@@ -1182,10 +1182,9 @@ export class PersonalToolsService implements PersonalHttpService {
       let host: ReturnType<typeof createNativeDwsHost> | undefined;
       try { host = createNativeDwsHost({ path, sha256 }); } catch { /* surfaced to the duty directory */ }
       if (host) attachNativeDwsHost(this.#store, host);
-      const discovery = host?.runDiscovery;
       this.#store.setNativeDwsHost({ ownerAccountId, listProfiles: async () => {
-        if (!discovery) throw Error("twin_native_dws_profiles_unavailable");
-        return discoverNativeDwsProfiles(discovery);
+        if (!host) throw Error("twin_native_dws_profiles_unavailable");
+        return host.listProfiles();
       } });
     }
     // Changes are durable like parks. A store that cannot be opened (read-only, rehearsal) leaves them in memory only, as before.
@@ -1978,11 +1977,17 @@ export class PersonalToolsService implements PersonalHttpService {
   ownerMessageReceipt(userId: string, requestId: string, key: string): import("./owner-message.ts").Receipt | null {
     return this.#ownerMessages?.receipt(userId, requestId, key) ?? null;
   }
+  #acpHostEnv(): HostAcpLookupOptions {
+    return {
+      enabled: this.#currentHostEnvironment()?.mode === "host" && this.#executor?.mode === "local",
+      ...(this.#dwsGateHostEnv === undefined ? {} : { env: this.#dwsGateHostEnv }),
+    };
+  }
   /** G4: whether the model the owner's Agent is configured with takes images (a group turn or a run gives it images only when it does). */
   agentTakesImages(owner: string, ref: { ownerAccountId: string; agentId: string }): boolean {
     if (this.#execution === null) return false;
     const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: 0 });
-    return agent !== null && agent !== undefined && agent.enabled && agent.kind === "local" && modelTakesImages(this.#execution.paths, owner, agent.modelId);
+    return agent !== null && agent !== undefined && agent.enabled && agent.kind === "local" && modelTakesImages(this.#execution.paths, owner, agent.modelId, this.#acpHostEnv());
   }
   twinMonitorModel(owner: string, agentId: string): MonitorModelResolution | null {
     if (this.#execution === null) return null;
@@ -4515,7 +4520,8 @@ export class PersonalToolsService implements PersonalHttpService {
         adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId),
         ...(selfHostEnvironment === undefined ? {} : { hostEnvironment: selfHostEnvironment }) },
       ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
-      ...(teamContext === null ? {} : { team: teamContext }) });
+      ...(teamContext === null ? {} : { team: teamContext }),
+      acpHostEnv: this.#acpHostEnv() });
     return { built, delegation, callLimitsLine };
   }
 
@@ -5339,7 +5345,7 @@ export class PersonalToolsService implements PersonalHttpService {
     // here with a retryable reason instead of dying inside the executor as `executor_run_failed`. A private route rides its own grant.
     const models = this.#executor?.models;
     if (models !== undefined && tracked.target?.dedicated !== true && tracked.runRef === null && tracked.parkRunRef === null && tracked.privateRoute === null
-      && !models.current() && !models.serves(input.modelId)) {
+      && !isAcpModelId(input.modelId) && !models.current() && !models.serves(input.modelId)) {
       this.#note(tracked, "run.gate_closed", "执行服务还没有读取新的模型配置（正在等待运行中的任务结束后替换），无法使用这个模型", { reason: "executor_model_pending", model: input.modelId }, "error");
       throw new Error("executor_model_pending");
     }
@@ -5771,7 +5777,7 @@ export class PersonalToolsService implements PersonalHttpService {
               if (execution === null || !(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
               const result = await updateAgentConfig({
                 request: live(), userId: principalAccountId(tracked.authority), args,
-                resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(execution.paths, ownerAccountId, modelId); },
+                resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(execution.paths, ownerAccountId, modelId, this.#acpHostEnv()); },
                 ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
               });
               if ("pending" in result) {

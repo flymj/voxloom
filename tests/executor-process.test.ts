@@ -122,7 +122,7 @@ function fakePort() {
   return { port, log, state };
 }
 
-async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean }; delayStarted?: boolean; preloadSource?: string; failPrimary?: boolean } = { script: [] }) {
+async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean }; delayStarted?: boolean; preloadSource?: string; failPrimary?: boolean; deadlineMs?: number } = { script: [] }) {
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const root = tmp("exe-root-"); chmodSync(root, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, SECRET, { mode: 0o400 });
@@ -199,7 +199,7 @@ RuntimeHost.prototype.run = async function(input, options = {}) {
   });
   const personal = (binds: Array<{ runtimeRunId: string; executionRunId: string }> = []) => ({
     policyInput: generalPolicyInput(defaultPersonalTaskPolicy()) as unknown as Record<string, unknown>,
-    deadlineAt: Date.now() + 120_000,
+    deadlineAt: Date.now() + (options.deadlineMs ?? 120_000),
     bind: async (ids: { runtimeRunId: string; executionRunId: string }) => { binds.push(ids); return ADMISSION; },
   });
   return { get server() { return server; }, restartServer, root, linkDir, secretFile, llm, fp, ended, get proc() { return proc; }, restart, stderr, input, personal, args, env, releaseStarted, reachedStarted, runtimeSettled, tokenCalls: () => tokenCalls };
@@ -410,6 +410,57 @@ describe("agent-executor process", () => {
     const final = await finalOf(f, started.runRef);
     expect(final.status).not.toBe("completed");
   }, 120_000);
+
+  test("the execution wall-clock watchdog force-terminates a hung run at its deadline", async () => {
+    const slow = { hold: true };
+    const f = await fixture({ script: [], slow, deadlineMs: 2_000 });
+    const steps: TraceWireStep[] = [];
+    const started = await f.server.dispatchRun({ input: f.input(), personal: f.personal(), trace: (batch) => { steps.push(...batch); } });
+    try {
+      await until(() => steps.some((step) => step.kind === "executor.run.deadline_exceeded"), 30_000);
+      const final = await finalOf(f, started.runRef, 30_000);
+      expect(["failed", "cancelled", "partial", "timeout"]).toContain(final.status);
+      expect(steps.find((step) => step.kind === "executor.run.deadline_exceeded")).toMatchObject({ level: "warn" });
+    } finally { slow.hold = false; }
+  }, 120_000);
+
+  test("the deadline cancels a hung ACP prompt without taking the executor offline", async () => {
+    const bin = tmp("acp-bin-");
+    const script = join(bin, "fake-acp.ts");
+    const cancelled = join(bin, "cancelled");
+    writeFileSync(join(bin, "qodercli"), `#!/bin/sh\nexec "${process.execPath}" "${script}"\n`, { mode: 0o755 });
+    writeFileSync(script, `
+      import { createInterface } from "node:readline";
+      import { writeFileSync } from "node:fs";
+      let promptId;
+      const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      createInterface({ input: process.stdin }).on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") setTimeout(() => reply(msg.id, { protocolVersion: 1, agentCapabilities: {} }), 200);
+        if (msg.method === "session/new") reply(msg.id, { sessionId: "hung-session" });
+        if (msg.method === "session/prompt") promptId = msg.id;
+        if (msg.method === "session/cancel" && promptId !== undefined) {
+          writeFileSync(${JSON.stringify(cancelled)}, "");
+          reply(promptId, { stopReason: "cancelled" });
+        }
+      });
+    `);
+    const f = await fixture({ script: [], deadlineMs: 2_000, env: {
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      VOXLOOM_EXECUTOR_MODE: "local",
+      VOXLOOM_HOST_ENV: "1",
+      VOXLOOM_DWS_GATE: "0",
+    } });
+    const steps: TraceWireStep[] = [];
+    const started = await f.server.dispatchRun({ input: f.input({ modelId: "acp:qodercli" }), personal: f.personal(), trace: (batch) => { steps.push(...batch); } });
+    expect(started.runtimeRunId).toMatch(/^acp-run-/);
+    const final = await finalOf(f, started.runRef, 10_000);
+    expect(f.stderr.text).not.toContain("cancelCodingTask");
+    expect(f.server.isLive()).toBe(true);
+    expect(existsSync(cancelled)).toBe(true);
+    expect(steps.some((step) => step.kind === "executor.run.deadline_exceeded")).toBe(true);
+    expect(final.status).toBe("failed");
+  }, 30_000);
 
   test("link loss: the executor cancels its runs, keeps running, reconnects to a new link server and serves a fresh run", async () => {
     const f = await fixture({ script: [{ tool: "personal", args: READ }] });
@@ -734,12 +785,31 @@ test("a live writer fences the stable workspace across different Runtime session
   const dispatch = (key: string, trace?: (steps: TraceWireStep[]) => void, write = true) => f.server.dispatchRun({ input: f.input({ requestedCapabilities: write ? ["read", "write"] : ["read"] }), personal: f.personal(), workspace, session: { key }, ...(trace ? { trace } : {}) });
   const first = await dispatch("a".repeat(64));
   const steps: TraceWireStep[] = [];
+  const busyAt = performance.now();
   await expect(dispatch("b".repeat(64), batch => steps.push(...batch))).rejects.toThrow("executor_run_failed");
+  expect(performance.now() - busyAt).toBeLessThan(5_000);
   expect(steps.some(step => step.kind === "executor.workspace_busy")).toBe(true);
   // A reader is also refused while a writer is active: it must not observe a partially updated baseline.
   await expect(dispatch("d".repeat(64), undefined, false)).rejects.toThrow("executor_run_failed");
   slow.hold = false; expect((await finalOf(f, first.runRef)).status).toBe("completed");
   const next = await dispatch("b".repeat(64)); expect((await finalOf(f, next.runRef)).status).toBe("completed");
+}, 240_000);
+
+test("a second schedule waits out a short write hold on the shared agent workspace instead of failing immediately", async () => {
+  const slow = { hold: true }; const f = await fixture({ script: [], slow, deadlineMs: 4_000 });
+  const workspace = { version: 1 as const, accountId: "account-lock", agentOwnerId: "owner", agentId: "agent", contextKey: "e".repeat(64) };
+  const dispatch = (key: string, trace?: (steps: TraceWireStep[]) => void) => f.server.dispatchRun({ input: f.input({ requestedCapabilities: ["read", "write"], telemetry: { source: "routine" } }), personal: f.personal(), workspace, session: { key }, ...(trace ? { trace } : {}) });
+  const first = await dispatch("a".repeat(64));
+  await until(() => f.llm.log.requests > 0);
+  const steps: TraceWireStep[] = [];
+  const second = dispatch("b".repeat(64), batch => steps.push(...batch));
+  await until(() => steps.some(step => step.kind === "executor.workspace_wait"), 15_000);
+  await tick(1_500);
+  slow.hold = false;
+  expect((await finalOf(f, first.runRef)).status).toBe("completed");
+  const started = await second;
+  expect((await finalOf(f, started.runRef)).status).toBe("completed");
+  expect(steps.some(step => step.kind === "executor.workspace_busy")).toBe(false);
 }, 240_000);
 
 test("foreground chat can dispatch while an Agent exchange is still running", async () => {

@@ -14,6 +14,8 @@ import { MAX_FRAME_BYTES } from "./link-protocol.ts";
 import type { FollowupRoute } from "../runtime/conversation-followups.ts";
 import { createSkillCache, SkillFetchError, type SkillCache, type SkillScopeWire } from "./skill-fetch.ts";
 import { materializeDwsGateBin, materializePluginCliBin, setupExecutorDwsGate } from "./native-cli-process.ts";
+import { isAcpModelId } from "../personal/acp-models.ts";
+import { AcpExecutorRuntime, AcpTranscriptStore } from "./acp-runtime.ts";
 /**
  * `voxloom agent-executor --data-dir <executorRoot> --link <socketPath> --secret-file <path>`
  *
@@ -162,6 +164,8 @@ class Refusal extends Error {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 /** A dispatch never waits longer than this for the Runtime to start (or a run to start); then it fails with `run_failed`. */
 const RUNTIME_START_WAIT_MS = 30_000;
+/** Upper bound a non-interactive run waits for a busy shared workspace before reporting `workspace_busy`. */
+const WORKSPACE_WAIT_MS = 120_000;
 async function bounded<T>(pending: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -320,6 +324,8 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
   pluginIdentity: {runId:string;clientRequestId:string;sessionId:string} | null;
   pluginResourceDigest: string | null;
   nativeCliGuidance: string | null;
+  /** True when this run executes on a local ACP CLI model (`acp:<preset>`) instead of FlyClaw RuntimeHost. */
+  isAcp: boolean;
   /** True once the current execution ended in a non-waiting state (or died): the session key is free again. */
   final: boolean;
   /** Dispatch failed before the parent obtained the handle; cleanup needs the original execution's terminal result. */
@@ -436,6 +442,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
   let nativeCli: ReturnType<typeof setupExecutorNativeCli> | null = null;
   let dwsGate: ReturnType<typeof setupExecutorDwsGate> | null = null;
   let host: RuntimeHost | null = null;
+  let acpRuntime: AcpExecutorRuntime | null = null;
   let workspaceBindings: ExecutorWorkspaceBindings | null = null;
   try {
     const args = parseExecutorArgs(argv);
@@ -629,6 +636,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
+    const hostCapabilities = [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider, taskConnectorProvider, imagegenProvider];
+    const acpTranscripts = new AcpTranscriptStore(join(paths.runtimeDataDir, "acp-transcripts.json"));
+    acpRuntime = new AcpExecutorRuntime({ hostEnv, transcripts: acpTranscripts, hostProviders: hostCapabilities });
+
     const skillsPort = createHostSkillForwardingPort({
       runForRuntimeRunId: runId => [...runs.values()].find(record => !record.final && record.runtimeRunId === runId),
       invoke: async (runRef, context, operation, args, deadlineAt) => {
@@ -748,7 +759,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     // ---- run management
-    const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
+    const sanitize = (raw: Record<string, unknown>, record: RunRecord): { input: GenericRunInput; workspaceWaitMs: number } => {
       const input: Record<string, unknown> = { ...raw };
       for (const key of FORBIDDEN_INPUT) delete input[key];
       // textGuards arrives only from the authenticated parent link (installation record); normalise to the five booleans.
@@ -863,26 +874,43 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const selectedRoot = realpathSync(dir);
       // Readers may run together; a writer excludes every other active execution.
       // Compare canonical roots rather than session keys so adopted aliases cannot bypass the fence.
-      if ([...runs.values()].some(other => other !== record && other.workspaceActive && other.workspaceDir !== null && (other.workspaceDir === selectedRoot || other.workspaceDir.startsWith(`${selectedRoot}/`) || selectedRoot.startsWith(`${other.workspaceDir}/`)) && (wantsWrite || other.workspaceWrite))) {
-        record.tracer.note("executor.workspace_busy", "该工作区已有运行正在使用，请在其结束后重试", { reason: "workspace_busy" }, "warn");
-        throw Error("workspace_busy");
+      const workspaceConflict = (): boolean => [...runs.values()].some(other => other !== record && other.workspaceActive && other.workspaceDir !== null && (other.workspaceDir === selectedRoot || other.workspaceDir.startsWith(`${selectedRoot}/`) || selectedRoot.startsWith(`${other.workspaceDir}/`)) && (wantsWrite || other.workspaceWrite));
+      let workspaceWaitMs = 0;
+      if (workspaceConflict()) {
+        // A short wait rides out a finishing occupant (schedules on one Agent share this root); only a hold that
+        // outlasts the run's own budget is reported busy. Interactive chat keeps failing fast.
+        const telemetrySource = raw.telemetry !== null && typeof raw.telemetry === "object" ? (raw.telemetry as { source?: unknown }).source : undefined;
+        const interactive = telemetrySource !== "routine" && telemetrySource !== "schedule";
+        const waitUntil = record.deadlineAt === null ? Date.now() : Math.min(record.deadlineAt, Date.now() + WORKSPACE_WAIT_MS);
+        if (!interactive && waitUntil - Date.now() >= 1_000) {
+          workspaceWaitMs = waitUntil - Date.now();
+          record.tracer.note("executor.workspace_wait", "该工作区正被另一次运行使用，等待其结束后开始", { wait_ms: workspaceWaitMs });
+        } else {
+          record.tracer.note("executor.workspace_busy", "该工作区已有运行正在使用，请在其结束后重试", { reason: "workspace_busy" }, "warn");
+          throw Error("workspace_busy");
+        }
       }
       record.workspaceDir = wantsWrite || binding !== null ? selectedRoot : join(dir, "runtime-root");
       record.workspaceWrite = wantsWrite;
       record.workspaceActive = true;
-      if (!wantsWrite && binding !== null) return { ...base, requestedCapabilities: ["read"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput;
-      if (!wantsWrite) return { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput;
-      return { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput;
+      if (!wantsWrite && binding !== null) return { input: { ...base, requestedCapabilities: ["read"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput, workspaceWaitMs };
+      if (!wantsWrite) return { input: { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput, workspaceWaitMs };
+      return { input: { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput, workspaceWaitMs };
     };
 
     const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {
       if(record.cancelled || record.workspaceActive)throw new Error("run_failed");
       const version=++record.executionVersion;
       let executionStarted = false;
+      let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        let runtime: RuntimeHost;
-        try { runtime = await runtimeFor(); }
-        catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
+        const isAcp = typeof raw.modelId === "string" && isAcpModelId(raw.modelId);
+        record.isAcp = isAcp;
+        let runtime: RuntimeHost | null = null;
+        if (!isAcp) {
+          try { runtime = await runtimeFor(); }
+          catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
+        }
         try { await resolveSkills(record); }
         catch (error) {
           await traceFailure(record, "executor.skill_fetch_failed", "执行服务未能取得本次运行的 Skill", error);
@@ -890,8 +918,23 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         }
         if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
         let input: GenericRunInput;
-        try { input = reconcileInstructionBlocks(sanitize(raw, record)); }
+        let workspaceWaitMs = 0;
+        try { const prepared = sanitize(raw, record); input = reconcileInstructionBlocks(prepared.input); workspaceWaitMs = prepared.workspaceWaitMs; }
         catch (error) { await traceFailure(record, "executor.input_rejected", "执行服务拒绝了运行输入", error); throw new Error("run_failed"); }
+        if (workspaceWaitMs > 0) {
+          const waitUntil = Date.now() + workspaceWaitMs;
+          const conflicts = (): boolean => [...runs.values()].some(other => other !== record && other.workspaceActive && other.workspaceDir !== null && record.workspaceDir !== null && (other.workspaceDir === record.workspaceDir || other.workspaceDir.startsWith(`${record.workspaceDir}/`) || record.workspaceDir.startsWith(`${other.workspaceDir}/`)) && (record.workspaceWrite || other.workspaceWrite));
+          while (conflicts()) {
+            if (record.cancelled || record.executionVersion !== version) { record.workspaceActive = false; throw new Error("run_failed"); }
+            if (Date.now() >= waitUntil) break;
+            await sleep(200);
+          }
+          if (conflicts()) {
+            record.workspaceActive = false;
+            record.tracer.note("executor.workspace_busy", "该工作区已有运行正在使用，请在其结束后重试", { reason: "workspace_busy" }, "warn");
+            throw new Error("workspace_busy");
+          }
+        }
         record.tracer.note("executor.run.accepted", record.current === null ? "执行服务已接收运行" : "执行服务继续运行（收到回复）", {
           kind: record.kind, capabilities: input.requestedCapabilities, model: input.modelId, private_model: record.privateModel !== null,
           max_wall_seconds: (input.limits as { max_wall_seconds?: unknown } | undefined)?.max_wall_seconds,
@@ -908,6 +951,22 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         record.parkedVersion = null;
         record.hookSeen = Promise.withResolvers<void>();
         record.final = false;
+        const wallSeconds = (input.limits as { max_wall_seconds?: unknown } | undefined)?.max_wall_seconds;
+        const wallDeadline = typeof wallSeconds === "number" && Number.isFinite(wallSeconds) && wallSeconds > 0 ? Date.now() + wallSeconds * 1000 : null;
+        const watchdogAt = record.deadlineAt === null ? wallDeadline : wallDeadline === null ? record.deadlineAt : Math.min(record.deadlineAt, wallDeadline);
+        if (watchdogAt !== null) {
+          watchdogTimer = setTimeout(() => {
+            record.cancelled = true;
+            record.tracer.note("executor.run.deadline_exceeded", "运行超出时限，执行服务强制终结", { deadline_at: watchdogAt, runtime_run_id: record.runtimeRunId }, "warn");
+            void record.tracer.flush();
+            const runtimeRunId = record.runtimeRunId;
+            if (runtimeRunId !== null) {
+              if (isAcp) void acpRuntime?.cancelRun(runtimeRunId).catch(() => {});
+              else void runtime?.cancelCodingTask({ runtimeRunId, operationId: `executor-deadline:${record.runRef}` }).catch(() => {});
+            }
+          }, Math.max(1, watchdogAt - Date.now()));
+          (watchdogTimer as { unref?: () => void }).unref?.();
+        }
         const stampedRound = raw.runRound;
         const runRound = typeof stampedRound === "number" && Number.isInteger(stampedRound) && stampedRound >= 1 ? stampedRound : 1;
         const events = new RunEventSender({
@@ -925,43 +984,74 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         });
         const started = Promise.withResolvers<string>();
         if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
-        const execution = runtime.run(input, {
-          onStarted: async ({ runtimeRunId, runtimeSessionId, pluginResourceDigest }) => {
-            if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==runtimeRunId || record.pluginIdentity.sessionId!==runtimeSessionId)) throw Error("run_failed");
-            if(record.pluginResources!==null) {
-              if(!pluginResourceDigest || (record.pluginResourceDigest!==null&&record.pluginResourceDigest!==pluginResourceDigest))throw Error("run_failed");
-              record.pluginResourceDigest=pluginResourceDigest;
-            }
-            if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
-            record.runtimeRunId = runtimeRunId;
-            started.resolve(runtimeRunId);
-            // A failed dispatch can time out before this identity becomes known.
-            // Cancel that exact late-starting run while retaining its lease until settlement.
-            if (record.cancelled) {
-              try { await runtime.cancelCodingTask({ runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); }
-              catch { /* Keep observing the original execution; a failed cancel is not closure. */ }
-            }
-          },
-          onOutput: async (event) => { await events.send(projectOutputEvent(event)); },
-          onFollowupRouted: async (route: FollowupRoute) => {
-            for (let attempt = 0; ; attempt++) {
-              try {
-                if (channel === null || channel.isClosed) throw new LinkError("link_closed");
-                await channel.call(PARENT_METHODS.followupRouted, { runRef: record.runRef, route }, { result: linkSchemas.empty, deadlineAt: Date.now() + 2_000 });
-                return;
-              } catch (error) {
-                if (attempt >= 3 || record.cancelled) {
-                  // Receipt delivery is a projection, not execution truth.
-                  // The parent's durable ledger can poll Runtime after reconnect.
-                  process.stderr.write("agent-executor: followup_receipt_delivery_unconfirmed\n");
-                  return;
-                }
-                await Bun.sleep(50 * (2 ** attempt));
+        const execution = isAcp
+          ? acpRuntime!.run({
+            input,
+            workspaceDir: record.workspaceDir!,
+            wantsWrite: record.workspaceWrite,
+            clientRequestId,
+            originClientRequestId: baseId,
+            deadlineAt: record.deadlineAt,
+            dwsGatePrependPath: record.dwsGateBin?.prependPath ?? null,
+            externalMcp: record.mcp,
+            externalKnowledge: record.knowledge,
+          }, {
+            onStarted: async ({ runtimeRunId, runtimeSessionId }) => {
+              if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
+              record.runtimeRunId = runtimeRunId;
+              record.taskId = runtimeRunId;
+              if (record.personal !== null) {
+                await portProxy.bindRun(
+                  { admissionRef: record.runRef },
+                  { runtimeRunId, executionRunId: runtimeSessionId, signal: AbortSignal.timeout(10_000) },
+                );
               }
-            }
-          },
-          onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
-        });
+              record.hookSeen.resolve();
+              started.resolve(runtimeRunId);
+              if (record.cancelled) {
+                try { await acpRuntime!.cancelRun(runtimeRunId); } catch { /* best effort */ }
+              }
+            },
+            onOutput: async (event) => { await events.send(projectOutputEvent(event)); },
+            onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
+          })
+          : runtime!.run(input, {
+            onStarted: async ({ runtimeRunId, runtimeSessionId, pluginResourceDigest }) => {
+              if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==runtimeRunId || record.pluginIdentity.sessionId!==runtimeSessionId)) throw Error("run_failed");
+              if(record.pluginResources!==null) {
+                if(!pluginResourceDigest || (record.pluginResourceDigest!==null&&record.pluginResourceDigest!==pluginResourceDigest))throw Error("run_failed");
+                record.pluginResourceDigest=pluginResourceDigest;
+              }
+              if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
+              record.runtimeRunId = runtimeRunId;
+              started.resolve(runtimeRunId);
+              // A failed dispatch can time out before this identity becomes known.
+              // Cancel that exact late-starting run while retaining its lease until settlement.
+              if (record.cancelled) {
+                try { await runtime!.cancelCodingTask({ runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); }
+                catch { /* Keep observing the original execution; a failed cancel is not closure. */ }
+              }
+            },
+            onOutput: async (event) => { await events.send(projectOutputEvent(event)); },
+            onFollowupRouted: async (route: FollowupRoute) => {
+              for (let attempt = 0; ; attempt++) {
+                try {
+                  if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+                  await channel.call(PARENT_METHODS.followupRouted, { runRef: record.runRef, route }, { result: linkSchemas.empty, deadlineAt: Date.now() + 2_000 });
+                  return;
+                } catch (error) {
+                  if (attempt >= 3 || record.cancelled) {
+                    // Receipt delivery is a projection, not execution truth.
+                    // The parent's durable ledger can poll Runtime after reconnect.
+                    process.stderr.write("agent-executor: followup_receipt_delivery_unconfirmed\n");
+                    return;
+                  }
+                  await Bun.sleep(50 * (2 ** attempt));
+                }
+              }
+            },
+            onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
+          });
         executionStarted = true;
         let rejected = false;
         let startFailure = "run_failed";
@@ -977,7 +1067,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
           await record.tracer.flush();
           record.final = waiting === null && !result.status.startsWith("waiting_");
-          if (record.final) await releaseScoped(runtime, record);
+          if (record.final && runtime !== null) await releaseScoped(runtime, record);
           else if (result.waitingForInput === true && (result.waitingStatus === "waiting_user" || result.waitingStatus === "waiting_personal_authority") && record.executionVersion === version) record.parkedVersion = version;
           // C1e-2: a continuation the Runtime refused because a frozen run-scoped server no longer matches (a changed tool surface, or a pin
           // admitted before run-scoped pins relaxed) fails AFTER the run started; the parent is told apart from any other failure.
@@ -993,13 +1083,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const startCode = (error as { code?: unknown } | null)?.code;
           if (startCode === "park_scope_revoked" || startCode === "park_scope_pinned_before_upgrade") startFailure = startCode;
           record.final = true;
-          await releaseScoped(runtime, record);
+          if (runtime !== null) await releaseScoped(runtime, record);
           await events.flush();
           await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
           return { ok: false as const };
         }).finally(() => {
           // Tool work and producer drains are quiescent, including a parked question.
           // An old promise must never release a newer execution's lease.
+          if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
           if (record.executionVersion === version && record.currentVersion === version) record.workspaceActive = false;
         });
         record.current = settled;record.currentVersion=version;
@@ -1015,6 +1106,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
         return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
       } catch (error) {
+        if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
         // Preparation failures have no Runtime promise to release the reservation.
         // Once execution starts, retain it until that execution actually settles.
         if (!executionStarted && record.executionVersion === version) record.workspaceActive = false;
@@ -1056,9 +1148,13 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         if (record.privateModel !== null) unregisterPrivateModel(paths, record.runRef);
       }
       const runtime = host;
-      if (runtime === null) return;
       await Promise.race([sleep(2_000), Promise.allSettled([...runs.values()].map(async (record) => {
         if (record.runtimeRunId === null) return;
+        if (record.isAcp) {
+          await acpRuntime?.cancelRun(record.runtimeRunId);
+          return;
+        }
+        if (runtime === null) return;
         await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` });
       }))]);
     };
@@ -1099,7 +1195,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.steerDirectParams, result: linkSchemas.steerDirectResult, codes,
         async handler(p) {
           const record = find(p.runRef);
-          if (record.cancelled || record.final || record.runtimeRunId === null) return "deferred" as const;
+          if (record.cancelled || record.final || record.runtimeRunId === null || record.isAcp) return "deferred" as const;
           return await (await runtimeFor()).steerDirect(record.runtimeRunId, p.message) ? "accepted" as const : "deferred" as const;
         },
       });
@@ -1109,7 +1205,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const record = find(p.runRef);
           // Closed/cancelled runs can still own an already-consumed source.
           // Runtime checks its immutable receipt before rejecting a new input.
-          if (record.runtimeRunId === null) return { status: "deferred" as const, followupId: p.followup.id };
+          if (record.runtimeRunId === null || record.isAcp) return { status: "deferred" as const, followupId: p.followup.id };
           return (await runtimeFor()).steerRun(record.runtimeRunId, p.followup);
         },
       });
@@ -1199,7 +1295,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: p.personal.deadlineAt === null ? null : Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), continuation: null, parkedVersion: null, runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
-            privateModel: p.privateModel ?? null, backupPrivateModel: p.backupPrivateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
+            privateModel: p.privateModel ?? null, backupPrivateModel: p.backupPrivateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, isAcp: false, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
             selfEnabled: p.self === true && p.personal !== null, selfMemoryEnabled: p.self === true && p.selfMemory === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null, taskConnectorEnabled: p.taskConnector === true && p.personal !== null, taskConnectorBinding: null, imagegenEnabled: p.imagegen === true && p.personal !== null, imagegenBinding: null,
@@ -1335,6 +1431,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         async handler(p) {
           const record = find(p.runRef);
           if (record.runtimeRunId === null) throw new Error("run_unknown");
+          if (record.isAcp) return { status: acpRuntime?.runStatus(record.runtimeRunId) ?? "unknown" };
           const runtime = await runtimeFor();
           try { return { status: (await runtime.runStatus(record.runtimeRunId)) || "unknown" }; } catch { throw new Error("run_failed"); }
         },
@@ -1345,8 +1442,12 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const record = find(p.runRef);
           record.cancelled = true;
           record.tracer.note("executor.run.cancel", "执行服务收到取消请求", undefined, "warn");
-          if (host !== null && !record.workspaceActive) await releaseScoped(host, record);
+          if (!record.isAcp && host !== null && !record.workspaceActive) await releaseScoped(host, record);
           if (record.runtimeRunId === null) return {};
+          if (record.isAcp) {
+            await acpRuntime?.cancelRun(record.runtimeRunId);
+            return {};
+          }
           const runtime = await runtimeFor();
           try { await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); } catch { throw new Error("run_failed"); }
           return {};
@@ -1356,7 +1457,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.runRefParams, result: linkSchemas.final, codes,
         async handler(p) {
           const record = find(p.runRef);
-          const settled = await awaitExecutorExecution(record,async id=>(await runtimeFor()).runStatus(id),{requireTerminalExecution:record.dispatchFailed===true});
+          const settled = await awaitExecutorExecution(
+            record,
+            async (id) => record.isAcp ? (acpRuntime?.runStatus(id) ?? "unknown") : (await runtimeFor()).runStatus(id),
+            { requireTerminalExecution: record.dispatchFailed === true },
+          );
           const { result,closureStatus } = settled;
           const resultText = closureStatus!==undefined ? undefined : settled.legacyParent ? legacyResultText(result.resultText)
             : (result.resultText?.length ?? 0) <= MAX_RESULT_TEXT ? result.resultText : undefined;
@@ -1407,7 +1512,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         gitCredentialPolicy: !hostEnv,
         hostEnv,
         paths, sessionStore, personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider, taskConnectorProvider, imagegenProvider], hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
+        hostCapabilities, hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);
@@ -1484,6 +1589,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     return fatal("executor_failed", EXECUTOR_EXIT.failed);
   } finally {
     workspaceBindings?.close();
+    await acpRuntime?.close();
     await dwsGate?.close();
     await nativeCli?.close();
     relay?.stop();

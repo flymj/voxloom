@@ -9,6 +9,7 @@ import { publicConversationInstruction } from "./channel-public-context.ts";
 import { mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { llmGateway } from "@aerie/agent-core";
+import { acpPresetForModelId, isAcpModelId, resolveHostAcpModel, type HostAcpLookupOptions } from "../../personal/acp-models.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../../config/managed-model-selection.ts";
@@ -171,7 +172,18 @@ export interface PersonalAgentRun {
  * private fallback: it resolves the owner tenant's current shared default through the strict managed mapping, or fails
  * with the fixed `personal_model_unavailable`. Throws the fixed `personal_model_unavailable`.
  */
-export function resolveDispatchModel(paths: VoxLoomPaths, ownerAccountId: string, configuredModelId: string): { modelId: string; privateRoute: PrivateModelRoute | null } {
+export function resolveDispatchModel(
+  paths: VoxLoomPaths,
+  ownerAccountId: string,
+  configuredModelId: string,
+  acpHostEnv?: HostAcpLookupOptions,
+): { modelId: string; privateRoute: PrivateModelRoute | null } {
+  if (isAcpModelId(configuredModelId)) {
+    if (acpHostEnv === undefined || resolveHostAcpModel(configuredModelId, acpHostEnv) === null) {
+      throw new Error("personal_model_unavailable");
+    }
+    return { modelId: configuredModelId, privateRoute: null };
+  }
   // Account workers already hold a tenant root; the platform lookup only applies at the root host.
   const file = tenantRegistryFile(paths, ownerAccountId)
     ?? (paths.root.endsWith(join("users", ownerAccountId)) ? paths.registryDb : null);
@@ -236,9 +248,19 @@ export function resolveAgentRuntimeModel(
 }
 
 /** Resolve both models before dispatch; aliases to the same upstream are not a backup. */
-export function resolveAgentBackupModel(paths: VoxLoomPaths, agent: { ownerAccountId?: string; agentId: string; modelId: string; backupModelId?: string | null }): { modelId: string; privateRoute: PrivateModelRoute | null } | null {
+export function resolveAgentBackupModel(
+  paths: VoxLoomPaths,
+  agent: { ownerAccountId?: string; agentId: string; modelId: string; backupModelId?: string | null },
+  acpHostEnv?: HostAcpLookupOptions,
+): { modelId: string; privateRoute: PrivateModelRoute | null } | null {
   if (agent.backupModelId == null) return null;
+  if (agent.backupModelId === agent.modelId) throw new Error("backup_model_same_as_primary");
   const owner = agent.ownerAccountId ?? /[/\\]users[/\\]([0-9a-f-]{36})$/iu.exec(paths.root)?.[1];
+  if (isAcpModelId(agent.backupModelId)) {
+    return owner === undefined
+      ? { modelId: agent.backupModelId, privateRoute: null }
+      : resolveDispatchModel(paths, owner, agent.backupModelId, acpHostEnv);
+  }
   const file = owner === undefined ? null : tenantRegistryFile(paths, owner) ?? (paths.root.endsWith(join("users", owner)) ? paths.registryDb : null);
   const root = file === null ? paths.root : dirname(file);
   let config: { catalog?: Record<string, { provider?: string; model?: string; upstream_model?: string }>; providers?: Record<string, unknown> };
@@ -247,11 +269,12 @@ export function resolveAgentBackupModel(paths: VoxLoomPaths, agent: { ownerAccou
   const backup = config.catalog?.[agent.backupModelId];
   const primaryId = agent.modelId === PLATFORM_DEFAULT_MODEL_ID ? resolveDefaultModel(root, config.catalog ?? {})?.modelId : agent.modelId;
   if (!primaryId) throw new Error("personal_model_unavailable");
-  const primary = config.catalog?.[primaryId];
-  if (primary === undefined || !primary.provider || !Object.hasOwn(config.providers ?? {}, primary.provider)) throw new Error("personal_model_unavailable");
+  const primaryIsAcp = isAcpModelId(primaryId);
+  const primary = primaryIsAcp ? undefined : config.catalog?.[primaryId];
+  if (!primaryIsAcp && (primary === undefined || !primary.provider || !Object.hasOwn(config.providers ?? {}, primary.provider))) throw new Error("personal_model_unavailable");
   if (backup === undefined || !backup.provider || !Object.hasOwn(config.providers ?? {}, backup.provider)) throw new Error("personal_model_unavailable");
-  const resolved = owner === undefined ? { modelId: agent.backupModelId, privateRoute: null } : resolveDispatchModel(paths, owner, agent.backupModelId);
-  const main = owner === undefined ? { modelId: primaryId } : resolveDispatchModel(paths, owner, agent.modelId);
+  const resolved = owner === undefined ? { modelId: agent.backupModelId, privateRoute: null } : resolveDispatchModel(paths, owner, agent.backupModelId, acpHostEnv);
+  const main = owner === undefined ? { modelId: primaryId } : resolveDispatchModel(paths, owner, agent.modelId, acpHostEnv);
   if (main.modelId === resolved.modelId || primary !== undefined && primary.provider === backup.provider && (primary.model ?? primary.upstream_model ?? agent.modelId) === (backup.model ?? backup.upstream_model ?? agent.backupModelId)) throw new Error("backup_model_same_as_primary");
   return resolved;
 }
@@ -281,6 +304,8 @@ export function buildPersonalAgentRun(options: {
   self?: PersonalSelfOptions;
   /** Resolved by the service for this Agent; its section is appended to the instructions (host-side, model-immutable). */
   team?: PersonalTeamContext;
+  /** Personal host-env ACP lookup context for resolving `acp:<preset>` models. */
+  acpHostEnv?: HostAcpLookupOptions;
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
   if (definition === null || !definition.enabled || definition.kind !== "local" || definition.revision !== options.agent.revision) {
@@ -295,9 +320,9 @@ export function buildPersonalAgentRun(options: {
   // Both dispatch paths must hand the Runtime a real catalog id. A configured sentinel is resolved for the owner's
   // tenant in-process too; an explicit model keeps the in-process behaviour of using the definition value verbatim.
   if (options.adminWorkspace === false || definition.modelId === PLATFORM_DEFAULT_MODEL_ID) {
-    ({ modelId, privateRoute } = resolveDispatchModel(options.paths, options.agent.ownerAccountId, definition.modelId));
+    ({ modelId, privateRoute } = resolveDispatchModel(options.paths, options.agent.ownerAccountId, definition.modelId, options.acpHostEnv));
   }
-  const backup = resolveAgentBackupModel(options.paths, { ...definition, ownerAccountId: options.agent.ownerAccountId });
+  const backup = resolveAgentBackupModel(options.paths, { ...definition, ownerAccountId: options.agent.ownerAccountId }, options.acpHostEnv);
   let self: SelfContextInput | undefined;
   if (options.self !== undefined) {
     const sourceProvider = options.source?.provider ?? "web";
@@ -340,7 +365,7 @@ export function buildPersonalAgentRun(options: {
       workspaceRoot,
       instructionRevision: definition.revision,
       agentId: definition.agentId,
-      telemetry: { source: "analysis" },
+      telemetry: { source: options.source?.provider === "routine" ? "routine" : "analysis" },
       skills: definition.skills,
       requestedCapabilities,
       instructions: [definition.instructions, options.source?.provider === "digital_twin" ? "This task serves a group audience. Use host-provided group capabilities and, when available and directed by identity or prompt, the separate native agent_self.send_owner_message capability. Ordinary results return to the original group. Observation may complete with exactly NO_REPLY and no group draft; sending an owner message does not select the group response policy. Write user-facing content in Chinese." : PERSONAL_TASK_HOST_NOTE, ...(twinAdditionalInstructions === "" ? [] : [twinAdditionalInstructions]), ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery, options.self?.userId)] : []),
@@ -401,9 +426,17 @@ export const entryTakesPdf = (entry: unknown): boolean => {
  * applied catalog, the shared catalog, or the owner's private route) by the same rule the Runtime applies (`supports_vision`, else the capabilities
  * `image_input` / `vision`). False when the model cannot be resolved: an image is then described in text, never sent.
  */
-export function modelTakesImages(paths: VoxLoomPaths, ownerAccountId: string, configuredModelId: string): boolean {
+export function modelTakesImages(
+  paths: VoxLoomPaths,
+  ownerAccountId: string,
+  configuredModelId: string,
+  acpHostEnv?: HostAcpLookupOptions,
+): boolean {
   let resolved: ReturnType<typeof resolveDispatchModel>;
-  try { resolved = resolveDispatchModel(paths, ownerAccountId, configuredModelId); } catch { return false; }
+  try { resolved = resolveDispatchModel(paths, ownerAccountId, configuredModelId, acpHostEnv); } catch { return false; }
+  if (isAcpModelId(resolved.modelId)) {
+    return acpPresetForModelId(resolved.modelId)?.supportsImageInput ?? false;
+  }
   if (resolved.privateRoute !== null) return entryTakesImages(resolved.privateRoute.entry);
   const file = tenantRegistryFile(paths, ownerAccountId) ?? (paths.root.endsWith(join("users", ownerAccountId)) ? paths.registryDb : null);
   const tenantRoot = file === null ? null : dirname(file);

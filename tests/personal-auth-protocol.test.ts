@@ -180,7 +180,11 @@ describe("observed authorization text contracts", () => {
       rejectsSafely(() => parseA1AuthorizationOutput(version, a1Text()));
     });
   }
-  for (const [index, version] of ["", "1.0.61", "1.0.63", "v1.0.62", "1.0.62\n", "SYNTHETIC_SECRET_MARKER"].entries()) {
+  test.each(["1.0.57", "1.0.58", "1.0.61", "1.0.63", "1.0.100"])("DWS %s can use the validated boxed challenge", version => {
+    expect(parseDwsAuthorizationOutput(version, deviceText()).userCode).toBe(USER_CODE);
+  });
+
+  for (const [index, version] of ["", "1.0.51", "v1.0.62", "1.0.62\n", "SYNTHETIC_SECRET_MARKER"].entries()) {
     test(`rejects an unpinned DWS version case ${index}`, () => {
       rejectsSafely(() => parseDwsAuthorizationOutput(version, deviceText()));
     });

@@ -37,6 +37,31 @@ test("expired rows only get local renewal authority for a known past access expi
     expect(result).toEqual({verified:[],unverified:[{corpId:"C",userId:"u",organizationName:"测试公司",reason:"session_expired"}]});
   }
 });
+test.each(["1.0.52.1","1.0.52.2","1.0.57"])("legacy DWS %s attests a unique org by corpId, without trusting ambiguous or mismatched users",async(version)=>{
+  const profiles=[a,b,{...b,userId:"otherUser"}].map(p=>({corpId:p.corpId,userId:p.userId,corpName:p.organizationName,status:"active"}));
+  for(const user_id of [a.userId,"wrongUser"]){
+    const calls:string[]=[];
+    const result=await discoverNativeDwsProfiles(async argv=>{
+      if(argv[0]==="profile")return JSON.stringify({success:true,profiles});
+      calls.push(argv[3]!);
+      return JSON.stringify({success:true,authenticated:true,corp_id:a.corpId,user_id,token_valid:true});
+    },version);
+    expect(calls).toEqual([a.corpId]);
+    expect(result.verified.map(p=>p.corpId)).toEqual(user_id===a.userId?[a.corpId]:[]);
+    expect(result.unverified.map(p=>[p.corpId,p.reason])).toEqual(user_id===a.userId
+      ? [[b.corpId,"identity_mismatch"],[b.corpId,"identity_mismatch"]]
+      : [[a.corpId,"identity_mismatch"],[b.corpId,"identity_mismatch"],[b.corpId,"identity_mismatch"]]);
+  }
+});
+test.each(["1.0.58","1.0.62","1.0.100"])("modern DWS %s attests separate users in the same organization",async(version)=>{
+  const profiles=[a,{...a,userId:"second"}];
+  const result=await discoverNativeDwsProfiles(async argv=>{
+    if(argv[0]==="profile") return JSON.stringify({success:true,profiles});
+    const [corp_id,user_id]=argv[3]!.split(":");
+    return JSON.stringify({success:true,authenticated:true,corp_id,user_id});
+  },version);
+  expect(result.verified.map(p=>p.userId)).toEqual([a.userId,"second"]);
+});
 test("older profile rows use exact auth status; incomplete, revoked, malformed, timed-out and mismatched sessions stay visible without authority",async()=>{
   const ids=["good","cross","revoked","missing","out","badJson","late","net","unknown","contradict","fake","refresh"];
   const rows=ids.map(userId=>({corpId:"corp",corpName:"公司"+userId,userId,
