@@ -203,6 +203,11 @@ export function supportsA2aInbox(meta: Meta): boolean {
   return meta?.capabilities?.a2aInbox === true;
 }
 
+/** True when the server exposes global + per-Agent inbound A2A routing policy (`a2aInboundPolicy`, SDK 1.5.3). */
+export function supportsA2aInboundPolicy(meta: Meta): boolean {
+  return meta?.capabilities?.a2aInboundPolicy === true;
+}
+
 /** True when the server lets other people join groups (`groupInvitations`, SDK 1.4.22): invitations, roles, leaving, the owner's controls, presence. */
 export function supportsGroupInvitations(meta: Meta): boolean {
   return meta?.capabilities?.groupInvitations === true && typeof meta.engine?.id === "string";

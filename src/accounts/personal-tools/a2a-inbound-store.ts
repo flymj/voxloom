@@ -49,6 +49,20 @@ const record = (row: Row): A2aInboundRecord => ({
   projectedReadSeq: row.projected_read_seq, terminalProjected: row.terminal_projected === 1, createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
+export const A2A_INBOUND_MODES = ["inbox_only", "context", "thread"] as const;
+export type A2aInboundMode = typeof A2A_INBOUND_MODES[number];
+export const A2A_INBOUND_DEFAULT_MODE: A2aInboundMode = "context";
+const DEFAULT_AGENT_POLICY_KEY = "*";
+
+export interface A2aInboundPolicySnapshot {
+  defaultMode: A2aInboundMode;
+  overrides: Record<string, A2aInboundMode>;
+}
+
+export function isA2aInboundMode(value: unknown): value is A2aInboundMode {
+  return value === "inbox_only" || value === "context" || value === "thread";
+}
+
 const A2A_INBOX_ADDITIVE_SCHEMA = `
 CREATE INDEX IF NOT EXISTS a2a_inbound_agent_updated
   ON a2a_inbound_tasks(owner_account_id, agent_id, updated_at, task_id);
@@ -61,6 +75,13 @@ CREATE TABLE IF NOT EXISTS a2a_inbox_cursors (
   last_seen_task_id TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY(user_id, owner_account_id, agent_id, conversation_id)
+);
+CREATE TABLE IF NOT EXISTS a2a_inbound_policies (
+  owner_account_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN ('inbox_only','context','thread')),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(owner_account_id, agent_id)
 );
 `;
 
@@ -253,6 +274,59 @@ export class A2aInboundStore {
            THEN excluded.last_seen_task_id ELSE a2a_inbox_cursors.last_seen_task_id END,
          updated_at=excluded.updated_at`,
     ).run(input.userId, input.ownerAccountId, input.agentId, input.conversationId, input.lastSeenAt, input.lastSeenTaskId, now);
+  }
+
+  /** Reads the owner's global default A2A inbound routing mode and all per-Agent overrides. */
+  getInboundPolicy(ownerAccountId: string): A2aInboundPolicySnapshot {
+    const rows = this.#db.query<{ agent_id: string; mode: string }, [string]>(
+      "SELECT agent_id, mode FROM a2a_inbound_policies WHERE owner_account_id=? ORDER BY agent_id ASC",
+    ).all(ownerAccountId);
+    let defaultMode: A2aInboundMode = A2A_INBOUND_DEFAULT_MODE;
+    const overrides: Record<string, A2aInboundMode> = {};
+    for (const row of rows) {
+      if (!isA2aInboundMode(row.mode)) continue;
+      if (row.agent_id === DEFAULT_AGENT_POLICY_KEY) defaultMode = row.mode;
+      else overrides[row.agent_id] = row.mode;
+    }
+    return { defaultMode, overrides };
+  }
+
+  /** Effective inbound routing mode for one owned Agent (override if set, else global default, else "context"). */
+  effectiveInboundMode(ownerAccountId: string, agentId: string): A2aInboundMode {
+    const row = this.#db.query<{ mode: string }, [string, string]>(
+      "SELECT mode FROM a2a_inbound_policies WHERE owner_account_id=? AND agent_id=?",
+    ).get(ownerAccountId, agentId);
+    if (row !== null && isA2aInboundMode(row.mode)) return row.mode;
+    const def = this.#db.query<{ mode: string }, [string, string]>(
+      "SELECT mode FROM a2a_inbound_policies WHERE owner_account_id=? AND agent_id=?",
+    ).get(ownerAccountId, DEFAULT_AGENT_POLICY_KEY);
+    return def !== null && isA2aInboundMode(def.mode) ? def.mode : A2A_INBOUND_DEFAULT_MODE;
+  }
+
+  setDefaultInboundMode(ownerAccountId: string, mode: A2aInboundMode): A2aInboundPolicySnapshot {
+    const now = this.#now();
+    this.#db.query(
+      `INSERT INTO a2a_inbound_policies(owner_account_id, agent_id, mode, updated_at)
+       VALUES(?,?,?,?)
+       ON CONFLICT(owner_account_id, agent_id) DO UPDATE SET mode=excluded.mode, updated_at=excluded.updated_at`,
+    ).run(ownerAccountId, DEFAULT_AGENT_POLICY_KEY, mode, now);
+    return this.getInboundPolicy(ownerAccountId);
+  }
+
+  /** Sets a per-Agent inbound mode override, or clears it (`null`) so the Agent inherits the account default. */
+  setAgentInboundMode(ownerAccountId: string, agentId: string, mode: A2aInboundMode | null): A2aInboundPolicySnapshot {
+    if (agentId === "" || agentId === DEFAULT_AGENT_POLICY_KEY) return this.getInboundPolicy(ownerAccountId);
+    if (mode === null) {
+      this.#db.query("DELETE FROM a2a_inbound_policies WHERE owner_account_id=? AND agent_id=?").run(ownerAccountId, agentId);
+      return this.getInboundPolicy(ownerAccountId);
+    }
+    const now = this.#now();
+    this.#db.query(
+      `INSERT INTO a2a_inbound_policies(owner_account_id, agent_id, mode, updated_at)
+       VALUES(?,?,?,?)
+       ON CONFLICT(owner_account_id, agent_id) DO UPDATE SET mode=excluded.mode, updated_at=excluded.updated_at`,
+    ).run(ownerAccountId, agentId, mode, now);
+    return this.getInboundPolicy(ownerAccountId);
   }
 }
 

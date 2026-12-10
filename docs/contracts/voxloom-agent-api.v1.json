@@ -21,7 +21,13 @@
     ],
     "excerptMaxChars": 600,
     "fullMaxChars": 32000,
+    "inboundModes": [
+      "context",
+      "inbox_only",
+      "thread"
+    ],
     "inviteLabelMaxChars": 64,
+    "policyCapability": "a2aInboundPolicy",
     "scope": "management",
     "states": [
       "cancelled",
@@ -319,6 +325,7 @@
   },
   "capabilities": {
     "a2aImport": true,
+    "a2aInboundPolicy": true,
     "a2aInbox": true,
     "a2aInvites": true,
     "accountEvents": true,
@@ -2143,6 +2150,16 @@
   },
   "revision": 5,
   "routes": [
+    {
+      "method": "GET",
+      "path": "/a2a-inbound-policy",
+      "auth": true
+    },
+    {
+      "method": "PATCH",
+      "path": "/a2a-inbound-policy",
+      "auth": true
+    },
     {
       "method": "GET",
       "path": "/a2a-invites",
