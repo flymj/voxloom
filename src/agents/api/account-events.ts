@@ -33,6 +33,8 @@ export type AccountEventBody =
   | { type: "agent.changed"; ownerAccountId: string; agentId: string; /** The Agent's new revision; null when it is gone from the caller's Agent list (deleted, disabled or no longer granted). */ revision: number | null }
   /** An inbound A2A task parked waiting for the owner's approval; decide it in the Console. `approvals` never carries confirmation codes. */
   | { type: "a2a.approval"; taskId: string; ownerAccountId: string; approvals: Array<{ kind: "mcp_tool" | "personal_action"; tool: string; serverId: string; level: "write" | "high"; argsSummary: string; reason?: "destructive" | "external_send" }> }
+  /** `capabilities.a2aInbox`: an inbound A2A exchange on an owned Agent settled (re-read `GET /agents/:owner/:agent/a2a-inbox`). */
+  | { type: "a2a.inbound"; ownerAccountId: string; agentId: string; taskId: string; state: string }
   | { type: "models.changed" }
   /** G3: the Agent's nightly Dream wrote a report with group sections (read it with `GET /agents/:owner/:agent/dream-report`). */
   | { type: "dream.report"; reportId: string; ownerAccountId: string; agentId: string }

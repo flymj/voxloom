@@ -2803,6 +2803,15 @@ export class PersonalControlStore {
   readRequest(userId: string, requestId: string): PersonalAdmittedRequest {
     return this.#decision(userId, undefined, () => this.#requestView(this.#request(userId, requestId)));
   }
+  /** Best-effort read of the stored input text for one request owned by `userId`; null when absent. */
+  readRequestInput(userId: string, requestId: string): string | null {
+    try {
+      const row = this.#db.query<{ input: string }, [string, string]>(
+        "SELECT input FROM personal_requests WHERE user_id=? AND request_id=?",
+      ).get(userId, requestId);
+      return row === null ? null : row.input;
+    } catch { return null; }
+  }
   /** CAS revision bump for non-runtime direct tasks (e.g. A2A human replies). */
   advanceRequestRevision(userId: string, requestId: string, expectedRevision: number): number {
     return this.#decision(userId, undefined, () => {

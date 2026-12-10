@@ -49,10 +49,41 @@ const record = (row: Row): A2aInboundRecord => ({
   projectedReadSeq: row.projected_read_seq, terminalProjected: row.terminal_projected === 1, createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
+const A2A_INBOX_ADDITIVE_SCHEMA = `
+CREATE INDEX IF NOT EXISTS a2a_inbound_agent_updated
+  ON a2a_inbound_tasks(owner_account_id, agent_id, updated_at, task_id);
+CREATE TABLE IF NOT EXISTS a2a_inbox_cursors (
+  user_id TEXT NOT NULL,
+  owner_account_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  last_seen_task_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(user_id, owner_account_id, agent_id, conversation_id)
+);
+`;
+
+const TERMINAL_STATES = ["TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED", "TASK_STATE_REJECTED"] as const;
+
+export interface A2aInboxCursor {
+  userId: string;
+  ownerAccountId: string;
+  agentId: string;
+  conversationId: string;
+  lastSeenAt: number;
+  lastSeenTaskId: string;
+  updatedAt: number;
+}
+
 export class A2aInboundStore {
   readonly #db: Database;
   readonly #now: () => number;
-  constructor(db: Database, now: () => number = Date.now) { this.#db = db; this.#now = now; }
+  constructor(db: Database, now: () => number = Date.now) {
+    this.#db = db;
+    this.#now = now;
+    this.#db.exec(A2A_INBOX_ADDITIVE_SCHEMA);
+  }
 
   /**
    * Inserts the row, or replaces only the mutable columns (snapshot, state, request id) of an existing one: ownership,
@@ -124,6 +155,104 @@ export class A2aInboundStore {
   /** Binds the personal request once; a second, different id is ignored. */
   setRequestId(taskId: string, requestId: string): void {
     this.#db.query("UPDATE a2a_inbound_tasks SET request_id=?, updated_at=? WHERE task_id=? AND request_id IS NULL").run(requestId, this.#now(), taskId);
+  }
+
+  /** Lists inbound A2A tasks of one owned Agent, newest updated first. Owner-only read; never used for remote A2A clients. */
+  listForAgent(
+    ownerAccountId: string,
+    agentId: string,
+    options: { limit: number; after?: { updatedAt: number; taskId: string }; terminalOnly?: boolean },
+  ): A2aInboundRecord[] {
+    const where = ["owner_account_id=?", "agent_id=?"];
+    const args: Array<string | number> = [ownerAccountId, agentId];
+    if (options.terminalOnly === true) {
+      where.push(`state IN (${TERMINAL_STATES.map(() => "?").join(",")})`);
+      args.push(...TERMINAL_STATES);
+    }
+    if (options.after !== undefined) {
+      where.push("(updated_at<? OR (updated_at=? AND task_id<?))");
+      args.push(options.after.updatedAt, options.after.updatedAt, options.after.taskId);
+    }
+    args.push(Math.max(1, Math.min(200, options.limit)));
+    return this.#db.query<Row, Array<string | number>>(
+      `SELECT * FROM a2a_inbound_tasks WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, task_id DESC LIMIT ?`,
+    ).all(...args).map(record);
+  }
+
+  /** Reads one inbound A2A task strictly scoped to `(ownerAccountId, agentId)`. */
+  getForAgent(ownerAccountId: string, agentId: string, taskId: string): A2aInboundRecord | null {
+    const row = this.#db.query<Row, [string, string, string]>(
+      "SELECT * FROM a2a_inbound_tasks WHERE owner_account_id=? AND agent_id=? AND task_id=?",
+    ).get(ownerAccountId, agentId, taskId);
+    return row ? record(row) : null;
+  }
+
+  /** Reads the per-thread cursor recording the newest settled A2A exchange already surfaced to that owner conversation. */
+  getThreadCursor(userId: string, ownerAccountId: string, agentId: string, conversationId: string): A2aInboxCursor | null {
+    const row = this.#db.query<{
+      user_id: string; owner_account_id: string; agent_id: string; conversation_id: string;
+      last_seen_at: number; last_seen_task_id: string; updated_at: number;
+    }, [string, string, string, string]>(
+      "SELECT * FROM a2a_inbox_cursors WHERE user_id=? AND owner_account_id=? AND agent_id=? AND conversation_id=?",
+    ).get(userId, ownerAccountId, agentId, conversationId);
+    return row === null ? null : {
+      userId: row.user_id, ownerAccountId: row.owner_account_id, agentId: row.agent_id,
+      conversationId: row.conversation_id, lastSeenAt: row.last_seen_at,
+      lastSeenTaskId: row.last_seen_task_id, updatedAt: row.updated_at,
+    };
+  }
+
+  /**
+   * Lists terminal inbound A2A exchanges that settled strictly after the thread's cursor, returning at most `limit`
+   * most recent ones in chronological order (oldest -> newest). On a thread with no cursor yet, looks back `initialSince`
+   * so recent exchanges that happened before this feature rolled out are surfaced once.
+   */
+  listUnseenForThread(input: {
+    userId: string; ownerAccountId: string; agentId: string; conversationId: string;
+    limit: number; initialSince: number;
+  }): A2aInboundRecord[] {
+    const cursor = this.getThreadCursor(input.userId, input.ownerAccountId, input.agentId, input.conversationId);
+    const statesSql = TERMINAL_STATES.map(() => "?").join(",");
+    const limit = Math.max(1, Math.min(50, input.limit));
+    let rows: Row[];
+    if (cursor !== null) {
+      rows = this.#db.query<Row, Array<string | number>>(
+        `SELECT * FROM a2a_inbound_tasks
+         WHERE owner_account_id=? AND agent_id=? AND state IN (${statesSql})
+           AND (updated_at>? OR (updated_at=? AND task_id>?))
+         ORDER BY updated_at DESC, task_id DESC LIMIT ?`,
+      ).all(input.ownerAccountId, input.agentId, ...TERMINAL_STATES, cursor.lastSeenAt, cursor.lastSeenAt, cursor.lastSeenTaskId, limit);
+    } else {
+      rows = this.#db.query<Row, Array<string | number>>(
+        `SELECT * FROM a2a_inbound_tasks
+         WHERE owner_account_id=? AND agent_id=? AND state IN (${statesSql})
+           AND updated_at>=?
+         ORDER BY updated_at DESC, task_id DESC LIMIT ?`,
+      ).all(input.ownerAccountId, input.agentId, ...TERMINAL_STATES, input.initialSince, limit);
+    }
+    return rows.reverse().map(record);
+  }
+
+  /** Monotonically advances the thread cursor so each exchange is briefed at most once. */
+  advanceThreadCursor(input: {
+    userId: string; ownerAccountId: string; agentId: string; conversationId: string;
+    lastSeenAt: number; lastSeenTaskId: string;
+  }): void {
+    const now = this.#now();
+    this.#db.query(
+      `INSERT INTO a2a_inbox_cursors(user_id,owner_account_id,agent_id,conversation_id,last_seen_at,last_seen_task_id,updated_at)
+       VALUES(?,?,?,?,?,?,?)
+       ON CONFLICT(user_id,owner_account_id,agent_id,conversation_id) DO UPDATE SET
+         last_seen_at=CASE
+           WHEN excluded.last_seen_at > a2a_inbox_cursors.last_seen_at
+             OR (excluded.last_seen_at = a2a_inbox_cursors.last_seen_at AND excluded.last_seen_task_id > a2a_inbox_cursors.last_seen_task_id)
+           THEN excluded.last_seen_at ELSE a2a_inbox_cursors.last_seen_at END,
+         last_seen_task_id=CASE
+           WHEN excluded.last_seen_at > a2a_inbox_cursors.last_seen_at
+             OR (excluded.last_seen_at = a2a_inbox_cursors.last_seen_at AND excluded.last_seen_task_id > a2a_inbox_cursors.last_seen_task_id)
+           THEN excluded.last_seen_task_id ELSE a2a_inbox_cursors.last_seen_task_id END,
+         updated_at=excluded.updated_at`,
+    ).run(input.userId, input.ownerAccountId, input.agentId, input.conversationId, input.lastSeenAt, input.lastSeenTaskId, now);
   }
 }
 

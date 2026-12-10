@@ -96,6 +96,7 @@ import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
 import { SkillLibrary } from "../skills/skill-library.ts";
 import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
+import { normalizeA2aTaskState } from "../accounts/personal-tools/a2a-inbox.ts";
 import { PersonalToolsService, forwardPersonalExecutorLink, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
 import { stampPersonalRunRound } from "../app.ts";
@@ -1815,6 +1816,7 @@ export async function startAdminConsole(options: {
         const resolver = agentResolver;
         const catalog = accountContext.catalog;
         const accounts = registry.accounts();
+        service.setA2aInviteLabelResolver((userId, tokenId) => accounts.getA2aInviteMetadata(userId, tokenId)?.label ?? null);
         const defaultIngress = options.a2aIngress ?? options.sshA2aIngress;
         const a2aOrigin = options.a2aIngress?.origin ?? origin;
         const a2a = accountContext.a2a = new A2aInboundServer({
@@ -1826,6 +1828,33 @@ export async function startAdminConsole(options: {
           },
           resolveAgent: (userId, ref) => resolver?.get(userId, ref) ?? null,
           onApprovalNeeded: notice => agentEvents.publish(notice.ownerAccountId, { type: "a2a.approval", taskId: notice.taskId, ownerAccountId: notice.ownerAccountId, approvals: notice.approvals }),
+          onTaskSettled: notice => {
+            const friendly = normalizeA2aTaskState(notice.state);
+            agentEvents.publish(notice.ownerAccountId, {
+              type: "a2a.inbound",
+              ownerAccountId: notice.ownerAccountId,
+              agentId: notice.agentId,
+              taskId: notice.taskId,
+              state: friendly,
+            });
+            try {
+              const invite = accounts.getA2aInviteMetadata(notice.ownerAccountId, notice.tokenId);
+              if (invite?.wakeOnInbound === true) {
+                const exchange = service.a2aInboxGet(notice.ownerAccountId, { ownerAccountId: notice.ownerAccountId, agentId: notice.agentId }, notice.taskId);
+                if (exchange !== null) {
+                  service.enqueueA2aWake(notice.ownerAccountId, {
+                    agent: { ownerAccountId: notice.ownerAccountId, agentId: notice.agentId },
+                    taskId: notice.taskId,
+                    callerLabel: exchange.callerLabel,
+                    outcome: friendly === "completed" ? "completed" : friendly === "cancelled" ? "cancelled" : "failed",
+                    reason: friendly,
+                    requestExcerpt: exchange.requestExcerpt,
+                    answerExcerpt: exchange.answerExcerpt,
+                  });
+                }
+              }
+            } catch { /* an optional wake must never interfere with inbound A2A settlement */ }
+          },
           publishedAgent: (agentId, audience) => {
             for (const row of catalog?.rows() ?? []) {
               if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || (!row.a2aPublished && audience !== options.sshA2aIngress?.origin)) continue;
@@ -2716,7 +2745,7 @@ export async function startAdminConsole(options: {
         imagegenProviders: {
           list: ({ includeBaseUrl }) => presentImagegenProvisions(readProvisionsRoot(options.paths.root), { includeBaseUrl }),
         },
-        ...(stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean) => {
+        ...(stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, inviteOptions?: { label?: string | null; wakeOnInbound?: boolean }) => {
           const sharing = ssh ? options.sshA2aIngress : options.a2aIngress;
           if (sharing === undefined) throw new AgentApiError("unavailable", "The requested personal A2A listener is disabled.");
           if (principal.userId !== sharing.ownerId || !agentResolver?.ownsAgent(principal.userId, agentId)) {
@@ -2759,7 +2788,12 @@ export async function startAdminConsole(options: {
             }
           }
           if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before creating an A2A Key.");
-          const issued = registry.accounts().issueAccessToken(principal.userId, sharing.origin, Date.now(), { scope: "a2a", agents: [ref] });
+          const issued = registry.accounts().issueAccessToken(principal.userId, sharing.origin, Date.now(), {
+            scope: "a2a",
+            agents: [ref],
+            ...(inviteOptions?.label !== undefined ? { label: inviteOptions.label } : {}),
+            ...(inviteOptions?.wakeOnInbound !== undefined ? { wakeOnInbound: inviteOptions.wakeOnInbound } : {}),
+          });
           let certPin: string | undefined;
           try { certPin = certSha256Hex(new X509Certificate(sharing.tls.cert).raw); } catch { /* optional pin */ }
           return {
@@ -2767,12 +2801,22 @@ export async function startAdminConsole(options: {
             key: issued.token,
             expiresAt: issued.expiresAt,
             tokenId: issued.tokenId,
+            label: issued.label ?? null,
+            wakeOnInbound: issued.wakeOnInbound === true,
             ...(certPin === undefined ? {} : { certPin }),
           };
         } }),
         a2aPreview: (input) => a2aAdmin.preview(input),
         a2aInvites: {
           list: (principal) => a2aAdmin.listInvites(principal.userId),
+          update: (principal, tokenId, patch) => {
+            try {
+              return registry.accounts().updateA2aInvite(principal.userId, tokenId, patch, ref => accountContext.catalog?.get(ref)?.name ?? null);
+            } catch (error) {
+              if (error instanceof AccountError && error.code === "TOKEN_NOT_FOUND") return null;
+              throw error;
+            }
+          },
           revoke: (principal, tokenId) => a2aAdmin.revokeInvite(principal.userId, tokenId),
         },
         bundles: new AgentBundleService({

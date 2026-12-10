@@ -1,4 +1,52 @@
 {
+  "a2aInbox": {
+    "accountEvent": "a2a.inbound",
+    "briefMaxItems": 5,
+    "capability": "a2aInbox",
+    "detailKeys": [
+      "answerChars",
+      "answerExcerpt",
+      "answerText",
+      "callerLabel",
+      "contextId",
+      "createdAt",
+      "requestChars",
+      "requestExcerpt",
+      "requestText",
+      "state",
+      "taskId",
+      "tokenId",
+      "truncated",
+      "updatedAt"
+    ],
+    "excerptMaxChars": 600,
+    "fullMaxChars": 32000,
+    "inviteLabelMaxChars": 64,
+    "scope": "management",
+    "states": [
+      "cancelled",
+      "completed",
+      "failed",
+      "rejected",
+      "submitted",
+      "waiting_for_approval",
+      "waiting_for_input",
+      "working"
+    ],
+    "summaryKeys": [
+      "answerChars",
+      "answerExcerpt",
+      "callerLabel",
+      "contextId",
+      "createdAt",
+      "requestChars",
+      "requestExcerpt",
+      "state",
+      "taskId",
+      "tokenId",
+      "updatedAt"
+    ]
+  },
   "accountEvents": {
     "controlTypes": [
       "ready",
@@ -6,6 +54,7 @@
     ],
     "eventTypes": [
       "a2a.approval",
+      "a2a.inbound",
       "agent.changed",
       "change.pending",
       "change.settled",
@@ -30,6 +79,12 @@
       "a2a.approval": [
         "approvals",
         "ownerAccountId",
+        "taskId"
+      ],
+      "a2a.inbound": [
+        "agentId",
+        "ownerAccountId",
+        "state",
         "taskId"
       ],
       "agent.changed": [
@@ -89,6 +144,7 @@
     },
     "managementOnly": [
       "a2a.approval",
+      "a2a.inbound",
       "change.pending",
       "change.settled",
       "contact.changed",
@@ -263,6 +319,7 @@
   },
   "capabilities": {
     "a2aImport": true,
+    "a2aInbox": true,
     "a2aInvites": true,
     "accountEvents": true,
     "activity": true,
@@ -599,7 +656,8 @@
     ],
     "wakeKinds": [
       "background",
-      "watch"
+      "watch",
+      "a2a"
     ]
   },
   "dingTalkDuties": {
@@ -2096,6 +2154,11 @@
       "auth": true
     },
     {
+      "method": "PATCH",
+      "path": "/a2a-invites/:tokenId",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/a2a/preview",
       "auth": true
@@ -2103,6 +2166,16 @@
     {
       "method": "GET",
       "path": "/agents",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/a2a-inbox",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/a2a-inbox/:taskId",
       "auth": true
     },
     {

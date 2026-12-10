@@ -3,7 +3,7 @@ import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
 import { decodeDutyResult } from "./dingtalk-duties.ts";
-import type { ContactCardPreview, ContactInviteCreated, ContactInviteView, ContactView, GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, AgentSkillsDetail, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, LibrarySkillDetail, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, McpServerListResult, McpServerTestResult, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, SkillSourceHostsResult, TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, UploadedFileRef } from "./types.ts";
+import type { ContactCardPreview, ContactInviteCreated, ContactInviteView, ContactView, GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, AgentSkillsDetail, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInboxExchange, A2aInboxListResult, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, LibrarySkillDetail, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, McpServerListResult, McpServerTestResult, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, SkillSourceHostsResult, TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, UploadedFileRef } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -270,7 +270,15 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     previewBundle: async (bytes, opts = {}) => (await json<{ plan: BundlePlan }>(`/bundles/preview${importQuery(opts)}`, { method: "POST", bytes })).plan,
     importBundle: async (bytes, opts) => (await json<{ imported: BundleImportResult }>(`/bundles/import${importQuery(opts)}`, { method: "POST", bytes })).imported,
     createChange: async (input) => await json<{ result?: Record<string, unknown>; change: ChangeInfo }>("/changes", { method: "POST", body: { tool: input.tool, args: input.args ?? {} } }),
-    createA2aInvite: async (agent, expectedRevision, options) => await json<A2aInvite>(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/a2a-invite`, { method: "POST", body: { expectedRevision, ...(options?.ssh === true ? { ssh: true } : {}) } }),
+    createA2aInvite: async (agent, expectedRevision, options) => await json<A2aInvite>(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/a2a-invite`, {
+      method: "POST",
+      body: {
+        expectedRevision,
+        ...(options?.ssh === true ? { ssh: true } : {}),
+        ...(options?.label !== undefined ? { label: options.label } : {}),
+        ...(options?.wakeOnInbound !== undefined ? { wakeOnInbound: options.wakeOnInbound } : {}),
+      },
+    }),
     previewA2a: async (input) => await json<A2aPreviewResult>("/a2a/preview", {
       method: "POST",
       body: {
@@ -281,7 +289,17 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       },
     }),
     listA2aInvites: async () => (await json<{ invites: A2aInviteInfo[] }>("/a2a-invites")).invites,
+    updateA2aInvite: async (tokenId, patch) => (await json<{ invite: A2aInviteInfo }>(`/a2a-invites/${encodeURIComponent(tokenId)}`, { method: "PATCH", body: patch })).invite,
     revokeA2aInvite: async (tokenId) => await json<{ tokenId: string; revoked: boolean }>(`/a2a-invites/${encodeURIComponent(tokenId)}`, { method: "DELETE" }),
+    listA2aInbox: async (agent, options) => {
+      const query = new URLSearchParams();
+      if (options?.limit !== undefined) query.set("limit", String(options.limit));
+      if (options?.after !== undefined && options.after !== "") query.set("after", options.after);
+      if (options?.caller !== undefined && options.caller !== "") query.set("caller", options.caller);
+      const text = query.toString();
+      return await json<A2aInboxListResult>(`${agentPath(agent)}/a2a-inbox${text === "" ? "" : `?${text}`}`);
+    },
+    getA2aInboxExchange: async (agent, taskId) => (await json<{ exchange: A2aInboxExchange }>(`${agentPath(agent)}/a2a-inbox/${encodeURIComponent(taskId)}`)).exchange,
     listChanges: async (opts) => {
       const query = new URLSearchParams();
       if (opts?.state !== undefined) query.set("state", opts.state satisfies ChangeState);

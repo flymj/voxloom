@@ -212,12 +212,13 @@ export interface AgentApiOptions {
       }>;
     };
   };
-  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string }>;
+  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, options?: { label?: string | null; wakeOnInbound?: boolean }): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string; label?: string | null; wakeOnInbound?: boolean }>;
   /** Preview an external A2A Agent Card URL and optionally verify an access key without creating any remote task. */
   a2aPreview?(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean }): Promise<A2aPreviewResult>;
-  /** List and revoke A2A sharing invites owned by the caller. */
+  /** List, update and revoke A2A sharing invites owned by the caller. */
   a2aInvites?: {
     list(principal: McpPrincipal): A2aInviteMetadata[];
+    update?(principal: McpPrincipal, tokenId: string, patch: { label?: string | null; wakeOnInbound?: boolean }): A2aInviteMetadata | null;
     revoke(principal: McpPrincipal, tokenId: string): boolean;
   };
   /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
@@ -431,7 +432,7 @@ export class AgentApiHttp {
   }
 
   /** `{kind, title}` when the run is the turn the host started to wake the Agent with finished background work (`capabilities.conversationWake`); null for every other run. */
-  private wakeOf(source: PersonalRequestSource, userId: string): { kind: "background" | "watch"; title: string } | null {
+  private wakeOf(source: PersonalRequestSource, userId: string): { kind: "background" | "watch" | "a2a"; title: string } | null {
     try { return this.options.service.wakeOfRequest?.(userId, source) ?? null; } catch { return null; }
   }
 
@@ -607,14 +608,59 @@ export class AgentApiHttp {
           throw new AgentApiError("not_found", "Agent not found.");
         }
         if (this.options.a2aInvite === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not have a personal A2A listener.");
-        const body = await this.body(request, ["expectedRevision", "ssh"]);
+        const body = await this.body(request, ["expectedRevision", "ssh", "label", "wakeOnInbound"]);
         if (body.ssh !== undefined && typeof body.ssh !== "boolean") throw new AgentApiError("invalid_request", "ssh must be a boolean.");
+        if (body.label !== undefined && body.label !== null && (typeof body.label !== "string" || body.label.trim().length > 64 || /[\u0000-\u001f\u007f-\u009f]/u.test(body.label))) {
+          throw new AgentApiError("invalid_request", "label must be a single line of at most 64 characters.");
+        }
+        if (body.wakeOnInbound !== undefined && typeof body.wakeOnInbound !== "boolean") {
+          throw new AgentApiError("invalid_request", "wakeOnInbound must be a boolean.");
+        }
         const authorized = () => {
           const current = this.options.authenticate(request);
           return current?.userId === principal.userId && current.preset === "management";
         };
         if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before publishing an Agent.");
-        return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized, body.ssh === true), 201);
+        const inviteOptions = {
+          ...(body.label !== undefined ? { label: body.label as string | null } : {}),
+          ...(body.wakeOnInbound !== undefined ? { wakeOnInbound: body.wakeOnInbound as boolean } : {}),
+        };
+        return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized, body.ssh === true, Object.keys(inviteOptions).length > 0 ? inviteOptions : undefined), 201);
+      }
+      if (head === "agents" && (rest.length === 4 || rest.length === 5) && approvalId === "a2a-inbox") {
+        allow("GET");
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (id !== principal.userId || action === undefined || action === "" || action.length > 128 || action.includes("\u0000")) {
+          throw new AgentApiError("not_found", "Agent not found.");
+        }
+        const agent = this.options.context(principal).agents.get(principal.userId, { ownerAccountId: id, agentId: action });
+        if (agent === null) throw new AgentApiError("not_found", "Agent not found.");
+        if (rest.length === 4) {
+          queryOf(url, ["limit", "after", "caller"]);
+          const rawLimit = url.searchParams.get("limit");
+          let limit: number | undefined;
+          if (rawLimit !== null && rawLimit !== "") {
+            const parsed = Number(rawLimit);
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 50) throw new AgentApiError("invalid_request", "limit must be an integer between 1 and 50.");
+            limit = parsed;
+          }
+          const after = url.searchParams.get("after") ?? undefined;
+          const caller = url.searchParams.get("caller") ?? undefined;
+          if (caller !== undefined && caller.length > 64) throw new AgentApiError("invalid_request", "caller must be at most 64 characters.");
+          return json(this.options.service.a2aInboxList(principal.userId, { ownerAccountId: id, agentId: action }, {
+            ...(limit === undefined ? {} : { limit }),
+            ...(after === undefined || after === "" ? {} : { after }),
+            ...(caller === undefined || caller === "" ? {} : { caller }),
+          }));
+        }
+        queryOf(url, []);
+        const taskId = rest[4] ?? "";
+        if (taskId === "" || taskId.length > 128 || !/^[A-Za-z0-9._:-]+$/u.test(taskId)) {
+          throw new AgentApiError("not_found", "Inbound A2A exchange not found.");
+        }
+        const exchange = this.options.service.a2aInboxGet(principal.userId, { ownerAccountId: id, agentId: action }, taskId);
+        if (exchange === null) throw new AgentApiError("not_found", "Inbound A2A exchange not found.");
+        return json({ exchange });
       }
       if (head === "agents" && rest.length === 4 && approvalId === "skills") {
         allow("GET");
@@ -1035,11 +1081,30 @@ export class AgentApiHttp {
           return json({ invites: this.options.a2aInvites.list(principal) });
         }
         if (rest.length === 2) {
-          allow("DELETE");
           queryOf(url, []);
           if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) {
             throw new AgentApiError("not_found", "A2A invite not found.");
           }
+          if (request.method === "PATCH") {
+            if (this.options.a2aInvites.update === undefined) throw new AgentApiError("unavailable", "Updating A2A invites is unavailable.");
+            const body = await this.body(request, ["label", "wakeOnInbound"]);
+            if (body.label === undefined && body.wakeOnInbound === undefined) {
+              throw new AgentApiError("invalid_request", "Provide label or wakeOnInbound.");
+            }
+            if (body.label !== undefined && body.label !== null && (typeof body.label !== "string" || body.label.trim().length > 64 || /[\u0000-\u001f\u007f-\u009f]/u.test(body.label))) {
+              throw new AgentApiError("invalid_request", "label must be a single line of at most 64 characters.");
+            }
+            if (body.wakeOnInbound !== undefined && typeof body.wakeOnInbound !== "boolean") {
+              throw new AgentApiError("invalid_request", "wakeOnInbound must be a boolean.");
+            }
+            const updated = this.options.a2aInvites.update(principal, id, {
+              ...(body.label !== undefined ? { label: body.label as string | null } : {}),
+              ...(body.wakeOnInbound !== undefined ? { wakeOnInbound: body.wakeOnInbound as boolean } : {}),
+            });
+            if (updated === null) throw new AgentApiError("not_found", "A2A invite not found.");
+            return json({ invite: updated });
+          }
+          allow("DELETE");
           if (!this.options.a2aInvites.revoke(principal, id)) {
             throw new AgentApiError("not_found", "A2A invite not found.");
           }
@@ -1517,7 +1582,7 @@ export class AgentApiHttp {
     const limit = pageLimit(url);
     const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id, { includeRoutine: true });
     if (requests.length === 0) throw new AgentApiError("not_found", "Conversation not found.");
-    const runs: Array<{ input: string; run: Record<string, unknown>; origin?: "routine" | "wake"; wake?: { kind: "background" | "watch"; title: string }; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
+    const runs: Array<{ input: string; run: Record<string, unknown>; origin?: "routine" | "wake"; wake?: { kind: "background" | "watch" | "a2a"; title: string }; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
     for (const request of requests.slice(0, limit).reverse()) {
       const view = await service.task(principal.userId, request.requestId);
       const progress = service.chatProgress(principal.userId, request.requestId);

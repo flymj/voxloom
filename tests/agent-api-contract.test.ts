@@ -71,5 +71,9 @@ test("the contract describes the conversation wake: capability, account event an
   expect(contract.accountEvents.managementOnly).toContain("conversation.run_started");
   expect(contract.accountEvents.keys).toMatchObject({ "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"] });
   expect(contract.conversations.historyOrigins).toEqual(["routine", "wake"]);
-  expect(contract.conversations.wakeKinds).toEqual(["background", "watch"]);
+  expect(contract.conversations.wakeKinds).toEqual(["background", "watch", "a2a"]);
+  expect(contract.capabilities.a2aInbox).toBe(true);
+  expect(contract.accountEvents.eventTypes).toContain("a2a.inbound");
+  expect(contract.accountEvents.managementOnly).toContain("a2a.inbound");
+  expect(contract.accountEvents.keys).toMatchObject({ "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"] });
 });

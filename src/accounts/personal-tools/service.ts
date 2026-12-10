@@ -86,7 +86,7 @@ import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { API_CONVERSATION_ID, apiConversationOf, apiConversationSessionKey, apiConversationSourceId } from "./api-conversation.ts";
+import { API_CONVERSATION_ID, apiConversationOf, apiConversationSessionKey, apiConversationSourceId, fallbackAgentThreadId } from "./api-conversation.ts";
 import { contentDigest, decide } from "./attention-policy.ts";
 import { destinationKey } from "./attention-store.ts";
 import { homedir } from "node:os";
@@ -180,7 +180,7 @@ import { runWatchOperation } from "./self-watch.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import type { PersonalWatchStore } from "./watch-store.ts";
 import type { WatchHostEvent, WatchWakeAdmission, WatchWakeEnqueue } from "./watch-host.ts";
-import type { PersonalWakeStore, WakeRecord, WakeRunStartedEvent } from "./wake-store.ts";
+import type { PersonalWakeStore, WakeOutcome, WakeRecord, WakeRunStartedEvent, WakeSourceKind } from "./wake-store.ts";
 import { wakeNoticeText } from "./wake-notice.ts";
 import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memorySearchArgsSchema, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type MemoryOperation } from "./self-protocol.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, WATCH_OPERATIONS, type McpOperation, type WatchOperation } from "./self-protocol.ts";
@@ -243,6 +243,12 @@ import { AgentArtifactService } from "./agent-artifacts.ts";
 import { HostImagegenService } from "./imagegen-service.ts";
 import { IMAGEGEN_INSTRUCTION } from "./imagegen-protocol.ts";
 import { createImagegenCapabilityProvider, imagegenBindingForDispatch, type ImagegenCapabilityRun } from "../../executor/imagegen-capability.ts";
+import {
+  A2A_INBOX_BRIEF_MAX_ITEMS, A2A_INBOX_GUARD, A2A_INBOX_INITIAL_LOOKBACK_MS, A2A_INBOX_INSTRUCTION,
+  A2aInboxToolError, decodeA2aInboxCursor, encodeA2aInboxCursor, extractA2aExchange, formatA2aInboxBriefing, toA2aInboxSummary,
+  type A2aInboxExchange, type A2aInboxSummary, type A2aInboxToolPort,
+} from "./a2a-inbox.ts";
+import { a2aInboxBindingForDispatch, createA2aInboxCapabilityProvider, type A2aInboxCapabilityRun } from "../../executor/a2a-inbox-capability.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
 import { AgentArtifactError } from "./agent-artifact-protocol.ts";
 import { AGENT_ARTIFACT_INSTRUCTION } from "./agent-artifact-protocol.ts";
@@ -1116,6 +1122,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #dryRunBlocked = new Map<string, DryRunBlockedWrite[]>();
   #loopLeaseGuard: (() => boolean) | null = null;
   #taskConnectorCreatePort: TaskConnectorCreatePort | null = null;
+  #a2aInviteLabelResolver: ((userId: string, tokenId: string) => string | null) | null = null;
   #scheduleConversations: ScheduleConversationDelivery | undefined;
   #admitScheduleConversation: ((userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }) => Promise<string | null>) | undefined;
   #channelPublisher: ChannelPublisherPort | null = null;
@@ -1449,7 +1456,18 @@ export class PersonalToolsService implements PersonalHttpService {
             return this.#imagegenPort(tracked).invoke(operation, args, context);
           },
         });
-        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider, artifactProvider, imagegenProvider, ...this.#hostCapabilityExtensions.map(extension => extension.provider)] };
+        const a2aInboxProvider = createA2aInboxCapabilityProvider({
+          runForClientRequestId: id => this.#a2aInboxRun(this.#byClient.get(id)),
+          invoke: (runRef, operation, args, context) => {
+            const tracked = this.#tracked.get(runRef);
+            if (tracked === undefined) throw new A2aInboxToolError("a2a_inbox_unavailable");
+            const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+            const port = this.#a2aInboxPort(tracked, request);
+            if (port === undefined) throw new A2aInboxToolError("a2a_inbox_unavailable");
+            return port.invoke(operation, args, context);
+          },
+        });
+        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider, artifactProvider, imagegenProvider, a2aInboxProvider, ...this.#hostCapabilityExtensions.map(extension => extension.provider)] };
       }
     }
   }
@@ -3735,7 +3753,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
   /** The wake a conversation run was admitted for (`{kind, title}`), or null for every ordinary run. */
-  wakeOfRequest(userId: string, source: PersonalRequestSource): { kind: "background" | "watch"; title: string } | null {
+  wakeOfRequest(userId: string, source: PersonalRequestSource): { kind: WakeSourceKind; title: string } | null {
     if (source.provider !== "mcp") return null;
     try {
       const row = this.#store.wakes().byMessageId(userId, source.messageId);
@@ -3877,6 +3895,97 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** The task-connector runtime; until it is set (and the feature is on) Agent runs are not offered task_connector.*. */
   setTaskConnectorCreatePort(port: TaskConnectorCreatePort | null): void { this.#taskConnectorCreatePort = port; }
+  /** Resolves the owner-assigned label (e.g. "QwenWork") for an inbound A2A invite token id. */
+  setA2aInviteLabelResolver(resolver: ((userId: string, tokenId: string) => string | null) | null): void { this.#a2aInviteLabelResolver = resolver; }
+
+  #resolveA2aCallerLabel(userId: string, tokenId: string): string | null {
+    try { return this.#a2aInviteLabelResolver?.(userId, tokenId) ?? null; } catch { return null; }
+  }
+
+  /** Lists inbound A2A exchanges for one Agent owned by `userId` (L0 "Activity elsewhere"). Newest updated first. */
+  a2aInboxList(
+    userId: string,
+    agent: { ownerAccountId: string; agentId: string },
+    options?: { limit?: number; after?: string; caller?: string },
+  ): { items: A2aInboxSummary[]; nextCursor: string | null } {
+    if (userId !== agent.ownerAccountId) fail("NOT_FOUND");
+    const limit = Math.max(1, Math.min(50, options?.limit ?? 20));
+    const after = options?.after ? decodeA2aInboxCursor(options.after) : null;
+    if (options?.after !== undefined && options.after !== "" && after === null) fail("INVALID_INPUT");
+    const callerFilter = options?.caller?.trim().toLowerCase() ?? "";
+    const fetchLimit = callerFilter === "" ? limit + 1 : Math.min(200, Math.max(50, limit * 5));
+    const rows = this.#store.a2aInbound().listForAgent(agent.ownerAccountId, agent.agentId, {
+      limit: fetchLimit,
+      ...(after === null ? {} : { after }),
+    });
+    const matched: A2aInboxSummary[] = [];
+    for (const row of rows) {
+      const label = this.#resolveA2aCallerLabel(userId, row.tokenId);
+      const inputText = row.requestId === null ? null : this.#store.readRequestInput(row.userId, row.requestId);
+      const exchange = extractA2aExchange(row, inputText, label);
+      if (callerFilter !== "") {
+        const hay = `${label ?? ""}\n${exchange.requestText}`.toLowerCase();
+        if (!hay.includes(callerFilter)) continue;
+      }
+      matched.push(toA2aInboxSummary(exchange));
+      if (matched.length > limit) break;
+    }
+    const hasMore = matched.length > limit;
+    const page = hasMore ? matched.slice(0, limit) : matched;
+    const last = page[page.length - 1];
+    return { items: page, nextCursor: hasMore && last !== undefined ? encodeA2aInboxCursor(last.updatedAt, last.taskId) : null };
+  }
+
+  /** Reads one full inbound A2A exchange strictly scoped to `(userId == agent.ownerAccountId, agent.agentId)`. */
+  a2aInboxGet(userId: string, agent: { ownerAccountId: string; agentId: string }, taskId: string): A2aInboxExchange | null {
+    if (userId !== agent.ownerAccountId) fail("NOT_FOUND");
+    const row = this.#store.a2aInbound().getForAgent(agent.ownerAccountId, agent.agentId, taskId);
+    if (row === null) return null;
+    const label = this.#resolveA2aCallerLabel(userId, row.tokenId);
+    const inputText = row.requestId === null ? null : this.#store.readRequestInput(row.userId, row.requestId);
+    return extractA2aExchange(row, inputText, label);
+  }
+
+  /** Queues an optional wake turn on the Agent's main thread when an invite has `wakeOnInbound: true`. */
+  enqueueA2aWake(userId: string, input: {
+    agent: { ownerAccountId: string; agentId: string };
+    taskId: string;
+    callerLabel: string | null;
+    outcome: WakeOutcome;
+    reason: string;
+    requestExcerpt: string;
+    answerExcerpt: string;
+  }): boolean {
+    if (this.#rehearsal || userId !== input.agent.ownerAccountId) return false;
+    try {
+      const wakeId = randomUUID();
+      const conversationId = fallbackAgentThreadId(input.agent.agentId);
+      const summary = JSON.stringify({
+        caller: input.callerLabel ?? "External A2A caller",
+        taskId: input.taskId,
+        requestExcerpt: input.requestExcerpt,
+        answerExcerpt: input.answerExcerpt,
+      });
+      const row = this.#store.wakes().enqueue({
+        wakeId,
+        userId,
+        ownerAccountId: input.agent.ownerAccountId,
+        agentId: input.agent.agentId,
+        conversationId,
+        sourceKind: "a2a",
+        sourceKey: `a2a:${input.taskId}`,
+        title: input.callerLabel ?? "外部 A2A 调用",
+        mission: input.taskId,
+        outcome: input.outcome,
+        reason: input.reason,
+        resultText: summary,
+        messageId: mcpTaskMessageId(`wake:${wakeId}`, []),
+        now: Date.now(),
+      });
+      if (row !== null) this.#kickWakesSoon();
+      return row !== null;
+    } catch { return false; }
+  }
   /** The console builds the tenant client after this service; until it is set, voxloom_admin reports `unavailable`. */
   setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
   setGroupMemory(port: GroupMemoryPort | null): void { this.#groupMemory = port; }
@@ -4375,6 +4484,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (tracked.groupSkillInstall !== null) input = { ...input, instructions: [...input.instructions,
         "本群 host_skills.install 默认安装到当前群共享 Skill 的来源账号技能库，不修改本 Agent；多来源账号时须在 Console 指定。新技能下条消息起生效，子集授权外的技能须在 Console 共享。host_skills.enable 不用于账号库。"] };
       if (delegation === null && tracked.dryRun !== true) input = this.#withPersonalMemory(tracked, ids, userId, request, message, input);
+      if (delegation === null && tracked.dryRun !== true) input = this.#withA2aInboxBriefing(tracked, ids, userId, request, input);
       if (tracked.dryRun === true) {
         input = {
           ...input,
@@ -5144,6 +5254,10 @@ export class PersonalToolsService implements PersonalHttpService {
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
     }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked)) + this.#consultNote(tracked, delegation), { hostEnv: hostEnvActive }),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
     if (this.#agentCallsFor(tracked)) input = this.#withAgentCalls(tracked, input);
+    else {
+      const a2aInbox = this.#a2aInboxBinding(tracked, input);
+      if (a2aInbox !== null) input = { ...input, hostCapabilityBinding: a2aInbox, instructions: [...input.instructions, A2A_INBOX_INSTRUCTION] };
+    }
     if (tracked.dryRun === true) input = { ...input, requestedCapabilities: ["read"] };
     input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
@@ -5251,6 +5365,93 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch {
       this.#note(tracked, "task.schedule_seed", "定时任务工作区未能预置任务规范", { schedule_id: scheduleId }, "warn");
     }
+  }
+
+  /** True ONLY for the Agent owner's own direct Agent API conversation turns — never A2A callers, groups, twins, schedules, or child runs. */
+  #isOwnerDirectApiTurn(tracked: Tracked, request: PersonalAdmittedRequest): boolean {
+    if (this.#rehearsal || tracked.dryRun === true || tracked.managedCloudChild === true) return false;
+    const owner = principalAccountId(tracked.authority);
+    if (owner !== request.agent.ownerAccountId) return false;
+    if (tracked.authority.requester.kind !== "account") return false;
+    if (request.source.groupChat !== undefined) return false;
+    return apiConversationOf(request.source, owner) !== null;
+  }
+
+  /**
+   * Injects a bounded untrusted-data suffix block summarizing unseen settled inbound A2A exchanges on this Agent since
+   * the thread's last turn (L0 "Activity elsewhere"), then advances the thread cursor so each exchange appears once.
+   */
+  #withA2aInboxBriefing(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest, input: GenericRunInput): GenericRunInput {
+    if (!this.#isOwnerDirectApiTurn(tracked, request)) return input;
+    const conversationId = apiConversationOf(request.source, userId);
+    if (conversationId === null) return input;
+    // An A2A wake turn already quotes its exchange directly in the wake notice.
+    if (this.wakeOfRequest(userId, request.source)?.kind === "a2a") return input;
+    try {
+      const store = this.#store.a2aInbound();
+      const rows = store.listUnseenForThread({
+        userId,
+        ownerAccountId: request.agent.ownerAccountId,
+        agentId: request.agent.agentId,
+        conversationId,
+        limit: A2A_INBOX_BRIEF_MAX_ITEMS,
+        initialSince: Date.now() - A2A_INBOX_INITIAL_LOOKBACK_MS,
+      });
+      if (rows.length === 0) return input;
+      const summaries: A2aInboxSummary[] = rows.map((row) => {
+        const label = this.#resolveA2aCallerLabel(userId, row.tokenId);
+        const rawInput = row.requestId === null ? null : this.#store.readRequestInput(row.userId, row.requestId);
+        return toA2aInboxSummary(extractA2aExchange(row, rawInput, label));
+      });
+      const briefing = formatA2aInboxBriefing(summaries);
+      const newest = rows[rows.length - 1]!;
+      store.advanceThreadCursor({
+        userId,
+        ownerAccountId: request.agent.ownerAccountId,
+        agentId: request.agent.agentId,
+        conversationId,
+        lastSeenAt: newest.updatedAt,
+        lastSeenTaskId: newest.taskId,
+      });
+      this.#note(ids, "a2a.inbox.briefed", "已附带本 Agent 近期外部 A2A 动态摘要", { count: summaries.length, task_ids: summaries.map(s => s.taskId) });
+      const instructionBlocks = orderInstructionBlocks([
+        ...(input.instructionBlocks !== undefined && input.instructionBlocks.length > 0
+          ? input.instructionBlocks
+          : input.instructions.map((text, index) => ({ name: `instruction_${index}`, text, stability: "prefix" as const }))),
+        { name: "a2a_inbox_briefing", text: briefing, stability: "suffix" as const },
+      ]);
+      return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
+    } catch (error) {
+      this.#noteFailure(ids, "a2a.inbox.error", "读取外部 A2A 动态失败，本次运行忽略", error, "warn");
+      return input;
+    }
+  }
+
+  /** Read-only `a2a_inbox.*` tool port for the owner's direct conversation turns only. */
+  #a2aInboxPort(tracked: Tracked, request: PersonalAdmittedRequest): A2aInboxToolPort | undefined {
+    if (!this.#isOwnerDirectApiTurn(tracked, request)) return undefined;
+    const owner = principalAccountId(tracked.authority);
+    const agent = { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId };
+    return {
+      invoke: async (operation, args, context) => {
+        if (context.signal.aborted || tracked.final !== null || tracked.retired || this.#revoked(tracked)) {
+          throw new A2aInboxToolError("a2a_inbox_cancelled");
+        }
+        if (operation === "list") {
+          const limit = typeof args.limit === "number" ? args.limit : 10;
+          const caller = typeof args.caller === "string" ? args.caller : undefined;
+          const result = this.a2aInboxList(owner, agent, { limit, ...(caller === undefined ? {} : { caller }) });
+          return { items: result.items, count: result.items.length, guard: A2A_INBOX_GUARD };
+        }
+        if (operation === "get") {
+          const taskId = typeof args.taskId === "string" ? args.taskId : "";
+          const exchange = this.a2aInboxGet(owner, agent, taskId);
+          if (exchange === null) throw new A2aInboxToolError("a2a_inbox_not_found");
+          return { exchange, guard: A2A_INBOX_GUARD };
+        }
+        throw new A2aInboxToolError("a2a_inbox_invalid_input");
+      },
+    };
   }
 
   /**
@@ -5393,6 +5594,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const consult = consultPolicyOf(delegation);
       const loopPort = tracked.managedCloudChild === true || consult?.loops === false ? undefined : this.#loopPort(tracked, request);
       const taskConnectorPort = tracked.managedCloudChild === true || consult?.taskConnector === false ? undefined : this.#taskConnectorPort(tracked, request);
+      const a2aInboxPort = delegation !== null ? undefined : this.#a2aInboxPort(tracked, request);
       // A continuation keeps the deadline replyTask computed for this execution.
       if (!continuing) tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (allowBoundKnowledge && requestedKbIds.length > 0) {
@@ -6005,6 +6207,7 @@ export class PersonalToolsService implements PersonalHttpService {
         } } satisfies SkillsExecutionPort,
         ...(loopPort === undefined ? {} : { loop: loopPort }),
         ...(taskConnectorPort === undefined ? {} : { taskConnector: taskConnectorPort }),
+        ...(a2aInboxPort === undefined ? {} : { a2aInbox: a2aInboxPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => { if (!this.#shutdownStarted) this.#noteSteps(tracked, steps); },
         events: (batch) => this.#trackCallback(() => this.#acceptExecutorEvents(tracked, batch)),
@@ -9387,17 +9590,39 @@ export class PersonalToolsService implements PersonalHttpService {
   #imagegenBinding(tracked: Tracked, input: GenericRunInput) {
     return imagegenBindingForDispatch({ enabled: this.#imagegenService !== null && !this.#rehearsal, personal: {}, clientRequestId: tracked.clientRequestId, instructionRevision: input.instructionRevision });
   }
+  #a2aInboxBinding(tracked: Tracked, input: GenericRunInput) {
+    const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+    return a2aInboxBindingForDispatch({ enabled: this.#isOwnerDirectApiTurn(tracked, request), personal: {}, clientRequestId: tracked.clientRequestId, instructionRevision: input.instructionRevision });
+  }
   #withAgentCalls(tracked: Tracked, input: GenericRunInput): GenericRunInput {
     // A consulted Agent never dispatches and never publishes.
     if (this.#consulted(tracked)) return input;
-    const calls = this.#agentCallBinding(tracked, input), artifacts = this.#artifactBinding(tracked, input), imagegen = this.#imagegenBinding(tracked, input);
-    if (calls === null) return input;
+    const calls = this.#agentCallBinding(tracked, input), artifacts = this.#artifactBinding(tracked, input), imagegen = this.#imagegenBinding(tracked, input), a2aInbox = this.#a2aInboxBinding(tracked, input);
+    if (calls === null) {
+      if (a2aInbox === null) return input;
+      return { ...input, hostCapabilityBinding: a2aInbox, instructions: [...input.instructions, A2A_INBOX_INSTRUCTION] };
+    }
     // One binding per run: same subject, grants concatenated.
     // A delegated run gets the dispatch capability alone; artifacts and host extensions stay with ordinary runs.
     if (this.#workbenchDelegation(tracked) !== null) return { ...input, hostCapabilityBinding: calls, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION] };
     const extensionGrants = this.#hostCapabilityExtensions.map(extension => ({ provider_id: extension.provider.provider_id, operations: [...extension.operations] }));
-    const binding = artifacts === null && imagegen === null && extensionGrants.length === 0 ? calls : { ...calls, grants: [...calls.grants, ...(artifacts?.grants ?? []), ...(imagegen?.grants ?? []), ...extensionGrants] };
-    return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION, ...(artifacts === null ? [] : [AGENT_ARTIFACT_INSTRUCTION]), ...(imagegen === null ? [] : [IMAGEGEN_INSTRUCTION])] };
+    const binding = artifacts === null && imagegen === null && a2aInbox === null && extensionGrants.length === 0 ? calls : { ...calls, grants: [...calls.grants, ...(artifacts?.grants ?? []), ...(imagegen?.grants ?? []), ...(a2aInbox?.grants ?? []), ...extensionGrants] };
+    return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION, ...(artifacts === null ? [] : [AGENT_ARTIFACT_INSTRUCTION]), ...(imagegen === null ? [] : [IMAGEGEN_INSTRUCTION]), ...(a2aInbox === null ? [] : [A2A_INBOX_INSTRUCTION])] };
+  }
+  readonly #a2aInboxRuns = new WeakMap<Tracked, A2aInboxCapabilityRun>();
+  #a2aInboxRun(tracked: Tracked | undefined): A2aInboxCapabilityRun | undefined {
+    if (tracked === undefined || tracked.input === null) return undefined;
+    const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+    if (!this.#isOwnerDirectApiTurn(tracked, request)) return undefined;
+    let run = this.#a2aInboxRuns.get(tracked);
+    if (run === undefined) {
+      const binding = this.#a2aInboxBinding(tracked, tracked.input);
+      const self = this;
+      run = { runRef: tracked.requestId, personal: {}, a2aInboxEnabled: true, a2aInboxBinding: binding,
+        get deadlineAt() { return tracked.deadlineAt; }, get final() { return tracked.final !== null; }, get cancelled() { return self.#revoked(tracked); } };
+      this.#a2aInboxRuns.set(tracked, run);
+    }
+    return run;
   }
   readonly #imagegenRuns = new WeakMap<Tracked, ImagegenCapabilityRun>();
   #imagegenRun(tracked: Tracked | undefined): ImagegenCapabilityRun | undefined {
