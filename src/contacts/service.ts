@@ -9,8 +9,9 @@
  * Who can reach whom: the inviter's engine must have a public address (it is in the card). The invitee's engine may have none: it then asks the
  * inviter's engine about its request every {@link CONTACT_LIMITS.syncMs} until it is answered, and learns of a removal the next time it looks.
  */
-import { createPinnedTlsFetch } from "../accounts/personal-tools/a2a-tls.ts";
-import { normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { isIP } from "node:net";
+import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { checkOutboundUrl, isDisallowedSpecialAddress, isLoopback } from "../accounts/personal-tools/net-policy.ts";
 import { fingerprintOf, isEngineId, isPublicKey, type EngineIdentity } from "../groups/identity.ts";
 import {
   cleanText, contactSecretMatches, decodeContactCode, digestContactSecret, encodeContactCode, newContactId, newContactSecret, newInviteId, parseContactAuth,
@@ -38,6 +39,8 @@ export interface ContactServiceOptions {
   syncMs?: number;
   /** How long one call to another engine may take. */
   callTimeoutMs?: number;
+  /** The outbound address policy (default `checkOutboundUrl`): applied to every address a peer engine OFFERS before this engine dials it. */
+  checkAddress?: (url: URL, options: { allowPrivate?: boolean }) => Promise<string>;
 }
 
 const peerStateOf = (state: ContactState): PeerState => state === "pending_in" || state === "pending_out" ? "pending" : state;
@@ -266,8 +269,31 @@ export class ContactService {
     return link === undefined || certPin === null ? {} : { link: { origin: link.origin, certPin } };
   }
 
+  /**
+   * Whether an address a peer engine OFFERED (in its request) may be dialed. Never loopback, link-local / metadata, unspecified or multicast:
+   * those would point this engine at itself or at its host. A private (LAN) address only when this engine's own public address is private
+   * too (both people on one network); otherwise the peer is not dialed and follows the relation by asking instead.
+   */
+  async #peerLinkUsable(link: ContactPeerAddress): Promise<boolean> {
+    let url: URL;
+    try { url = new URL(link.origin); } catch { return false; }
+    const host = url.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+    if (host === "localhost" || host.endsWith(".localhost")) return false;
+    if (isIP(host) !== 0 && (isLoopback(host) || isDisallowedSpecialAddress(host))) return false;
+    const check = this.#options.checkAddress ?? ((target: URL, options: { allowPrivate?: boolean }) => checkOutboundUrl(target, options));
+    const own = this.#options.engine?.publicLink;
+    const ownIsPrivate = own !== undefined && await check(new URL(own.origin), {}).catch(() => "resolve") === "private";
+    return await check(url, ownIsPrivate ? { allowPrivate: true } : {}).catch(() => "resolve") === "ok";
+  }
+
   async #deliverNotice(row: ContactRow): Promise<void> {
     if (row.noticePending === null || row.peerOrigin === null || row.peerCertPin === null || row.peerContactId === null) return;
+    // An address the peer offered is checked again before every dial (a name may resolve elsewhere by now). Unusable: the peer asks instead.
+    if (row.direction === "in" && !(await this.#peerLinkUsable({ origin: row.peerOrigin, certPin: row.peerCertPin }))) {
+      const current = this.#store.contact(row.contactId);
+      if (current !== null && current.noticePending !== null) this.#store.update(current.contactId, current.revision, { noticePending: null }, this.#now());
+      return;
+    }
     try {
       await this.#call({ origin: row.peerOrigin, certPin: row.peerCertPin }, row.peerEngineId, "POST", `/contacts/${encodeURIComponent(row.peerContactId)}/notice`, row.peerContactId,
         { state: row.noticePending, contactId: row.contactId });
@@ -393,7 +419,7 @@ export class ContactService {
   }
 
   /** `POST /requests`: an engine presents a card's secret on behalf of one of its accounts. */
-  linkRequest(header: string | null, method: string, path: string, body: Record<string, unknown>): Record<string, unknown> {
+  async linkRequest(header: string | null, method: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const identity = this.#engine();
     const from = isRecord(body.from) ? body.from : null;
     const parts = parseContactAuth(header);
@@ -411,7 +437,7 @@ export class ContactService {
     const to = body.to;
     const peerContactId = body.contactId;
     const publicKey = from.publicKey;
-    const peerLink = addressOf(body.link);
+    const offered = addressOf(body.link);
     const now = this.#now();
     // The secret is checked outside the transaction so that a wrong one is counted even though the call is refused.
     const presented = this.#store.invite(inviteId);
@@ -421,11 +447,18 @@ export class ContactService {
       this.#store.failInvite(inviteId);
       throw new ContactError("not_granted", "invite_invalid", "This contact card is not valid here.");
     }
+    // Only a caller that proved the card's secret gets its offered address looked at (a DNS lookup is not free).
+    const peerLink = offered !== null && await this.#peerLinkUsable(offered) ? offered : null;
     const outcome = this.#store.transaction((): { row: ContactRow; fresh: boolean } => {
       const invite = this.#store.invite(inviteId)!;
       const known = this.#store.knownKey(engineId);
       if (known !== null && known !== publicKey) throw new ContactError("not_granted", "engine_key_mismatch", "This engine is known here under another key.");
       const live = this.#store.live(to, engineId, from.accountId as string);
+      // A taken-back or expired card changes nothing, not even an existing relation's addresses. A card used by THIS relation may be retried.
+      const usedHere = invite.state === "used" && live !== null && invite.usedByContact === live.contactId;
+      if (invite.state === "revoked") throw new ContactError("not_granted", "invite_revoked", "The person withdrew this contact card.");
+      if (now > invite.expiresAt && !usedHere) throw new ContactError("not_granted", "invite_expired", "This contact card has expired. Ask for a new one.");
+      if (invite.state === "used" && !usedHere) throw new ContactError("not_granted", "invite_used", "This contact card was already used. Ask for a new one.");
       if (live !== null) {
         // The same person asking again (a retried call): the same row. A person already a contact: say so; the card stays usable.
         if (live.state === "active" || live.state === "pending_in") {
@@ -437,9 +470,7 @@ export class ContactService {
         }
         throw new ContactError("revision_conflict", "state_conflict", "A request to this person is already waiting on their side.");
       }
-      if (invite.state === "revoked") throw new ContactError("not_granted", "invite_revoked", "The person withdrew this contact card.");
       if (invite.state === "used") throw new ContactError("not_granted", "invite_used", "This contact card was already used. Ask for a new one.");
-      if (now > invite.expiresAt) throw new ContactError("not_granted", "invite_expired", "This contact card has expired. Ask for a new one.");
       if (this.#store.count(to, ["pending_in"]) >= CONTACT_LIMITS.pendingInMax) throw new ContactError("not_granted", "pending_full", "This person has too many waiting requests. Try again later.");
       if (this.#store.count(to, ["pending_in", "pending_out", "active"]) >= CONTACT_LIMITS.contactsMax) throw new ContactError("not_granted", "contacts_full", "This person cannot take more contacts.");
       const contactId = newContactId();

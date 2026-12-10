@@ -50,14 +50,25 @@ async function route(context: ContactsRouteContext): Promise<Response> {
   if (!service.available()) throw new AgentApiError("unavailable", "This VoxLoom has no engine identity, so it cannot hold contacts.", "no_engine");
   const check = context.checkAddress ?? ((target, options) => checkOutboundUrl(target, options));
 
-  /** The card's address is where this engine will connect: the same policy as an A2A peer (a private LAN address only when the person said so). */
+  /**
+   * The card's address is where this engine will connect: the same policy as an A2A peer. `private` from the policy means two different
+   * things, told apart by asking again with `allowPrivate`: a LAN address (allowed once the person says yes) or an address that is never
+   * allowed (link-local / metadata, unspecified, multicast), which no yes changes.
+   */
+  const classify = async (origin: string): Promise<"ok" | "private" | "forbidden"> => {
+    const url = new URL(origin);
+    const plain = await check(url, {});
+    if (plain === "ok") return "ok";
+    if (plain !== "private") return "forbidden";
+    return await check(url, { allowPrivate: true }) === "ok" ? "private" : "forbidden";
+  };
   const readCard = async (allowed: readonly string[]) => {
     const body = await context.body(allowed);
     if (body.allowPrivate !== undefined && typeof body.allowPrivate !== "boolean") throw new AgentApiError("invalid_request", "allowPrivate must be a boolean.");
     const preview = service.preview(accountId, body.code);
-    const decision = await check(new URL(preview.address.origin), body.allowPrivate === true ? { allowPrivate: true } : {});
-    return { body, preview, decision };
+    return { body, preview, address: await classify(preview.address.origin) };
   };
+  const forbidden = (): never => { throw new AgentApiError("invalid_request", "This engine may not call the address on that card.", "invalid_link"); };
 
   if (rest.length === 1) {
     only("GET");
@@ -66,17 +77,15 @@ async function route(context: ContactsRouteContext): Promise<Response> {
   const [, second, third] = rest;
   if (rest.length === 2 && second === "preview") {
     only("POST");
-    const { preview } = await readCard(AGENT_API_CONTACTS.previewFields);
-    // Whether connecting will need allowPrivate: asked without it, whatever the preview request said.
-    const plain = await check(new URL(preview.address.origin), {});
-    if (plain !== "ok" && plain !== "private") throw new AgentApiError("invalid_request", "This engine may not call the address on that card.", "invalid_link");
-    return json({ preview: { peer: preview.peer, existing: preview.existing, privateAddress: plain === "private", ...(preview.note === undefined ? {} : { note: preview.note }) } });
+    const { preview, address } = await readCard(AGENT_API_CONTACTS.previewFields);
+    if (address === "forbidden") forbidden();
+    return json({ preview: { peer: preview.peer, existing: preview.existing, privateAddress: address === "private", ...(preview.note === undefined ? {} : { note: preview.note }) } });
   }
   if (rest.length === 2 && second === "connect") {
     only("POST");
-    const { body, decision } = await readCard(AGENT_API_CONTACTS.connectFields);
-    if (decision === "private") throw new AgentApiError("invalid_request", "The card's address is on a private network. If you trust it, connect with allowPrivate: true.", "private_address");
-    if (decision !== "ok") throw new AgentApiError("invalid_request", "This engine may not call the address on that card.", "invalid_link");
+    const { body, address } = await readCard(AGENT_API_CONTACTS.connectFields);
+    if (address === "forbidden") forbidden();
+    if (address === "private" && body.allowPrivate !== true) throw new AgentApiError("invalid_request", "The card's address is on a private network. If you trust it, connect with allowPrivate: true.", "private_address");
     return json({ contact: await service.connect(accountId, body.code) }, 201);
   }
   if (rest.length === 2 && second === "sync") {
