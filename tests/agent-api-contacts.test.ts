@@ -13,13 +13,13 @@ function pair() {
     const url = new URL(String(input));
     const handle = handlers.get(`${url.origin}|${peer.certPin}`);
     if (handle === undefined) throw new Error("unreachable");
-    return (await handle(new Request(url, init as RequestInit))) ?? new Response(null, { status: 404 });
+    return (await handle(new Request(url.toString(), init as RequestInit))) ?? new Response(null, { status: 404 });
   }) as typeof fetch;
   const make = (name: string, pin: string) => {
     const origin = `https://${name}.lan:47822`;
     const service = new ContactService({
       store: ContactStore.open(":memory:"), engine: { identity: createEngineIdentity(), publicLink: { origin, certPin: pin } },
-      directory: { accountLabel: id => id.toUpperCase(), accountEnabled: () => true }, transport,
+      directory: { accountLabel: id => id.toUpperCase(), accountEnabled: () => true }, transport, checkAddress: async () => "ok",
     });
     handlers.set(`${origin}|${pin}`, createContactLinkHandler(service));
     return service;
@@ -28,19 +28,19 @@ function pair() {
 }
 
 /** Calls the route as the Agent API would, after authentication and the preset check. */
-async function call(service: ContactService, accountId: string, method: string, path: string, body?: Record<string, unknown>, address: "ok" | "private" | "host" = "ok") {
+async function call(service: ContactService, accountId: string, method: string, path: string, body?: Record<string, unknown>, address: "ok" | "private" | "host" | "special" = "ok") {
   const url = new URL(`https://engine.local/api/agent/v1${path}`);
   const rest = url.pathname.slice("/api/agent/v1".length).split("/").slice(1);
   try {
     const response = await handleContactsRoute({
-      request: new Request(url, { method }), url, rest, accountId, service,
+      request: new Request(url.toString(), { method }), url, rest, accountId, service,
       body: async allowed => {
         const given = body ?? {};
         const unknown = Object.keys(given).find(key => !allowed.includes(key));
         if (unknown !== undefined) throw new AgentApiError("invalid_request", `Unknown field ${unknown}.`);
         return given;
       },
-      checkAddress: async (_url, options) => address === "private" && options.allowPrivate === true ? "ok" : address,
+      checkAddress: async (_url, options) => address === "special" ? "private" : address === "private" && options.allowPrivate === true ? "ok" : address,
     });
     return { status: response.status, body: await response.json() as Record<string, any> };
   } catch (error) {
@@ -91,6 +91,10 @@ describe("contacts routes", () => {
     expect((await call(bo, "bo", "POST", "/contacts/connect", { code, allowPrivate: true }, "private")).status).toBe(201);
     const other = (await call(ada, "ada", "POST", "/contacts/invites", {})).body.invite.code;
     expect(await call(bo, "bo", "POST", "/contacts/connect", { code: other }, "host")).toMatchObject({ status: 400, body: { toolCode: "invalid_link" } });
+    // Link-local / metadata, unspecified, multicast: "private" to the policy even with allowPrivate. Never offered as a LAN choice.
+    expect(await call(bo, "bo", "POST", "/contacts/preview", { code: other }, "special")).toMatchObject({ status: 400, body: { toolCode: "invalid_link" } });
+    expect(await call(bo, "bo", "POST", "/contacts/connect", { code: other, allowPrivate: true }, "special")).toMatchObject({ status: 400, body: { toolCode: "invalid_link" } });
+    expect(await call(bo, "bo", "POST", "/contacts/connect", { code: other }, "special")).toMatchObject({ status: 400, body: { toolCode: "invalid_link" } });
   });
 
   test("refusals keep the closed code set and carry their own reason", async () => {
