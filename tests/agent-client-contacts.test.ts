@@ -30,11 +30,11 @@ test("two people become contacts through their own clients", async () => {
     const url = new URL(String(input));
     const handle = links.get(`${url.origin}|${peer.certPin}`);
     if (handle === undefined) throw new Error("unreachable");
-    return (await handle(new Request(url, init as RequestInit))) ?? new Response(null, { status: 404 });
+    return (await handle(new Request(url.toString(), init as RequestInit))) ?? new Response(null, { status: 404 });
   }) as typeof fetch;
   const engine = (name: string, pin: string, account: string) => {
     const origin = `https://${name}.example:47822`;
-    const service = new ContactService({ store: ContactStore.open(":memory:"), engine: { identity: createEngineIdentity(), publicLink: { origin, certPin: pin } }, directory: { accountLabel: id => id, accountEnabled: () => true }, transport });
+    const service = new ContactService({ store: ContactStore.open(":memory:"), engine: { identity: createEngineIdentity(), publicLink: { origin, certPin: pin } }, directory: { accountLabel: id => id, accountEnabled: () => true }, transport, checkAddress: async () => "ok" });
     links.set(`${origin}|${pin}`, createContactLinkHandler(service));
     // The person's own engine, as the Agent API serves it to their client.
     const apiFetch = (async (input: Request | string | URL, init?: RequestInit) => {

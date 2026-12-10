@@ -41,7 +41,7 @@ export function createContactLinkHandler(service: ContactService): (request: Req
       const only = (method: string): void => { if (request.method !== method) throw new ContactError("invalid_request", "method_not_allowed", `${method} is required.`); };
       if (parts.length === 1 && parts[0] === "requests") {
         only("POST");
-        return json(service.linkRequest(header, request.method, url.pathname, await readJson(request)), 201);
+        return json(await service.linkRequest(header, request.method, url.pathname, await readJson(request)), 201);
       }
       if (parts[0] === "contacts" && typeof parts[1] === "string" && /^ct_[A-Za-z0-9_-]{22}$/u.test(parts[1])) {
         if (parts.length === 2) { only("GET"); return json(service.linkStatus(header, request.method, url.pathname, parts[1])); }
