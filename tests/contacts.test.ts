@@ -12,15 +12,18 @@ const PIN_B = "b".repeat(64);
 interface Engine { service: ContactService; store: ContactStore; origin: string; pin: string; id: string; publicKey: string; sign: (payload: string) => string; events: Array<[string, string]> }
 
 /** Two (or more) engines in one process: each origin is served by that engine's contact link handler, behind a check of the pin. */
-function network(opts: { now?: () => number; checkAddress?: (url: URL, options: { allowPrivate?: boolean }) => Promise<string> } = {}) {
+type Resolve = (url: URL, options: { allowPrivate?: boolean }) => Promise<{ decision: string; addresses: string[] }>;
+function network(opts: { now?: () => number; resolveAddress?: Resolve } = {}) {
   const handlers = new Map<string, { pin: string; handle: (request: Request) => Promise<Response | null> }>();
   const down = new Set<string>();
   const calls: string[] = [];
+  const dialed: Array<string | undefined> = [];
   const transport = (peer: ContactPeerAddress): typeof fetch => (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const url = new URL(String(input));
     const target = handlers.get(url.origin);
     if (target === undefined || down.has(url.origin) || target.pin !== peer.certPin) throw new Error("unreachable");
     calls.push(`${init?.method ?? "GET"} ${url.pathname}`);
+    dialed.push(peer.resolvedAddress);
     return (await target.handle(new Request(url.toString(), init as RequestInit))) ?? new Response(null, { status: 404 });
   }) as typeof fetch;
   const make = (name: string, pin: string | null, accounts: Record<string, string>, originOverride?: string): Engine => {
@@ -34,13 +37,13 @@ function network(opts: { now?: () => number; checkAddress?: (url: URL, options: 
       directory: { accountLabel: id => accounts[id] ?? null, accountEnabled: id => id in accounts },
       transport,
       publish: (accountId, contactId) => events.push([accountId, contactId]),
-      checkAddress: opts.checkAddress ?? (async () => "ok"),
+      resolveAddress: opts.resolveAddress ?? (async () => ({ decision: "ok", addresses: [] })),
       ...(opts.now === undefined ? {} : { now: opts.now }),
     });
     if (pin !== null) handlers.set(origin, { pin, handle: createContactLinkHandler(service) });
     return { service, store, origin, pin: pin ?? "", id: identity.id, publicKey: identity.publicKey, sign: payload => identity.sign(payload), events };
   };
-  return { make, down, calls, handlers };
+  return { make, down, calls, dialed, handlers };
 }
 
 describe("contact card", () => {
@@ -242,14 +245,14 @@ describe("addresses a peer offers", () => {
   });
 
   test("a private address offered by an invitee is dialed only when this engine is on a private network too", async () => {
-    const lan = (url: URL, options: { allowPrivate?: boolean }) => Promise.resolve(url.hostname.startsWith("10.") ? (options.allowPrivate === true ? "ok" : "private") : "ok");
-    const net = network({ checkAddress: lan });
+    const lan: Resolve = (url, options) => Promise.resolve({ decision: url.hostname.startsWith("10.") ? (options.allowPrivate === true ? "ok" : "private") : "ok", addresses: [url.hostname] });
+    const net = network({ resolveAddress: lan });
     const ada = net.make("ada", PIN_A, { ada: "Ada" });
     const bo = net.make("bo", PIN_B, { bo: "Bo" }, "https://10.0.0.7:47822");
     await bo.service.connect("bo", ada.service.createInvite("ada", {}).code);
     expect(ada.store.contact(ada.service.list("ada")[0]!.contactId)!.peerOrigin).toBeNull();
 
-    const office = network({ checkAddress: lan });
+    const office = network({ resolveAddress: lan });
     const cy = office.make("cy", PIN_A, { cy: "Cy" }, "https://10.0.0.5:47822");
     const di = office.make("di", PIN_B, { di: "Di" }, "https://10.0.0.6:47822");
     const sent = await di.service.connect("di", cy.service.createInvite("cy", {}).code);
@@ -257,6 +260,28 @@ describe("addresses a peer offers", () => {
     expect(cy.store.contact(request!.contactId)!.peerOrigin).toBe("https://10.0.0.6:47822");
     await cy.service.accept("cy", request!.contactId);
     expect(di.service.get("di", sent.contactId).state).toBe("active");
+    // The notice went to the IP the policy approved, not to a second lookup of the name.
+    expect(office.dialed.at(-1)).toBe("10.0.0.6");
+  });
+
+  test("a name that resolves to loopback or metadata is never dialed, even though the general policy lets loopback names through", async () => {
+    // As net-policy answers for a name: loopback addresses count as "ok" there (ordinary peers), metadata as "private".
+    const dns: Record<string, string[]> = { "localtest.example": ["127.0.0.1"], "rebind.example": ["93.184.216.34", "::1"], "meta.example": ["169.254.169.254"] };
+    const resolve: Resolve = async url => {
+      const addresses = dns[url.hostname] ?? ["93.184.216.34"];
+      return { decision: addresses.includes("169.254.169.254") ? "private" : "ok", addresses };
+    };
+    for (const host of Object.keys(dns)) {
+      const net = network({ resolveAddress: resolve });
+      const ada = net.make("ada", PIN_A, { ada: "Ada" });
+      const bo = net.make("bo", PIN_B, { bo: "Bo" }, `https://${host}:47822`);
+      await bo.service.connect("bo", ada.service.createInvite("ada", {}).code);
+      const [request] = ada.service.list("ada");
+      expect(ada.store.contact(request!.contactId)!.peerOrigin).toBeNull();
+      net.calls.length = 0;
+      await ada.service.accept("ada", request!.contactId);
+      expect(net.calls).toEqual([]);
+    }
   });
 
   test("a taken-back or expired card changes nothing on an existing relation", async () => {

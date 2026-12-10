@@ -11,7 +11,7 @@
  */
 import { isIP } from "node:net";
 import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
-import { checkOutboundUrl, isDisallowedSpecialAddress, isLoopback } from "../accounts/personal-tools/net-policy.ts";
+import { isDisallowedSpecialAddress, isLoopback, resolveAndCheckOutboundUrl } from "../accounts/personal-tools/net-policy.ts";
 import { fingerprintOf, isEngineId, isPublicKey, type EngineIdentity } from "../groups/identity.ts";
 import {
   cleanText, contactSecretMatches, decodeContactCode, digestContactSecret, encodeContactCode, newContactId, newContactSecret, newInviteId, parseContactAuth,
@@ -24,7 +24,12 @@ import type { ContactRow, ContactStore } from "./store.ts";
 
 const DAY_MS = 86_400_000;
 
-export interface ContactPeerAddress { origin: string; certPin: string }
+export interface ContactPeerAddress {
+  origin: string;
+  certPin: string;
+  /** The IP the address policy approved for `origin`: the TCP connection goes there and nowhere else (no second DNS lookup). */
+  resolvedAddress?: string;
+}
 
 export interface ContactServiceOptions {
   store: ContactStore;
@@ -39,8 +44,11 @@ export interface ContactServiceOptions {
   syncMs?: number;
   /** How long one call to another engine may take. */
   callTimeoutMs?: number;
-  /** The outbound address policy (default `checkOutboundUrl`): applied to every address a peer engine OFFERS before this engine dials it. */
-  checkAddress?: (url: URL, options: { allowPrivate?: boolean }) => Promise<string>;
+  /**
+   * The outbound address policy with the addresses it resolved (default `resolveAndCheckOutboundUrl`): applied to every address a peer
+   * engine OFFERS before this engine dials it.
+   */
+  resolveAddress?: (url: URL, options: { allowPrivate?: boolean }) => Promise<{ decision: string; addresses: string[] }>;
 }
 
 const peerStateOf = (state: ContactState): PeerState => state === "pending_in" || state === "pending_out" ? "pending" : state;
@@ -270,32 +278,43 @@ export class ContactService {
   }
 
   /**
-   * Whether an address a peer engine OFFERED (in its request) may be dialed. Never loopback, link-local / metadata, unspecified or multicast:
-   * those would point this engine at itself or at its host. A private (LAN) address only when this engine's own public address is private
-   * too (both people on one network); otherwise the peer is not dialed and follows the relation by asking instead.
+   * Whether an address a peer engine OFFERED (in its request) may be dialed, and the IP to dial. Never loopback, link-local / metadata,
+   * unspecified or multicast, whether written literally or reached through a name that resolves there (`localtest.me`, `127.0.0.1.nip.io`):
+   * those would point this engine at itself or its host. A private (LAN) address only when this engine's own public address is private too
+   * (both people on one network). Null: not dialed; the peer follows the relation by asking instead. The answer's `address` pins the TCP
+   * connection to the IP that passed, so a name cannot be re-pointed between this check and the connect (DNS rebinding).
    */
-  async #peerLinkUsable(link: ContactPeerAddress): Promise<boolean> {
+  async #peerLinkUsable(link: ContactPeerAddress): Promise<{ address: string | undefined } | null> {
     let url: URL;
-    try { url = new URL(link.origin); } catch { return false; }
+    try { url = new URL(link.origin); } catch { return null; }
     const host = url.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
-    if (host === "localhost" || host.endsWith(".localhost")) return false;
-    if (isIP(host) !== 0 && (isLoopback(host) || isDisallowedSpecialAddress(host))) return false;
-    const check = this.#options.checkAddress ?? ((target: URL, options: { allowPrivate?: boolean }) => checkOutboundUrl(target, options));
+    if (host === "localhost" || host.endsWith(".localhost")) return null;
+    const unsafe = (ip: string): boolean => isLoopback(ip) || isDisallowedSpecialAddress(ip);
+    if (isIP(host) !== 0 && unsafe(host)) return null;
+    const resolve = this.#options.resolveAddress ?? ((target: URL, options: { allowPrivate?: boolean }) => resolveAndCheckOutboundUrl(target, options));
+    const failed = { decision: "resolve", addresses: [] as string[] };
     const own = this.#options.engine?.publicLink;
-    const ownIsPrivate = own !== undefined && await check(new URL(own.origin), {}).catch(() => "resolve") === "private";
-    return await check(url, ownIsPrivate ? { allowPrivate: true } : {}).catch(() => "resolve") === "ok";
+    const ownIsPrivate = own !== undefined && (await resolve(new URL(own.origin), {}).catch(() => failed)).decision === "private";
+    const result = await resolve(url, ownIsPrivate ? { allowPrivate: true } : {}).catch(() => failed);
+    if (result.decision !== "ok" || result.addresses.some(unsafe)) return null;
+    return { address: result.addresses[0] };
   }
 
   async #deliverNotice(row: ContactRow): Promise<void> {
     if (row.noticePending === null || row.peerOrigin === null || row.peerCertPin === null || row.peerContactId === null) return;
     // An address the peer offered is checked again before every dial (a name may resolve elsewhere by now). Unusable: the peer asks instead.
-    if (row.direction === "in" && !(await this.#peerLinkUsable({ origin: row.peerOrigin, certPin: row.peerCertPin }))) {
-      const current = this.#store.contact(row.contactId);
-      if (current !== null && current.noticePending !== null) this.#store.update(current.contactId, current.revision, { noticePending: null }, this.#now());
-      return;
+    let resolvedAddress: string | undefined;
+    if (row.direction === "in") {
+      const usable = await this.#peerLinkUsable({ origin: row.peerOrigin, certPin: row.peerCertPin });
+      if (usable === null) {
+        const current = this.#store.contact(row.contactId);
+        if (current !== null && current.noticePending !== null) this.#store.update(current.contactId, current.revision, { noticePending: null }, this.#now());
+        return;
+      }
+      resolvedAddress = usable.address;
     }
     try {
-      await this.#call({ origin: row.peerOrigin, certPin: row.peerCertPin }, row.peerEngineId, "POST", `/contacts/${encodeURIComponent(row.peerContactId)}/notice`, row.peerContactId,
+      await this.#call({ origin: row.peerOrigin, certPin: row.peerCertPin, ...(resolvedAddress === undefined ? {} : { resolvedAddress }) }, row.peerEngineId, "POST", `/contacts/${encodeURIComponent(row.peerContactId)}/notice`, row.peerContactId,
         { state: row.noticePending, contactId: row.contactId });
     } catch (error) {
       // The peer forgot this relation: there is nobody left to tell.
@@ -378,7 +397,8 @@ export class ContactService {
   async #call(peer: ContactPeerAddress, audience: string, method: "GET" | "POST", suffix: string, subject: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
     const identity = this.#engine();
     const path = `${CONTACT_LINK_PATH}${suffix}`;
-    const fetcher = this.#options.transport !== undefined ? this.#options.transport(peer) : createPinnedTlsFetch({ certPin: peer.certPin, expectedOrigin: peer.origin });
+    const fetcher = this.#options.transport !== undefined ? this.#options.transport(peer)
+      : createPinnedTlsFetch({ certPin: peer.certPin, expectedOrigin: peer.origin, ...(peer.resolvedAddress === undefined ? {} : { resolvedAddress: peer.resolvedAddress }) });
     let response: Response;
     try {
       response = await fetcher(`${peer.origin}${path}`, {
@@ -448,7 +468,7 @@ export class ContactService {
       throw new ContactError("not_granted", "invite_invalid", "This contact card is not valid here.");
     }
     // Only a caller that proved the card's secret gets its offered address looked at (a DNS lookup is not free).
-    const peerLink = offered !== null && await this.#peerLinkUsable(offered) ? offered : null;
+    const peerLink = offered !== null && await this.#peerLinkUsable(offered) !== null ? offered : null;
     const outcome = this.#store.transaction((): { row: ContactRow; fresh: boolean } => {
       const invite = this.#store.invite(inviteId)!;
       const known = this.#store.knownKey(engineId);

@@ -34,7 +34,7 @@ test("two people become contacts through their own clients", async () => {
   }) as typeof fetch;
   const engine = (name: string, pin: string, account: string) => {
     const origin = `https://${name}.example:47822`;
-    const service = new ContactService({ store: ContactStore.open(":memory:"), engine: { identity: createEngineIdentity(), publicLink: { origin, certPin: pin } }, directory: { accountLabel: id => id, accountEnabled: () => true }, transport, checkAddress: async () => "ok" });
+    const service = new ContactService({ store: ContactStore.open(":memory:"), engine: { identity: createEngineIdentity(), publicLink: { origin, certPin: pin } }, directory: { accountLabel: id => id, accountEnabled: () => true }, transport, resolveAddress: async () => ({ decision: "ok", addresses: [] }) });
     links.set(`${origin}|${pin}`, createContactLinkHandler(service));
     // The person's own engine, as the Agent API serves it to their client.
     const apiFetch = (async (input: Request | string | URL, init?: RequestInit) => {

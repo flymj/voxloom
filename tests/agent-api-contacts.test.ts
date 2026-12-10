@@ -19,7 +19,7 @@ function pair() {
     const origin = `https://${name}.lan:47822`;
     const service = new ContactService({
       store: ContactStore.open(":memory:"), engine: { identity: createEngineIdentity(), publicLink: { origin, certPin: pin } },
-      directory: { accountLabel: id => id.toUpperCase(), accountEnabled: () => true }, transport, checkAddress: async () => "ok",
+      directory: { accountLabel: id => id.toUpperCase(), accountEnabled: () => true }, transport, resolveAddress: async () => ({ decision: "ok", addresses: [] }),
     });
     handlers.set(`${origin}|${pin}`, createContactLinkHandler(service));
     return service;
