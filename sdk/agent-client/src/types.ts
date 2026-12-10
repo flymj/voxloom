@@ -407,6 +407,8 @@ export type AccountEvent =
   | { type: "group.activity"; seq: number; at: number; groupId: string; /** The group's own sequence of the logged event (`seq` is the account cursor). */ groupSeq: number }
   | { type: "change.pending"; seq: number; at: number; changeId: string }
   | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> }
+  /** SDK 1.4.32 (`capabilities.contacts`): a contact or contact request changed (a request arrived, was answered, or a contact ended); re-read `listContacts()`. */
+  | { type: "contact.changed"; seq: number; at: number; contactId: string }
   /** SDK 1.4.20: the Agent's Dream wrote a report with group sections; read it with `dreamReport(agent)`. */
   | { type: "dream.report"; seq: number; at: number; ownerAccountId: string; agentId: string; reportId: string }
   /** SDK 1.4.20: a pin or a pin proposal of the group changed; re-read `getGroup(groupId)`. */
@@ -587,6 +589,28 @@ export interface PersonLinkSignature { engineId: string; publicKey: string; sign
 export interface SignedPersonLink { link: PersonLink; signatures: PersonLinkSignature[] }
 /** An engine's signed statement that an Agent of its account exists, is enabled and is a kind that can be a member; valid 10 minutes. */
 export interface AgentAttestation { body: { engineId: string; ownerAccountId: string; agentId: string; name: string; kind: GroupAgentKind; issuedAt: number; expiresAt: number }; publicKey: string; signature: string }
+/** SDK 1.4.32 (`capabilities.contacts`): the other person as the client may show them: a name and the fingerprint of their engine's key, to compare by eye. */
+export interface ContactPeer { displayName: string; engineFingerprint: string }
+/** `pending_in`: they used my card and wait for my answer. `pending_out`: I used theirs. `endedBy` says who declined or removed. */
+export type ContactState = "active" | "declined" | "pending_in" | "pending_out" | "removed";
+export interface ContactView {
+  contactId: string;
+  state: ContactState;
+  direction: "in" | "out";
+  peer: ContactPeer;
+  createdAt: number;
+  updatedAt: number;
+  endedBy?: "you" | "them";
+  /** A change of this side is not yet delivered to the other engine; it is retried. */
+  noticePending?: boolean;
+  note?: string;
+}
+export type ContactInviteState = "open" | "used" | "revoked";
+export interface ContactInviteView { inviteId: string; state: ContactInviteState; expired: boolean; createdAt: number; expiresAt: number; note?: string }
+/** `code` is the contact card: ONE opaque string with a one-time secret. Hand it to one person; it is shown once. */
+export interface ContactInviteCreated { inviteId: string; code: string; expiresAt: number }
+/** What a card says, read locally by the caller's own engine; nothing is sent. `privateAddress`: connecting needs `allowPrivate`. */
+export interface ContactCardPreview { peer: ContactPeer; existing: ContactView | null; privateAddress: boolean; note?: string }
 /** Where a member engine finds the home, and the bearer token the home minted for it (returned once). */
 export interface GroupHomeAddress { engineId: string; publicKey: string; origin: string; certPin?: string }
 export interface GroupLinkGrant { engineId: string; token: string; expiresAt: number; home: GroupHomeAddress }
@@ -982,6 +1006,23 @@ export interface AgentBackend {
   previewGroupInvitation?(code: string, options?: { allowPrivate?: boolean }): Promise<GroupInvitationCard>;
   acceptGroupInvitation?(input: { code: string; agents: AgentRef[]; asHumanOnly?: boolean; allowPrivate?: boolean }): Promise<GroupJoined>;
   declineGroupInvitation?(code: string, options?: { allowPrivate?: boolean }): Promise<void>;
+  /**
+   * Contacts with people on other engines (`capabilities.contacts`; see supportsContacts), SDK 1.4.32. A person asks their engine for a contact card
+   * and hands it over out of band; the other person's client previews it and connects; the card's owner accepts or declines. `allowPrivate` lets the
+   * engine call an address on a private (LAN) network.
+   */
+  listContacts?(): Promise<ContactView[]>;
+  getContact?(contactId: string): Promise<ContactView>;
+  createContactInvite?(input?: { note?: string; expiresInDays?: number }): Promise<ContactInviteCreated>;
+  contactInvites?(): Promise<ContactInviteView[]>;
+  revokeContactInvite?(inviteId: string): Promise<ContactInviteView>;
+  previewContactCard?(code: string, options?: { allowPrivate?: boolean }): Promise<ContactCardPreview>;
+  connectContact?(code: string, options?: { allowPrivate?: boolean }): Promise<ContactView>;
+  acceptContact?(contactId: string): Promise<ContactView>;
+  declineContact?(contactId: string): Promise<ContactView>;
+  removeContact?(contactId: string): Promise<ContactView>;
+  /** Asks the other engines now (requests sent, contacts they cannot tell about a change), then answers the list. */
+  syncContacts?(): Promise<ContactView[]>;
   /** Admin, on the home. The group always keeps at least one admin (`last_admin`). */
   setGroupRole?(groupId: string, accountId: string, role: "admin" | "member"): Promise<GroupView>;
   /** Admin, on the home: removes the person and their Agents, revokes their link; what their engine already copied cannot be recalled (`removed.note`). */

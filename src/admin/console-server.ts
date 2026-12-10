@@ -214,6 +214,9 @@ import { GroupStore } from "../groups/store.ts";
 import { loadEngineIdentity } from "../groups/identity.ts";
 import { eventSignerOf } from "../groups/service.ts";
 import { createGroupLinkHandler } from "../groups/link-server.ts";
+import { createContactLinkHandler } from "../contacts/link-server.ts";
+import { ContactService } from "../contacts/service.ts";
+import { ContactStore } from "../contacts/store.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
 import type { GroupGoneProbe } from "../memory/group-way-down.ts";
@@ -1125,6 +1128,7 @@ export async function startAdminConsole(options: {
   let stopA2aIngress: (() => Promise<void>) | null = null;
   /** The group-link handler (G2), answered on the SSH A2A listener once the group service exists. */
   let groupLinkHandler: ((request: Request) => Promise<Response | null>) | null = null;
+  let contactLinkHandler: ((request: Request) => Promise<Response | null>) | null = null;
   const isHostEnvMode = (): boolean =>
     options.hostEnvironment?.mode === "host"
     && options.accountWorker !== true
@@ -1830,6 +1834,7 @@ export async function startAdminConsole(options: {
             maxRequestBodySize: BLOB_CHUNK_MAX_BYTES + 64 * 1024,
             async fetch(request) {
               if (groupLinkHandler !== null) { const linked = await groupLinkHandler(request); if (linked !== null) return linked; }
+              if (contactLinkHandler !== null) { const answered = await contactLinkHandler(request); if (answered !== null) return answered; }
               return await a2a.handle(request, configured.origin) ?? new Response(null, { status: 404 });
             },
           });
@@ -2485,6 +2490,17 @@ export async function startAdminConsole(options: {
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
       groupLinkHandler = createGroupLinkHandler(groups);
+      // Contacts (C1, Flybots design 2026-12-10-p2p-contacts.md): people on other engines, reached on the same public A2A listener as group invitations.
+      const contactStore = ContactStore.open(join(options.paths.root, "contacts", "contacts.db"));
+      const contacts = new ContactService({
+        store: contactStore,
+        engine: { identity: engineIdentity, ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
+        directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
+        publish: (accountId, contactId) => agentEvents.publish(accountId, { type: "contact.changed", contactId }),
+      });
+      contacts.start();
+      stopAgentEvents.push(() => { contacts.close(); contactStore.close(); });
+      contactLinkHandler = createContactLinkHandler(contacts);
       const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
       const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;
       const activeTwinHost = twinHost;
@@ -2625,6 +2641,7 @@ export async function startAdminConsole(options: {
         },
         events: agentEvents,
         groups,
+        contacts,
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),
         ...(watchHost === null ? {} : {
           watches: {

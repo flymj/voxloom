@@ -17,7 +17,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal", "user.steer", "peer.reply"] as const;
 export const SSE_EVENT_NAMES = { run: "run", error: "error" } as const;
 /** Account event stream (`GET /events`, `capabilities.accountEvents`): frame types, as the server's contract lists them. */
-export const ACCOUNT_EVENT_TYPES = ["agent.changed", "change.pending", "change.settled", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"] as const;
+export const ACCOUNT_EVENT_TYPES = ["agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"] as const;
 export const ACCOUNT_EVENT_CONTROL_TYPES = ["ready", "reset"] as const;
 /** Conversation ids: the server refuses anything else with invalid_request. */
 export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;
@@ -57,6 +57,14 @@ export const GROUP_FILE_MODES = ["all", "images_only", "none"] as const;
 export const GROUP_OWNER_STATES = ["away", "offline", "online", "unknown"] as const;
 export const GROUP_HISTORIES = ["all", "from_join"] as const;
 export const GROUP_PRESENCE_TTL_SECONDS = { default: 60, min: 5, max: 300 } as const;
+/** Contacts with people on other engines (`capabilities.contacts`, SDK 1.4.32): the values the server's contract lists. */
+export const CONTACT_CODE_PREFIX = "vxc1_";
+export const CONTACT_STATES = ["active", "declined", "pending_in", "pending_out", "removed"] as const;
+export const CONTACT_INVITE_STATES = ["open", "revoked", "used"] as const;
+export const CONTACT_REASONS = [
+  "contacts_full", "engine_key_mismatch", "invalid_code", "invalid_link", "invite_expired", "invite_invalid", "invite_locked", "invite_revoked", "invite_used", "invites_full",
+  "no_engine", "no_public_origin", "not_found", "own_code", "peer_unreachable", "peer_unsupported", "pending_full", "private_address", "signature_refused", "state_conflict",
+] as const;
 /** Frames that exist only on the wire (no id, never replayed). */
 export const GROUP_LIVE_FRAME_TYPES = ["link.closed", "message.delta", "presence.changed", "term.changed", "turn.typing"] as const;
 export const GROUP_ROUTING_POLICIES = ["facilitator", "mention_only", "open", "single"] as const;

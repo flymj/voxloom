@@ -287,3 +287,18 @@ An incomplete organization list can include `unavailableOrganizations`. Each ent
 only the organization's display label and a classified reason. These entries have no handle
 and cannot be used to create or execute a duty. A locally usable profile does not certify that
 a subsequent network request will be accepted by DingTalk.
+
+## Contacts with people on other engines (1.4.32)
+
+`supportsContacts(meta)` says whether the engine holds contacts. A person asks their own engine for a contact card and hands it to one
+other person; that person's client previews it and connects; the card's owner accepts or declines. A contact grants nothing yet.
+
+```ts
+const card = await ada.createContactInvite!({ note: "IPD pilot" });       // card.code: one-time, show once
+const preview = await bo.previewContactCard!(card.code);                  // name, fingerprint, privateAddress; nothing is sent
+await bo.connectContact!(card.code, { allowPrivate: preview.privateAddress });
+const [request] = (await ada.listContacts!()).filter(c => c.state === "pending_in");
+await ada.acceptContact!(request!.contactId);                             // both sides: active
+```
+
+`contact.changed` on the account event stream says when to re-read `listContacts()`. See `docs/contacts-client-wiring.md`.
