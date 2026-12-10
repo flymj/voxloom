@@ -39,14 +39,24 @@ export interface DutyTwin {
 export type DutyPatch = Partial<Omit<DutyGroup, "id" | "name" | "revision" | "triggerAliases">>;
 
 export type DutyAction =
-  | { kind: "list" }
+  | { kind: "list"; refresh?: true }
+  | { kind: "diagnose" }
+  | { kind: "login"; targetId?: string }
+  | { kind: "loginStatus" | "cancelLogin"; sessionId: string }
   | { kind: "create"; profileId?: string }
   | { kind: "search"; twinId: string; query: string }
   | { kind: "bind"; twinId: string; candidateId: string }
   | { kind: "toggleTwin"; twinId: string; expectedRevision: number; enabled: boolean }
   | { kind: "configure"; twinId: string; groupId: string; expectedRevision: number; patch: DutyPatch };
 
+const binaryStates = ["ready", "binary_changed", "version_unavailable", "not_configured", "catalog_unavailable"] as const;
+const organizationStates = ["ready", "network", "session_expired", "unexpected_response", "identity_mismatch", "timeout", "unknown"] as const;
+const loginStates = ["waiting", "verified", "failed", "identity_mismatch", "cancelled", "expired", "unavailable", "busy", "selection_changed"] as const;
+
 export type DutyResult =
+  | { kind:"diagnose"; state:typeof binaryStates[number]; path:string|null; version:string|null; canLogin:boolean; organizations:{id:string;label:string;reason:typeof organizationStates[number];canLogin:boolean}[] }
+  | { kind:"login"; state:"pending"; sessionId:string; expiresAt:number; url:string }
+  | { kind:"login"; state:typeof loginStates[number] }
   | { kind: "list"; twins: DutyTwin[]; profiles?: DutyProfile[]; organizationCatalogIncomplete?: true; unavailableOrganizations?: UnavailableDutyOrganization[] }
   | { kind: "search"; candidates: { id: string; name: string; hint: string; expiresAt: number }[]; complete: boolean }
   | { kind: "changed" };
@@ -103,6 +113,20 @@ function twin(value: unknown): DutyTwin {
 /** Project only the public fields of the reply. A different action's acknowledgement is never accepted. */
 export function decodeDutyResult(action: DutyAction, value: unknown): DutyResult {
   const r = row(value);
+  if (action.kind === "diagnose") {
+    if (r.kind !== "diagnose") return invalid();
+    return {kind:"diagnose",state:oneOf(r.state,binaryStates),path:r.path===null?null:str(r.path,4096,1),version:r.version===null?null:str(r.version,64,1),canLogin:bool(r.canLogin),organizations:rows(r.organizations,value=>{
+      const o=row(value);return {id:id(o.id),label:str(o.label,256,1),reason:oneOf(o.reason,organizationStates),canLogin:bool(o.canLogin)};
+    })};
+  }
+  if (action.kind === "login" || action.kind === "loginStatus" || action.kind === "cancelLogin") {
+    if (r.kind !== "login") return invalid();
+    if (r.state !== "pending") return {kind:"login",state:oneOf(r.state,loginStates)};
+    if (action.kind !== "login") return invalid();
+    const url=str(r.url,512,1);
+    if (!/^https:\/\/login\.dingtalk\.com\/oauth2\/device\/verify\.htm\?user_code=[A-Za-z0-9_-]{1,64}$/.test(url)) return invalid();
+    return {kind:"login",state:"pending",sessionId:id(r.sessionId),expiresAt:integer(r.expiresAt,1),url};
+  }
   if (action.kind === "list") {
     if (r.kind !== "list") return invalid();
     if (r.organizationCatalogIncomplete !== undefined && (r.organizationCatalogIncomplete !== true || r.profiles === undefined)) return invalid();
