@@ -42,6 +42,8 @@ export type AccountEventBody =
   | { type: "group.activity"; groupId: string; /** The group's own sequence of the logged event (the frame's `seq` is the account cursor). */ groupSeq: number }
   | { type: "change.pending"; changeId: string }
   | { type: "change.settled"; changeId: string; state: Exclude<AccountChangeState, "pending"> }
+  /** `capabilities.contacts`: a contact or contact request of this account changed (a request arrived, was answered, or a contact ended): re-read `GET /contacts`. */
+  | { type: "contact.changed"; contactId: string }
   | { type: "watch.changed"; watchId: string; status: string }
   | { type: "watch.triggered"; watchId: string; status: string; title: string; ownerAccountId: string; agentId: string; conversationId: string | null }
   /** `capabilities.twinDrafts`: a digital twin reply draft entered approval or settled; re-read `GET /twin-drafts`. */

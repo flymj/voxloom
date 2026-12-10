@@ -193,6 +193,11 @@ export function supportsPeerReplies(meta: Meta): boolean {
   return meta?.capabilities?.peerReplies === true;
 }
 
+/** True when the server holds contacts with people on other engines (`contacts`, SDK 1.5.1): contact cards, requests, accept, decline, remove. */
+export function supportsContacts(meta: Meta): boolean {
+  return meta?.capabilities?.contacts === true;
+}
+
 /** True when the server lets other people join groups (`groupInvitations`, SDK 1.4.22): invitations, roles, leaving, the owner's controls, presence. */
 export function supportsGroupInvitations(meta: Meta): boolean {
   return meta?.capabilities?.groupInvitations === true && typeof meta.engine?.id === "string";

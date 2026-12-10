@@ -1,0 +1,255 @@
+import { describe, expect, test } from "bun:test";
+import { createEngineIdentity, fingerprintOf } from "../src/groups/identity.ts";
+import { decodeContactCode, encodeContactCode, parseContactAuth, signContactAuth } from "../src/contacts/card.ts";
+import { createContactLinkHandler } from "../src/contacts/link-server.ts";
+import { CONTACT_LIMITS, ContactError } from "../src/contacts/model.ts";
+import { ContactService, type ContactPeerAddress } from "../src/contacts/service.ts";
+import { ContactStore } from "../src/contacts/store.ts";
+
+const PIN_A = "a".repeat(64);
+const PIN_B = "b".repeat(64);
+
+interface Engine { service: ContactService; store: ContactStore; origin: string; pin: string; id: string; publicKey: string; events: Array<[string, string]> }
+
+/** Two (or more) engines in one process: each origin is served by that engine's contact link handler, behind a check of the pin. */
+function network(opts: { now?: () => number } = {}) {
+  const handlers = new Map<string, { pin: string; handle: (request: Request) => Promise<Response | null> }>();
+  const down = new Set<string>();
+  const calls: string[] = [];
+  const transport = (peer: ContactPeerAddress): typeof fetch => (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = new URL(String(input));
+    const target = handlers.get(url.origin);
+    if (target === undefined || down.has(url.origin) || target.pin !== peer.certPin) throw new Error("unreachable");
+    calls.push(`${init?.method ?? "GET"} ${url.pathname}`);
+    return (await target.handle(new Request(url, init as RequestInit))) ?? new Response(null, { status: 404 });
+  }) as typeof fetch;
+  const make = (name: string, pin: string | null, accounts: Record<string, string>): Engine => {
+    const identity = createEngineIdentity();
+    const store = ContactStore.open(":memory:");
+    const origin = `https://${name}.example:47822`;
+    const events: Array<[string, string]> = [];
+    const service = new ContactService({
+      store,
+      engine: { identity, ...(pin === null ? {} : { publicLink: { origin, certPin: pin } }) },
+      directory: { accountLabel: id => accounts[id] ?? null, accountEnabled: id => id in accounts },
+      transport,
+      publish: (accountId, contactId) => events.push([accountId, contactId]),
+      ...(opts.now === undefined ? {} : { now: opts.now }),
+    });
+    if (pin !== null) handlers.set(origin, { pin, handle: createContactLinkHandler(service) });
+    return { service, store, origin, pin: pin ?? "", id: identity.id, publicKey: identity.publicKey, events };
+  };
+  return { make, down, calls };
+}
+
+describe("contact card", () => {
+  test("round-trips, and refuses a cut, a changed or a foreign string", () => {
+    const identity = createEngineIdentity();
+    const body = { origin: "https://ada.example:47822", certPin: PIN_A, engineId: identity.id, publicKey: identity.publicKey, accountId: "ada", displayName: "Ada Lovelace", inviteId: "ci_0123456789abcdef", secret: "s".repeat(43), note: "From the IPD sync" };
+    const code = encodeContactCode(body);
+    expect(code.startsWith("vxc1_")).toBe(true);
+    expect(decodeContactCode(`  ${code.slice(0, 40)}\n${code.slice(40)}  `)).toEqual(body);
+    expect(() => decodeContactCode(code.slice(0, -3))).toThrow(ContactError);
+    const tampered = code.replace(/_([0-9a-f]{8})$/u, (_, sum: string) => `_${sum === "00000000" ? "11111111" : "00000000"}`);
+    expect(() => decodeContactCode(tampered)).toThrow(/damaged/u);
+    expect(() => decodeContactCode("vxgi1_abc_12345678")).toThrow(/not a contact card/u);
+    expect(() => decodeContactCode(42)).toThrow(ContactError);
+  });
+
+  test("an http address or a missing pin is not a card", () => {
+    const identity = createEngineIdentity();
+    const base = { certPin: PIN_A, engineId: identity.id, publicKey: identity.publicKey, accountId: "ada", displayName: "Ada", inviteId: "ci_0123456789abcdef", secret: "s".repeat(43) };
+    expect(() => decodeContactCode(encodeContactCode({ ...base, origin: "http://ada.example" }))).toThrow(/address/u);
+    expect(() => decodeContactCode(encodeContactCode({ ...base, origin: "https://ada.example", certPin: "nope" }))).toThrow(/pin/u);
+    expect(() => decodeContactCode(encodeContactCode({ ...base, origin: "https://ada.example", displayName: "a\u0007b" }))).toThrow(/person/u);
+  });
+
+  test("a contact-link signature is its own scheme", () => {
+    const identity = createEngineIdentity();
+    const header = signContactAuth(identity, { audience: "eng_" + "x".repeat(22), subject: "ci_0123456789abcdef", method: "post", path: "/api/contact-link/v1/requests", at: 1_700_000_000_000 });
+    expect(header.startsWith("VoxContact v1.")).toBe(true);
+    expect(parseContactAuth(header)?.engineId).toBe(identity.id);
+    expect(parseContactAuth(header.replace("VoxContact", "VoxEngine"))).toBeNull();
+  });
+});
+
+describe("contacts between two engines", () => {
+  test("a card used once becomes a request; accepting makes both sides active", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const card = ada.service.createInvite("ada", { note: "Let's connect our agents" });
+    expect(ada.service.invites("ada")).toEqual([expect.objectContaining({ inviteId: card.inviteId, state: "open", expired: false, note: "Let's connect our agents" })]);
+
+    const preview = bo.service.preview("bo", card.code);
+    expect(preview.peer).toEqual({ displayName: "Ada", engineFingerprint: fingerprintOf(ada.publicKey) });
+    expect(preview.existing).toBeNull();
+
+    const sent = await bo.service.connect("bo", card.code);
+    expect(sent).toMatchObject({ state: "pending_out", direction: "out", peer: { displayName: "Ada" }, note: "Let's connect our agents" });
+    const [request] = ada.service.list("ada");
+    expect(request).toMatchObject({ state: "pending_in", direction: "in", peer: { displayName: "Bo", engineFingerprint: fingerprintOf(bo.publicKey) } });
+    expect(ada.service.invites("ada")[0]!.state).toBe("used");
+    expect(ada.events).toEqual([["ada", request!.contactId]]);
+
+    const accepted = await ada.service.accept("ada", request!.contactId);
+    expect(accepted.state).toBe("active");
+    // Bo's engine was told at once (it gave its address in the request).
+    expect(bo.service.get("bo", sent.contactId).state).toBe("active");
+    expect(accepted.noticePending).toBeUndefined();
+  });
+
+  test("an invitee without a public address learns the answer by asking", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", null, { bo: "Bo" });
+    const sent = await bo.service.connect("bo", ada.service.createInvite("ada", {}).code);
+    const [request] = ada.service.list("ada");
+    const accepted = await ada.service.accept("ada", request!.contactId);
+    expect(accepted).toMatchObject({ state: "active" });
+    expect(bo.service.get("bo", sent.contactId).state).toBe("pending_out");
+    await bo.service.sync();
+    expect(bo.service.get("bo", sent.contactId).state).toBe("active");
+    // Ada cannot reach Bo, so a removal by Ada reaches Bo when Bo looks: the background pass does not poll active rows, a refresh does.
+    await ada.service.remove("ada", request!.contactId);
+    await bo.service.sync();
+    expect(bo.service.get("bo", sent.contactId).state).toBe("active");
+    await bo.service.refresh("bo");
+    expect(bo.service.get("bo", sent.contactId)).toMatchObject({ state: "removed", endedBy: "them" });
+  });
+
+  test("a decline is seen by the invitee; the card cannot be used twice", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const cy = net.make("cy", PIN_B.replace(/b/gu, "c"), { cy: "Cy" });
+    const card = ada.service.createInvite("ada", {});
+    const sent = await bo.service.connect("bo", card.code);
+    await ada.service.decline("ada", ada.service.list("ada")[0]!.contactId);
+    expect(bo.service.get("bo", sent.contactId)).toMatchObject({ state: "declined", endedBy: "them" });
+    await expect(cy.service.connect("cy", card.code)).rejects.toMatchObject({ reason: "invite_used" });
+    expect(cy.service.list("cy")).toEqual([]);
+  });
+
+  test("using a card again is the same request, and a contact can be removed from either side", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const code = ada.service.createInvite("ada", {}).code;
+    const first = await bo.service.connect("bo", code);
+    const again = await bo.service.connect("bo", code);
+    expect(again.contactId).toBe(first.contactId);
+    expect(ada.service.list("ada")).toHaveLength(1);
+    await ada.service.accept("ada", ada.service.list("ada")[0]!.contactId);
+    const removed = await bo.service.remove("bo", first.contactId);
+    expect(removed).toMatchObject({ state: "removed", endedBy: "you" });
+    expect(ada.service.list("ada")[0]).toMatchObject({ state: "removed", endedBy: "them" });
+  });
+
+  test("a revoked or expired card is refused, and a wrong secret locks the card", async () => {
+    let now = 1_800_000_000_000;
+    const net = network({ now: () => now });
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const revoked = ada.service.createInvite("ada", {});
+    ada.service.revokeInvite("ada", revoked.inviteId);
+    await expect(bo.service.connect("bo", revoked.code)).rejects.toMatchObject({ reason: "invite_revoked" });
+
+    const short = ada.service.createInvite("ada", { expiresInDays: 1 });
+    now += 2 * 86_400_000;
+    await expect(bo.service.connect("bo", short.code)).rejects.toMatchObject({ reason: "invite_expired" });
+
+    const target = ada.service.createInvite("ada", {});
+    const decoded = decodeContactCode(target.code);
+    const forged = encodeContactCode({ ...decoded, secret: "x".repeat(43) });
+    for (let i = 0; i < CONTACT_LIMITS.failuresMax; i++) await expect(bo.service.connect("bo", forged)).rejects.toMatchObject({ reason: "invite_invalid" });
+    await expect(bo.service.connect("bo", target.code)).rejects.toMatchObject({ reason: "invite_locked" });
+    expect(bo.service.list("bo")).toEqual([]);
+  });
+
+  test("an engine that changes its key is refused, and your own card is refused", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada", ann: "Ann" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    await bo.service.connect("bo", ada.service.createInvite("ada", {}).code);
+    const second = decodeContactCode(ada.service.createInvite("ann", {}).code);
+    const impostor = createEngineIdentity();
+    await expect(bo.service.connect("bo", encodeContactCode({ ...second, publicKey: impostor.publicKey }))).rejects.toMatchObject({ reason: "engine_key_mismatch" });
+    await expect(ada.service.connect("ada", ada.service.createInvite("ada", {}).code)).rejects.toMatchObject({ reason: "own_code" });
+    // Another account of the same engine may use it.
+    const own = await ada.service.connect("ann", ada.service.createInvite("ada", {}).code);
+    expect(own.state).toBe("pending_out");
+  });
+
+  test("an unreachable inviter leaves nothing behind; a pending removal notice is retried", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const code = ada.service.createInvite("ada", {}).code;
+    net.down.add(ada.origin);
+    await expect(bo.service.connect("bo", code)).rejects.toMatchObject({ code: "unavailable", reason: "peer_unreachable" });
+    expect(bo.service.list("bo")).toEqual([]);
+    net.down.delete(ada.origin);
+    const sent = await bo.service.connect("bo", code);
+    await ada.service.accept("ada", ada.service.list("ada")[0]!.contactId);
+    net.down.add(ada.origin);
+    expect(await bo.service.remove("bo", sent.contactId)).toMatchObject({ state: "removed", noticePending: true });
+    expect(ada.service.list("ada")[0]!.state).toBe("active");
+    net.down.delete(ada.origin);
+    await bo.service.sync();
+    expect(bo.service.get("bo", sent.contactId).noticePending).toBeUndefined();
+    expect(ada.service.list("ada")[0]).toMatchObject({ state: "removed", endedBy: "them" });
+  });
+
+  test("both people asking: using the card of someone whose request waits accepts it", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const sent = await bo.service.connect("bo", ada.service.createInvite("ada", {}).code);
+    const [request] = ada.service.list("ada");
+    const mutual = await ada.service.connect("ada", bo.service.createInvite("bo", {}).code);
+    expect(mutual).toMatchObject({ contactId: request!.contactId, state: "active" });
+    expect(bo.service.get("bo", sent.contactId).state).toBe("active");
+    expect(bo.service.invites("bo")[0]!.state).toBe("open");
+  });
+
+  test("no public address: no card; no engine: unavailable", () => {
+    const net = network();
+    const bo = net.make("bo", null, { bo: "Bo" });
+    expect(() => bo.service.createInvite("bo", {})).toThrow(expect.objectContaining({ reason: "no_public_origin" }));
+    const bare = new ContactService({ store: ContactStore.open(":memory:"), directory: { accountLabel: () => null, accountEnabled: () => true } });
+    expect(bare.available()).toBe(false);
+    expect(() => bare.createInvite("x", {})).toThrow(expect.objectContaining({ reason: "no_engine" }));
+  });
+});
+
+describe("contact link", () => {
+  test("unsigned, replayed and foreign calls are refused", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const sent = await bo.service.connect("bo", ada.service.createInvite("ada", {}).code);
+    const [request] = ada.service.list("ada");
+    const handler = createContactLinkHandler(ada.service);
+    const path = `/api/contact-link/v1/contacts/${request!.contactId}`;
+
+    const unsigned = await handler(new Request(`${ada.origin}${path}`));
+    expect(unsigned?.status).toBe(401);
+
+    const stranger = createEngineIdentity();
+    const foreign = await handler(new Request(`${ada.origin}${path}`, { headers: { authorization: signContactAuth(stranger, { audience: ada.id, subject: request!.contactId, method: "GET", path, at: Date.now() }) } }));
+    expect(foreign?.status).toBe(401);
+
+    expect(await handler(new Request(`${ada.origin}/api/contact-link/v1/nope`))).toMatchObject({ status: 404 });
+    expect(await handler(new Request(`${ada.origin}/api/group-link/v1/groups/x/join`))).toBeNull();
+    expect(sent.state).toBe("pending_out");
+  });
+
+  test("a body over the limit is refused", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const handler = createContactLinkHandler(ada.service);
+    const response = await handler(new Request(`${ada.origin}/api/contact-link/v1/requests`, { method: "POST", body: "x".repeat(CONTACT_LIMITS.bodyMaxBytes + 1) }));
+    expect(response?.status).toBe(413);
+  });
+});

@@ -9,6 +9,7 @@
       "agent.changed",
       "change.pending",
       "change.settled",
+      "contact.changed",
       "conversation.run_started",
       "dream.report",
       "group.activity",
@@ -42,6 +43,9 @@
       "change.settled": [
         "changeId",
         "state"
+      ],
+      "contact.changed": [
+        "contactId"
       ],
       "conversation.run_started": [
         "agentId",
@@ -87,6 +91,7 @@
       "a2a.approval",
       "change.pending",
       "change.settled",
+      "contact.changed",
       "conversation.run_started",
       "dream.report",
       "group.activity",
@@ -416,6 +421,133 @@
       "confirm",
       "create",
       "inverse"
+    ]
+  },
+  "contacts": {
+    "capability": "contacts",
+    "codePrefix": "vxc1_",
+    "connectFields": [
+      "allowPrivate",
+      "code"
+    ],
+    "contactViewKeys": [
+      "contactId",
+      "createdAt",
+      "direction",
+      "peer",
+      "state",
+      "updatedAt"
+    ],
+    "contactViewOptionalKeys": [
+      "endedBy",
+      "note",
+      "noticePending"
+    ],
+    "createInviteFields": [
+      "expiresInDays",
+      "note"
+    ],
+    "createdInviteKeys": [
+      "code",
+      "expiresAt",
+      "inviteId"
+    ],
+    "directions": [
+      "in",
+      "out"
+    ],
+    "endedBy": [
+      "them",
+      "you"
+    ],
+    "inviteStates": [
+      "open",
+      "revoked",
+      "used"
+    ],
+    "inviteViewKeys": [
+      "createdAt",
+      "expired",
+      "expiresAt",
+      "inviteId",
+      "state"
+    ],
+    "inviteViewOptionalKeys": [
+      "note"
+    ],
+    "limits": {
+      "contactsMax": 500,
+      "defaultDays": 7,
+      "failuresMax": 10,
+      "maxDays": 30,
+      "noteMaxChars": 280,
+      "openInvitesMax": 20,
+      "pendingInMax": 50,
+      "syncMs": 60000
+    },
+    "link": {
+      "auth": {
+        "scheme": "VoxContact",
+        "version": "v1",
+        "windowMs": 300000
+      },
+      "path": "/api/contact-link/v1",
+      "peerStates": [
+        "active",
+        "declined",
+        "pending",
+        "removed"
+      ],
+      "routes": [
+        "GET /contacts/:id",
+        "POST /contacts/:id/notice",
+        "POST /requests"
+      ]
+    },
+    "peerKeys": [
+      "displayName",
+      "engineFingerprint"
+    ],
+    "previewFields": [
+      "allowPrivate",
+      "code"
+    ],
+    "previewKeys": [
+      "existing",
+      "peer",
+      "privateAddress"
+    ],
+    "previewOptionalKeys": [
+      "note"
+    ],
+    "reasons": [
+      "contacts_full",
+      "engine_key_mismatch",
+      "invalid_code",
+      "invalid_link",
+      "invite_expired",
+      "invite_invalid",
+      "invite_locked",
+      "invite_revoked",
+      "invite_used",
+      "invites_full",
+      "no_engine",
+      "no_public_origin",
+      "not_found",
+      "own_code",
+      "peer_unreachable",
+      "peer_unsupported",
+      "pending_full",
+      "private_address",
+      "signature_refused",
+      "state_conflict"
+    ],
+    "states": [
+      "active",
+      "declined",
+      "pending_in",
+      "pending_out",
+      "removed"
     ]
   },
   "context": {
@@ -2111,6 +2243,61 @@
     {
       "method": "GET",
       "path": "/changes/tools",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/contacts",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/contacts/:id",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/contacts/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/:id/accept",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/:id/decline",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/connect",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/contacts/invites",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/invites",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/contacts/invites/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/preview",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/sync",
       "auth": true
     },
     {
