@@ -362,7 +362,7 @@ test("a Watch whose destination is not agent_thread keeps the fresh-session admi
   expect(service.wakes().list(USER)).toEqual([]);
 });
 
-function enqueueOf(wake: { userId: string; ownerAccountId: string; agentId: string; conversationId: string; sourceKind: "background" | "watch"; sourceKey: string; title: string; mission: string; outcome: "completed" | "failed" | "cancelled"; reason: string; resultText: string }) {
+function enqueueOf(wake: { userId: string; ownerAccountId: string; agentId: string; conversationId: string; sourceKind: "background" | "watch" | "a2a"; sourceKey: string; title: string; mission: string; outcome: "completed" | "failed" | "cancelled"; reason: string; resultText: string }) {
   return { wakeId: "", userId: wake.userId, ownerAccountId: wake.ownerAccountId, agentId: wake.agentId, conversationId: wake.conversationId, sourceKind: wake.sourceKind, sourceKey: wake.sourceKey,
     title: wake.title, mission: wake.mission, outcome: wake.outcome, reason: wake.reason, resultText: wake.resultText, messageId: "", now: 0 };
 }

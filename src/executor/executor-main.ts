@@ -1,6 +1,8 @@
 import { isSystemdLinkCredential } from "./systemd-credential.ts";
 import { inProcess } from "@aerie/agent-core";
 import { createTaskConnectorCapabilityProvider, taskConnectorBindingForDispatch, type TaskConnectorCapabilityRun } from "./task-connector-capability.ts";
+import { a2aInboxBindingForDispatch, createA2aInboxCapabilityProvider, type A2aInboxCapabilityRun } from "./a2a-inbox-capability.ts";
+import { A2A_INBOX_INSTRUCTION } from "../accounts/personal-tools/a2a-inbox.ts";
 import { createImagegenCapabilityProvider, imagegenBindingForDispatch, type ImagegenCapabilityRun } from "./imagegen-capability.ts";
 import { IMAGEGEN_INSTRUCTION } from "../accounts/personal-tools/imagegen-protocol.ts";
 import { agentLoopBindingForDispatch, createAgentLoopCapabilityProvider, type AgentLoopCapabilityRun } from "./agent-loop-capability.ts";
@@ -275,7 +277,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss; failureCode?: "park_scope_revoked" } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
-interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<TaskConnectorCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<ImagegenCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AdminCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
+interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<TaskConnectorCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<A2aInboxCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<ImagegenCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AdminCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
   /** The run's workspace directory once computed (the only place agent_artifacts reads or writes files); null before. */
   workspaceDir: string | null;
   workspaceWrite: boolean;
@@ -636,7 +638,17 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
-    const hostCapabilities = [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider, taskConnectorProvider, imagegenProvider];
+    const a2aInboxProvider = createA2aInboxCapabilityProvider({
+      runForClientRequestId: id => byClient.get(id),
+      invoke: async (runRef, operation, args, context) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        return await channel.call(PARENT_METHODS.a2aInboxInvoke, { runRef, toolCallId: context.toolCallId, operation, args }, {
+          result: linkSchemas.a2aInboxResult, signal: context.signal, deadlineAt: context.deadlineAt,
+        }) as Record<string, unknown>;
+      },
+    });
+
+    const hostCapabilities = [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider, taskConnectorProvider, a2aInboxProvider, imagegenProvider];
     const acpTranscripts = new AcpTranscriptStore(join(paths.runtimeDataDir, "acp-transcripts.json"));
     acpRuntime = new AcpExecutorRuntime({ hostEnv, transcripts: acpTranscripts, hostProviders: hostCapabilities });
 
@@ -823,12 +835,13 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       });
       record.loopBinding ??= agentLoopBindingForDispatch({ enabled: record.loopEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
       record.taskConnectorBinding ??= taskConnectorBindingForDispatch({ enabled: record.taskConnectorEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
+      record.a2aInboxBinding ??= a2aInboxBindingForDispatch({ enabled: record.a2aInboxEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
       record.imagegenBinding ??= imagegenBindingForDispatch({ enabled: record.imagegenEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
       // The skill-management identity is the run's own Agent; set here after the raw input was stripped, never accepted from it.
       const skillBinding = hostSkillBindingForDispatch({ enabled: record.skillsEnabled, personal: record.personal, agentId: input.agentId, instructionRevision: record.continuation?.instructionRevision ?? input.instructionRevision });
       if (skillBinding !== null) input.hostSkillBinding = skillBinding;
       // Both providers share one subject, so their grants merge into the single binding the Runtime accepts.
-      const bindings = [record.machineBinding, record.selfBinding, record.adminBinding, record.agentsBinding, record.artifactsBinding, record.loopBinding, record.taskConnectorBinding, record.imagegenBinding].filter(binding => binding !== null);
+      const bindings = [record.machineBinding, record.selfBinding, record.adminBinding, record.agentsBinding, record.artifactsBinding, record.loopBinding, record.taskConnectorBinding, record.a2aInboxBinding, record.imagegenBinding].filter(binding => binding !== null);
       if (bindings.length > 0) {
         input.hostCapabilityBinding = { ...bindings[0]!, grants: bindings.flatMap(binding => binding.grants) };
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
@@ -838,6 +851,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         if (record.adminBinding !== null) appendInstruction(carrier, "voxloom_admin", ADMIN_INSTRUCTION);
         if (record.agentsBinding !== null) appendInstruction(carrier, "agent_call", AGENT_CALL_INSTRUCTION);
         if (record.artifactsBinding !== null) appendInstruction(carrier, "agent_artifacts", AGENT_ARTIFACT_INSTRUCTION);
+        if (record.a2aInboxBinding !== null) appendInstruction(carrier, "a2a_inbox", A2A_INBOX_INSTRUCTION);
         if (record.imagegenBinding !== null) appendInstruction(carrier, "imagegen", IMAGEGEN_INSTRUCTION);
       }
       // The parent gates this on real bridge availability; without it the native CLIs are simply not advertised.
@@ -1298,7 +1312,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             privateModel: p.privateModel ?? null, backupPrivateModel: p.backupPrivateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, isAcp: false, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
-            selfEnabled: p.self === true && p.personal !== null, selfMemoryEnabled: p.self === true && p.selfMemory === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null, taskConnectorEnabled: p.taskConnector === true && p.personal !== null, taskConnectorBinding: null, imagegenEnabled: p.imagegen === true && p.personal !== null, imagegenBinding: null,
+            selfEnabled: p.self === true && p.personal !== null, selfMemoryEnabled: p.self === true && p.selfMemory === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null, taskConnectorEnabled: p.taskConnector === true && p.personal !== null, taskConnectorBinding: null, a2aInboxEnabled: p.a2aInbox === true && p.personal !== null, a2aInboxBinding: null, imagegenEnabled: p.imagegen === true && p.personal !== null, imagegenBinding: null,
           };
           record.continuation = continuation;
           if(pluginSnapshot!==null) {

@@ -198,6 +198,11 @@ export function supportsContacts(meta: Meta): boolean {
   return meta?.capabilities?.contacts === true;
 }
 
+/** True when the server exposes inbound A2A exchanges ("Activity elsewhere") and invite labels/wake settings (`a2aInbox`, SDK 1.5.2). */
+export function supportsA2aInbox(meta: Meta): boolean {
+  return meta?.capabilities?.a2aInbox === true;
+}
+
 /** True when the server lets other people join groups (`groupInvitations`, SDK 1.4.22): invitations, roles, leaving, the owner's controls, presence. */
 export function supportsGroupInvitations(meta: Meta): boolean {
   return meta?.capabilities?.groupInvitations === true && typeof meta.engine?.id === "string";

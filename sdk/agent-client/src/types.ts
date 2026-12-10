@@ -53,6 +53,8 @@ export interface A2aInvite {
   expiresAt: number;
   tokenId?: string;
   certPin?: string;
+  label?: string | null;
+  wakeOnInbound?: boolean;
 }
 
 export interface A2aPreviewInput {
@@ -79,11 +81,55 @@ export interface A2aInviteInfo {
   tokenId: string;
   agentRef: string;
   agentName: string | null;
+  label?: string | null;
+  wakeOnInbound?: boolean;
   audience: string;
   createdAt: number;
   expiresAt: number;
   lastUsedAt: number | null;
   revokedAt: number | null;
+}
+
+export interface A2aInvitePatch {
+  label?: string | null;
+  wakeOnInbound?: boolean;
+}
+
+export type A2aInboxExchangeState =
+  | "submitted"
+  | "working"
+  | "waiting_for_input"
+  | "waiting_for_approval"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "rejected";
+
+/** One inbound A2A exchange summary (`capabilities.a2aInbox`, SDK 1.5.2). */
+export interface A2aInboxSummary {
+  taskId: string;
+  contextId: string;
+  tokenId: string;
+  callerLabel: string | null;
+  state: A2aInboxExchangeState;
+  createdAt: number;
+  updatedAt: number;
+  requestExcerpt: string;
+  answerExcerpt: string;
+  requestChars: number;
+  answerChars: number;
+}
+
+/** Full inbound A2A exchange read (`GET /agents/:owner/:agent/a2a-inbox/:taskId`). */
+export interface A2aInboxExchange extends A2aInboxSummary {
+  requestText: string;
+  answerText: string;
+  truncated: boolean;
+}
+
+export interface A2aInboxListResult {
+  items: A2aInboxSummary[];
+  nextCursor: string | null;
 }
 
 /** A pending approval as the run view reports it; only the fields a client shows are typed. */
@@ -339,8 +385,8 @@ export interface ChatProgressNote { id: string; at: number; text: string }
  * Treat an unknown origin as a turn without a user bubble.
  */
 export interface ConversationTurn { input: string; run: RunView; origin?: "user" | "routine" | "wake"; wake?: WakeInfo; progress?: ChatProgressNote[]; steers?: ChatProgressNote[] }
-/** What a wake turn is about: a background task (`run_in_background`) or a Watch; `title` is the task's or watch's own short title. */
-export interface WakeInfo { kind: "background" | "watch"; title: string }
+/** What a wake turn is about: a background task (`run_in_background`), a Watch, or an inbound A2A exchange (`a2a`); `title` is the short title / caller label. */
+export interface WakeInfo { kind: "background" | "watch" | "a2a"; title: string }
 
 /** Owner-visible delivery metadata for Agent API chat, without a message body or any tool data. */
 export interface AgentExchange {
@@ -404,6 +450,8 @@ export type AccountEvent =
   | { type: "agent.changed"; seq: number; at: number; ownerAccountId: string; agentId: string; /** The new revision; null when the Agent is gone from the caller's Agent list (deleted, disabled or no longer granted). */ revision: number | null }
   /** An inbound A2A task parked waiting for the owner's approval; decide it in the Console. `approvals` never carries confirmation codes. */
   | { type: "a2a.approval"; seq: number; at: number; taskId: string; ownerAccountId: string; approvals: Array<{ kind: "mcp_tool" | "personal_action"; tool: string; serverId: string; level: "write" | "high"; argsSummary: string; reason?: "destructive" | "external_send" }> }
+  /** SDK 1.5.2 (`capabilities.a2aInbox`): an inbound A2A exchange on an owned Agent settled; re-read `listA2aInbox(agent)`. */
+  | { type: "a2a.inbound"; seq: number; at: number; ownerAccountId: string; agentId: string; taskId: string; state: string }
   | { type: "models.changed"; seq: number; at: number }
   | { type: "group.changed"; seq: number; at: number; groupId: string }
   | { type: "group.activity"; seq: number; at: number; groupId: string; /** The group's own sequence of the logged event (`seq` is the account cursor). */ groupSeq: number }
@@ -904,13 +952,19 @@ export interface AgentBackend {
    */
   createChange?(input: { tool: string; args?: Record<string, unknown> }): Promise<{ result?: Record<string, unknown>; change: ChangeInfo }>;
   /** Creates a scoped A2A key for an owned, published local Agent. Keep the returned key out of logs and views. */
-  createA2aInvite?(agent: AgentRef, expectedRevision: number, options?: { ssh?: boolean }): Promise<A2aInvite>;
+  createA2aInvite?(agent: AgentRef, expectedRevision: number, options?: { ssh?: boolean; label?: string | null; wakeOnInbound?: boolean }): Promise<A2aInvite>;
   /** Previews an external A2A Agent Card URL and optionally verifies an access key (`capabilities.a2aImport`). Management-preset key. */
   previewA2a?(input: A2aPreviewInput): Promise<A2aPreviewResult>;
   /** Lists A2A sharing invites issued by the caller (`capabilities.a2aInvites`). Management-preset key. */
   listA2aInvites?(): Promise<A2aInviteInfo[]>;
+  /** Updates an owned A2A invite's label or wake-on-inbound setting (`capabilities.a2aInbox`, SDK 1.5.2). Management-preset key. */
+  updateA2aInvite?(tokenId: string, patch: A2aInvitePatch): Promise<A2aInviteInfo>;
   /** Revokes an issued A2A sharing invite (`capabilities.a2aInvites`). Management-preset key. */
   revokeA2aInvite?(tokenId: string): Promise<{ tokenId: string; revoked: boolean }>;
+  /** Lists inbound A2A exchanges ("Activity elsewhere") for an owned Agent (`capabilities.a2aInbox`, SDK 1.5.2). Management-preset key. */
+  listA2aInbox?(agent: AgentRef, options?: { limit?: number; after?: string; caller?: string }): Promise<A2aInboxListResult>;
+  /** Reads one full inbound A2A exchange for an owned Agent (`capabilities.a2aInbox`, SDK 1.5.2). Management-preset key. */
+  getA2aInboxExchange?(agent: AgentRef, taskId: string): Promise<A2aInboxExchange>;
   agentExchanges?(agent: AgentRef): Promise<AgentExchange[]>;
   listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
   getChange?(id: string): Promise<ChangeInfo>;

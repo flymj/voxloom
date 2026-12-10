@@ -35,6 +35,16 @@ export interface A2aApprovalNotice {
   ownerAccountId: string;
   approvals: Array<{ kind: "mcp_tool" | "personal_action"; tool: string; serverId: string; level: "write" | "high"; argsSummary: string; reason?: "destructive" | "external_send" }>;
 }
+/** Fired once when an inbound A2A task reaches a terminal state (L0 Activity elsewhere). */
+export interface A2aInboundSettledNotice {
+  taskId: string;
+  ownerAccountId: string;
+  agentId: string;
+  tokenId: string;
+  requestId: string | null;
+  state: string;
+  updatedAt: number;
+}
 export interface A2aInboundServerOptions {
   /** Public base URL (canonical origin) the Card advertises. */
   origin: string;
@@ -50,6 +60,8 @@ export interface A2aInboundServerOptions {
    * locally through it; without it the peer only sees AUTH_REQUIRED and nobody knows a task is stuck.
    */
   onApprovalNeeded?: (notice: A2aApprovalNotice) => void;
+  /** Called once when an inbound A2A task finishes (completed/failed/cancelled/rejected). */
+  onTaskSettled?: (notice: A2aInboundSettledNotice) => void;
   privateCardOrigin?: string;
   now?: () => number;
   /** How long a publishedAgent lookup is reused (it scans tenant registries). 0 disables the cache. */
@@ -182,6 +194,7 @@ class InboundTaskStore implements TaskStore {
   constructor(
     private readonly store: A2aInboundStore, private readonly agent: AgentGrantRef,
     private readonly cancelRequest: (record: A2aInboundRecord) => void,
+    private readonly onSettled: (taskId: string) => void,
   ) {}
 
   async load(taskId: string, context: ServerCallContext): Promise<Task | undefined> {
@@ -211,7 +224,10 @@ class InboundTaskStore implements TaskStore {
     } catch { return; /* a duplicate message identity: the first row stays authoritative */ }
     // The SDK settles a task with no live bus itself (CANCELED) without asking the executor: make the personal task follow.
     if (state === TaskState.TASK_STATE_CANCELED && existing !== null && existing.state !== stateName(state) && !this.cancelling.has(task.id)) this.cancelRequest(existing);
-    if (TERMINAL.has(state)) this.cancelling.delete(task.id);
+    if (TERMINAL.has(state)) {
+      this.cancelling.delete(task.id);
+      if (existing === null || !TERMINAL.has(stateOf(existing))) this.onSettled(task.id);
+    }
   }
 
   async list(params: Parameters<TaskStore["list"]>[0], context: ServerCallContext): Promise<Awaited<ReturnType<TaskStore["list"]>>> {
@@ -288,6 +304,7 @@ export class A2aInboundServer {
   readonly #published = new Map<string, { at: number; value: A2aPublishedAgent | null }>();
   readonly #bundles = new Map<string, { revision: number; rpc: JsonRpcTransportHandler; card: AgentCard; tasks: InboundTaskStore }>();
   readonly #followers = new Map<string, Follower>();
+  readonly #settledNotified = new Set<string>();
   /** One manager for all bundles: a resumed follower and a later SubscribeToTask must meet on the same bus whatever Card revision is current. */
   readonly #buses: ExecutionEventBusManager = new DefaultExecutionEventBusManager();
   /** Rows created after this instant belong to this process (their own request is projecting them); older ones are from a previous process. */
@@ -363,7 +380,7 @@ export class A2aInboundServer {
     const agent = { ownerAccountId: record.ownerAccountId, agentId: record.agentId };
     const existing = this.#followers.get(record.taskId);
     if (existing !== undefined) return existing.done;
-    const tasks = new InboundTaskStore(this.#options.store, agent, () => undefined);
+    const tasks = new InboundTaskStore(this.#options.store, agent, () => undefined, taskId => this.notifyTaskSettled(taskId));
     return new Projector(this, agent, 0, tasks).adopt(record, this.#buses);
   }
 
@@ -497,7 +514,7 @@ export class A2aInboundServer {
     const cached = this.#bundles.get(agentId);
     if (cached !== undefined && cached.revision === published.view.revision) return cached;
     const agent: AgentGrantRef = { ownerAccountId: published.ownerAccountId, agentId };
-    const tasks = new InboundTaskStore(this.#options.store, agent, record => this.#cancelRecord(tasks, record));
+    const tasks = new InboundTaskStore(this.#options.store, agent, record => this.#cancelRecord(tasks, record), taskId => this.notifyTaskSettled(taskId));
     const card = this.#cardOf(agentId, published.view);
     const handler = new DefaultRequestHandler(card, tasks, new Projector(this, agent, published.view.revision, tasks), this.#buses, undefined, undefined, undefined, undefined, { validateInputModes: false }); // file parts carry any media type; #plan validates the shape itself
     const bundle = { revision: published.view.revision, rpc: new JsonRpcTransportHandler(handler), card, tasks };
@@ -601,6 +618,27 @@ export class A2aInboundServer {
   get service(): PersonalToolsService { return this.#options.service; }
   get store(): A2aInboundStore { return this.#options.store; }
   notifyApprovalNeeded(notice: A2aApprovalNotice): void { try { this.#options.onApprovalNeeded?.(notice); } catch { /* an observer must not break the wire */ } }
+  notifyTaskSettled(taskId: string): void {
+    try {
+      if (this.#settledNotified.has(taskId)) return;
+      const row = this.#options.store.get(taskId);
+      if (row === null || !TERMINAL.has(stateOf(row))) return;
+      this.#settledNotified.add(taskId);
+      if (this.#settledNotified.size > 4_096) {
+        const oldest = this.#settledNotified.values().next().value;
+        if (oldest !== undefined) this.#settledNotified.delete(oldest);
+      }
+      this.#options.onTaskSettled?.({
+        taskId: row.taskId,
+        ownerAccountId: row.ownerAccountId,
+        agentId: row.agentId,
+        tokenId: row.tokenId,
+        requestId: row.requestId,
+        state: row.state,
+        updatedAt: row.updatedAt,
+      });
+    } catch { /* an observer must not break the wire */ }
+  }
   get now(): number { return this.#now(); }
   get origin(): string { return this.#options.origin; }
   get pollMs(): number { return this.#options.pollMs ?? 300; }
@@ -869,6 +907,7 @@ class Projector implements AgentExecutor {
     this.#persist(task.id, state, text);
     this.#status(bus, task.id, task.contextId, state, agentMessage(task.id, task.contextId, [textPart(text)]));
     this.server.store.setProjection(task.id, 0, true);
+    this.server.notifyTaskSettled(task.id);
   }
 
   /** Polls the run-event log and the task view until the task parks (question) or ends. */
@@ -903,6 +942,7 @@ class Projector implements AgentExecutor {
               after = logged.readSeq;
               if (outcome !== null) {
                 await c.sink.flush(); store.setProjection(c.taskId, after, outcome === "terminal");
+                if (outcome === "terminal") this.server.notifyTaskSettled(c.taskId);
                 if (outcome === "parked") this.server.watch(c.taskId); // an answer or cancel in the Console reaches this task only through the watcher
                 return;
               }
@@ -914,7 +954,7 @@ class Projector implements AgentExecutor {
           const view = await this.server.service.task(c.userId, c.requestId);
           failures = 0;
           const outcome = this.#fromView(c, view, committed, grace);
-          if (outcome === "terminal") { await c.sink.flush(); store.setProjection(c.taskId, after, true); return; }
+          if (outcome === "terminal") { await c.sink.flush(); store.setProjection(c.taskId, after, true); this.server.notifyTaskSettled(c.taskId); return; }
           if (outcome === "grace") { grace += 1; wait = 100; }
         } catch {
           failures += 1;
@@ -922,6 +962,7 @@ class Projector implements AgentExecutor {
             this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.failed), dataPart({ reason: "task_unavailable" })]));
             await c.sink.flush();
             store.setProjection(c.taskId, after, true);
+            this.server.notifyTaskSettled(c.taskId);
             return;
           }
         }

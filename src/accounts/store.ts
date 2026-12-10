@@ -59,7 +59,9 @@ function accessTokensDdl(name: string): string {
   expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
   revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
   last_used_at INTEGER CHECK (last_used_at IS NULL OR typeof(last_used_at) = 'integer'),
-  revoked_at INTEGER CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer')
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer'),
+  label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 64),
+  wake_on_inbound INTEGER NOT NULL DEFAULT 0 CHECK (wake_on_inbound IN (0,1))
 );`;
 }
 
@@ -87,14 +89,22 @@ export function upgradeAccountAccessTokensTable(db: Database): boolean {
     db.transaction(() => db.exec("ALTER TABLE account_access_tokens ADD COLUMN revoked_at INTEGER CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer')")).immediate();
     changed = true;
   }
+  if (!columns.some(column => column.name === "label")) {
+    db.transaction(() => db.exec("ALTER TABLE account_access_tokens ADD COLUMN label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 64)")).immediate();
+    changed = true;
+  }
+  if (!columns.some(column => column.name === "wake_on_inbound")) {
+    db.transaction(() => db.exec("ALTER TABLE account_access_tokens ADD COLUMN wake_on_inbound INTEGER NOT NULL DEFAULT 0 CHECK (wake_on_inbound IN (0,1))")).immediate();
+    changed = true;
+  }
   if (ddl.sql.includes("'mcp'")) return changed;
   const foreignKeys = (db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys;
   db.exec("PRAGMA foreign_keys=OFF");
   try {
     db.transaction(() => {
       db.exec(accessTokensDdl("account_access_tokens_mcp"));
-      db.exec(`INSERT INTO account_access_tokens_mcp(token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked,last_used_at,revoked_at)
-        SELECT token_id,user_id,token_digest,audience,scope,COALESCE(preset,'management'),agents_json,created_at,expires_at,revoked,last_used_at,revoked_at FROM account_access_tokens`);
+      db.exec(`INSERT INTO account_access_tokens_mcp(token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked,last_used_at,revoked_at,label,wake_on_inbound)
+        SELECT token_id,user_id,token_digest,audience,scope,COALESCE(preset,'management'),agents_json,created_at,expires_at,revoked,last_used_at,revoked_at,label,COALESCE(wake_on_inbound,0) FROM account_access_tokens`);
       db.exec("DROP TABLE account_access_tokens");
       db.exec("ALTER TABLE account_access_tokens_mcp RENAME TO account_access_tokens");
       db.exec("CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id)");
@@ -385,6 +395,8 @@ export interface A2aInviteMetadata {
   tokenId: string;
   agentRef: string;
   agentName: string | null;
+  label: string | null;
+  wakeOnInbound: boolean;
   audience: string;
   createdAt: number;
   expiresAt: number;
@@ -404,6 +416,19 @@ interface AccessTokenRow {
   revoked: number;
   last_used_at?: number | null;
   revoked_at?: number | null;
+  label?: string | null;
+  wake_on_inbound?: number | null;
+}
+
+const A2A_INVITE_LABEL_MAX = 64;
+function normalizeInviteLabel(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") throw new AccountError("INVALID_INPUT");
+  if (/[\u0000-\u001f\u007f-\u009f]/u.test(raw)) throw new AccountError("INVALID_INPUT");
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  if (trimmed.length > A2A_INVITE_LABEL_MAX) throw new AccountError("INVALID_INPUT");
+  return trimmed;
 }
 
 const A2A_KEY_AGENTS_MAX = 32;
@@ -900,8 +925,8 @@ export class AccountStore {
     userId: string,
     audience: string,
     now = Date.now(),
-    options: { scope?: "chat" | "a2a" | "mcp"; preset?: AccessTokenPreset; agents?: AgentGrantRef[] } = {},
-  ): AccountAccessTokenMetadata & { token: string } {
+    options: { scope?: "chat" | "a2a" | "mcp"; preset?: AccessTokenPreset; agents?: AgentGrantRef[]; label?: string | null; wakeOnInbound?: boolean } = {},
+  ): AccountAccessTokenMetadata & { token: string; label?: string | null; wakeOnInbound?: boolean } {
     return guarded(() => {
       identifier(userId);
       tokenAudience(audience);
@@ -911,6 +936,10 @@ export class AccountStore {
       if (scope !== "mcp" && options.preset !== undefined) throw new AccountError("INVALID_INPUT");
       const agents = scope === "a2a" ? a2aAgentRefs(options.agents) : [];
       if (scope !== "a2a" && options.agents !== undefined && options.agents.length > 0) throw new AccountError("INVALID_INPUT");
+      if (scope !== "a2a" && (options.label !== undefined || options.wakeOnInbound !== undefined)) throw new AccountError("INVALID_INPUT");
+      const label = scope === "a2a" ? normalizeInviteLabel(options.label) : null;
+      if (options.wakeOnInbound !== undefined && typeof options.wakeOnInbound !== "boolean") throw new AccountError("INVALID_INPUT");
+      const wakeOnInbound = scope === "a2a" && options.wakeOnInbound === true;
       const expiresAt = timestamp(now + SESSION_LIFETIME);
       return this.db.transaction(() => {
         const user = this.getUser(userId);
@@ -919,12 +948,13 @@ export class AccountStore {
         const token = `vlu_${randomBytes(32).toString("base64url")}`;
         const tokenId = randomUUID();
         this.db.query(`INSERT INTO account_access_tokens
-          (token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked)
-          VALUES(?,?,?,?,?,?,?,?,?,0)`)
-          .run(tokenId, userId, digest(token), audience, scope, preset, JSON.stringify(agents), now, expiresAt);
+          (token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked,label,wake_on_inbound)
+          VALUES(?,?,?,?,?,?,?,?,?,0,?,?)`)
+          .run(tokenId, userId, digest(token), audience, scope, preset, JSON.stringify(agents), now, expiresAt, label, wakeOnInbound ? 1 : 0);
         return {
           token, tokenId, accountId: userId, audience, scope, preset, agents,
           createdAt: now, expiresAt, revoked: false,
+          ...(scope === "a2a" ? { label, wakeOnInbound } : {}),
         };
       }).immediate();
     });
@@ -1060,30 +1090,73 @@ export class AccountStore {
     });
   }
 
+  #a2aInviteFromRow(row: AccessTokenRow, resolveAgentName?: (ref: AgentGrantRef) => string | null): A2aInviteMetadata {
+    const agents = parseAgentRefs(row.agents_json);
+    const primary = agents[0];
+    const agentRef = primary === undefined ? "" : `${primary.ownerAccountId}/${primary.agentId}`;
+    const agentName = primary === undefined || resolveAgentName === undefined ? null : resolveAgentName(primary);
+    return {
+      tokenId: row.token_id,
+      agentRef,
+      agentName,
+      label: row.label ?? null,
+      wakeOnInbound: row.wake_on_inbound === 1,
+      audience: row.audience,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      lastUsedAt: row.last_used_at ?? null,
+      revokedAt: row.revoked === 1 ? (row.revoked_at ?? row.created_at) : null,
+    };
+  }
+
   /** Lists the caller's `scope = 'a2a'` invite tokens with usage/revocation metadata; never includes plaintext keys or digests. */
   listA2aInvites(userId: string, resolveAgentName?: (ref: AgentGrantRef) => string | null): A2aInviteMetadata[] {
     return guarded(() => {
-      const rows = this.db.query(`SELECT token_id,user_id,audience,scope,preset,agents_json,created_at,expires_at,revoked,last_used_at,revoked_at
+      const rows = this.db.query(`SELECT token_id,user_id,audience,scope,preset,agents_json,created_at,expires_at,revoked,last_used_at,revoked_at,label,wake_on_inbound
         FROM account_access_tokens WHERE user_id=? AND scope='a2a' ORDER BY created_at DESC, token_id DESC`)
         .all(identifier(userId)) as AccessTokenRow[];
-      const out: A2aInviteMetadata[] = [];
-      for (const row of rows) {
-        const agents = parseAgentRefs(row.agents_json);
-        const primary = agents[0];
-        const agentRef = primary === undefined ? "" : `${primary.ownerAccountId}/${primary.agentId}`;
-        const agentName = primary === undefined || resolveAgentName === undefined ? null : resolveAgentName(primary);
-        out.push({
-          tokenId: row.token_id,
-          agentRef,
-          agentName,
-          audience: row.audience,
-          createdAt: row.created_at,
-          expiresAt: row.expires_at,
-          lastUsedAt: row.last_used_at ?? null,
-          revokedAt: row.revoked === 1 ? (row.revoked_at ?? row.created_at) : null,
-        });
+      return rows.map(row => this.#a2aInviteFromRow(row, resolveAgentName));
+    });
+  }
+
+  /** Reads one `scope = 'a2a'` invite's metadata for `userId`, or null when missing / not owned by `userId`. */
+  getA2aInviteMetadata(userId: string, tokenId: string, resolveAgentName?: (ref: AgentGrantRef) => string | null): A2aInviteMetadata | null {
+    return guarded(() => {
+      const row = this.db.query(`SELECT token_id,user_id,audience,scope,preset,agents_json,created_at,expires_at,revoked,last_used_at,revoked_at,label,wake_on_inbound
+        FROM account_access_tokens WHERE user_id=? AND token_id=? AND scope='a2a'`)
+        .get(identifier(userId), identifier(tokenId)) as AccessTokenRow | null;
+      return row === null ? null : this.#a2aInviteFromRow(row, resolveAgentName);
+    });
+  }
+
+  /** Updates mutable metadata (`label`, `wakeOnInbound`) of one owned `scope = 'a2a'` invite. Throws `TOKEN_NOT_FOUND` when absent. */
+  updateA2aInvite(
+    userId: string,
+    tokenId: string,
+    patch: { label?: string | null; wakeOnInbound?: boolean },
+    resolveAgentName?: (ref: AgentGrantRef) => string | null,
+  ): A2aInviteMetadata {
+    return guarded(() => {
+      const uid = identifier(userId);
+      const tid = identifier(tokenId);
+      const sets: string[] = [];
+      const args: Array<string | number | null> = [];
+      if (patch.label !== undefined) {
+        sets.push("label=?");
+        args.push(normalizeInviteLabel(patch.label));
       }
-      return out;
+      if (patch.wakeOnInbound !== undefined) {
+        if (typeof patch.wakeOnInbound !== "boolean") throw new AccountError("INVALID_INPUT");
+        sets.push("wake_on_inbound=?");
+        args.push(patch.wakeOnInbound ? 1 : 0);
+      }
+      if (sets.length === 0) throw new AccountError("INVALID_INPUT");
+      args.push(uid, tid);
+      const result = this.db.query(`UPDATE account_access_tokens SET ${sets.join(", ")} WHERE user_id=? AND token_id=? AND scope='a2a'`).run(...args);
+      if (result.changes !== 1) throw new AccountError("TOKEN_NOT_FOUND");
+      const updated = this.getA2aInviteMetadata(uid, tid, resolveAgentName);
+      if (updated === null) throw new AccountError("TOKEN_NOT_FOUND");
+      return updated;
     });
   }
 

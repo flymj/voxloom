@@ -17,7 +17,7 @@ export const WAKE_REASON_MAX_CHARS = 200;
 export const WAKE_EXPIRY_MS = 24 * 60 * 60 * 1_000;
 const TRUNCATED = "\n…（内容已截断）";
 
-export type WakeSourceKind = "background" | "watch";
+export type WakeSourceKind = "background" | "watch" | "a2a";
 export type WakeOutcome = "completed" | "failed" | "cancelled";
 export type WakeState = "pending" | "admitted" | "dropped";
 
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS personal_wakes (
   owner_account_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
-  source_kind TEXT NOT NULL CHECK(source_kind IN ('background','watch')),
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('background','watch','a2a')),
   source_key TEXT NOT NULL,
   title TEXT NOT NULL,
   mission TEXT NOT NULL,
@@ -97,6 +97,18 @@ export class PersonalWakeStore {
   constructor(db: Database) {
     this.#db = db;
     this.#db.exec(PERSONAL_WAKE_SCHEMA);
+    const ddl = this.#db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='table' AND name='personal_wakes'").get();
+    if (ddl !== null && !ddl.sql.includes("'a2a'")) {
+      this.#db.transaction(() => {
+        this.#db.exec(PERSONAL_WAKE_SCHEMA.replace("CREATE TABLE IF NOT EXISTS personal_wakes", "CREATE TABLE personal_wakes_v2")
+          .replace(/CREATE INDEX IF NOT EXISTS personal_wakes_[^\n]+/gu, ""));
+        this.#db.exec(`INSERT INTO personal_wakes_v2(wake_id,user_id,owner_account_id,agent_id,conversation_id,source_kind,source_key,title,mission,outcome,reason,result_text,state,drop_reason,attempts,last_error,message_id,created_at,updated_at,admitted_at,admitted_request_id)
+          SELECT wake_id,user_id,owner_account_id,agent_id,conversation_id,source_kind,source_key,title,mission,outcome,reason,result_text,state,drop_reason,attempts,last_error,message_id,created_at,updated_at,admitted_at,admitted_request_id FROM personal_wakes`);
+        this.#db.exec("DROP TABLE personal_wakes");
+        this.#db.exec("ALTER TABLE personal_wakes_v2 RENAME TO personal_wakes");
+        this.#db.exec("CREATE INDEX IF NOT EXISTS personal_wakes_pending ON personal_wakes(state, created_at); CREATE INDEX IF NOT EXISTS personal_wakes_message ON personal_wakes(user_id, message_id);");
+      }).immediate();
+    }
   }
 
   /** Inserts one pending wake; null when the same source already enqueued (the unique key), so a re-scan never doubles a wake. */
