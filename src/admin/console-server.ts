@@ -1838,8 +1838,10 @@ export async function startAdminConsole(options: {
               state: friendly,
             });
             try {
+              const effectiveMode = service.effectiveA2aInboundMode(notice.ownerAccountId, notice.agentId);
               const invite = accounts.getA2aInviteMetadata(notice.ownerAccountId, notice.tokenId);
-              if (invite?.wakeOnInbound === true) {
+              const shouldWake = effectiveMode === "thread" || (effectiveMode === "context" && invite?.wakeOnInbound === true);
+              if (shouldWake) {
                 const exchange = service.a2aInboxGet(notice.ownerAccountId, { ownerAccountId: notice.ownerAccountId, agentId: notice.agentId }, notice.taskId);
                 if (exchange !== null) {
                   service.enqueueA2aWake(notice.ownerAccountId, {

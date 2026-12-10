@@ -95,6 +95,20 @@ export interface A2aInvitePatch {
   wakeOnInbound?: boolean;
 }
 
+/** Inbound A2A routing mode for an Agent or account default (`capabilities.a2aInboundPolicy`, SDK 1.5.3). */
+export type A2aInboundMode = "inbox_only" | "context" | "thread";
+
+export interface A2aInboundPolicy {
+  defaultMode: A2aInboundMode;
+  overrides: Record<string, A2aInboundMode>;
+}
+
+export interface A2aInboundPolicyPatch {
+  defaultMode?: A2aInboundMode;
+  agentId?: string;
+  mode?: A2aInboundMode | null;
+}
+
 export type A2aInboxExchangeState =
   | "submitted"
   | "working"
@@ -965,6 +979,10 @@ export interface AgentBackend {
   listA2aInbox?(agent: AgentRef, options?: { limit?: number; after?: string; caller?: string }): Promise<A2aInboxListResult>;
   /** Reads one full inbound A2A exchange for an owned Agent (`capabilities.a2aInbox`, SDK 1.5.2). Management-preset key. */
   getA2aInboxExchange?(agent: AgentRef, taskId: string): Promise<A2aInboxExchange>;
+  /** Reads the global default and per-Agent inbound A2A routing policy (`capabilities.a2aInboundPolicy`, SDK 1.5.3). Management-preset key. */
+  getA2aInboundPolicy?(): Promise<A2aInboundPolicy>;
+  /** Updates the global default and/or one Agent's inbound A2A routing policy (`capabilities.a2aInboundPolicy`, SDK 1.5.3). Management-preset key. */
+  setA2aInboundPolicy?(patch: A2aInboundPolicyPatch): Promise<A2aInboundPolicy>;
   agentExchanges?(agent: AgentRef): Promise<AgentExchange[]>;
   listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
   getChange?(id: string): Promise<ChangeInfo>;

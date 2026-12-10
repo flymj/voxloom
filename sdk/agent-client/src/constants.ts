@@ -92,3 +92,5 @@ export const GROUP_TAKEOVER_MODES = ["automatic", "manual"] as const;
 export const GROUP_LEASE_SECONDS = { min: 60, max: 86_400, default: 300 } as const;
 export const GROUP_TAKEOVER_REASONS = ["forced", "handoff", "lease_expired"] as const;
 export const GROUP_MESSAGE_RETENTIONS = ["30d", "90d", "forever"] as const;
+/** Inbound A2A routing policy modes (`capabilities.a2aInboundPolicy`, SDK 1.5.3). */
+export const A2A_INBOUND_MODES = ["context", "inbox_only", "thread"] as const;

@@ -47,6 +47,7 @@ import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 import { McpServerError } from "../../mcp/servers.ts";
 import type { A2aInviteMetadata } from "../../accounts/store.ts";
 import { A2aPreviewError, type A2aPreviewResult } from "../../accounts/personal-tools/a2a-client.ts";
+import { isA2aInboundMode, type A2aInboundMode } from "../../accounts/personal-tools/a2a-inbound-store.ts";
 
 import type { DeclaredModelCapabilities } from "../../config/capability-declaration.ts";
 import {
@@ -1110,6 +1111,43 @@ export class AgentApiHttp {
           }
           return json({ tokenId: id, revoked: true });
         }
+      }
+      if (head === "a2a-inbound-policy" && rest.length === 1) {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        queryOf(url, []);
+        if (request.method === "GET") {
+          return json(this.options.service.a2aInboundPolicyGet(principal.userId));
+        }
+        allow("PATCH");
+        const body = await this.body(request, ["defaultMode", "agentId", "mode"]);
+        const hasDefault = body.defaultMode !== undefined;
+        const hasAgent = body.agentId !== undefined || body.mode !== undefined;
+        if (!hasDefault && !hasAgent) {
+          throw new AgentApiError("invalid_request", "Provide defaultMode or agentId + mode.");
+        }
+        let defaultMode: A2aInboundMode | undefined;
+        if (hasDefault) {
+          if (!isA2aInboundMode(body.defaultMode)) {
+            throw new AgentApiError("invalid_request", "defaultMode must be inbox_only, context, or thread.");
+          }
+          defaultMode = body.defaultMode;
+        }
+        let agentId: string | undefined;
+        let mode: A2aInboundMode | null | undefined;
+        if (hasAgent) {
+          if (typeof body.agentId !== "string" || body.agentId === "" || body.agentId === "*" || body.agentId.length > 128 || !/^[A-Za-z0-9._:@-]+$/u.test(body.agentId)) {
+            throw new AgentApiError("invalid_request", "agentId must be a valid agent identifier.");
+          }
+          if (body.mode !== null && !isA2aInboundMode(body.mode)) {
+            throw new AgentApiError("invalid_request", "mode must be inbox_only, context, thread, or null.");
+          }
+          agentId = body.agentId;
+          mode = body.mode;
+        }
+        return json(this.options.service.a2aInboundPolicySet(principal.userId, {
+          ...(defaultMode === undefined ? {} : { defaultMode }),
+          ...(agentId === undefined ? {} : { agentId, mode: mode ?? null }),
+        }));
       }
       if (head === "mcp" && rest.length === 4 && action === "oauth") {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");

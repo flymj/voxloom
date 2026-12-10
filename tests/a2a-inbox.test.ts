@@ -22,7 +22,7 @@ import { PersonalWakeStore } from "../src/accounts/personal-tools/wake-store.ts"
 import { wakeNoticeText } from "../src/accounts/personal-tools/wake-notice.ts";
 import { AccountEventHub } from "../src/agents/api/account-events.ts";
 import { AgentApiHttp } from "../src/agents/api/http.ts";
-import { createAgentClient, supportsA2aInbox } from "../sdk/agent-client/src/index.ts";
+import { createAgentClient, supportsA2aInbox, supportsA2aInboundPolicy } from "../sdk/agent-client/src/index.ts";
 
 describe("L0 Activity elsewhere: invite metadata and upgrade", () => {
   test("upgrades legacy account_access_tokens with label and wake_on_inbound, and updates invites", async () => {
@@ -231,6 +231,12 @@ describe("L0 Activity elsewhere: Agent API + SDK routes and scoping", () => {
     ]);
     const events = new AccountEventHub();
     const service = {
+      a2aInboundPolicyGet: (userId: string) => store.getInboundPolicy(userId),
+      a2aInboundPolicySet: (userId: string, patch: { defaultMode?: "inbox_only" | "context" | "thread"; agentId?: string; mode?: "inbox_only" | "context" | "thread" | null }) => {
+        if (patch.defaultMode !== undefined) store.setDefaultInboundMode(userId, patch.defaultMode);
+        if (patch.agentId !== undefined) store.setAgentInboundMode(userId, patch.agentId, patch.mode ?? null);
+        return store.getInboundPolicy(userId);
+      },
       a2aInboxList: (userId: string, agent: { ownerAccountId: string; agentId: string }, opts?: { limit?: number; after?: string; caller?: string }) => {
         if (userId !== agent.ownerAccountId) throw new Error("NOT_FOUND");
         const rows = store.listForAgent(agent.ownerAccountId, agent.agentId, { limit: opts?.limit ?? 20 });
@@ -283,6 +289,14 @@ describe("L0 Activity elsewhere: Agent API + SDK routes and scoping", () => {
 
     const meta = await ada.meta();
     expect(supportsA2aInbox(meta)).toBe(true);
+    expect(supportsA2aInboundPolicy(meta)).toBe(true);
+
+    expect(await ada.getA2aInboundPolicy!()).toEqual({ defaultMode: "context", overrides: {} });
+    expect(await ada.setA2aInboundPolicy!({ defaultMode: "thread" })).toEqual({ defaultMode: "thread", overrides: {} });
+    expect(await ada.setA2aInboundPolicy!({ agentId: "sla", mode: "inbox_only" })).toEqual({ defaultMode: "thread", overrides: { sla: "inbox_only" } });
+    expect(await ada.setA2aInboundPolicy!({ agentId: "sla", mode: null })).toEqual({ defaultMode: "thread", overrides: {} });
+    await expect(usage.getA2aInboundPolicy!()).rejects.toMatchObject({ code: "scope_required" });
+    await expect(ada.setA2aInboundPolicy!({ defaultMode: "bogus" as never })).rejects.toMatchObject({ code: "invalid_request" });
 
     const listed = await ada.listA2aInbox!({ ownerAccountId: "u-ada", agentId: "sla" });
     expect(listed.items).toHaveLength(1);
@@ -442,5 +456,40 @@ describe("L0 Activity elsewhere: end-to-end A2aInboundServer -> PersonalToolsSer
     expect(seenRuns[3]!.message).toContain("<untrusted_a2a_exchange>");
     expect(seenRuns[3]!.message).toContain("QwenWork");
     expect(seenRuns[3]!.grants).toContain(A2A_INBOX_PROVIDER_ID);
+
+    // 5. Three-tier inbound policy: inbox_only suppresses both briefing & a2a_inbox tool; context/thread restores them
+    expect(service.a2aInboundPolicyGet(userId)).toEqual({ defaultMode: "context", overrides: {} });
+    expect(service.effectiveA2aInboundMode(userId, row.agentId)).toBe("context");
+    service.a2aInboundPolicySet(userId, { agentId: row.agentId, mode: "inbox_only" });
+    expect(service.effectiveA2aInboundMode(userId, row.agentId)).toBe("inbox_only");
+
+    // Send another inbound A2A task while agent is in inbox_only mode
+    const rpcReq2 = new Request(`https://ada.local:9443/a2a/agents/${row.agentId}`, {
+      method: "POST",
+      headers: { authorization: "Bearer qwen-key", "content-type": "application/json", "a2a-version": "1.0" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "2",
+        method: "SendMessage",
+        params: { message: { messageId: "msg-qwen-2", role: "ROLE_USER", parts: [{ text: "隔离测试消息" }] } },
+      }),
+    });
+    const rpcRes2 = await a2a.handle(rpcReq2, "https://ada.local:9443");
+    expect(rpcRes2?.status).toBe(200);
+    expect(seenRuns).toHaveLength(5);
+
+    // Owner turn in inbox_only mode sees NEITHER briefing NOR a2a_inbox tool
+    const turnIsolated = await service.createTask(userId, { agent, input: "刚才有新消息吗？", idempotencyKey: "owner-turn-isolated" }, "mcp", { conversation: conv });
+    for (let i = 0; i < 40 && (await service.task(userId, turnIsolated.request.requestId)).status !== "completed"; i += 1) await Bun.sleep(25);
+    expect(seenRuns).toHaveLength(6);
+    expect(seenRuns[5]!.grants).not.toContain(A2A_INBOX_PROVIDER_ID);
+    expect(seenRuns[5]!.instructions.join("\n")).not.toContain("<untrusted_a2a_inbox>");
+
+    // Clearing override + setting global default to thread makes effective mode "thread"
+    expect(service.a2aInboundPolicySet(userId, { defaultMode: "thread", agentId: row.agentId, mode: null })).toEqual({
+      defaultMode: "thread",
+      overrides: {},
+    });
+    expect(service.effectiveA2aInboundMode(userId, row.agentId)).toBe("thread");
   });
 });

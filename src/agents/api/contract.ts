@@ -6,7 +6,7 @@ import { CONTACT_CODE_PREFIX, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS
 
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true } as const;
 
 export const AGENT_API_DINGTALK_DUTIES = { capability: "dingTalkDuties", profileCapability: "dingTalkDutyProfiles", organizationCapability: "dingTalkDutyOrganizations", recoveryCapability: "dingTalkDutyRecovery", scope: "management", actions: ["list", "create", "search", "bind", "toggleTwin", "configure", "diagnose", "login", "loginStatus", "cancelLogin"] } as const;
 export const AGENT_API_TWIN_DRAFTS = { capability: "twinDrafts", scope: "management", decisions: ["approve", "reject"] } as const;
@@ -122,6 +122,8 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/a2a-invites", auth: true },
   { method: "PATCH", path: "/a2a-invites/:tokenId", auth: true },
   { method: "DELETE", path: "/a2a-invites/:tokenId", auth: true },
+  { method: "GET", path: "/a2a-inbound-policy", auth: true },
+  { method: "PATCH", path: "/a2a-inbound-policy", auth: true },
   { method: "POST", path: "/bundles/preview", auth: true },
   { method: "POST", path: "/bundles/import", auth: true },
   { method: "POST", path: "/changes", auth: true },
@@ -730,12 +732,14 @@ export const AGENT_API_BUNDLE = {
 /** L0 "Activity elsewhere": owner-only read view of inbound A2A exchanges per owned Agent, plus invite label/wake settings. */
 export const AGENT_API_A2A_INBOX = {
   capability: "a2aInbox",
+  policyCapability: "a2aInboundPolicy",
   scope: "management",
   accountEvent: "a2a.inbound",
   briefMaxItems: 5,
   excerptMaxChars: 600,
   fullMaxChars: 32_000,
   inviteLabelMaxChars: 64,
+  inboundModes: ["context", "inbox_only", "thread"],
   summaryKeys: ["answerChars", "answerExcerpt", "callerLabel", "contextId", "createdAt", "requestChars", "requestExcerpt", "state", "taskId", "tokenId", "updatedAt"],
   detailKeys: ["answerChars", "answerExcerpt", "answerText", "callerLabel", "contextId", "createdAt", "requestChars", "requestExcerpt", "requestText", "state", "taskId", "tokenId", "truncated", "updatedAt"],
   states: ["cancelled", "completed", "failed", "rejected", "submitted", "waiting_for_approval", "waiting_for_input", "working"],

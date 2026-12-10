@@ -1,4 +1,5 @@
 import { dwsSlotForIdentity } from "./dws-connections.ts";
+import { isA2aInboundMode, type A2aInboundMode, type A2aInboundPolicySnapshot } from "./a2a-inbound-store.ts";
 import type { QcaOutboundAdapter, QcaOutboundOptions } from "./qca-outbound.ts";
 import { renderRunInput, stripRenderedContext } from "../../agents/api/context.ts";
 import { OwnerMessageHost } from "./owner-message.ts";
@@ -3902,6 +3903,34 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return this.#a2aInviteLabelResolver?.(userId, tokenId) ?? null; } catch { return null; }
   }
 
+  /** Reads the owner's global default and per-Agent inbound A2A routing policy (`inbox_only` / `context` / `thread`). */
+  a2aInboundPolicyGet(userId: string): A2aInboundPolicySnapshot {
+    return this.#store.a2aInbound().getInboundPolicy(userId);
+  }
+
+  /** Updates the global default and/or a single Agent's inbound A2A routing policy (`null` clears the override). */
+  a2aInboundPolicySet(
+    userId: string,
+    patch: { defaultMode?: A2aInboundMode; agentId?: string; mode?: A2aInboundMode | null },
+  ): A2aInboundPolicySnapshot {
+    const store = this.#store.a2aInbound();
+    if (patch.defaultMode !== undefined) {
+      if (!isA2aInboundMode(patch.defaultMode)) fail("INVALID_INPUT");
+      store.setDefaultInboundMode(userId, patch.defaultMode);
+    }
+    if (patch.agentId !== undefined) {
+      if (patch.agentId === "" || patch.agentId === "*" || patch.agentId.length > 128) fail("INVALID_INPUT");
+      if (patch.mode !== null && patch.mode !== undefined && !isA2aInboundMode(patch.mode)) fail("INVALID_INPUT");
+      store.setAgentInboundMode(userId, patch.agentId, patch.mode ?? null);
+    }
+    return store.getInboundPolicy(userId);
+  }
+
+  /** Effective inbound A2A routing mode for one owned Agent. */
+  effectiveA2aInboundMode(ownerAccountId: string, agentId: string): A2aInboundMode {
+    return this.#store.a2aInbound().effectiveInboundMode(ownerAccountId, agentId);
+  }
+
   /** Lists inbound A2A exchanges for one Agent owned by `userId` (L0 "Activity elsewhere"). Newest updated first. */
   a2aInboxList(
     userId: string,
@@ -5367,14 +5396,15 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
-  /** True ONLY for the Agent owner's own direct Agent API conversation turns — never A2A callers, groups, twins, schedules, or child runs. */
+  /** True ONLY for the Agent owner's own direct Agent API conversation turns when inbound A2A context is not disabled (`inbox_only`). */
   #isOwnerDirectApiTurn(tracked: Tracked, request: PersonalAdmittedRequest): boolean {
     if (this.#rehearsal || tracked.dryRun === true || tracked.managedCloudChild === true) return false;
     const owner = principalAccountId(tracked.authority);
     if (owner !== request.agent.ownerAccountId) return false;
     if (tracked.authority.requester.kind !== "account") return false;
     if (request.source.groupChat !== undefined) return false;
-    return apiConversationOf(request.source, owner) !== null;
+    if (apiConversationOf(request.source, owner) === null) return false;
+    return this.effectiveA2aInboundMode(request.agent.ownerAccountId, request.agent.agentId) !== "inbox_only";
   }
 
   /**
@@ -5385,8 +5415,23 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!this.#isOwnerDirectApiTurn(tracked, request)) return input;
     const conversationId = apiConversationOf(request.source, userId);
     if (conversationId === null) return input;
-    // An A2A wake turn already quotes its exchange directly in the wake notice.
-    if (this.wakeOfRequest(userId, request.source)?.kind === "a2a") return input;
+    // An A2A wake turn already quotes its exchange directly in the wake notice; advance the thread cursor so the next owner turn does not repeat it.
+    if (this.wakeOfRequest(userId, request.source)?.kind === "a2a") {
+      try {
+        const latest = this.#store.a2aInbound().listForAgent(request.agent.ownerAccountId, request.agent.agentId, { limit: 1, terminalOnly: true })[0];
+        if (latest !== undefined) {
+          this.#store.a2aInbound().advanceThreadCursor({
+            userId,
+            ownerAccountId: request.agent.ownerAccountId,
+            agentId: request.agent.agentId,
+            conversationId,
+            lastSeenAt: latest.updatedAt,
+            lastSeenTaskId: latest.taskId,
+          });
+        }
+      } catch { /* best-effort cursor sync */ }
+      return input;
+    }
     try {
       const store = this.#store.a2aInbound();
       const rows = store.listUnseenForThread({
