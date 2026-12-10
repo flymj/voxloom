@@ -26,7 +26,8 @@ when `--notes` is omitted.
   with a nonce that cannot be replayed. A peer engine's key is learned with the first request and pinned; a card naming a known engine under another key is
   refused (`engine_key_mismatch`). A card locks after 10 wrong secrets. A private (LAN) address on a card needs `allowPrivate`, as for group invitations.
   An address the invitee's engine OFFERS in its request is checked with the outbound policy before it is ever dialed, and again before each
-  notice: never loopback, link-local / metadata, unspecified or multicast, and a private (LAN) address only when this engine's own public
+  notice: never loopback, link-local / metadata, unspecified or multicast (also when a name resolves there; the connection is pinned to the IP
+  that passed, so a name cannot be re-pointed in between), and a private (LAN) address only when this engine's own public
   address is private too; otherwise the invitee follows by asking. A taken-back, expired or already-used card changes nothing, not even an
   existing relation. On `/contacts/preview` and `/contacts/connect`, an address that no `allowPrivate` can permit is `invalid_link`, never
   `private_address`.
