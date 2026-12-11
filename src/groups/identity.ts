@@ -8,7 +8,8 @@
  * Pure functions plus one file: no network, no clock.
  */
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify, type KeyObject } from "node:crypto";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { publishFileExclusive } from "../storage/sqlite-mode.ts";
 import { dirname } from "node:path";
 
 export const ENGINE_ID_PATTERN = /^eng_[A-Za-z0-9_-]{22}$/u;
@@ -57,9 +58,10 @@ export function loadEngineIdentity(file: string): EngineIdentity {
     const pair = generateKeyPairSync("ed25519");
     const document: KeyFile = { v: 1, id: `eng_${randomBytes(16).toString("base64url")}`, privateKey: pair.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"), publicKey: String(pair.publicKey.export({ format: "jwk" }).x) };
     const temp = `${file}.${process.pid}.tmp`;
-    writeFileSync(temp, JSON.stringify(document), { mode: 0o600 });
-    // `link` fails when another process created the file first: that one wins, and this one's key is discarded.
-    try { linkSync(temp, file); } catch { /* another process won */ }
+    const serialized = JSON.stringify(document);
+    writeFileSync(temp, serialized, { mode: 0o600 });
+    // Publish without overwriting: hard link where supported, or O_CREAT|O_EXCL on filesystems without hard links.
+    try { publishFileExclusive(temp, file, serialized, 0o600); } catch { /* another process won */ }
     try { unlinkSync(temp); } catch { /* already gone */ }
   }
   try { chmodSync(file, 0o600); } catch { /* best effort */ }

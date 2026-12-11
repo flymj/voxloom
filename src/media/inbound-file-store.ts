@@ -4,7 +4,6 @@ import {
   constants,
   fchmodSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -21,6 +20,7 @@ import {
 import { join, resolve } from "node:path";
 
 import type { RuntimeFileAttachment } from "../intake/intake-model.ts";
+import { bestEffortFsync } from "../storage/sqlite-mode.ts";
 
 const MAX_FILES = 8;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -197,7 +197,7 @@ function writePrivate(path: string, data: Uint8Array): void {
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
     writeSync(fd, data);
-    fsyncSync(fd);
+    bestEffortFsync(fd);
     fchmodSync(fd, 0o600);
   } finally {
     closeSync(fd);

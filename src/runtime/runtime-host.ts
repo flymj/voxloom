@@ -9,6 +9,7 @@ import { preparedPluginSkillSnapshot, pluginSkillIndex, readRunPluginResource } 
 import { preflightPluginSkillScope } from "../skills/plugin-skill-projection.ts";
 import type { PreparedPluginRunResources } from "../executor/plugin-resources.ts";
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -2167,8 +2168,10 @@ export class RuntimeHost implements CodingRuntimePort {
 
   #chatCompletionStore(): Database {
     if (this.#chatCompletionDb !== null) return this.#chatCompletionDb;
-    const db = new Database(join(this.#paths.runtimeDataDir, "chat-completions.sqlite"), { create: true });
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    const chatCompletionPath = join(this.#paths.runtimeDataDir, "chat-completions.sqlite");
+    const db = new Database(chatCompletionPath, { create: true });
+    configureSqliteJournalMode(db, { path: chatCompletionPath, synchronous: "FULL" });
+    db.exec(`
       CREATE TABLE IF NOT EXISTS chat_completions (
         runtime_run_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, started_at INTEGER NOT NULL,
         completed_at INTEGER, answer TEXT

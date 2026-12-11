@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { BUILD_INFO } from "../build-info.ts";
 import { EXECUTOR_LIFELINE_ENV } from "../executor/executor-main.ts";
+import { ephemeralLocalDir, isPathOnNetworkFilesystem } from "../storage/sqlite-mode.ts";
 
 /** sun_path limits: 104 bytes on macOS, 108 on Linux, each including the terminating NUL. */
 export function socketPathLimit(platform: string = process.platform): number { return platform === "darwin" ? 103 : 107; }
@@ -16,7 +17,8 @@ export interface LocalExecutorLayout { executorRoot: string; linkDir: string; se
 
 /** Refuses (before creating anything) when the socket path would exceed the unix-socket limit. */
 export function planLocalExecutor(root: string, platform: string = process.platform): LocalExecutorLayout {
-  const linkDir = join(root, "control", "local-link");
+  const network = isPathOnNetworkFilesystem(root);
+  const linkDir = network ? ephemeralLocalDir("link", root, { mode: 0o750 }) : join(root, "control", "local-link");
   const socketPath = join(linkDir, "executor.sock");
   const limit = socketPathLimit(platform);
   if (Buffer.byteLength(socketPath) > limit) {

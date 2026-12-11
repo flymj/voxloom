@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 
 const component = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/);
 export const executorWorkspaceScopeSchema = z.object({
@@ -19,13 +20,17 @@ export class ExecutorWorkspaceBindings {
   readonly #root: string;
   readonly #db: Database;
   constructor(executorRoot: string) {
-    this.#root = resolve(executorRoot);
-    this.#assertDirectory(this.#root);
+    const resolved = resolve(executorRoot);
+    if (!existsSync(resolved)) throw Error("workspace_binding_invalid");
+    const rootStat = lstatSync(resolved);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw Error("workspace_binding_invalid");
+    this.#root = realpathSync(resolved);
     const databasePath = join(this.#root, "workspace-bindings.sqlite");
     if (existsSync(databasePath) && lstatSync(databasePath).isSymbolicLink()) throw Error("workspace_binding_invalid");
     this.#db = new Database(databasePath, { create: true });
-    chmodSync(databasePath, 0o600);
-    this.#db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace_bindings (scope_id TEXT PRIMARY KEY, physical_path TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS blocked_workspaces (scope_id TEXT PRIMARY KEY, reason TEXT NOT NULL)");
+    try { chmodSync(databasePath, 0o600); } catch { /* best effort on exotic filesystems */ }
+    configureSqliteJournalMode(this.#db, { path: databasePath });
+    this.#db.exec("CREATE TABLE IF NOT EXISTS workspace_bindings (scope_id TEXT PRIMARY KEY, physical_path TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS blocked_workspaces (scope_id TEXT PRIMARY KEY, reason TEXT NOT NULL)");
   }
   close(): void { this.#db.close(); }
   resolve(scope: ExecutorWorkspaceScope, legacySessionKey?: string | null, options: { legacyReadOnly?: boolean } = {}): ExecutorWorkspaceBinding {
@@ -94,7 +99,7 @@ export class ExecutorWorkspaceBindings {
     let current = path;
     for (;;) {
       if (existsSync(current)) { const st = lstatSync(current); if (st.isSymbolicLink() || !st.isDirectory()) throw Error("workspace_binding_invalid"); }
-      if (current === dirname(current)) break;
+      if (current === this.#root || current === dirname(current)) break;
       current = dirname(current);
     }
   }

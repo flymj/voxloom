@@ -1,7 +1,8 @@
-import { chmodSync, closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import type { RuntimeSessionStore } from "../runtime/runtime-host.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
+import { bestEffortFsync } from "../storage/sqlite-mode.ts";
 
 /** Scopes of durable private sessions; the parent-generated key follows the prefix. Everything else stays in memory. */
 export const DURABLE_SESSION_PREFIX = "executor:s:";
@@ -28,8 +29,8 @@ export class ExecutorSessionStore implements RuntimeSessionStore {
     const sessions = [...this.#sessions.values()].filter((r) => r.sessionScopeId.startsWith(DURABLE_SESSION_PREFIX));
     const tmp = `${this.file}.${randomBytes(6).toString("hex")}.tmp`;
     const fd = openSync(tmp, "w", 0o600);
-    try { writeSync(fd, `${JSON.stringify({ version: 1, sessions })}\n`); fsyncSync(fd); } finally { closeSync(fd); }
-    chmodSync(tmp, 0o600);
+    try { writeSync(fd, `${JSON.stringify({ version: 1, sessions })}\n`); bestEffortFsync(fd); } finally { closeSync(fd); }
+    try { chmodSync(tmp, 0o600); } catch { /* best effort */ }
     renameSync(tmp, this.file);
   }
   /** Drops a per-run (memory only) scope once its run ended or its park was cancelled; durable scopes are never dropped here. */

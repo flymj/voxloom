@@ -6,9 +6,10 @@
 // in its park entry, so the sessions file never grows by one record per keyless task), and the run-scoped catalog entries the run froze
 // (`scopeNames`: `knowloom-scope-<hex>`, `mcp-mount-<hex>`) can be retired. A continuation dispatch re-prepares those scopes from the
 // parent's current grants, so nothing else needs to survive.
-import { chmodSync, closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
+import { bestEffortFsync } from "../storage/sqlite-mode.ts";
 
 /** A park nobody continued or cancelled for this long is forgotten (the parent's own expiry is far shorter). */
 export const PERSISTED_PARK_MAX_AGE_MS = 8 * 24 * 3_600_000;
@@ -44,8 +45,8 @@ export class ExecutorParkFile {
   save(parks: readonly PersistedPark[]): void {
     const tmp = `${this.file}.${randomBytes(6).toString("hex")}.tmp`;
     const fd = openSync(tmp, "w", 0o600);
-    try { writeSync(fd, `${JSON.stringify({ version: 1, parks })}\n`); fsyncSync(fd); } finally { closeSync(fd); }
-    chmodSync(tmp, 0o600);
+    try { writeSync(fd, `${JSON.stringify({ version: 1, parks })}\n`); bestEffortFsync(fd); } finally { closeSync(fd); }
+    try { chmodSync(tmp, 0o600); } catch { /* best effort */ }
     renameSync(tmp, this.file);
   }
 }

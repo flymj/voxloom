@@ -55,7 +55,7 @@ test("the revision 5 contract lists the closed error set and owner routes", () =
     "GET /changes", "POST /changes", "GET /changes/:id", "POST /changes/:id", "POST /changes/:id/undo", "GET /changes/tools",
   ]);
   expect(contract.changes.decideFields).toContain("digest");
-  expect(contract.runViewOptionalKeys).toEqual(["artifacts", "changes", "origin", "peerReplies", "wake"]);
+  expect(contract.runViewOptionalKeys).toEqual(["artifacts", "changes", "failure", "origin", "peerReplies", "wake"]);
   expect(contract.runRequest.fields).toContain("management");
   expect(contract.routes.map(route => route.path)).toEqual(expect.arrayContaining(["/conversations", "/conversations/:id/runs", "/agents/:ownerAccountId/:agentId/bundle", "/bundles/preview", "/bundles/import"]));
 });

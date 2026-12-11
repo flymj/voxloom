@@ -41,7 +41,7 @@ import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
 import type { ScheduleConversationDelivery, ScheduleOrigin } from "./schedule-conversation.ts";
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION, installationRunContextSchema, type InstallationRunContext, type InstallationRunPolicy } from "../../conversations/run-policy.ts";
-import { ModelFailureTracker } from "../../runtime/model-failure-reason.ts";
+import { executorFailureReasonLine, ModelFailureTracker } from "../../runtime/model-failure-reason.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
 import { featureEnabled } from "../../config/features.ts";
 import { readSettings } from "../../config/settings.ts";
@@ -4206,6 +4206,49 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
+  /** Extracts a short, content-free failure summary from persisted trace steps when no model failure line was captured. */
+  #traceFailureLine(userId: string, taskId: string): string | null {
+    if (this.#traces === null) return null;
+    try {
+      const steps: Array<{ kind: string; detail?: unknown }> = [];
+      const modelFailures = new ModelFailureTracker();
+      for (let after = 0, guard = 0; guard < 4; guard += 1) {
+        const page = this.#traces.read(userId, taskId, { after, limit: 500 });
+        for (const step of page.steps) {
+          modelFailures.observe(step.kind, step.detail);
+          steps.push(step);
+        }
+        if (!page.hasMore) break;
+        after = page.nextAfter;
+      }
+      return modelFailures.line() ?? executorFailureReasonLine(steps);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Owner-only durable failure summary for a failed task (Agent API RunView persistence across reloads). */
+  failureDetailOf(userId: string, taskId: string): { reasonCode?: string; modelFailureLine?: string } | null {
+    try {
+      guarded(() => this.#store.readRequest(userId, taskId));
+      const terminal = this.#runEventLog.terminal(taskId)?.event;
+      const reasonCode = terminal?.kind === "terminal" && typeof terminal.reasonCode === "string"
+        ? terminal.reasonCode
+        : undefined;
+      const persistedLine = terminal?.kind === "terminal" && typeof terminal.modelFailureLine === "string"
+        ? terminal.modelFailureLine
+        : undefined;
+      const modelFailureLine = persistedLine ?? this.#traceFailureLine(userId, taskId) ?? undefined;
+      if (reasonCode === undefined && modelFailureLine === undefined) return null;
+      return {
+        ...(reasonCode === undefined ? {} : { reasonCode }),
+        ...(modelFailureLine === undefined ? {} : { modelFailureLine }),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /** The text a run already produced when a model-side failure ended it, so the person keeps the work that exists. */
   #salvagedFinalBody(tracked: Tracked): string | null {
     if (tracked.modelFailures.line() === null) return null;
@@ -6754,7 +6797,10 @@ export class PersonalToolsService implements PersonalHttpService {
       const interrupted = reason === "reply_interrupted";
       const text = interrupted ? this.#runEventLog.recoverableBody(tracked.requestId)
         : final === "completed" || (final === "failed" && PARTIAL_FINAL_REASONS.has(reason)) ? tracked.finalBody ?? salvaged : salvaged;
-      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(interrupted && tracked.deliveryOutput !== undefined ? { outputId: tracked.deliveryOutput } : {}), ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }), ...(final === "failed" ? { modelFailureLine: tracked.modelFailures.line() } : {}) });
+      const failureLine = final === "failed"
+        ? tracked.modelFailures.line() ?? this.#traceFailureLine(principalAccountId(tracked.authority), tracked.requestId)
+        : null;
+      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(interrupted && tracked.deliveryOutput !== undefined ? { outputId: tracked.deliveryOutput } : {}), ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }), ...(failureLine === null ? {} : { modelFailureLine: failureLine }) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;
     // Collaboration is best effort here: it must never keep the task from retiring.

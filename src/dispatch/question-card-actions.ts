@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -24,8 +25,9 @@ export class QuestionCardActionQueue {
   constructor(root: string) {
     const dir=join(root,"control"); mkdirSync(dir,{recursive:true,mode:0o700});
     const path=join(dir,"question-card-actions.sqlite");
-    this.#db=new Database(path,{create:true}); chmodSync(path,0o600);
-    this.#db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS question_card_actions(action_id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, event_key TEXT UNIQUE NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending'); CREATE TABLE IF NOT EXISTS question_card_action_events(event_key TEXT PRIMARY KEY, action_id TEXT NOT NULL)");
+    this.#db=new Database(path,{create:true}); try { chmodSync(path,0o600); } catch { /* best effort */ }
+    configureSqliteJournalMode(this.#db, { path });
+    this.#db.exec("CREATE TABLE IF NOT EXISTS question_card_actions(action_id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, event_key TEXT UNIQUE NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending'); CREATE TABLE IF NOT EXISTS question_card_action_events(event_key TEXT PRIMARY KEY, action_id TEXT NOT NULL)");
   }
   close(): void { this.#db.close(); }
   /** Deduplication also checks every security binding; a token alone is never authority. */

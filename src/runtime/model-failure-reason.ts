@@ -70,8 +70,40 @@ export function modelFailureReasonLine(attempts: readonly AttemptFailure[]): str
   if (last.status !== undefined && last.status > 0) return `模型服务返回 HTTP ${Math.trunc(last.status)}${upstreamType === undefined ? tail : `（${upstreamType}；${retrySummary}）`}`;
   if (upstreamType !== undefined) return `模型服务返回错误：${upstreamType}${tail}`;
   const what = last.causeCode ?? last.name;
-  if (what === undefined) return null;
+  if (what === undefined) {
+    if (last.code !== undefined && last.code !== "model_error") return `模型调用失败：${last.code}${tail}`;
+    return null;
+  }
   const at = last.elapsedMs === undefined ? "" : ` @${(last.elapsedMs / 1000).toFixed(1)}s`;
   const tokens = last.firstTokenMs === undefined ? "0 token" : "已有部分输出";
   return `模型流中断：${hop === "" ? "" : `${hop} `}${what}${at}，${tokens}${tail}`;
+}
+
+const EXECUTOR_FAILURE_LABELS: Readonly<Record<string, string>> = {
+  "executor.runtime_unavailable": "执行服务内的 Runtime 未能启动",
+  "executor.skill_fetch_failed": "执行服务未能取得本次运行的 Skill",
+  "executor.input_rejected": "执行服务拒绝了运行输入",
+  "executor.run.rejected": "运行在执行服务内异常结束",
+  "executor.run.start_failed": "Runtime 未能在时限内开始运行",
+  "executor.run.deadline_exceeded": "运行超出时限被执行服务终止",
+};
+
+const KNOWN_ERROR_CODE_RE = /\b(SQLITE_[A-Z0-9_]{2,32}|EACCES|EPERM|ENOENT|ENOSPC|EROFS|EINVAL|EOPNOTSUPP|ENOTSUP|EMFILE|ENFILE|EIO|EAGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTDIR|EISDIR|ENAMETOOLONG|EXDEV|ESTALE|ENOTFOUND|EAI_AGAIN|workspace_binding_invalid|workspace_binding_conflict|dws_gate_refused|plugin_command_refused|model_token_unavailable|personal_model_unavailable|session_conflict|link_closed|runtime_unavailable)\b/u;
+
+/**
+ * Extracts a short, content-free failure summary from persisted `executor.*` trace steps when a run failed
+ * inside the executor before producing model failure events. Never emits raw paths, URLs, credentials or messages.
+ */
+export function executorFailureReasonLine(
+  steps: ReadonlyArray<{ kind: string; detail?: unknown }>,
+): string | null {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]!;
+    const label = EXECUTOR_FAILURE_LABELS[step.kind];
+    if (label === undefined) continue;
+    const rawError = rec(step.detail).error;
+    const matched = typeof rawError === "string" ? KNOWN_ERROR_CODE_RE.exec(rawError)?.[1] : undefined;
+    return matched === undefined ? label : `${label}（${matched}）`;
+  }
+  return null;
 }

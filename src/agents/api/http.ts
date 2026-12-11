@@ -433,9 +433,13 @@ export class AgentApiHttp {
     const partial = view.status === "failed" && view.result === null
       ? this.options.service.partialFinalBodyOf?.(userId, view.request.requestId) ?? null
       : null;
+    const failure = view.status === "failed"
+      ? this.options.service.failureDetailOf?.(userId, view.request.requestId) ?? null
+      : null;
     return {
       ...runView(view, userId),
       ...(partial === null ? {} : { result: { text: partial.text, completedAt: partial.at } }),
+      ...(failure === null ? {} : { failure }),
       ...(peerReplies.length === 0 ? {} : { peerReplies: peerReplies.map(reply => ({ callId: reply.callId, agent: { ownerAccountId: reply.targetOwnerAccountId, agentId: reply.targetAgentId, name: reply.name }, remote: reply.remote, text: reply.text, at: reply.at })) }),
       ...(changes.length === 0 ? {} : { changes }),
       ...(artifacts.length === 0 ? {} : { artifacts }),

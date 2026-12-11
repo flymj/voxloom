@@ -309,6 +309,8 @@ export interface RunView {
   files?: Array<{ name: string; mediaType: string; sizeBytes: number }>;
   /** Published file artifacts produced by this run (`capabilities.runArtifacts`). */
   artifacts?: RunArtifact[];
+  /** Durable failure reason and content-free failure detail for a failed run (additive). */
+  failure?: { reasonCode?: string; modelFailureLine?: string };
   [key: string]: unknown;
 }
 

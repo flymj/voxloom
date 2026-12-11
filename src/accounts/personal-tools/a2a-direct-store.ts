@@ -5,6 +5,7 @@
  * requests and conversation histories live in `personal_requests` + `RunEventLog`.
  */
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../../storage/sqlite-mode.ts";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -113,8 +114,7 @@ export class A2aDirectStore {
     const file = join(platformRoot, "control", options.rehearsal === true ? "a2a-direct.rehearsal.sqlite" : "a2a-direct.sqlite");
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const db = new Database(file);
-    db.exec("PRAGMA busy_timeout=5000;");
-    db.exec("PRAGMA journal_mode=WAL;");
+    configureSqliteJournalMode(db, { path: file });
     db.exec(SCHEMA);
     return new A2aDirectStore(db);
   }

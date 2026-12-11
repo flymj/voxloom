@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../../storage/sqlite-mode.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { AgentCallResult } from "./agent-call-protocol.ts";
@@ -62,10 +63,10 @@ export class ManagedCloudParentStore {
   readonly #db: Database;
 
   constructor(platformRoot: string) {
-    this.#db = new Database(join(platformRoot, "control", "managed-cloud.sqlite"));
+    const dbPath = join(platformRoot, "control", "managed-cloud.sqlite");
+    this.#db = new Database(dbPath);
+    configureSqliteJournalMode(this.#db, { path: dbPath });
     this.#db.exec(`
-      PRAGMA busy_timeout=5000;
-      PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS managed_cloud_turns (
         task_id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,

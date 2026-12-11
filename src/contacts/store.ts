@@ -9,6 +9,7 @@
  * - `contact_group_invites`: DM and C4 group invitations exchanged over the contact link.
  */
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ContactGroupInviteKind, ContactGroupInviteState, ContactState, InviteState } from "./model.ts";
@@ -161,7 +162,8 @@ export class ContactStore {
 
   private constructor(db: Database) {
     this.#db = db;
-    this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+    configureSqliteJournalMode(this.#db);
+    this.#db.exec("PRAGMA foreign_keys = ON;");
     this.#db.exec(SCHEMA);
     // Additive columns for C3 relay and 1:1 DM tracking on existing databases.
     try { this.#db.exec("ALTER TABLE contacts ADD COLUMN peer_relay_url TEXT"); } catch { /* exists */ }

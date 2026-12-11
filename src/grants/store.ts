@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -141,7 +142,8 @@ export class GrantStore {
     const path = join(dir, "capability-grants.sqlite");
     const db = new Database(path, { create: true });
     try { chmodSync(path, 0o600); } catch { /* best effort on exotic filesystems */ }
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    configureSqliteJournalMode(db, { path });
+    db.exec("PRAGMA foreign_keys = ON;");
     const version = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
     if (version === 0) db.transaction(() => { db.exec(SCHEMA); db.exec(`PRAGMA user_version = ${GRANT_SCHEMA_VERSION}`); }).immediate();
     else if (version !== GRANT_SCHEMA_VERSION) { db.close(); throw new Error(`capability-grants schema version ${version} is not supported`); }

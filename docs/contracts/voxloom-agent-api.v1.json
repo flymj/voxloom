@@ -3047,6 +3047,7 @@
   "runViewOptionalKeys": [
     "artifacts",
     "changes",
+    "failure",
     "origin",
     "peerReplies",
     "wake"

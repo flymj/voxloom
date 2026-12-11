@@ -44,7 +44,7 @@ export function buildAgentApiContract() {
     runRequest: { fields: ["agent", "context", "conversation", "fileRefs", "files", "idempotencyKey", "images", "input", "management"], management: { type: "boolean", requiresPreset: "management", refusalCode: "scope_required" } },
     runViewKeys: sorted([...taskPayloadKeys(), "conversation"]),
     // Present only when the run's model proposed a Change or produced artifacts (additive; `selfApprovals` stays as it was).
-    runViewOptionalKeys: ["artifacts", "changes", "origin", "peerReplies", "wake"],
+    runViewOptionalKeys: ["artifacts", "changes", "failure", "origin", "peerReplies", "wake"],
     peerReplies: JSON.parse(JSON.stringify(AGENT_API_PEER_REPLIES)),
     changes: Object.fromEntries(Object.entries(AGENT_API_CHANGES).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     accountEvents: JSON.parse(JSON.stringify(AGENT_API_ACCOUNT_EVENTS)),

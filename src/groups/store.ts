@@ -10,6 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { foldGroup } from "./rules.ts";
 import { bodyHash } from "./identity.ts";
 import { GroupBlobs } from "./blobs.ts";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import type { Attachment, GroupEvent, GroupEventBody, GroupState, EventAuthor } from "./model.ts";
 import type { LinkedAccount, PersonLink, PersonLinkSignature, SignedPersonLink } from "./identity.ts";
 
@@ -81,7 +82,7 @@ export class GroupStore {
   constructor(db: Database, options: { signer?: EventSigner; blobRoot?: string; now?: () => number } = {}) {
     this.#db = db;
     this.#signer = options.signer;
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+    configureSqliteJournalMode(db);
     db.exec(SCHEMA);
     // G6: why the home ended this copy's link for good (left, removed, group_deleted), kept so a restart reports it instead of a refused token.
     try { db.exec("ALTER TABLE group_links ADD COLUMN closed_reason TEXT"); } catch { /* the column exists */ }

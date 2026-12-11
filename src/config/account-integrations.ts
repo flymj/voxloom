@@ -1,8 +1,9 @@
 import { dlopen, FFIType, toArrayBuffer, type Pointer } from "bun:ffi";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { VoxLoomPaths } from "./paths.ts";
+import { bestEffortFsync } from "../storage/sqlite-mode.ts";
 
 export interface AccountIntegrationSettingsPatch {
   qcaEndpoint?: string;
@@ -148,10 +149,10 @@ export function writeAccountIntegrationSettings(paths: VoxLoomPaths, patch: Acco
       fd = openAt(directory, temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
       fchmodSync(fd!, 0o600);
       writeFileSync(fd!, bytes);
-      fsyncSync(fd!);
+      bestEffortFsync(fd!);
       // Both operands stay pinned to the same directory if an ancestor moves.
       if (filesystem().renameat(directory, cstring(temporary), directory, cstring(FILE)) !== 0) invalid();
-      fsyncSync(directory);
+      bestEffortFsync(directory);
       return present(settings);
     } finally {
       if (fd !== null) {
