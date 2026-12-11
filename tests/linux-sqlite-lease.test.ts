@@ -6,7 +6,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {acquireLinuxSqliteLease,assertLinuxSqliteLeaseRuntime} from '../src/accounts/personal-tools/digital-twin/linux-sqlite-lease.ts';
 
-const linux=process.platform==='linux'?test:test.skip;
+// Descriptor behavior is meaningful only on the exact ABI accepted by the lease implementation.
+const linux=process.platform==='linux'&&Bun.version==='1.3.14'?test:test.skip;
 function fixture(){const root=realpathSync(mkdtempSync(join(tmpdir(),'voxloom-kernel-lease-'))),path=join(root,'control.sqlite');const seed=new Database(path);seed.exec('PRAGMA journal_mode=DELETE;CREATE TABLE proof(value);INSERT INTO proof VALUES(1)');seed.close();return{root,path,close:()=>rmSync(root,{recursive:true,force:true})};}
 function childOpen(path:string,flags:string){const result=Bun.spawnSync(['/usr/bin/python3','-c',`import os,sys\ntry:\n fd=os.open(sys.argv[1],${flags}|os.O_NONBLOCK);os.close(fd);sys.exit(9)\nexcept OSError as e: sys.exit(0 if e.errno==11 else 8)`,path]);expect(result.exitCode).toBe(0);}
 

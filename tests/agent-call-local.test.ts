@@ -1,3 +1,4 @@
+import { featureEnabled } from "../src/config/features.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { writeSettings } from "../src/config/settings.ts";
@@ -157,7 +158,7 @@ async function fixture() {
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
   expect(inner.hostCapabilities?.map((provider) => provider.namespace)).toEqual([
-    AGENT_CALL_NAMESPACE, AGENT_ARTIFACT_NAMESPACE, IMAGEGEN_NAMESPACE,
+    AGENT_CALL_NAMESPACE, AGENT_ARTIFACT_NAMESPACE, IMAGEGEN_NAMESPACE, ...(featureEnabled("a2a") ? ["a2a_inbox"] : []),
   ]);
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });

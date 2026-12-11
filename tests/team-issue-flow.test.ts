@@ -1,3 +1,4 @@
+import { featureEnabled } from "../src/config/features.ts";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // S6: the reference team flow end to end (design section 12). Real RuntimeHost, PersonalToolsService, control store and a real git repo;
@@ -170,7 +171,7 @@ async function fixture() {
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
   expect(inner.hostCapabilities?.map((provider) => provider.namespace)).toEqual([
-    AGENT_CALL_NAMESPACE, AGENT_ARTIFACT_NAMESPACE, IMAGEGEN_NAMESPACE, tracker.namespace, repoProvider.namespace,
+    AGENT_CALL_NAMESPACE, AGENT_ARTIFACT_NAMESPACE, IMAGEGEN_NAMESPACE, ...(featureEnabled("a2a") ? ["a2a_inbox"] : []), tracker.namespace, repoProvider.namespace,
   ]);
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });

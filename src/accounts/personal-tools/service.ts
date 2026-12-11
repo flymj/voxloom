@@ -109,7 +109,7 @@ import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOption
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
 import { planResult } from "./delivery-port.ts";
-import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, isSilentResult, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
+import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, peerReplyCoversResult, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
 import { silentRunInstructions } from "./silent-run-instructions.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
@@ -6597,7 +6597,7 @@ export class PersonalToolsService implements PersonalHttpService {
       unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown"),
       interrupted: status === "failed" && isInterruptedReason(this.#terminalReason(taskId)) });
     // `silent` is the one "nothing more to say" outcome: here the Agent's callees already answered the user and it added nothing.
-    const kind = peerShown && decided === "notify" && (text === null || isSilentResult(text)) ? "silent" : refineTwinOutcome(decided, twin);
+    const kind = decided === "notify" && peerReplyCoversResult(peerShown, text) ? "silent" : refineTwinOutcome(decided, twin);
     return kind === null ? {} : { outcomeKind: kind };
   }
   #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {
@@ -7469,7 +7469,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     // A turn that showed a callee's answer to the user and wrote nothing of its own (or only NO_REPLY) is a clean silent turn, not an empty or "NO_REPLY" answer.
     const peerShown = status === "completed" && this.peerRepliesOf(userId, taskId).length > 0;
-    if (peerShown && result !== null && isSilentResult(result.text)) result = null;
+    if (result !== null && peerReplyCoversResult(peerShown, result.text)) result = null;
     const selfApprovals = detail ? this.#selfApprovals.list(userId, taskId) : [];
     const mcpApprovals = detail ? this.#mcpApprovals.list(userId, taskId) : [];
     // A running task whose own status needs nothing but whose unfinished agent_call child does surfaces that need (design §5).

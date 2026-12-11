@@ -1,3 +1,4 @@
+import { featureEnabled } from "../src/config/features.ts";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // S4-F: agent_artifacts end to end (parent side) on the agent_call fixture. Real in-process RuntimeHost + PersonalToolsService + real control store; only the model is scripted.
@@ -121,7 +122,7 @@ async function fixture() {
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
   expect(inner.hostCapabilities?.map((provider) => provider.namespace)).toEqual([
-    AGENT_CALL_NAMESPACE, AGENT_ARTIFACT_NAMESPACE, IMAGEGEN_NAMESPACE,
+    AGENT_CALL_NAMESPACE, AGENT_ARTIFACT_NAMESPACE, IMAGEGEN_NAMESPACE, ...(featureEnabled("a2a") ? ["a2a_inbox"] : []),
   ]);
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
