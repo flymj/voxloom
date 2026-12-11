@@ -1,5 +1,6 @@
 import { questionChoiceLabelsSchema } from "../accounts/personal-tools/run-events/model.ts";
 import { CONVERSATION_FOLLOWUPS_CAPABILITY, RuntimeFollowupBridge, projectFollowupRoute, type ConversationFollowup, type FollowupReceipt, type FollowupRoute } from "./conversation-followups.ts";
+import { DRAFT_PRESERVING_PARTIAL_REASONS, extractPartialEnvelope, prepareBoundedCodingInput, saveAndSummarizePartialResult, saveOversizedCompletedCopy, type PartialResultSnapshot } from "./run-text-fallback.ts";
 import { featureEnabled } from "../config/features.ts";
 import { GroupSkillRunStore, resolveSkillRunAuthority } from "../skills/group-skill-run-store.ts";
 import { currentGroupSkillGrants, groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallScope } from "../skills/group-skill-install.ts";
@@ -1743,6 +1744,7 @@ export class RuntimeHost implements CodingRuntimePort {
       }
     }
     let finalDeliveryInterrupted = false;
+    let partialSnapshot: PartialResultSnapshot | null = null;
     let lastSequence = afterSequence;
     for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence)) {
       const envelope = record(event, "run event");
@@ -1760,6 +1762,7 @@ export class RuntimeHost implements CodingRuntimePort {
       }
       const deliveryData = optionalRecord(envelope.data);
       if (deliveryData.delivery_policy === "irrevocable_v1" && deliveryData.delivery_status === "interrupted") finalDeliveryInterrupted = true;
+      if (envelope.type === "run.partial") partialSnapshot = extractPartialEnvelope(deliveryData);
       if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
       if (this.capabilities.personalAuthorityResume === true && envelope.type === "run.suspended" && optionalRecord(envelope.data).status === "waiting_personal_authority") {
         // Never decided from the delivery state: it still reads waiting_personal_authority after a resume until the request settles,
@@ -1818,9 +1821,35 @@ export class RuntimeHost implements CodingRuntimePort {
     assertScope(result.run ?? {});
     const runtimeStatus = String(task.status ?? "failed");
     const deliveredText = String(task.message ?? "");
-    const resultText = (finalDeliveryInterrupted || String(optionalRecord(result.run).terminal_reason ?? "").startsWith("final_delivery_"))
-      ? [deliveredText, "答复传输中断，已输出内容予以保留。可回复“继续”获取完整答复。"].filter(Boolean).join("\n\n")
-      : deliveredText;
+    const deliveryInterrupted = finalDeliveryInterrupted || String(optionalRecord(result.run).terminal_reason ?? "").startsWith("final_delivery_");
+    let resultText: string;
+    if (deliveryInterrupted) {
+      resultText = [deliveredText, "答复传输中断，已输出内容予以保留。可回复“继续”获取完整答复。"].filter(Boolean).join("\n\n");
+    } else if (runtimeStatus === "partial") {
+      const partialReason = partialSnapshot?.reason ?? (String(optionalRecord(result.run).terminal_reason ?? "").trim() || null);
+      const rawDraft = (partialSnapshot?.draft || deliveredText).trim();
+      const gaps = partialSnapshot?.gaps ?? [];
+      if ((rawDraft !== "" || gaps.length > 0) && (partialReason === null || DRAFT_PRESERVING_PARTIAL_REASONS.has(partialReason))) {
+        resultText = saveAndSummarizePartialResult({
+          workspaceDir: this.#resolveRuntimeRoot(input),
+          runId: runtimeRunId,
+          reason: partialReason,
+          draft: rawDraft,
+          gaps,
+        }).summaryText;
+      } else {
+        resultText = deliveredText;
+      }
+    } else {
+      if (runtimeStatus === "completed" && deliveredText.length > 20_000) {
+        saveOversizedCompletedCopy({
+          workspaceDir: this.#resolveRuntimeRoot(input),
+          runId: runtimeRunId,
+          text: deliveredText,
+        });
+      }
+      resultText = deliveredText;
+    }
     const errorText = String(task.error ?? "");
     return {
       correlationId: input.correlationId,
@@ -2592,6 +2621,21 @@ export class RuntimeHost implements CodingRuntimePort {
     finally { if (this.#sessionSelection.get(sessionScopeId) === settled) this.#sessionSelection.delete(sessionScopeId); }
   }
 
+  #resolveRuntimeRoot(input: GenericRunInput): string | null {
+    try {
+      const requestedRoot = input.repositoryRoot?.trim() ?? "";
+      if (requestedRoot !== "") return assertAccountResourcePath(this.#paths, requestedRoot);
+      const workspaceId = safeSegment(input.workspaceId, "workspaceId");
+      const assistantBase = input.workspaceRoot === undefined
+        ? join(this.#paths.workspacesDir, workspaceId)
+        : realpathSync(input.workspaceRoot);
+      const assistantRoot = join(assistantBase, "runtime-root");
+      return existsSync(assistantRoot) ? realpathSync(assistantRoot) : assistantRoot;
+    } catch {
+      return null;
+    }
+  }
+
   async #ensureSession(input: GenericRunInput, onDecision?: (info: RuntimeSessionDecision) => void): Promise<RuntimeSessionRecord> {
     const decided = (decision: RuntimeSessionDecision["decision"], reason: string, session: RuntimeSessionRecord): RuntimeSessionRecord => {
       try { onDecision?.({ correlationId: input.correlationId, sessionScopeId: input.sessionScopeId, decision, reason, generation: session.generation, ...(decision === "reused" && memoryChange !== undefined ? { memoryChange } : {}), maxParallelRuns: session.maxParallelRuns ?? null }); } catch { /* observer only */ }
@@ -3016,6 +3060,10 @@ export class RuntimeHost implements CodingRuntimePort {
       : input.instructions.map((text, index) => ({ name: `instruction_${index}`, text, stability: "prefix" as const }));
     const finalBlocks = orderInstructionBlocks([...callerBlocks, ...hostBlocks.map(block => ({ ...block, stability: blockStability(block.name) }))]);
     const instructionTexts = finalBlocks.map(block => block.text);
+    const boundedInput = prepareBoundedCodingInput({
+      message: input.message,
+      workspaceDir: this.#resolveRuntimeRoot(input),
+    });
     const submitParams: Record<string, unknown> = {
       ...(streaming && this.#conversationFollowupsSupported ? { conversation_followups: true } : {}),
       ...(streaming && this.#irrevocableFinalDeliverySupported ? { final_delivery_policy: "irrevocable_v1" } : {}),
@@ -3025,7 +3073,7 @@ export class RuntimeHost implements CodingRuntimePort {
       session_id: runtimeSessionId,
       ...(input.askerSubjectId === undefined || input.askerSubjectId === "" || input.chatIsolation === true ? {} : { asker_subject_id: input.askerSubjectId }),
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
-      message: input.message,
+      message: boundedInput.message,
       model_id: input.modelId,
       ...(input.thinkingEffort == null ? {} : { model_options: input.thinkingEffort === "auto" ? { thinking: "auto" } : thinkingRequestOptions(thinkingControl, input.thinkingEffort) }),
       ...(input.backupModelId == null ? {} : { backup_model_id: input.backupModelId }),

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -1882,6 +1883,112 @@ test("R12: gitCredentialPolicy points the process at the managed gitconfig only 
     expect(process.env.GIT_SSH_COMMAND).toContain("IdentityAgent=none");
     await host.close();
     expect(keys.map((key) => process.env[key])).toEqual(before);
+  } finally {
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RuntimeHost spills > 18,000 char prompts to workspace and saves+summarizes termination_goal_unconfirmed partial drafts", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-partial-fallback-")));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const submittedMessages: string[] = [];
+  const longInput = "# 推理论文简报\n" + "正文内容片段。\n".repeat(3_200) + "\n请复核 OPD 口径。";
+  const draftBody = "已完成三项核查：SandWeaver 8×GH200 + 30×8 vCPU；TraCT P99 TTFT 1.61s。";
+  let submittedMcpScope: unknown = null;
+  let submittedClientRequestId: unknown = null;
+  const handle = {
+    async dispatch(method: string, params?: Record<string, unknown>) {
+      if (method === "runtime.coding.lookup_submission") {
+        return { status: 404, payload: { ok: false, error: { code: "not_found", message: "not found" } } };
+      }
+      const result = (() => {
+        switch (method) {
+          case "runtime.coding.register_repository":
+            return { repository: { repository_id: "repo-partial" } };
+          case "runtime.coding.create_session":
+            return { session: { session_id: "session-partial", capability_defaults: ["read"] } };
+          case "runtime.coding.capabilities":
+            return {
+              runtime_protocol_capabilities: ["runtime.mcp-scope.v1"],
+              mcp_scope_capability: {
+                schema_version: "flyclaw.runtime.mcp-scope.v1",
+                max_servers: 64,
+                max_server_id_length: 128,
+                empty_selection: "deny_all",
+                unscoped_run_scoped_servers: "hidden",
+                child_scope: "inherit_or_narrow",
+              },
+            };
+          case "runtime.coding.mcp_status":
+            return { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, servers: [], total: 0 } };
+          case "runtime.coding.list_mcp_servers":
+            return { servers: [] };
+          case "runtime.coding.submit_run":
+            submittedMessages.push(String(params?.message ?? ""));
+            submittedMcpScope = params?.mcp_scope ?? null;
+            submittedClientRequestId = params?.client_request_id ?? null;
+            return {
+              receipt: { run_id: "run-partial-draft" },
+              run: { run_id: "run-partial-draft", session_id: "session-partial", client_request_id: submittedClientRequestId, mcp_scope: submittedMcpScope },
+            };
+          case "runtime.coding.get_run":
+            return {
+              run: { run_id: "run-partial-draft", session_id: "session-partial", client_request_id: submittedClientRequestId, terminal_reason: "termination_goal_unconfirmed", mcp_scope: submittedMcpScope },
+              task: { task_id: "task-partial", status: "partial", message: "", error: "" },
+            };
+          default:
+            throw new Error(`Unexpected Runtime dispatch: ${method}`);
+        }
+      })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents(_runId: string, afterSequence: number) {
+      if (afterSequence < 2) {
+        yield {
+          type: "run.partial",
+          sequence: 2,
+          occurred_at: 1_788_031_231.0,
+          data: {
+            reason: "termination_goal_unconfirmed",
+            final_answer: "",
+            partial_draft: draftBody,
+            delivery_policy: "irrevocable_v1",
+            delivery_status: "not_started",
+            outstanding: { goal_gaps: ["UnifiedKV goodput gain baseline unverified."] },
+          },
+        };
+      }
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined]) as RuntimeHost;
+  try {
+    const result = await host.run({
+      correlationId: "inbox-partial-draft",
+      sessionScopeId: "scope-partial-draft",
+      workspaceId: "workspace-partial-draft",
+      instructionRevision: 1,
+      requestedCapabilities: ["read"],
+      instructions: [],
+      modelId: "fixture:model",
+      message: longInput,
+    });
+    expect(submittedMessages).toHaveLength(1);
+    expect(submittedMessages[0]!.length).toBeLessThanOrEqual(18_000);
+    expect(submittedMessages[0]!).toContain(".voxloom/inputs/input-");
+    const runtimeRoot = join(paths.workspacesDir, "workspace-partial-draft", "runtime-root");
+    const inputMatch = /\.voxloom\/inputs\/input-[a-f0-9]+\.md/.exec(submittedMessages[0]!);
+    expect(inputMatch).not.toBeNull();
+    expect(readFileSync(join(runtimeRoot, inputMatch![0]!), "utf8")).toBe(longInput);
+
+    expect(result.status).toBe("partial");
+    expect(result.resultText).toContain(".voxloom/saved-outputs/partial-run-partial-draft.md");
+    expect(result.resultText).toContain("UnifiedKV goodput gain baseline unverified.");
+    expect(result.resultText).toContain(draftBody);
+    const savedDraft = readFileSync(join(runtimeRoot, ".voxloom/saved-outputs/partial-run-partial-draft.md"), "utf8");
+    expect(savedDraft).toContain(draftBody);
+    expect(savedDraft).toContain("UnifiedKV goodput gain baseline unverified.");
   } finally {
     registry.close();
     rmSync(root, { recursive: true, force: true });

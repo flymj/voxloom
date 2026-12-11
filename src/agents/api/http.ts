@@ -430,8 +430,12 @@ export class AgentApiHttp {
       }));
     const wake = this.wakeOf(view.request.source, userId);
     const peerReplies = this.options.service.peerRepliesOf?.(userId, view.request.requestId) ?? [];
+    const partial = view.status === "failed" && view.result === null
+      ? this.options.service.partialFinalBodyOf?.(userId, view.request.requestId) ?? null
+      : null;
     return {
       ...runView(view, userId),
+      ...(partial === null ? {} : { result: { text: partial.text, completedAt: partial.at } }),
       ...(peerReplies.length === 0 ? {} : { peerReplies: peerReplies.map(reply => ({ callId: reply.callId, agent: { ownerAccountId: reply.targetOwnerAccountId, agentId: reply.targetAgentId, name: reply.name }, remote: reply.remote, text: reply.text, at: reply.at })) }),
       ...(changes.length === 0 ? {} : { changes }),
       ...(artifacts.length === 0 ? {} : { artifacts }),
