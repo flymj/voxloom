@@ -1,0 +1,201 @@
+/**
+ * Unified C3 Key-Dialed P2P Transport Coordinator (C3 of Flybots design 2026-12-10-p2p-contacts.md).
+ *
+ * Strategy:
+ *   1. Direct pinned TLS (`https://...` + `certPin`) first when the target has a direct origin.
+ *      Never falls back on a certificate pin mismatch or TLS error (`A2aTlsError`).
+ *   2. End-to-end encrypted key-dialed relay fallback when direct reachability fails (NAT / firewall / offline LAN)
+ *      or immediately when the target origin is key-dialed (`vxp2p://<engineId>`).
+ *   3. Maintains the engine's primary relay connection (so others can dial THIS engine by key) plus pooled
+ *      on-demand clients for any peer-advertised external relay URL.
+ */
+import { A2aTlsError, createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { isEngineId, isPublicKey, type EngineIdentity } from "../groups/identity.ts";
+import { isP2pOrigin, normalizeRelayCertPin, normalizeRelayUrl, p2pOriginOf } from "./crypto.ts";
+import { P2pRelayClient, type P2pHttpHandler } from "./relay-client.ts";
+
+export interface P2pRelayConfig {
+  url: string;
+  certPin?: string;
+}
+
+export interface P2pRelayStatus {
+  configured: boolean;
+  connected: boolean;
+  url?: string;
+}
+
+export interface P2pDialTarget {
+  engineId?: string | null | undefined;
+  publicKey?: string | null | undefined;
+  /** Direct `https://...` origin OR key-dialed `vxp2p://<engineId>`. */
+  origin?: string | null | undefined;
+  certPin?: string | null | undefined;
+  resolvedAddress?: string | undefined;
+  /** Optional relay URL advertised by the target peer (falls back to this engine's primary relay). */
+  relayUrl?: string | null | undefined;
+  relayCertPin?: string | null | undefined;
+}
+
+export interface P2pTransportOptions {
+  identity: EngineIdentity;
+  relay?: P2pRelayConfig;
+  handler?: P2pHttpHandler;
+  /** Optional direct fetch factory override (tests). */
+  directFetch?: (input: { origin: string; certPin: string; resolvedAddress?: string }) => typeof fetch;
+  now?: () => number;
+  connectTimeoutMs?: number;
+  handshakeTimeoutMs?: number;
+  /** Maximum time to try a direct address before falling back to relay when a relay is also available. */
+  directFallbackTimeoutMs?: number;
+}
+
+const DEFAULT_DIRECT_FALLBACK_TIMEOUT_MS = 4_000;
+
+/** Reads C3 relay configuration from process environment (`VOXLOOM_P2P_RELAY_URL`, `VOXLOOM_P2P_RELAY_CERT_PIN`). */
+export function p2pRelayConfigFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): P2pRelayConfig | undefined {
+  const url = normalizeRelayUrl(env.VOXLOOM_P2P_RELAY_URL);
+  if (url === null) return undefined;
+  const certPin = normalizeRelayCertPin(env.VOXLOOM_P2P_RELAY_CERT_PIN);
+  return { url, ...(certPin === undefined ? {} : { certPin }) };
+}
+
+export class P2pTransport {
+  readonly #identity: EngineIdentity;
+  readonly #primary: P2pRelayClient | null;
+  readonly #external = new Map<string, P2pRelayClient>();
+  readonly #directFetch: P2pTransportOptions["directFetch"];
+  readonly #now: (() => number) | undefined;
+  readonly #connectTimeoutMs: number | undefined;
+  readonly #handshakeTimeoutMs: number | undefined;
+  readonly #directFallbackTimeoutMs: number;
+  #handler: P2pHttpHandler | null;
+
+  constructor(options: P2pTransportOptions) {
+    this.#identity = options.identity;
+    this.#directFetch = options.directFetch;
+    this.#now = options.now;
+    this.#connectTimeoutMs = options.connectTimeoutMs;
+    this.#handshakeTimeoutMs = options.handshakeTimeoutMs;
+    this.#directFallbackTimeoutMs = options.directFallbackTimeoutMs ?? DEFAULT_DIRECT_FALLBACK_TIMEOUT_MS;
+    this.#handler = options.handler ?? null;
+    if (options.relay !== undefined) {
+      const normalized = normalizeRelayUrl(options.relay.url);
+      if (normalized === null) throw new Error("Invalid P2P relay URL.");
+      this.#primary = new P2pRelayClient({
+        identity: this.#identity,
+        relayUrl: normalized,
+        ...(options.relay.certPin === undefined ? {} : { certPin: options.relay.certPin }),
+        ...(this.#handler === null ? {} : { handler: this.#handler }),
+        ...(this.#now === undefined ? {} : { now: this.#now }),
+        ...(this.#connectTimeoutMs === undefined ? {} : { connectTimeoutMs: this.#connectTimeoutMs }),
+        ...(this.#handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: this.#handshakeTimeoutMs }),
+      });
+    } else {
+      this.#primary = null;
+    }
+  }
+
+  get identity(): EngineIdentity { return this.#identity; }
+  get p2pOrigin(): string { return p2pOriginOf(this.#identity.id); }
+
+  relayLink(): P2pRelayConfig | undefined {
+    if (this.#primary === null) return undefined;
+    return { url: this.#primary.relayUrl, ...(this.#primary.certPin === undefined ? {} : { certPin: this.#primary.certPin }) };
+  }
+
+  status(): P2pRelayStatus {
+    if (this.#primary === null) return { configured: false, connected: false };
+    return { configured: true, connected: this.#primary.connected, url: this.#primary.relayUrl };
+  }
+
+  setHandler(handler: P2pHttpHandler | null): void {
+    this.#handler = handler;
+    this.#primary?.setHandler(handler);
+  }
+
+  start(): void { this.#primary?.start(); }
+
+  async waitConnected(timeoutMs?: number): Promise<void> {
+    if (this.#primary !== null) await this.#primary.waitConnected(timeoutMs);
+  }
+
+  close(): void {
+    this.#primary?.close();
+    for (const client of this.#external.values()) client.close();
+    this.#external.clear();
+  }
+
+  #relayClientFor(url: string, certPin?: string): P2pRelayClient {
+    const normalized = normalizeRelayUrl(url);
+    if (normalized === null) throw new Error("Invalid relay URL.");
+    const pin = normalizeRelayCertPin(certPin);
+    if (this.#primary !== null && this.#primary.relayUrl === normalized && (pin === undefined || this.#primary.certPin === pin)) {
+      return this.#primary;
+    }
+    const key = `${normalized}|${pin ?? ""}`;
+    let client = this.#external.get(key);
+    if (client === undefined) {
+      client = new P2pRelayClient({
+        identity: this.#identity,
+        relayUrl: normalized,
+        ...(pin === undefined ? {} : { certPin: pin }),
+        ...(this.#now === undefined ? {} : { now: this.#now }),
+        ...(this.#connectTimeoutMs === undefined ? {} : { connectTimeoutMs: this.#connectTimeoutMs }),
+        ...(this.#handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: this.#handshakeTimeoutMs }),
+      });
+      client.start();
+      this.#external.set(key, client);
+    }
+    return client;
+  }
+
+  /**
+   * Builds a `typeof fetch` for one peer target:
+   *  - Direct pinned TLS first when `origin` is a direct `https://` address with a valid `certPin`.
+   *  - Automatic fallback to E2E-encrypted key-dialed relay on network errors (never on `A2aTlsError`),
+   *    or immediate key-dialed relay when `origin` is `vxp2p://<engineId>` (or absent).
+   */
+  fetchFor(target: P2pDialTarget): typeof fetch {
+    const origin = target.origin ?? null;
+    const directPin = typeof target.certPin === "string" ? normalizeCertPin(target.certPin) : null;
+    const hasDirect = origin !== null && !isP2pOrigin(origin) && origin.startsWith("https://") && directPin !== null;
+    const relayUrl = normalizeRelayUrl(target.relayUrl) ?? this.#primary?.relayUrl ?? null;
+    const relayCertPin = normalizeRelayUrl(target.relayUrl) !== null
+      ? normalizeRelayCertPin(target.relayCertPin)
+      : this.#primary?.certPin;
+    const canRelay = relayUrl !== null && isEngineId(target.engineId) && isPublicKey(target.publicKey);
+
+    if (hasDirect && !canRelay) {
+      return this.#directFetch !== undefined
+        ? this.#directFetch({ origin, certPin: directPin, ...(target.resolvedAddress === undefined ? {} : { resolvedAddress: target.resolvedAddress }) })
+        : createPinnedTlsFetch({ certPin: directPin, expectedOrigin: origin, ...(target.resolvedAddress === undefined ? {} : { resolvedAddress: target.resolvedAddress }) });
+    }
+    if (!hasDirect && canRelay) {
+      const client = this.#relayClientFor(relayUrl, relayCertPin);
+      return client.dialFetch(target.engineId!, target.publicKey!);
+    }
+    if (!hasDirect && !canRelay) {
+      return Object.assign(async () => { throw new Error("p2p_no_route"); }, { preconnect: () => {} }) as typeof fetch;
+    }
+
+    // Both direct and relay exist: attempt direct pinned TLS first, fall back to E2E relay on reachability failures.
+    const direct = this.#directFetch !== undefined
+      ? this.#directFetch({ origin: origin!, certPin: directPin!, ...(target.resolvedAddress === undefined ? {} : { resolvedAddress: target.resolvedAddress }) })
+      : createPinnedTlsFetch({ certPin: directPin!, expectedOrigin: origin!, ...(target.resolvedAddress === undefined ? {} : { resolvedAddress: target.resolvedAddress }) });
+    const relay = this.#relayClientFor(relayUrl!, relayCertPin).dialFetch(target.engineId!, target.publicKey!);
+
+    return Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
+      const fallbackTimer = AbortSignal.timeout(this.#directFallbackTimeoutMs);
+      const directSignal = init?.signal !== undefined ? AbortSignal.any([init.signal, fallbackTimer]) : fallbackTimer;
+      try {
+        return await direct(input, { ...init, signal: directSignal });
+      } catch (error) {
+        // Security invariant: never fall back past a TLS pin mismatch, expired cert, or origin/redirect refusal.
+        if (error instanceof A2aTlsError) throw error;
+        if (init?.signal?.aborted) throw error;
+        return await relay(input, init);
+      }
+    }, { preconnect: () => {} }) as typeof fetch;
+  }
+}

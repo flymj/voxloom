@@ -195,11 +195,16 @@ export class GroupLinkManager {
    * A call to another member engine (G6: to ask for its term, or to give it a claim), signed with this engine's identity. Null when it cannot be reached
    * or does not answer 2xx. Never throws.
    */
-  async peerCall(groupId: string, peer: { engineId: string; origin: string; certPin: string | undefined }, method: "GET" | "POST", path: string, body?: unknown): Promise<unknown | null> {
+  async peerCall(groupId: string, peer: { engineId: string; publicKey?: string | undefined; origin: string; certPin: string | undefined; relayUrl?: string | undefined; relayCertPin?: string | undefined }, method: "GET" | "POST", path: string, body?: unknown): Promise<unknown | null> {
     const identity = this.#options.engine?.identity;
     if (identity === undefined) return null;
     try {
-      const pseudo: ReplicaLink = { groupId, localAccountId: "", homeEngineId: peer.engineId, homePublicKey: "", homeOrigin: peer.origin, homeCertPin: peer.certPin ?? null, createdAt: 0 };
+      const pseudo: ReplicaLink = {
+        groupId, localAccountId: "", homeEngineId: peer.engineId, homePublicKey: peer.publicKey ?? "", homeOrigin: peer.origin, homeCertPin: peer.certPin ?? null,
+        ...(peer.relayUrl === undefined ? {} : { homeRelayUrl: peer.relayUrl }),
+        ...(peer.relayCertPin === undefined ? {} : { homeRelayCertPin: peer.relayCertPin }),
+        createdAt: 0,
+      };
       const fetcher = this.#fetchFor(pseudo);
       const url = `${peer.origin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(groupId)}${path}`;
       const response = await fetcher(url, { method, headers: { authorization: this.#auth(pseudo, method, url, null), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(5_000) });

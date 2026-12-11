@@ -18,6 +18,7 @@ import { decodeInvitationCode, type InvitationCodeBody, digestSecret, encodeInvi
 import { budgetRefusal, bestOwnerState, controlsOf, dayOf, effectiveOwnerState, ownerGate, parseControls, PRESENCE_TTL_BOUNDS, PRESENCE_TTL_MS, RateWindow, type AgentControls } from "./controls.ts";
 import { GroupLinkManager, LINK_DEFAULTS, type GroupLinkTimings } from "./link-client.ts";
 import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { isP2pOrigin, p2pOriginOf } from "../p2p/crypto.ts";
 import { verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
 import { isEveryoneToken } from "../chat/mentions.ts";
@@ -40,13 +41,15 @@ import type { BlobService, BlobStatus, BlobWho } from "./blob-http.ts";
 export const eventSignerOf = (identity: EngineIdentity): EventSigner => event =>
   event.author.kind === "system" || event.author.engineId === undefined || event.author.engineId === identity.id ? signEvent(identity, event) : undefined;
 
-/** This engine, for the group chat (G2). Absent: groups live on one engine and are not signed (G1). */
+/** This engine, for the group chat (G2/C3). Absent: groups live on one engine and are not signed (G1). */
 export interface GroupEngine {
   identity: EngineIdentity;
   /** Where the engine's group-link listener is reached by the person's other engines. */
   link?: { origin: string; certPin?: string };
-  /** G5: where other people's engines reach this engine's group-link protocol: its PUBLIC A2A listener. Without it the engine cannot invite other people. */
+  /** G5: where other people's engines reach this engine's group-link protocol: its PUBLIC A2A listener. */
   publicLink?: { origin: string; certPin?: string };
+  /** C3: end-to-end encrypted key-dialed relay so this engine can invite and host groups behind NAT without a public IP. */
+  relayLink?: { url: string; certPin?: string };
 }
 /** Where a replica keeps the bearer token of its home (the credential store; the token is never in the group database). */
 export interface GroupLinkSecrets { get(groupId: string): string | null; put(groupId: string, token: string): void; delete(groupId: string): void }
@@ -67,7 +70,7 @@ export interface InvitationPreview {
 /** The preview as the invitee's engine hands it to its client: the home's facts plus what only this engine knows. */
 export interface InvitationCard extends InvitationPreview {
   invitation: { invitationId: string; groupId: string };
-  address: { origin: string; certPin: string };
+  address: { origin: string; certPin?: string; relayUrl?: string };
   you: { accountId: string; displayName: string };
   /** This engine already holds the group (accepting again is refused). */
   alreadyMember: boolean;
@@ -83,7 +86,7 @@ export interface AgentAttestation { body: AgentAttestationBody; publicKey: strin
 export const ATTESTATION_TTL_MS = 10 * 60_000;
 export const attestationPayload = (body: AgentAttestationBody): string => `voxloom.agent-attestation.v1\n${canonicalJson(body)}`;
 /** The member engine's address as the home hands it out, once, with its token. */
-export interface HomeDelivery { engineId: string; publicKey: string; origin: string; certPin?: string }
+export interface HomeDelivery { engineId: string; publicKey: string; origin: string; certPin?: string; relayUrl?: string; relayCertPin?: string }
 export interface MemberLinkGrant { engineId: string; token: string; expiresAt: number; home: HomeDelivery }
 
 /**
@@ -485,7 +488,7 @@ export class GroupService implements BlobService {
     return info;
   }
 
-  create(accountId: string, input: { name: string; agents: AgentRef[]; routing?: GroupRouting; home?: string | null }): GroupView {
+  create(accountId: string, input: { name: string; agents: AgentRef[]; routing?: GroupRouting; home?: string | null; history?: GroupSettings["history"]; takeover?: Partial<TakeoverSettings> }): GroupView {
     const name = cleanName(input.name);
     // The home is this engine: a group is created where its creator is. `home` may name this engine's id and nothing else.
     if (input.home !== undefined && input.home !== null && input.home !== this.engineId) throw new GroupError("invalid_request", "home_unsupported", "A group is created on the engine that will sequence it; home must be omitted, null or this engine's id.");
@@ -496,8 +499,15 @@ export class GroupService implements BlobService {
     const creator: HumanRef = this.#human(accountId);
     const routing = input.routing ?? defaultRouting(infos.length);
     const self = this.engine === undefined ? undefined : { id: this.engine.identity.id, publicKey: this.engine.identity.publicKey };
-    // `from_join`: a person invited later reads from where they join (the default for other people; an admin may set `all`).
-    const settings = { ...DEFAULT_SETTINGS(), history: "from_join" as const, ...(self === undefined ? {} : { home: self.id }) };
+    // C4: groups created with C3 key-dialed relay transport default to automatic takeover so rooms survive home restarts/disconnects without manual intervention.
+    const defaultTakeover = input.takeover ?? (this.engine?.relayLink !== undefined ? { mode: "automatic" as const, leaseSeconds: LEASE_SECONDS.default } : undefined);
+    // `from_join`: a person invited later reads from where they join (the default for other people; an admin or 1:1 DM may set `all`).
+    const settings: GroupSettings = {
+      ...DEFAULT_SETTINGS(),
+      history: input.history === "all" ? "all" : "from_join",
+      ...(self === undefined ? {} : { home: self.id }),
+      ...(defaultTakeover === undefined ? {} : { takeover: defaultTakeover }),
+    };
     checkRouting(routing, infos.map(info => info.ref));
     const groupId = newGroupId(this.#now);
     const label = this.#options.directory.accountLabel(accountId);
@@ -2189,9 +2199,17 @@ export class GroupService implements BlobService {
     return { group: this.get(accountId, groupId), links };
   }
 
-  #mint(groupId: string, engineId: string, listener: { origin: string; certPin?: string }, identity: EngineIdentity): MemberLinkGrant {
+  #mint(groupId: string, engineId: string, listener: { origin: string; certPin?: string; relayUrl?: string; relayCertPin?: string }, identity: EngineIdentity): MemberLinkGrant {
     const { token, expiresAt } = this.#store.issueLinkToken(groupId, engineId, this.#now);
-    return { engineId, token, expiresAt, home: { engineId: identity.id, publicKey: identity.publicKey, origin: listener.origin, ...(listener.certPin === undefined ? {} : { certPin: listener.certPin }) } };
+    return {
+      engineId, token, expiresAt,
+      home: {
+        engineId: identity.id, publicKey: identity.publicKey, origin: listener.origin,
+        ...(listener.certPin === undefined ? {} : { certPin: listener.certPin }),
+        ...(listener.relayUrl === undefined ? {} : { relayUrl: listener.relayUrl }),
+        ...(listener.relayCertPin === undefined ? {} : { relayCertPin: listener.relayCertPin }),
+      },
+    };
   }
 
   /** A fresh link token for a member engine (rotation, or the new home after a move). The old token stops working; the new one is returned once. */
@@ -2321,10 +2339,11 @@ export class GroupService implements BlobService {
     return [
       ...(engine?.publicLink === undefined ? [] : [{ scope: "public" as const, origin: engine.publicLink.origin, ...(engine.publicLink.certPin === undefined ? {} : { certPin: engine.publicLink.certPin }) }]),
       ...(engine?.link === undefined ? [] : [{ scope: "person" as const, origin: engine.link.origin, ...(engine.link.certPin === undefined ? {} : { certPin: engine.link.certPin }) }]),
+      ...(engine?.relayLink === undefined ? [] : [{ scope: "relay" as const, origin: engine.relayLink.url, ...(engine.relayLink.certPin === undefined ? {} : { certPin: engine.relayLink.certPin }) }]),
     ];
   }
   readonly #heard = new Map<string, number>();
-  readonly #notices = new Map<string, { claim: GroupEvent; targets: Map<string, { origin: string; certPin: string | undefined; tries: number; next: number }> }>();
+  readonly #notices = new Map<string, { claim: GroupEvent; targets: Map<string, { publicKey: string | undefined; origin: string; certPin: string | undefined; relayUrl: string | undefined; relayCertPin: string | undefined; tries: number; next: number }> }>();
   readonly #probedAt = new Map<string, number>();
   /** The home answered (a heartbeat, an event): the lease is renewed. */
   homeHeard(groupId: string): void { this.#heard.set(groupId, this.#now); }
@@ -2381,17 +2400,23 @@ export class GroupService implements BlobService {
     }
   }
 
-  /** The engines this one can call about a group, with the address to use (a public one, or a person address of the same person). */
-  #peers(state: GroupState): Array<{ engineId: string; origin: string; certPin: string | undefined }> {
+  /** The engines this one can call about a group, with the address to use (public, person of same person, or C3 key-dialed relay). */
+  #peers(state: GroupState): Array<{ engineId: string; publicKey: string | undefined; origin: string; certPin: string | undefined; relayUrl: string | undefined; relayCertPin: string | undefined }> {
     const me = this.engineId;
     if (me === undefined) return [];
     const mine = personOfEngine(state, me);
-    const out: Array<{ engineId: string; origin: string; certPin: string | undefined }> = [];
+    const out: Array<{ engineId: string; publicKey: string | undefined; origin: string; certPin: string | undefined; relayUrl: string | undefined; relayCertPin: string | undefined }> = [];
     for (const engineId of memberEngineIds(state)) {
       if (engineId === me) continue;
       const links = state.engineLinks?.[engineId] ?? [];
-      const link = links.find(item => item.scope === "public") ?? (mine !== null && personOfEngine(state, engineId) === mine ? links.find(item => item.scope === "person") : undefined);
-      if (link !== undefined) out.push({ engineId, origin: link.origin, certPin: link.certPin });
+      const relay = links.find(item => item.scope === "relay");
+      const direct = links.find(item => item.scope === "public") ?? (mine !== null && personOfEngine(state, engineId) === mine ? links.find(item => item.scope === "person") : undefined);
+      const publicKey = state.engines[engineId];
+      if (direct !== undefined) {
+        out.push({ engineId, publicKey, origin: direct.origin, certPin: direct.certPin, relayUrl: relay?.origin, relayCertPin: relay?.certPin });
+      } else if (relay !== undefined && publicKey !== undefined) {
+        out.push({ engineId, publicKey, origin: p2pOriginOf(engineId), certPin: undefined, relayUrl: relay.origin, relayCertPin: relay.certPin });
+      }
     }
     return out;
   }
@@ -2439,9 +2464,11 @@ export class GroupService implements BlobService {
   #announce(groupId: string, claim: GroupEvent, previous: ReplicaLink | null): void {
     const state = this.#store.state(groupId);
     if (state === null) return;
-    const targets = new Map<string, { origin: string; certPin: string | undefined; tries: number; next: number }>();
-    for (const peer of this.#peers(state)) targets.set(peer.engineId, { origin: peer.origin, certPin: peer.certPin, tries: 0, next: 0 });
-    if (previous !== null && previous.homeEngineId !== this.engineId) targets.set(previous.homeEngineId, { origin: previous.homeOrigin, certPin: previous.homeCertPin ?? undefined, tries: 0, next: 0 });
+    const targets = new Map<string, { publicKey: string | undefined; origin: string; certPin: string | undefined; relayUrl: string | undefined; relayCertPin: string | undefined; tries: number; next: number }>();
+    for (const peer of this.#peers(state)) targets.set(peer.engineId, { publicKey: peer.publicKey, origin: peer.origin, certPin: peer.certPin, relayUrl: peer.relayUrl, relayCertPin: peer.relayCertPin, tries: 0, next: 0 });
+    if (previous !== null && previous.homeEngineId !== this.engineId) {
+      targets.set(previous.homeEngineId, { publicKey: previous.homePublicKey, origin: previous.homeOrigin, certPin: previous.homeCertPin ?? undefined, relayUrl: previous.homeRelayUrl ?? undefined, relayCertPin: previous.homeRelayCertPin ?? undefined, tries: 0, next: 0 });
+    }
     this.#notices.set(groupId, { claim, targets });
     this.#retryNotices(groupId);
   }
@@ -2453,7 +2480,14 @@ export class GroupService implements BlobService {
       if (target.next > Date.now()) continue; // retry pacing is wall time: the lease clock may be injected
       target.tries += 1;
       target.next = Date.now() + Math.max(this.#timing.heartbeatMs, 250);
-      void this.#manager.peerCall(groupId, { engineId, origin: target.origin, certPin: target.certPin }, "POST", "/claim-notice", { claim: pending.claim })
+      void this.#manager.peerCall(groupId, {
+        engineId,
+        ...(target.publicKey === undefined ? {} : { publicKey: target.publicKey }),
+        origin: target.origin,
+        certPin: target.certPin,
+        ...(target.relayUrl === undefined ? {} : { relayUrl: target.relayUrl }),
+        ...(target.relayCertPin === undefined ? {} : { relayCertPin: target.relayCertPin }),
+      }, "POST", "/claim-notice", { claim: pending.claim })
         .then(answer => { if (answer !== null) pending.targets.delete(engineId); }).catch(() => undefined);
     }
     if (pending.targets.size === 0) this.#notices.delete(groupId);
@@ -2514,14 +2548,26 @@ export class GroupService implements BlobService {
     return this.#follow(groupId, state, claim, c) ? { outcome: "followed" } : refuse("no_origin");
   }
 
-  /** The address and pin of a claimant, from its claim or the log. */
-  #claimantLink(state: GroupState, claim: GroupEvent, id: string): { origin: string; certPin: string } | null {
+  /** The address and pin (and optional C3 relay) of a claimant, from its claim or the log. */
+  #claimantLink(state: GroupState, claim: GroupEvent, id: string): { origin: string; certPin: string | null; relayUrl?: string; relayCertPin?: string } | null {
     const fromClaim = claim.type === "home.term" ? claim.body.home.links : claim.type === "home.moved" ? claim.body.to.links : undefined;
     const links = fromClaim ?? state.engineLinks?.[id] ?? [];
     const mine = this.engineId === undefined ? null : personOfEngine(state, this.engineId);
-    const link = links.find(item => item.scope === "public") ?? (mine !== null && personOfEngine(state, id) === mine ? links.find(item => item.scope === "person") : undefined);
-    const pin = link?.certPin === undefined ? null : normalizeCertPin(link.certPin);
-    return link === undefined || pin === null ? null : { origin: link.origin, certPin: pin };
+    const relay = links.find(item => item.scope === "relay");
+    const direct = links.find(item => item.scope === "public") ?? (mine !== null && personOfEngine(state, id) === mine ? links.find(item => item.scope === "person") : undefined);
+    if (direct !== undefined) {
+      const pin = direct.certPin === undefined ? null : normalizeCertPin(direct.certPin);
+      if (pin !== null) {
+        return {
+          origin: direct.origin, certPin: pin,
+          ...(relay === undefined ? {} : { relayUrl: relay.origin, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) }),
+        };
+      }
+    }
+    if (relay !== undefined) {
+      return { origin: p2pOriginOf(id), certPin: null, relayUrl: relay.origin, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) };
+    }
+    return null;
   }
 
   /** A replica follows a better claim: its link now points at the claimant; the join exchange rolls back what the claim's log does not contain. */
@@ -2532,8 +2578,15 @@ export class GroupService implements BlobService {
     const keyOf = state.engines[c.home]!;
     if (link.homeEngineId !== c.home) {
       // The old home, if this engine still reaches it, learns of the claim from here too.
-      this.#store.putLink({ ...link, homeEngineId: c.home, homePublicKey: keyOf, homeOrigin: where.origin, homeCertPin: where.certPin });
-      void this.#manager?.peerCall(groupId, { engineId: link.homeEngineId, origin: link.homeOrigin, certPin: link.homeCertPin ?? undefined }, "POST", "/claim-notice", { claim }).catch(() => undefined);
+      this.#store.putLink({
+        ...link, homeEngineId: c.home, homePublicKey: keyOf, homeOrigin: where.origin, homeCertPin: where.certPin,
+        homeRelayUrl: where.relayUrl ?? null, homeRelayCertPin: where.relayCertPin ?? null,
+      });
+      void this.#manager?.peerCall(groupId, {
+        engineId: link.homeEngineId, publicKey: link.homePublicKey, origin: link.homeOrigin, certPin: link.homeCertPin ?? undefined,
+        ...(link.homeRelayUrl ? { relayUrl: link.homeRelayUrl } : {}),
+        ...(link.homeRelayCertPin ? { relayCertPin: link.homeRelayCertPin } : {}),
+      }, "POST", "/claim-notice", { claim }).catch(() => undefined);
     }
     this.#heard.set(groupId, this.#now);
     this.#manager?.start(groupId);
@@ -2552,7 +2605,10 @@ export class GroupService implements BlobService {
     this.#presence.delete(groupId);
     for (const [key, open] of [...this.#remoteOpen]) if (open.groupId === groupId) this.#remoteOpen.delete(key);
     this.#notices.delete(groupId);
-    this.#store.putLink({ groupId, localAccountId: accountId, homeEngineId: c.home, homePublicKey: state.engines[c.home]!, homeOrigin: where.origin, homeCertPin: where.certPin, createdAt: this.#now });
+    this.#store.putLink({
+      groupId, localAccountId: accountId, homeEngineId: c.home, homePublicKey: state.engines[c.home]!, homeOrigin: where.origin, homeCertPin: where.certPin,
+      homeRelayUrl: where.relayUrl ?? null, homeRelayCertPin: where.relayCertPin ?? null, createdAt: this.#now,
+    });
     this.#heard.set(groupId, this.#now);
     this.#manager?.start(groupId);
     this.#options.activity?.(accountId, { type: "group.changed", groupId });
@@ -2844,9 +2900,11 @@ export class GroupService implements BlobService {
     const state = this.#adminHome(accountId, groupId);
     const identity = this.#options.engine?.identity;
     const publicLink = this.#options.engine?.publicLink;
+    const relayLink = this.#options.engine?.relayLink;
     if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
-    if (publicLink === undefined || publicLink.certPin === undefined) {
-      throw new GroupError("unavailable", "no_public_origin", "This group's home has no public address that other people's engines can reach (VOXLOOM_PERSONAL_A2A_ORIGIN with its certificate), so it cannot invite other people. Set one up, or move the group to an engine that has one.");
+    const hasPublic = publicLink !== undefined && publicLink.certPin !== undefined;
+    if (!hasPublic && relayLink === undefined) {
+      throw new GroupError("unavailable", "no_public_origin", "This group's home has no public address or P2P relay that other people's engines can reach, so it cannot invite other people. Turn on A2A sharing or configure a P2P relay first.");
     }
     let note: string | undefined;
     if (input.note !== undefined) {
@@ -2868,7 +2926,12 @@ export class GroupService implements BlobService {
     });
     this.#store.putInvitationSecret(invitationId, groupId, digestSecret(secret), this.#now);
     this.#emit(accountId, written);
-    const code = encodeInvitationCode({ origin: publicLink.origin, certPin: publicLink.certPin, engineId: identity.id, publicKey: identity.publicKey, groupId, invitationId, secret });
+    const code = encodeInvitationCode({
+      origin: hasPublic ? publicLink!.origin : p2pOriginOf(identity.id),
+      ...(hasPublic ? { certPin: publicLink!.certPin! } : {}),
+      ...(relayLink === undefined ? {} : { relayUrl: relayLink.url, ...(relayLink.certPin === undefined ? {} : { relayCertPin: relayLink.certPin }) }),
+      engineId: identity.id, publicKey: identity.publicKey, groupId, invitationId, secret,
+    });
     return { invitationId, code, expiresAt };
   }
 
@@ -2938,7 +3001,11 @@ export class GroupService implements BlobService {
     const { state } = this.#usableInvitation(groupId, input);
     const identity = this.#options.engine?.identity;
     const publicLink = this.#options.engine?.publicLink;
-    if (identity === undefined || publicLink === undefined) return refuse("no_public_origin", "This engine has no public address for group links.", "not_granted");
+    const relayLink = this.#options.engine?.relayLink;
+    if (identity === undefined || (publicLink === undefined && relayLink === undefined)) return refuse("no_public_origin", "This engine has no public address or P2P relay for group links.", "not_granted");
+    const homeEndpoint = publicLink !== undefined
+      ? { origin: publicLink.origin, ...(publicLink.certPin === undefined ? {} : { certPin: publicLink.certPin }), ...(relayLink === undefined ? {} : { relayUrl: relayLink.url, ...(relayLink.certPin === undefined ? {} : { relayCertPin: relayLink.certPin }) }) }
+      : { origin: p2pOriginOf(identity.id), relayUrl: relayLink!.url, ...(relayLink!.certPin === undefined ? {} : { relayCertPin: relayLink!.certPin }) };
     const engine = input.engine as { id?: unknown; publicKey?: unknown } | undefined;
     const account = input.account as { accountId?: unknown; displayName?: unknown } | undefined;
     if (!isEngineIdValue(engine?.id) || !isPublicKey(engine?.publicKey) || typeof account?.accountId !== "string" || typeof account.displayName !== "string") return refuse("invalid_join", "engine {id, publicKey} and account {accountId, displayName} are required.");
@@ -2991,16 +3058,26 @@ export class GroupService implements BlobService {
     const joinSeq = written[0]!.seq;
     this.#store.putMemberEngine(groupId, engine.id, { foreignPerson: true, visibleFromSeq: state.settings.history === "all" ? 0 : joinSeq }, this.#now);
     this.#emit(this.#store.creatorOf(groupId) ?? "", written);
-    const grant = this.#mint(groupId, engine.id, publicLink, identity);
+    const grant = this.#mint(groupId, engine.id, homeEndpoint, identity);
     return { groupId, token: grant.token, expiresAt: grant.expiresAt, home: grant.home, joinSeq, headSeq: this.#store.head(groupId), history: state.settings.history };
   }
 
   // ---- other people: the invitee's side (G5) ---------------------------------------------------------------------------------------
 
-  /** One call to a home that is not (yet) this engine's link: pinned TLS to the address and certificate in the code. */
+  /** One call to a home that is not (yet) this engine's link: pinned TLS or C3 key-dialed relay. */
   async #invitationCall(code: InvitationCodeBody, action: "preview" | "join" | "decline", body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const link: ReplicaLink = { groupId: code.groupId, localAccountId: "", homeEngineId: code.engineId, homePublicKey: code.publicKey, homeOrigin: code.origin, homeCertPin: code.certPin, createdAt: this.#now };
-    const fetcher = this.#options.transport !== undefined ? this.#options.transport(link) : createPinnedTlsFetch({ certPin: code.certPin, expectedOrigin: code.origin });
+    const link: ReplicaLink = {
+      groupId: code.groupId, localAccountId: "", homeEngineId: code.engineId, homePublicKey: code.publicKey, homeOrigin: code.origin, homeCertPin: code.certPin ?? null,
+      ...(code.relayUrl === undefined ? {} : { homeRelayUrl: code.relayUrl }),
+      ...(code.relayCertPin === undefined ? {} : { homeRelayCertPin: code.relayCertPin }),
+      createdAt: this.#now,
+    };
+    const fetcher = this.#options.transport !== undefined
+      ? this.#options.transport(link)
+      : (() => {
+          if (isP2pOrigin(code.origin) || code.certPin === undefined) throw new GroupError("unavailable", "home_unreachable", "This invitation requires a P2P relay transport.");
+          return createPinnedTlsFetch({ certPin: code.certPin, expectedOrigin: code.origin });
+        })();
     let response: Response;
     try {
       response = await fetcher(`${code.origin}/api/group-link/v1/groups/${encodeURIComponent(code.groupId)}/invitation/${action}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ invitationId: code.invitationId, secret: code.secret, ...body }), signal: AbortSignal.timeout(20_000) });
@@ -3022,7 +3099,14 @@ export class GroupService implements BlobService {
     const answer = await this.#invitationCall(code, "preview", {}) as unknown as InvitationPreview;
     if (answer.home?.engineId !== code.engineId || answer.home.publicKey !== code.publicKey) throw new GroupError("not_granted", "home_key_mismatch", "The home that answered is not the engine named in the invitation.");
     const joined = this.#store.state(code.groupId) !== null || this.#store.link(code.groupId) !== null;
-    return { ...answer, invitation: { invitationId: code.invitationId, groupId: code.groupId }, address: { origin: code.origin, certPin: code.certPin }, you: { accountId, displayName: label }, alreadyMember: joined, standing: INVITATION_STANDING };
+    return {
+      ...answer,
+      invitation: { invitationId: code.invitationId, groupId: code.groupId },
+      address: { origin: code.origin, ...(code.certPin === undefined ? {} : { certPin: code.certPin }), ...(code.relayUrl === undefined ? {} : { relayUrl: code.relayUrl }) },
+      you: { accountId, displayName: label },
+      alreadyMember: joined,
+      standing: INVITATION_STANDING,
+    };
   }
 
   /** `POST /group-invitations/decline`: the home logs `member.declined`; the code is dead. */
@@ -3054,8 +3138,12 @@ export class GroupService implements BlobService {
     if (home?.engineId !== code.engineId || home.publicKey !== code.publicKey || home.origin !== code.origin || typeof answer.token !== "string" || !/^vlg_[A-Za-z0-9_-]{43}$/u.test(answer.token) || typeof answer.joinSeq !== "number") {
       throw new GroupError("unavailable", "bad_home_answer", "The home's answer does not match the invitation; nothing was stored.");
     }
-    const pin = normalizeCertPin(code.certPin) ?? code.certPin;
-    this.#store.putLink({ groupId: code.groupId, localAccountId: accountId, homeEngineId: code.engineId, homePublicKey: code.publicKey, homeOrigin: code.origin, homeCertPin: pin, createdAt: this.#now });
+    const pin = code.certPin === undefined ? null : (normalizeCertPin(code.certPin) ?? code.certPin);
+    this.#store.putLink({
+      groupId: code.groupId, localAccountId: accountId, homeEngineId: code.engineId, homePublicKey: code.publicKey, homeOrigin: code.origin, homeCertPin: pin,
+      homeRelayUrl: code.relayUrl ?? home.relayUrl ?? null, homeRelayCertPin: code.relayCertPin ?? home.relayCertPin ?? null,
+      createdAt: this.#now,
+    });
     this.#store.pinEngine(code.engineId, code.publicKey, this.#now);
     this.#options.secrets.put(code.groupId, answer.token);
     // What was said before the person joined is not theirs to have unread.

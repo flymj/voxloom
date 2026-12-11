@@ -51,9 +51,9 @@ export type EventAuthor = MemberRef | { kind: "system" };
 
 /** An engine as a log records it: its id and Ed25519 public key (base64url). The key is what a replica verifies that engine's events against. */
 export interface EngineKey { id: string; publicKey: string; /** G6: where the other engines reach it (a claim of the home carries its own). */ links?: EngineLink[] }
-/** G6: an address of an engine's group-link listener. `public`: every member engine can dial it; `person`: only that person's other engines (the desktop for its ssh-linked servers). */
-export interface EngineLink { scope: "public" | "person"; origin: string; certPin?: string }
-export const ENGINE_LINK_SCOPES = ["public", "person"] as const;
+/** G6/C3: an address of an engine's group-link listener. `public`: every member engine can dial it; `person`: only that person's other engines (the desktop for its ssh-linked servers); `relay`: key-dialed end-to-end encrypted relay (C3). */
+export interface EngineLink { scope: "public" | "person" | "relay"; origin: string; certPin?: string }
+export const ENGINE_LINK_SCOPES = ["public", "person", "relay"] as const;
 
 export interface GroupRouting {
   policy: RoutingPolicy;

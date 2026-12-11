@@ -488,7 +488,12 @@
     ]
   },
   "contacts": {
+    "acceptGroupInviteFields": [
+      "agents",
+      "asHumanOnly"
+    ],
     "capability": "contacts",
+    "chatCapability": "contactChat",
     "codePrefix": "vxc1_",
     "connectFields": [
       "allowPrivate",
@@ -503,6 +508,7 @@
       "updatedAt"
     ],
     "contactViewOptionalKeys": [
+      "dmGroupId",
       "endedBy",
       "note",
       "noticePending"
@@ -524,10 +530,28 @@
       "them",
       "you"
     ],
+    "grantsCapability": "contactGrants",
+    "groupInviteKinds": [
+      "dm",
+      "group"
+    ],
+    "groupInviteStates": [
+      "accepted",
+      "declined",
+      "expired",
+      "pending",
+      "revoked"
+    ],
+    "groupsCapability": "contactGroups",
     "inviteStates": [
       "open",
       "revoked",
       "used"
+    ],
+    "inviteToGroupFields": [
+      "expiresInDays",
+      "groupId",
+      "note"
     ],
     "inviteViewKeys": [
       "createdAt",
@@ -541,8 +565,10 @@
     ],
     "limits": {
       "contactsMax": 500,
+      "dailyRunsMax": 10000,
       "defaultDays": 7,
       "failuresMax": 10,
+      "grantsAgentsMax": 32,
       "maxDays": 30,
       "noteMaxChars": 280,
       "openInvitesMax": 20,
@@ -564,6 +590,12 @@
       ],
       "routes": [
         "GET /contacts/:id",
+        "GET /contacts/:id/agents",
+        "GET /contacts/:id/agents/:agentId/card",
+        "GET /contacts/:id/group-invites",
+        "POST /contacts/:id/agents/:agentId/a2a",
+        "POST /contacts/:id/dm",
+        "POST /contacts/:id/group-invites",
         "POST /contacts/:id/notice",
         "POST /requests"
       ]
@@ -585,8 +617,13 @@
       "note"
     ],
     "reasons": [
+      "a2a_unavailable",
+      "agent_not_granted",
+      "budget_exceeded",
       "contacts_full",
       "engine_key_mismatch",
+      "group_invites_disabled",
+      "groups_unavailable",
       "invalid_code",
       "invalid_link",
       "invite_expired",
@@ -597,7 +634,9 @@
       "invites_full",
       "no_engine",
       "no_public_origin",
+      "not_active",
       "not_found",
+      "not_group_admin",
       "own_code",
       "peer_unreachable",
       "peer_unsupported",
@@ -605,6 +644,11 @@
       "private_address",
       "signature_refused",
       "state_conflict"
+    ],
+    "relayCapability": "p2pRelay",
+    "setGrantsFields": [
+      "agents",
+      "allowGroupInvites"
     ],
     "states": [
       "active",
@@ -2051,6 +2095,7 @@
     ],
     "engineLinkKinds": [
       "public",
+      "relay",
       "ssh"
     ],
     "engineLinkOptionalKeys": [
@@ -2065,7 +2110,8 @@
     ],
     "engineOptionalKeys": [
       "link",
-      "links"
+      "links",
+      "relay"
     ],
     "hostEnvironmentKeys": [
       "mode",
@@ -2362,12 +2408,62 @@
     },
     {
       "method": "POST",
+      "path": "/contacts/:id/chat",
+      "auth": true
+    },
+    {
+      "method": "POST",
       "path": "/contacts/:id/decline",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/contacts/:id/grants",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/contacts/:id/grants",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/:id/group-invites",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/contacts/:id/peer-agents",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/contacts/:id/peer-agents/:agentId/card",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/:id/peer-agents/:agentId/rpc",
       "auth": true
     },
     {
       "method": "POST",
       "path": "/contacts/connect",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/contacts/group-invites",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/group-invites/:inviteId/accept",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/group-invites/:inviteId/decline",
       "auth": true
     },
     {

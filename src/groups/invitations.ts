@@ -9,16 +9,21 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonicalJson, isEngineId, isPublicKey, verifySignature, type EngineIdentity } from "./identity.ts";
 import { GroupError, INVITATION_LIMITS, type AgentRef, type GroupInvitation, type JoinConsent, type JoinStatement } from "./model.ts";
 import { normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { normalizeRelayCertPin, normalizeRelayUrl, parseP2pOrigin } from "../p2p/crypto.ts";
 
 export const INVITATION_CODE_PREFIX = "vxgi1_";
 const DAY_MS = 86_400_000;
 
 /** What the code carries. Short keys keep the string copyable. */
 export interface InvitationCodeBody {
-  /** The home's public origin (https). */
+  /** The home's public origin (`https://...`) or C3 key-dialed origin (`vxp2p://<engineId>`). */
   origin: string;
-  /** SHA-256 of the home's TLS certificate (hex): group links are always pinned. */
-  certPin: string;
+  /** SHA-256 of the home's TLS certificate (hex): required for direct `https://` links; omitted for relay-only `vxp2p://` links. */
+  certPin?: string;
+  /** Optional C3 relay URL (required when `origin` is `vxp2p://...`; optional fallback alongside direct `https://`). */
+  relayUrl?: string;
+  /** Optional SHA-256 pin for a self-signed relay TLS certificate. */
+  relayCertPin?: string;
   /** The home's engine id and Ed25519 public key. */
   engineId: string;
   publicKey: string;
@@ -34,7 +39,18 @@ export const digestSecret = (secret: string): string => createHash("sha256").upd
 const checksumOf = (payload: string): string => createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 8);
 
 export function encodeInvitationCode(body: InvitationCodeBody): string {
-  const payload = Buffer.from(JSON.stringify({ v: 1, o: body.origin, p: body.certPin, e: body.engineId, k: body.publicKey, g: body.groupId, i: body.invitationId, s: body.secret }), "utf8").toString("base64url");
+  const payload = Buffer.from(JSON.stringify({
+    v: 1,
+    o: body.origin,
+    ...(body.certPin === undefined ? {} : { p: body.certPin }),
+    ...(body.relayUrl === undefined ? {} : { r: body.relayUrl }),
+    ...(body.relayCertPin === undefined ? {} : { rp: body.relayCertPin }),
+    e: body.engineId,
+    k: body.publicKey,
+    g: body.groupId,
+    i: body.invitationId,
+    s: body.secret,
+  }), "utf8").toString("base64url");
   return `${INVITATION_CODE_PREFIX}${payload}_${checksumOf(payload)}`;
 }
 
@@ -53,17 +69,42 @@ export function decodeInvitationCode(raw: unknown): InvitationCodeBody {
   if (!/^[A-Za-z0-9_-]+$/u.test(payload) || !/^[0-9a-f]{8}$/u.test(sum) || checksumOf(payload) !== sum) return bad("The invitation code is damaged: copy it again in full.");
   let parsed: Record<string, unknown>;
   try { parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<string, unknown>; } catch { return bad("The invitation code is damaged."); }
-  if (typeof parsed !== "object" || parsed === null || parsed.v !== 1 || Object.keys(parsed).some(key => !["v", "o", "p", "e", "k", "g", "i", "s"].includes(key))) return bad("This invitation code is not understood by this version.");
-  const { o, p, e, k, g, i, s } = parsed;
-  let origin: URL | null = null;
-  try { origin = typeof o === "string" ? new URL(o) : null; } catch { origin = null; }
-  const pin = typeof p === "string" ? normalizeCertPin(p) : null;
-  if (origin === null || origin.protocol !== "https:" || origin.origin !== o) return bad("The invitation names no valid address.");
-  if (pin === null) return bad("The invitation carries no certificate pin.");
+  if (typeof parsed !== "object" || parsed === null || parsed.v !== 1 || Object.keys(parsed).some(key => !["v", "o", "p", "r", "rp", "e", "k", "g", "i", "s"].includes(key))) return bad("This invitation code is not understood by this version.");
+  const { o, p, r, rp, e, k, g, i, s } = parsed;
   if (!isEngineId(e) || !isPublicKey(k)) return bad("The invitation names no valid engine.");
+  const relayUrl = r === undefined ? undefined : normalizeRelayUrl(r) ?? undefined;
+  if (r !== undefined && relayUrl === undefined) return bad("The invitation names no valid relay address.");
+  const relayCertPin = rp === undefined ? undefined : normalizeRelayCertPin(rp);
+  if (rp !== undefined && relayCertPin === undefined) return bad("The invitation carries no valid relay certificate pin.");
+  const p2pEngine = parseP2pOrigin(o);
+  let normalizedOrigin: string;
+  let pin: string | undefined;
+  if (p2pEngine !== null) {
+    if (p2pEngine !== e || relayUrl === undefined) return bad("The invitation names no valid address.");
+    normalizedOrigin = o as string;
+    if (p !== undefined) {
+      const checkedPin = typeof p === "string" ? normalizeCertPin(p) : null;
+      if (checkedPin === null) return bad("The invitation carries no certificate pin.");
+      pin = checkedPin;
+    }
+  } else {
+    let origin: URL | null = null;
+    try { origin = typeof o === "string" ? new URL(o) : null; } catch { origin = null; }
+    const checkedPin = typeof p === "string" ? normalizeCertPin(p) : null;
+    if (origin === null || origin.protocol !== "https:" || origin.origin !== o) return bad("The invitation names no valid address.");
+    if (checkedPin === null) return bad("The invitation carries no certificate pin.");
+    normalizedOrigin = origin.origin;
+    pin = checkedPin;
+  }
   if (typeof g !== "string" || !/^[A-Za-z0-9_-]{26}$/u.test(g) || typeof i !== "string" || !new RegExp(INVITATION_LIMITS.idPattern, "u").test(i)) return bad("The invitation names no valid group.");
   if (typeof s !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(s)) return bad("The invitation has no valid secret.");
-  return { origin: origin.origin, certPin: pin, engineId: e, publicKey: k, groupId: g, invitationId: i, secret: s };
+  return {
+    origin: normalizedOrigin,
+    ...(pin === undefined ? {} : { certPin: pin }),
+    ...(relayUrl === undefined ? {} : { relayUrl }),
+    ...(relayCertPin === undefined ? {} : { relayCertPin }),
+    engineId: e, publicKey: k, groupId: g, invitationId: i, secret: s,
+  };
 }
 
 /** Constant-time comparison of a presented secret with the stored digest. */

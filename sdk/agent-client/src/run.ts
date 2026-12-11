@@ -319,3 +319,23 @@ export function supportsDingTalkDutyOrganizations(meta: Meta): boolean {
 export function supportsTwinDrafts(meta: Meta): boolean {
   return meta?.capabilities?.twinDrafts === true;
 }
+
+/** True when the server supports 1-click direct chat with active contacts (`POST /contacts/:id/chat`). */
+export function supportsContactChat(meta: Meta): boolean {
+  return meta?.capabilities?.contactChat === true;
+}
+
+/** True when the server supports C2 per-contact Agent grants and A2A over the signed contact link. */
+export function supportsContactGrants(meta: Meta): boolean {
+  return meta?.capabilities?.contactGrants === true;
+}
+
+/** True when the server supports C4 group invitations over the contact link. */
+export function supportsContactGroups(meta: Meta): boolean {
+  return meta?.capabilities?.contactGroups === true;
+}
+
+/** True when the server supports C3 end-to-end encrypted P2P relay transport. */
+export function supportsP2pRelay(meta: Meta): boolean {
+  return meta?.capabilities?.p2pRelay === true;
+}

@@ -452,8 +452,10 @@ export interface EngineIdentityInfo {
   publicKey: string;
   fingerprint: string;
   link?: { origin: string; certPin?: string };
-  /** SDK 1.4.22: every address a group link can use: `ssh` (this person's own machines, through ssh forwards) and `public` (the public A2A listener: the only one other people can reach, so a group can invite people only from an engine that has it). */
-  links?: Array<{ kind: "ssh" | "public"; origin: string; certPin?: string }>;
+  /** SDK 1.4.22/1.5.4: every address a group link can use: `ssh`, `public`, and `relay` (C3 E2E key-dialed relay). */
+  links?: Array<{ kind: "ssh" | "public" | "relay"; origin: string; certPin?: string }>;
+  /** SDK 1.5.4 (C3): live status of this engine's configured P2P relay connection. */
+  relay?: { configured: boolean; connected: boolean; url?: string };
 }
 
 /**
@@ -668,7 +670,31 @@ export interface ContactView {
   /** A change of this side is not yet delivered to the other engine; it is retried. */
   noticePending?: boolean;
   note?: string;
+  /** SDK 1.5.4: linked 1:1 direct chat group id for this contact, once started or joined. */
+  dmGroupId?: string;
 }
+export interface ContactChatResult { groupId: string; created: boolean; pending: boolean }
+export interface ContactAgentGrantInput { ownerAccountId: string; agentId: string; dailyRuns?: number | null }
+export interface ContactAgentGrantView { agent: AgentRef; name: string; dailyRuns: number | null; usedToday: number }
+export interface ContactGrantsView { contactId: string; allowGroupInvites: boolean; agents: ContactAgentGrantView[]; updatedAt: number }
+export interface ContactPeerAgentView { agentId: string; name: string; description: string; streaming: boolean; dailyRuns: number | null; usedToday: number }
+export type ContactGroupInviteKind = "dm" | "group";
+export type ContactGroupInviteState = "pending" | "accepted" | "declined" | "revoked" | "expired";
+export interface ContactGroupInviteView {
+  inviteId: string;
+  contactId: string;
+  direction: "in" | "out";
+  kind: ContactGroupInviteKind;
+  groupId: string;
+  groupName: string;
+  peer: ContactPeer;
+  state: ContactGroupInviteState;
+  note?: string;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+export interface ContactGroupInviteAccepted { groupId: string; joinSeq: number; history: "all" | "from_join" }
 export type ContactInviteState = "open" | "used" | "revoked";
 export interface ContactInviteView { inviteId: string; state: ContactInviteState; expired: boolean; createdAt: number; expiresAt: number; note?: string }
 /** `code` is the contact card: ONE opaque string with a one-time secret. Hand it to one person; it is shown once. */
@@ -1097,6 +1123,20 @@ export interface AgentBackend {
   removeContact?(contactId: string): Promise<ContactView>;
   /** Asks the other engines now (requests sent, contacts they cannot tell about a change), then answers the list. */
   syncContacts?(): Promise<ContactView[]>;
+  /** SDK 1.5.4: 1-click direct 1:1 chat with an active contact (creates or reopens a 2-person group). */
+  openContactChat?(contactId: string): Promise<ContactChatResult>;
+  /** SDK 1.5.4 (C2): read/update per-contact Agent grants and `allowGroupInvites`. */
+  contactGrants?(contactId: string): Promise<ContactGrantsView>;
+  setContactGrants?(contactId: string, input: { allowGroupInvites?: boolean; agents?: ContactAgentGrantInput[] }): Promise<ContactGrantsView>;
+  /** SDK 1.5.4 (C2): list and call a contact's shared Agents over the signed contact link (no 14-day key). */
+  contactPeerAgents?(contactId: string): Promise<ContactPeerAgentView[]>;
+  contactPeerAgentCard?(contactId: string, agentId: string): Promise<Record<string, unknown>>;
+  contactPeerAgentRpc?(contactId: string, agentId: string, body: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<Response>;
+  /** SDK 1.5.4 (C4): invite an active contact to a group, list incoming/outgoing invites, and accept/decline. */
+  inviteContactToGroup?(contactId: string, input: { groupId: string; note?: string; expiresInDays?: number }): Promise<ContactGroupInviteView>;
+  contactGroupInvites?(): Promise<ContactGroupInviteView[]>;
+  acceptContactGroupInvite?(inviteId: string, input?: { agents?: AgentRef[]; asHumanOnly?: boolean }): Promise<ContactGroupInviteAccepted>;
+  declineContactGroupInvite?(inviteId: string): Promise<ContactGroupInviteView>;
   /** Admin, on the home. The group always keeps at least one admin (`last_admin`). */
   setGroupRole?(groupId: string, accountId: string, role: "admin" | "member"): Promise<GroupView>;
   /** Admin, on the home: removes the person and their Agents, revokes their link; what their engine already copied cannot be recalled (`removed.note`). */

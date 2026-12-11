@@ -4,11 +4,14 @@
  * - `contact_invites`: cards this engine minted (only the secret's digest is kept).
  * - `contacts`: one row per relation as THIS engine sees it. At most one live row (pending or active) per (account, peer engine, peer account).
  * - `contact_nonces`: nonces of signed link calls seen inside the auth window (a replayed call is refused).
+ * - `contact_grants`: C2 per-contact Agent grants and `allow_group_invites`.
+ * - `contact_agent_usage`: C2 daily run counts per (contact, agent, UTC day).
+ * - `contact_group_invites`: DM and C4 group invitations exchanged over the contact link.
  */
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ContactState, InviteState } from "./model.ts";
+import type { ContactGroupInviteKind, ContactGroupInviteState, ContactState, InviteState } from "./model.ts";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS contact_invites(invite_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, secret_digest TEXT NOT NULL, note TEXT, state TEXT NOT NULL,
@@ -21,6 +24,14 @@ CREATE TABLE IF NOT EXISTS contacts(contact_id TEXT PRIMARY KEY, account_id TEXT
 CREATE UNIQUE INDEX IF NOT EXISTS contacts_live ON contacts(account_id, peer_engine_id, peer_account_id) WHERE state IN ('pending_in', 'pending_out', 'active');
 CREATE INDEX IF NOT EXISTS contacts_account ON contacts(account_id, updated_at);
 CREATE TABLE IF NOT EXISTS contact_nonces(engine_id TEXT NOT NULL, nonce TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(engine_id, nonce));
+CREATE TABLE IF NOT EXISTS contact_grants(contact_id TEXT PRIMARY KEY, allow_group_invites INTEGER NOT NULL DEFAULT 1, agents_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS contact_agent_usage(contact_id TEXT NOT NULL, owner_account_id TEXT NOT NULL, agent_id TEXT NOT NULL, day TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(contact_id, owner_account_id, agent_id, day));
+CREATE TABLE IF NOT EXISTS contact_group_invites(invite_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, contact_id TEXT NOT NULL, direction TEXT NOT NULL, kind TEXT NOT NULL,
+  group_id TEXT NOT NULL, group_name TEXT NOT NULL, invitation_id TEXT NOT NULL, invitation_code TEXT, note TEXT, state TEXT NOT NULL,
+  delivery_pending INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS contact_group_invites_account ON contact_group_invites(account_id, updated_at);
+CREATE INDEX IF NOT EXISTS contact_group_invites_contact ON contact_group_invites(contact_id, direction, state);
 `;
 
 export interface InviteRow {
@@ -45,9 +56,12 @@ export interface ContactRow {
   peerPublicKey: string;
   peerAccountId: string;
   peerDisplayName: string;
-  /** Where the peer's engine can be reached; null when it gave none (it then asks this engine instead). */
+  /** Where the peer's engine can be reached (`https://…` or `vxp2p://…`); null when it gave none. */
   peerOrigin: string | null;
   peerCertPin: string | null;
+  /** C3: optional relay URL & cert pin advertised by the peer. */
+  peerRelayUrl: string | null;
+  peerRelayCertPin: string | null;
   /** The peer engine's own id for this relation. */
   peerContactId: string | null;
   inviteId: string | null;
@@ -55,9 +69,42 @@ export interface ContactRow {
   endedBy: "you" | "them" | null;
   /** The state this side still has to tell the peer (`active`, `declined` or `removed`), or null. */
   noticePending: "active" | "declined" | "removed" | null;
+  /** 1:1 DM group id linked to this contact, if any. */
+  dmGroupId: string | null;
   createdAt: number;
   updatedAt: number;
   revision: number;
+}
+
+export interface StoredAgentGrant {
+  ownerAccountId: string;
+  agentId: string;
+  dailyRuns: number | null;
+}
+
+export interface ContactGrantRow {
+  contactId: string;
+  allowGroupInvites: boolean;
+  agents: StoredAgentGrant[];
+  updatedAt: number;
+}
+
+export interface ContactGroupInviteRow {
+  inviteId: string;
+  accountId: string;
+  contactId: string;
+  direction: "in" | "out";
+  kind: ContactGroupInviteKind;
+  groupId: string;
+  groupName: string;
+  invitationId: string;
+  invitationCode: string | null;
+  note: string | null;
+  state: ContactGroupInviteState;
+  deliveryPending: boolean;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
 }
 
 type Raw = Record<string, string | number | null>;
@@ -72,17 +119,42 @@ const contactOf = (raw: Raw): ContactRow => ({
   contactId: String(raw.contact_id), accountId: String(raw.account_id), direction: raw.direction === "in" ? "in" : "out", state: String(raw.state) as ContactState,
   peerEngineId: String(raw.peer_engine_id), peerPublicKey: String(raw.peer_public_key), peerAccountId: String(raw.peer_account_id), peerDisplayName: String(raw.peer_display_name),
   peerOrigin: raw.peer_origin === null ? null : String(raw.peer_origin), peerCertPin: raw.peer_cert_pin === null ? null : String(raw.peer_cert_pin),
+  peerRelayUrl: raw.peer_relay_url === undefined || raw.peer_relay_url === null ? null : String(raw.peer_relay_url),
+  peerRelayCertPin: raw.peer_relay_cert_pin === undefined || raw.peer_relay_cert_pin === null ? null : String(raw.peer_relay_cert_pin),
   peerContactId: raw.peer_contact_id === null ? null : String(raw.peer_contact_id), inviteId: raw.invite_id === null ? null : String(raw.invite_id),
   note: raw.note === null ? null : String(raw.note), endedBy: raw.ended_by === "you" || raw.ended_by === "them" ? raw.ended_by : null,
   noticePending: raw.notice_pending === "active" || raw.notice_pending === "declined" || raw.notice_pending === "removed" ? raw.notice_pending : null,
+  dmGroupId: raw.dm_group_id === undefined || raw.dm_group_id === null ? null : String(raw.dm_group_id),
   createdAt: Number(raw.created_at), updatedAt: Number(raw.updated_at), revision: Number(raw.revision),
 });
 
-export type ContactPatch = Partial<Pick<ContactRow, "state" | "peerDisplayName" | "peerOrigin" | "peerCertPin" | "peerContactId" | "endedBy" | "noticePending">>;
+const groupInviteOf = (raw: Raw): ContactGroupInviteRow => ({
+  inviteId: String(raw.invite_id),
+  accountId: String(raw.account_id),
+  contactId: String(raw.contact_id),
+  direction: raw.direction === "out" ? "out" : "in",
+  kind: raw.kind === "dm" ? "dm" : "group",
+  groupId: String(raw.group_id),
+  groupName: String(raw.group_name),
+  invitationId: String(raw.invitation_id),
+  invitationCode: raw.invitation_code === null ? null : String(raw.invitation_code),
+  note: raw.note === null ? null : String(raw.note),
+  state: String(raw.state) as ContactGroupInviteState,
+  deliveryPending: Number(raw.delivery_pending) === 1,
+  createdAt: Number(raw.created_at),
+  updatedAt: Number(raw.updated_at),
+  expiresAt: Number(raw.expires_at),
+});
+
+export type ContactPatch = Partial<Pick<ContactRow, "state" | "peerDisplayName" | "peerOrigin" | "peerCertPin" | "peerRelayUrl" | "peerRelayCertPin" | "peerContactId" | "endedBy" | "noticePending" | "dmGroupId">>;
 
 const COLUMN: Record<keyof ContactPatch, string> = {
-  state: "state", peerDisplayName: "peer_display_name", peerOrigin: "peer_origin", peerCertPin: "peer_cert_pin", peerContactId: "peer_contact_id", endedBy: "ended_by", noticePending: "notice_pending",
+  state: "state", peerDisplayName: "peer_display_name", peerOrigin: "peer_origin", peerCertPin: "peer_cert_pin",
+  peerRelayUrl: "peer_relay_url", peerRelayCertPin: "peer_relay_cert_pin",
+  peerContactId: "peer_contact_id", endedBy: "ended_by", noticePending: "notice_pending", dmGroupId: "dm_group_id",
 };
+
+export const utcDayKey = (nowMs: number): string => new Date(nowMs).toISOString().slice(0, 10);
 
 export class ContactStore {
   readonly #db: Database;
@@ -91,6 +163,10 @@ export class ContactStore {
     this.#db = db;
     this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     this.#db.exec(SCHEMA);
+    // Additive columns for C3 relay and 1:1 DM tracking on existing databases.
+    try { this.#db.exec("ALTER TABLE contacts ADD COLUMN peer_relay_url TEXT"); } catch { /* exists */ }
+    try { this.#db.exec("ALTER TABLE contacts ADD COLUMN peer_relay_cert_pin TEXT"); } catch { /* exists */ }
+    try { this.#db.exec("ALTER TABLE contacts ADD COLUMN dm_group_id TEXT"); } catch { /* exists */ }
   }
 
   static open(file: string): ContactStore {
@@ -135,11 +211,11 @@ export class ContactStore {
 
   // ---- contacts ------------------------------------------------------------------------------------------------------------
 
-  insertContact(row: Omit<ContactRow, "revision">): void {
+  insertContact(row: Omit<ContactRow, "revision" | "peerRelayUrl" | "peerRelayCertPin" | "dmGroupId"> & { peerRelayUrl?: string | null; peerRelayCertPin?: string | null; dmGroupId?: string | null }): void {
     this.#db.query(`INSERT INTO contacts(contact_id, account_id, direction, state, peer_engine_id, peer_public_key, peer_account_id, peer_display_name, peer_origin, peer_cert_pin,
-        peer_contact_id, invite_id, note, ended_by, notice_pending, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`)
+        peer_relay_url, peer_relay_cert_pin, peer_contact_id, invite_id, note, ended_by, notice_pending, dm_group_id, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`)
       .run(row.contactId, row.accountId, row.direction, row.state, row.peerEngineId, row.peerPublicKey, row.peerAccountId, row.peerDisplayName, row.peerOrigin, row.peerCertPin,
-        row.peerContactId, row.inviteId, row.note, row.endedBy, row.noticePending, row.createdAt, row.updatedAt);
+        row.peerRelayUrl ?? null, row.peerRelayCertPin ?? null, row.peerContactId, row.inviteId, row.note, row.endedBy, row.noticePending, row.dmGroupId ?? null, row.createdAt, row.updatedAt);
   }
 
   contact(contactId: string): ContactRow | null {
@@ -157,6 +233,10 @@ export class ContactStore {
   /** Every row of the account, newest change first (ended ones included, so a person can see that a contact ended). */
   contactsOf(accountId: string): ContactRow[] {
     return (this.#db.query("SELECT * FROM contacts WHERE account_id = ? ORDER BY updated_at DESC, contact_id LIMIT 1000").all(accountId) as Raw[]).map(contactOf);
+  }
+
+  activeContacts(): ContactRow[] {
+    return (this.#db.query("SELECT * FROM contacts WHERE state = 'active' ORDER BY updated_at DESC LIMIT 500").all() as Raw[]).map(contactOf);
   }
 
   count(accountId: string, states: readonly ContactState[]): number {
@@ -188,6 +268,83 @@ export class ContactStore {
   /** Drops a row that never reached the other engine (a request that could not be delivered leaves nothing behind). */
   deleteContact(contactId: string): void {
     this.#db.query("DELETE FROM contacts WHERE contact_id = ?").run(contactId);
+  }
+
+  // ---- C2: per-contact grants & daily usage --------------------------------------------------------------------------------
+
+  grants(contactId: string): ContactGrantRow {
+    const raw = this.#db.query("SELECT * FROM contact_grants WHERE contact_id = ?").get(contactId) as Raw | null;
+    if (raw === null) return { contactId, allowGroupInvites: true, agents: [], updatedAt: 0 };
+    let agents: StoredAgentGrant[] = [];
+    try {
+      const parsed = JSON.parse(String(raw.agents_json));
+      if (Array.isArray(parsed)) {
+        agents = parsed.filter((item): item is StoredAgentGrant =>
+          typeof item === "object" && item !== null && typeof item.ownerAccountId === "string" && typeof item.agentId === "string"
+          && (item.dailyRuns === null || (typeof item.dailyRuns === "number" && Number.isInteger(item.dailyRuns) && item.dailyRuns > 0)),
+        );
+      }
+    } catch { agents = []; }
+    return { contactId, allowGroupInvites: Number(raw.allow_group_invites) !== 0, agents, updatedAt: Number(raw.updated_at) };
+  }
+
+  putGrants(row: ContactGrantRow): void {
+    this.#db.query("INSERT INTO contact_grants(contact_id, allow_group_invites, agents_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(contact_id) DO UPDATE SET allow_group_invites=excluded.allow_group_invites, agents_json=excluded.agents_json, updated_at=excluded.updated_at")
+      .run(row.contactId, row.allowGroupInvites ? 1 : 0, JSON.stringify(row.agents), row.updatedAt);
+  }
+
+  usageToday(contactId: string, ownerAccountId: string, agentId: string, day: string): number {
+    const raw = this.#db.query("SELECT runs FROM contact_agent_usage WHERE contact_id = ? AND owner_account_id = ? AND agent_id = ? AND day = ?")
+      .get(contactId, ownerAccountId, agentId, day) as Raw | null;
+    return raw === null ? 0 : Number(raw.runs);
+  }
+
+  bumpUsage(contactId: string, ownerAccountId: string, agentId: string, day: string): number {
+    this.#db.query("INSERT INTO contact_agent_usage(contact_id, owner_account_id, agent_id, day, runs) VALUES (?, ?, ?, ?, 1) ON CONFLICT(contact_id, owner_account_id, agent_id, day) DO UPDATE SET runs = runs + 1")
+      .run(contactId, ownerAccountId, agentId, day);
+    return this.usageToday(contactId, ownerAccountId, agentId, day);
+  }
+
+  // ---- DM & C4: group invitations over the contact link --------------------------------------------------------------------
+
+  insertGroupInvite(row: ContactGroupInviteRow): void {
+    this.#db.query(`INSERT OR REPLACE INTO contact_group_invites(invite_id, account_id, contact_id, direction, kind, group_id, group_name, invitation_id, invitation_code, note, state, delivery_pending, created_at, updated_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(row.inviteId, row.accountId, row.contactId, row.direction, row.kind, row.groupId, row.groupName, row.invitationId, row.invitationCode, row.note, row.state, row.deliveryPending ? 1 : 0, row.createdAt, row.updatedAt, row.expiresAt);
+  }
+
+  groupInvite(inviteId: string): ContactGroupInviteRow | null {
+    const raw = this.#db.query("SELECT * FROM contact_group_invites WHERE invite_id = ?").get(inviteId) as Raw | null;
+    return raw === null ? null : groupInviteOf(raw);
+  }
+
+  groupInvitesOf(accountId: string): ContactGroupInviteRow[] {
+    return (this.#db.query("SELECT * FROM contact_group_invites WHERE account_id = ? ORDER BY updated_at DESC LIMIT 200").all(accountId) as Raw[]).map(groupInviteOf);
+  }
+
+  pendingGroupInvitesForContact(contactId: string, direction: "in" | "out", now: number): ContactGroupInviteRow[] {
+    return (this.#db.query("SELECT * FROM contact_group_invites WHERE contact_id = ? AND direction = ? AND state = 'pending' AND expires_at >= ? ORDER BY created_at ASC LIMIT 50")
+      .all(contactId, direction, now) as Raw[]).map(groupInviteOf);
+  }
+
+  pendingDeliveryGroupInvites(now: number): ContactGroupInviteRow[] {
+    return (this.#db.query("SELECT * FROM contact_group_invites WHERE direction = 'out' AND state = 'pending' AND delivery_pending = 1 AND expires_at >= ? ORDER BY updated_at ASC LIMIT 100")
+      .all(now) as Raw[]).map(groupInviteOf);
+  }
+
+  setGroupInviteState(inviteId: string, state: ContactGroupInviteState, now: number, options?: { clearCode?: boolean; deliveryPending?: boolean }): ContactGroupInviteRow | null {
+    const clearCode = options?.clearCode === true;
+    const delivery = options?.deliveryPending === undefined ? undefined : (options.deliveryPending ? 1 : 0);
+    if (clearCode && delivery !== undefined) {
+      this.#db.query("UPDATE contact_group_invites SET state = ?, invitation_code = NULL, delivery_pending = ?, updated_at = ? WHERE invite_id = ?").run(state, delivery, now, inviteId);
+    } else if (clearCode) {
+      this.#db.query("UPDATE contact_group_invites SET state = ?, invitation_code = NULL, updated_at = ? WHERE invite_id = ?").run(state, now, inviteId);
+    } else if (delivery !== undefined) {
+      this.#db.query("UPDATE contact_group_invites SET state = ?, delivery_pending = ?, updated_at = ? WHERE invite_id = ?").run(state, delivery, now, inviteId);
+    } else {
+      this.#db.query("UPDATE contact_group_invites SET state = ?, updated_at = ? WHERE invite_id = ?").run(state, now, inviteId);
+    }
+    return this.groupInvite(inviteId);
   }
 
   // ---- replay protection ---------------------------------------------------------------------------------------------------

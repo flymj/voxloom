@@ -83,7 +83,7 @@ import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkSer
 import type { ExecutorModelSync } from "../executor/model-sync.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver, personalAgentView } from "../accounts/personal-tools/agents.ts";
-import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary, type AgentPeerCard } from "../accounts/agent-capability.ts";
+import { CAPABILITY_MISSING_TEXT, peerCardOf, publicCapabilitySummary, type AgentPeerCard } from "../accounts/agent-capability.ts";
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import type { CallableAgent } from "../accounts/personal-tools/agent-calls.ts";
 import { delegatedCallableAgents } from "../accounts/personal-tools/delegated-callables.ts";
@@ -218,6 +218,7 @@ import { createGroupLinkHandler } from "../groups/link-server.ts";
 import { createContactLinkHandler } from "../contacts/link-server.ts";
 import { ContactService } from "../contacts/service.ts";
 import { ContactStore } from "../contacts/store.ts";
+import { P2pTransport, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
 import type { GroupGoneProbe } from "../memory/group-way-down.ts";
@@ -746,6 +747,8 @@ export async function startAdminConsole(options: {
   memoryUpkeep?: true | MemoryUpkeepSeams;
   a2aIngress?: PersonalA2aIngress & { ownerId: string };
   sshA2aIngress?: PersonalA2aIngress & { ownerId: string };
+  /** C3: optional self-hosted P2P relay configuration (defaults to VOXLOOM_P2P_RELAY_URL env). */
+  p2pRelay?: P2pRelayConfig;
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
   dwsGateHostEnv?: Readonly<Record<string, string | undefined>>;
@@ -2501,6 +2504,9 @@ export async function startAdminConsole(options: {
       // Group chat (G1): one durable log store beside the registry; Agents answer through the same personal task path as `POST /runs`.
       const groupAgents = { list: (id: string) => agentResolver!.list(id), get: (id: string, ref: AgentRef) => agentResolver!.get(id, ref) };
       const engineIdentity = loadEngineIdentity(join(options.paths.root, "control", "instance-key"));
+      const relayConfig = options.p2pRelay ?? p2pRelayConfigFromEnv(process.env);
+      const p2p = new P2pTransport({ identity: engineIdentity, ...(relayConfig === undefined ? {} : { relay: relayConfig }) });
+      const engineRelayLink = p2p.relayLink();
       let engineLink: { origin: string; certPin?: string } | undefined;
       if (options.sshA2aIngress !== undefined) {
         try { engineLink = { origin: options.sshA2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.sshA2aIngress.tls.cert).raw) }; } catch { engineLink = { origin: options.sshA2aIngress.origin }; }
@@ -2513,7 +2519,20 @@ export async function startAdminConsole(options: {
       const linkCredentials = CredentialStore.open(options.paths.credentialsFile);
       const groups = new GroupService({
         store: GroupStore.open(join(options.paths.root, "groups", "groups.db"), { signer: eventSignerOf(engineIdentity) }),
-        engine: { identity: engineIdentity, ...(engineLink === undefined ? {} : { link: engineLink }), ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
+        engine: {
+          identity: engineIdentity,
+          ...(engineLink === undefined ? {} : { link: engineLink }),
+          ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
+          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+        },
+        transport: link => p2p.fetchFor({
+          engineId: link.homeEngineId,
+          publicKey: link.homePublicKey,
+          origin: link.homeOrigin,
+          certPin: link.homeCertPin,
+          ...(link.homeRelayUrl ? { relayUrl: link.homeRelayUrl } : {}),
+          ...(link.homeRelayCertPin ? { relayCertPin: link.homeRelayCertPin } : {}),
+        }),
         secrets: { get: id => linkCredentials.getGroupLinkToken(id), put: (id, token) => { linkCredentials.putGroupLinkToken(id, token); }, delete: id => linkCredentials.deleteGroupLinkToken(id) },
         directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
         turns: createGroupTurnPort({ service, agents: groupAgents }),
@@ -2533,17 +2552,63 @@ export async function startAdminConsole(options: {
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
       groupLinkHandler = createGroupLinkHandler(groups);
-      // Contacts (C1, Flybots design 2026-12-10-p2p-contacts.md): people on other engines, reached on the same public A2A listener as group invitations.
+      // Contacts (C1–C4, Flybots design 2026-12-10-p2p-contacts.md): pairing, 1-click DM, C2 grants & A2A, C3 relay, C4 group invites.
       const contactStore = ContactStore.open(join(options.paths.root, "contacts", "contacts.db"));
+      const describeLocalAgent = (view: import("../accounts/personal-tools/http-contract.ts").PersonalAgentView) => {
+        const peer = peerCardOf({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, name: view.name, serviceProfile: view.serviceProfile }, { ownerDisplayName: "", viewer: "other" });
+        return { ownerAccountId: view.ownerAccountId, agentId: view.agentId, name: view.name, description: publicCapabilitySummary(peer), view };
+      };
       const contacts = new ContactService({
         store: contactStore,
-        engine: { identity: engineIdentity, ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
+        engine: {
+          identity: engineIdentity,
+          ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
+          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+        },
+        transport: peer => p2p.fetchFor(peer),
         directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
+        groups: {
+          hasLiveGroup: (accountId, groupId) => {
+            const link = groups.store().link(groupId);
+            if (link !== null) return link.localAccountId === accountId && link.closedReason === undefined;
+            try { return groups.get(accountId, groupId) !== null; } catch { return false; }
+          },
+          groupName: (accountId, groupId) => { try { return groups.get(accountId, groupId).name; } catch { return null; } },
+          createDmGroup: (accountId, name) => ({ groupId: groups.create(accountId, { name, agents: [], history: "all" }).groupId }),
+          createInvitation: (accountId, groupId, input) => groups.createInvitation(accountId, groupId, input),
+          revokeInvitation: (accountId, groupId, invitationId) => { groups.revokeInvitation(accountId, groupId, invitationId); },
+          acceptInvitation: async (accountId, input) => {
+            const joined = await groups.acceptInvitation(accountId, input);
+            return { groupId: joined.groupId, joinSeq: joined.joinSeq, history: joined.history };
+          },
+          declineInvitation: async (accountId, input) => await groups.declineInvitation(accountId, input),
+        },
+        ...(accountContext.a2a === undefined ? {} : {
+          agents: {
+            listOwnedLocal: accountId => (agentResolver?.list(accountId) ?? [])
+              .filter(view => view.ownerAccountId === accountId && view.kind === "local")
+              .map(describeLocalAgent),
+            getOwnedLocal: (accountId, agentId) => {
+              const view = agentResolver?.get(accountId, { ownerAccountId: accountId, agentId }) ?? null;
+              if (view === null || view.ownerAccountId !== accountId || view.kind !== "local") return null;
+              return describeLocalAgent(view);
+            },
+            contactCardOf: (ownerAccountId, view, interfaceUrl) => accountContext.a2a!.contactCardOf(ownerAccountId, view, interfaceUrl),
+            handleContactRpc: async (request, input) => await accountContext.a2a!.handleContactRpc(request, input),
+          },
+        }),
         publish: (accountId, contactId) => agentEvents.publish(accountId, { type: "contact.changed", contactId }),
       });
+      // L0 inbox caller labels also resolve C2 contact-link callers (`contact:<contactId>` -> peer display name).
+      service.setA2aInviteLabelResolver((userId, tokenId) => {
+        if (tokenId.startsWith("contact:")) return contacts.labelForContact(userId, tokenId.slice("contact:".length));
+        return registry.accounts().getA2aInviteMetadata(userId, tokenId)?.label ?? null;
+      });
       contacts.start();
-      stopAgentEvents.push(() => { contacts.close(); contactStore.close(); });
       contactLinkHandler = createContactLinkHandler(contacts);
+      p2p.setHandler(async request => (await groupLinkHandler?.(request)) ?? (await contactLinkHandler?.(request)) ?? null);
+      p2p.start();
+      stopAgentEvents.push(() => { p2p.close(); contacts.close(); contactStore.close(); });
       const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
       const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;
       const activeTwinHost = twinHost;
@@ -2694,7 +2759,13 @@ export async function startAdminConsole(options: {
             wakeByToken: (token, payload) => watchHost!.wakeByToken(token, payload),
           },
         }),
-        engine: { info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint }, ...(engineLink === undefined ? {} : { link: engineLink }), ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
+        engine: {
+          info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint },
+          ...(engineLink === undefined ? {} : { link: engineLink }),
+          ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
+          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+          relayStatus: () => p2p.status(),
+        },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),
