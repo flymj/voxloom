@@ -15,6 +15,10 @@ test("guard closures explain the stop without offering to reopen the same exhaus
     expect(text).not.toContain("回“继续”");
     expect(text).toContain("查看执行轨迹");
   }
+  const unconfirmed = failureText("termination_goal_unconfirmed", "abcd1234");
+  expect(unconfirmed).toContain("草稿");
+  expect(unconfirmed).toContain("回“继续”");
+  expect(unconfirmed).toContain("（termination_goal_unconfirmed）");
 });
 
 test("multi-user gate reasons have fixed honest texts ending with the code and the contact line", () => {

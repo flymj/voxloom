@@ -425,7 +425,7 @@ test("a Runtime wait the flow cannot answer ends the task as failed instead of l
   await expect(service.replyTask(A, id, view.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
 });
 
-for (const reason of ["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence"]) {
+for (const reason of ["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence", "termination_goal_unconfirmed"]) {
   test(`guard partial keeps failed status and durable owner-only final body: ${reason}`, async () => {
     const f = await fixture({ call: null, settlement: { status: "partial", reason, text: "Verified evidence; requested change remains incomplete." } });
     const created = await f.service.createTask(A, f.input());
@@ -433,6 +433,8 @@ for (const reason of ["no_effective_progress", "run_work_budget_exhausted", "for
     const done = await f.until(id, view => view.status === "failed");
     expect(done.result).toBeNull();
     expect(await f.service.channelTaskOutcome(A, id)).toMatchObject({ status: "failed", resultText: "Verified evidence; requested change remains incomplete." });
+    expect(f.service.partialFinalBodyOf(A, id)?.text).toBe("Verified evidence; requested change remains incomplete.");
+    expect(f.service.partialFinalBodyOf(B, id)).toBeNull();
     await expect(f.service.channelTaskOutcome(B, id)).rejects.toBeDefined();
     const terminal = f.service.runEventLog.terminal(id)?.event;
     expect(terminal).toMatchObject({ kind: "terminal", code: "failed", reasonCode: reason, resultOutputId: "result" });
@@ -442,6 +444,7 @@ for (const reason of ["no_effective_progress", "run_work_budget_exhausted", "for
       execution: { paths: f.paths, inProcessForTests: { runtime: async () => f.host }, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) } });
     cleanups.push(() => restarted.close());
     expect(await restarted.channelTaskOutcome(A, id)).toMatchObject({ status: "failed", resultText: "Verified evidence; requested change remains incomplete." });
+    expect(restarted.partialFinalBodyOf(A, id)?.text).toBe("Verified evidence; requested change remains incomplete.");
     expect((await restarted.task(A, id)).result).toBeNull();
   });
 }
@@ -493,4 +496,79 @@ test("a model-side fatal keeps the answer already produced and states the model 
     expect(outcome.modelFailureLine).toContain("502");
     expect(service.runEventLog.terminal(id)?.event).toMatchObject({ kind: "terminal", code: "failed", resultOutputId: "result" });
   } finally { gate.resolve(); }
+}, 60_000);
+
+test("immediate follow-up after a failed/partial turn receives prior failure context (reason, original ask, saved draft) and drops it after recovery", async () => {
+  const f = await fixture({ call: null });
+  const observedInstructions: string[][] = [];
+  let turnNumber = 0;
+  const runtime = {
+    run: async (input: { correlationId: string; instructions: string[] }, options?: { onEvent?: (event: Record<string, unknown>) => void }) => {
+      turnNumber += 1;
+      observedInstructions.push([...input.instructions]);
+      if (turnNumber === 1) {
+        options?.onEvent?.({
+          type: "run.partial",
+          sequence: 1,
+          occurred_at: Date.now() / 1000,
+          data: { reason: "termination_goal_unconfirmed" },
+        });
+        return {
+          correlationId: input.correlationId,
+          runtimeSessionId: "s-conv",
+          runtimeRunId: "run-turn-1",
+          status: "partial" as const,
+          resultText: "完整草稿已保存至工作区：`.voxloom/saved-outputs/partial-run-turn-1.md`（共 2375 字）。待核实：UnifiedKV baseline。",
+          errorText: "",
+        };
+      }
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "s-conv",
+        runtimeRunId: `run-turn-${turnNumber}`,
+        status: "completed" as const,
+        resultText: "已基于草稿补完核实。",
+        errorText: "",
+      };
+    },
+    runStatus: async (id: string) => (id === "run-turn-1" ? "partial" : "completed"),
+    cancelCodingTask: async () => {},
+  };
+  const service = new PersonalToolsService({
+    platformRoot: f.root,
+    isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get"] }),
+    execution: {
+      paths: f.paths,
+      inProcessForTests: { runtime: async () => runtime },
+      driver: f.driver,
+      loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId),
+    },
+  });
+  cleanups.push(() => service.close());
+
+  const conv = "conv-retry-context";
+  const first = await service.createTask(A, { ...f.input(), idempotencyKey: "k-turn-1", input: "请复核论文里的 SandWeaver 和 OPD 算例" }, "mcp", { conversation: conv });
+  for (let i = 0; i < 400 && (await service.task(A, first.request.requestId)).status !== "failed"; i += 1) await Bun.sleep(25);
+  expect((await service.task(A, first.request.requestId)).status).toBe("failed");
+
+  const second = await service.createTask(A, { ...f.input(), idempotencyKey: "k-turn-2", input: "为什么被终止了？请继续补完" }, "mcp", { conversation: conv });
+  for (let i = 0; i < 400 && (await service.task(A, second.request.requestId)).status !== "completed"; i += 1) await Bun.sleep(25);
+  expect((await service.task(A, second.request.requestId)).status).toBe("completed");
+
+  const third = await service.createTask(A, { ...f.input(), idempotencyKey: "k-turn-3", input: "顺便总结一下" }, "mcp", { conversation: conv });
+  for (let i = 0; i < 400 && (await service.task(A, third.request.requestId)).status !== "completed"; i += 1) await Bun.sleep(25);
+  expect((await service.task(A, third.request.requestId)).status).toBe("completed");
+
+  expect(observedInstructions).toHaveLength(3);
+  // Turn 1 had no prior failed turn.
+  expect(observedInstructions[0]!.join("\n")).not.toContain("PRIOR_FAILED_OR_INTERRUPTED_TURNS");
+  // Turn 2 (immediate follow-up after failed turn) gets full prior failure context!
+  const turn2Ctx = observedInstructions[1]!.join("\n");
+  expect(turn2Ctx).toContain("PRIOR_FAILED_OR_INTERRUPTED_TURNS");
+  expect(turn2Ctx).toContain("termination_goal_unconfirmed");
+  expect(turn2Ctx).toContain("SandWeaver 和 OPD 算例");
+  expect(turn2Ctx).toContain(".voxloom/saved-outputs/partial-run-turn-1.md");
+  // Turn 3 (after Turn 2 completed) does not carry stale prior failure context.
+  expect(observedInstructions[2]!.join("\n")).not.toContain("PRIOR_FAILED_OR_INTERRUPTED_TURNS");
 }, 60_000);

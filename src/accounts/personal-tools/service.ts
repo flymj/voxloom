@@ -138,6 +138,7 @@ import { PARK_TTL_HOURS, PARK_TTL_MS, freezeContinuationInput, parkExpiry, thawC
 import { ParentEventSink } from "./run-events/parent-sink.ts";
 import { RunEventProducer } from "./run-events/producer.ts";
 import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
+import { formatPriorFailureContext, summarizeOversizedResult, type PriorFailedTurnItem } from "../../runtime/run-text-fallback.ts";
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
 import type { QuestionEventInteraction, UserRunEvent } from "./run-events/model.ts";
 import { PRODUCTION_PERSONAL_ACTION_IDS, defaultPersonalTaskPolicy, generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
@@ -413,7 +414,14 @@ interface ChangeSettled {
 }
 // Runtime-authored guard reasons only: a failed task may carry bounded evidence,
 // while ordinary failures and completion-gate rejections never publish a body.
-const PARTIAL_FINAL_REASONS = new Set(["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence"]);
+const PARTIAL_FINAL_REASONS = new Set([
+  "no_effective_progress",
+  "run_work_budget_exhausted",
+  "forced_final_synthesis_missing_evidence",
+  "termination_goal_unconfirmed",
+  "completion_repair_budget_exhausted",
+  "repeated_completion_rejection",
+]);
 /**
  * Task-contract files a creating conversation may have produced. Creating a schedule copies whichever exist into the
  * schedule's own workspace, so a scheduled run reads the same spec instead of falling back to "spec missing".
@@ -903,7 +911,8 @@ function safeQuestion(text: string): string | null {
 /** The owner-visible final result, with the larger result cap. Null when nothing is left. */
 function safeResult(text: string): string | null {
   const cleaned = cleanVisibleText(text);
-  const bounded = Array.from(cleaned).slice(0, RESULT_TEXT_MAX).join("");
+  if (cleaned === "") return null;
+  const bounded = summarizeOversizedResult(cleaned, RESULT_TEXT_MAX);
   return bounded === "" ? null : bounded;
 }
 
@@ -4172,6 +4181,19 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#runEventLog.finalBody(taskId);
   }
 
+  /** Owner-only partial final summary for an authoritative guard-stopped failed task (Agent API history persistence). */
+  partialFinalBodyOf(userId: string, taskId: string): { text: string; at: number } | null {
+    try {
+      const stored = guarded(() => this.#store.readRequest(userId, taskId));
+      const body = this.#partialFinalBody(taskId, "failed");
+      const text = body === null ? null : safeResult(body);
+      if (text === null) return null;
+      return { text, at: this.#runEventLog.terminal(taskId)?.at ?? stored.createdAt };
+    } catch {
+      return null;
+    }
+  }
+
   /** The text a run already produced when a model-side failure ended it, so the person keeps the work that exists. */
   #salvagedFinalBody(tracked: Tracked): string | null {
     if (tracked.modelFailures.line() === null) return null;
@@ -4514,6 +4536,7 @@ export class PersonalToolsService implements PersonalHttpService {
         "本群 host_skills.install 默认安装到当前群共享 Skill 的来源账号技能库，不修改本 Agent；多来源账号时须在 Console 指定。新技能下条消息起生效，子集授权外的技能须在 Console 共享。host_skills.enable 不用于账号库。"] };
       if (delegation === null && tracked.dryRun !== true) input = this.#withPersonalMemory(tracked, ids, userId, request, message, input);
       if (delegation === null && tracked.dryRun !== true) input = this.#withA2aInboxBriefing(tracked, ids, userId, request, input);
+      if (delegation === null && tracked.dryRun !== true) input = this.#withPriorFailureContext(tracked, ids, userId, request, input);
       if (tracked.dryRun === true) {
         input = {
           ...input,
@@ -5222,13 +5245,21 @@ export class PersonalToolsService implements PersonalHttpService {
         final = "cancelled"; reason = "reply_interrupted";
       }
       if (status === "partial" && result.status === "partial" && PARTIAL_FINAL_REASONS.has(tracked.diagnosticReason ?? "")) {
-        try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
+        try { tracked.finalBody = safeFinalBody(result.resultText); }
+        catch {
+          this.#lostEvents(tracked);
+          tracked.finalBody = safeResult(result.resultText);
+        }
       }
       if (final === "completed") {
         const text = safeResult(result.resultText);
         tracked.result = text === null ? null : { text, completedAt: Date.now() };
         if (text !== null) this.#learnPersonalMemory(tracked, text);
-        try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
+        try { tracked.finalBody = safeFinalBody(result.resultText); }
+        catch {
+          this.#lostEvents(tracked);
+          tracked.finalBody = text;
+        }
         this.#settleSilentSchedule(tracked, text);
       }
     } catch (error) {
@@ -5468,6 +5499,66 @@ export class PersonalToolsService implements PersonalHttpService {
       return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
     } catch (error) {
       this.#noteFailure(ids, "a2a.inbox.error", "读取外部 A2A 动态失败，本次运行忽略", error, "warn");
+      return input;
+    }
+  }
+
+  /**
+   * When the immediately preceding turn(s) in an interactive conversation failed or were cancelled, attaches a bounded
+   * untrusted-data suffix block so an immediate "retry" / "continue" / "why did it fail?" turn never loses the prior
+   * request, stop reason, or saved partial draft path — even if the failed turn never reached Runtime or the session rotated.
+   */
+  #withPriorFailureContext(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest, input: GenericRunInput): GenericRunInput {
+    if (this.#rehearsal || tracked.dryRun === true || tracked.managedCloudChild === true) return input;
+    if (tracked.authority.requester.kind !== "account") return input;
+    if (request.source.groupChat !== undefined) return input;
+    if (request.source.provider === "routine" || request.source.schedule !== undefined || request.source.watch !== undefined) return input;
+    if (this.wakeOfRequest(userId, request.source) !== null) return input;
+    const conversationId = apiConversationOf(request.source, userId);
+    if (conversationId === null) return input;
+    try {
+      const priorRequests = this.apiConversationRequests(userId, 6, conversationId)
+        .filter((req) => req.requestId !== request.requestId && req.createdAt <= request.createdAt);
+      const consecutiveFailed: PriorFailedTurnItem[] = [];
+      for (const prev of priorRequests) {
+        if (consecutiveFailed.length >= 2) break;
+        const status = this.#status(userId, prev, this.#store.listApprovals(userId, prev.requestId, 10));
+        if (status === "completed") break;
+        if (status !== "failed" && status !== "cancelled") continue;
+        const terminalEvent = this.#runEventLog.terminal(prev.requestId)?.event;
+        const reasonCode = (terminalEvent?.kind === "terminal" && typeof terminalEvent.reasonCode === "string" ? terminalEvent.reasonCode : null)
+          ?? this.#terminalReason(prev.requestId)
+          ?? null;
+        const modelFailureLine = terminalEvent?.kind === "terminal" && typeof terminalEvent.modelFailureLine === "string"
+          ? terminalEvent.modelFailureLine
+          : null;
+        const rawInput = this.#store.readRequestInput(userId, prev.requestId) ?? "";
+        const userInput = stripRenderedContext(rawInput).trim() || rawInput.trim();
+        const partialSummary = status === "failed" ? this.#partialFinalBody(prev.requestId, "failed") : null;
+        consecutiveFailed.unshift({
+          taskId: prev.requestId,
+          status,
+          reasonCode,
+          modelFailureLine,
+          userInput,
+          partialSummary,
+        });
+      }
+      const text = formatPriorFailureContext(consecutiveFailed);
+      if (text === null) return input;
+      this.#note(ids, "conversation.prior_failure_context", "已附带上一轮未完成或失败的上下文", {
+        count: consecutiveFailed.length,
+        task_ids: consecutiveFailed.map((item) => item.taskId),
+        reasons: consecutiveFailed.map((item) => item.reasonCode ?? item.status),
+      });
+      const instructionBlocks = orderInstructionBlocks([
+        ...(input.instructionBlocks !== undefined && input.instructionBlocks.length > 0
+          ? input.instructionBlocks
+          : input.instructions.map((line, index) => ({ name: `instruction_${index}`, text: line, stability: "prefix" as const }))),
+        { name: "prior_failed_turns", text, stability: "suffix" as const },
+      ]);
+      return { ...input, instructionBlocks, instructions: instructionBlocks.map((block) => block.text) };
+    } catch {
       return input;
     }
   }
