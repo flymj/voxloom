@@ -111,9 +111,9 @@ export function removeSeededTenant(platformPaths: VoxLoomPaths, accountId: strin
   } catch { return "kept"; }
 }
 
-export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; gitHosts?: readonly string[]; webAccessDefault?: "1" | "0"; hostEnv?: boolean }): Record<string, string> {
+export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; gitHosts?: readonly string[]; webAccessDefault?: "1" | "0"; hostEnv?: boolean }, sourceEnv: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> {
   const environment: Record<string, string> = {};
-  const personalHostEnv = options?.hostEnv === true && !accountSandboxEnabled();
+  const personalHostEnv = options?.hostEnv === true && !accountSandboxEnabled(sourceEnv);
   const inherited = [
     "PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
     "VOXLOOM_A1_HTTP_PROXY", "VOXLOOM_DWS_HTTP_PROXY", "VOXLOOM_GITHUB_HTTP_PROXY", "VOXLOOM_WEB_HTTP_PROXY",
@@ -124,10 +124,10 @@ export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: 
     ] : []),
   ];
   for (const key of inherited) {
-    const value = process.env[key];
+    const value = sourceEnv[key];
     if (value !== undefined) environment[key] = value;
   }
-  const hostHome = personalHostEnv ? (process.env.HOME?.trim() || undefined) : undefined;
+  const hostHome = personalHostEnv ? (sourceEnv.HOME?.trim() || undefined) : undefined;
   return {
     ...environment,
     ...accountIntegrationEnvironment(layout.root),

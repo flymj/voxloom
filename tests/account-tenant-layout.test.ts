@@ -40,11 +40,11 @@ test('account worker carries explicit outbound proxy settings', () => {
     VOXLOOM_GITHUB_HTTP_PROXY: 'http://github-proxy.example:3128',
     VOXLOOM_WEB_HTTP_PROXY: 'http://web-proxy.example:3128',
   };
-  withEnvironment({ ...proxySettings, HTTPS_PROXY: 'http://ambient.example:1' }, () => {
-    const environment = accountWorkerEnvironment(prepareAccountTenant(paths, FIRST));
-    expect(environment).toMatchObject(proxySettings);
-    expect(environment.HTTPS_PROXY).toBeUndefined();
+  const environment = accountWorkerEnvironment(prepareAccountTenant(paths, FIRST), undefined, {
+    ...proxySettings, HTTPS_PROXY: 'http://ambient.example:1',
   });
+  expect(environment).toMatchObject(proxySettings);
+  expect(environment.HTTPS_PROXY).toBeUndefined();
 });
 
 afterEach(() => {
