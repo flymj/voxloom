@@ -67,6 +67,8 @@ test("cookie issuance creates a 14-day chat token and only persists its digest a
     last_used_at: null,
     revoked: 0,
     revoked_at: null,
+    label: null,
+    wake_on_inbound: 0,
   }]);
   expect(JSON.stringify(records)).not.toContain(issued.token);
   expect(store.getSession(issued.token)).toBeNull();
