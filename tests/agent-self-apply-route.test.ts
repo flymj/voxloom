@@ -131,10 +131,16 @@ test("an effort the Agent's model does not offer is refused with its offered lev
   const ack = (blocked.body.items as Array<{ key: string; tier: string }>).filter(item => item.tier === "confirm").map(item => item.key);
   const moved = await call("POST", url, { expectedRevision: model.body.revision, patch: { modelId: "fixture:b" }, acknowledged: ack, actor: ACTOR });
   expect(moved.status).toBe(200); // "low" is one of fixture:b's levels
-  const stillBad = await call("POST", url, { expectedRevision: moved.body.revision, patch: { modelId: "fixture:a" }, acknowledged: ack, actor: ACTOR });
-  expect(stillBad.status).toBe(400); // the stored "low" is not offered by the switch model: reset it in the same call
-  expect(stillBad.body.code).toBe("thinking_effort_unsupported");
-  const reset = await call("POST", url, { expectedRevision: moved.body.revision, patch: { modelId: "fixture:a", thinkingEffort: null }, acknowledged: ack, actor: ACTOR });
+  const explicitBad = await call("POST", url, { expectedRevision: moved.body.revision, patch: { modelId: "fixture:a", thinkingEffort: "low" }, acknowledged: ack, actor: ACTOR });
+  expect(explicitBad.status).toBe(400); // explicitly requesting an unsupported effort on the target model is still refused
+  expect(explicitBad.body.code).toBe("thinking_effort_unsupported");
+  const fallback = await call("POST", url, { expectedRevision: moved.body.revision, patch: { modelId: "fixture:a" }, acknowledged: ack, actor: ACTOR });
+  expect(fallback.status).toBe(200); // switching model alone falls back unsupported stored "low" to "auto"
+  expect(fallback.body.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ field: "modelId", after: "fixture:a" }),
+    expect.objectContaining({ field: "thinkingEffort", after: "auto" }),
+  ]));
+  const reset = await call("POST", url, { expectedRevision: fallback.body.revision, patch: { thinkingEffort: null }, acknowledged: ack, actor: ACTOR });
   expect(reset.status).toBe(200);
-  expect(audit().map(row => row.detail.source)).toEqual(["self", "self", "self"]);
+  expect(audit().map(row => row.detail.source)).toEqual(["self", "self", "self", "self"]);
 });

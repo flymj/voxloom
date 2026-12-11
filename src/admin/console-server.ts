@@ -4039,10 +4039,14 @@ async function routeRequest(
     const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
       .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
     const agentId = decodeURIComponent(agentOwnerApply[1]!);
+    const effortFellBack = await admin.assertAgentPatchThinkingEffort(agentId, patch, provisionsRoot);
     if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
     await admin.refreshKnowledgeEntitlements();
+    const acknowledged = effortFellBack && body.acknowledged.includes("modelId") && !body.acknowledged.includes("thinkingEffort")
+      ? [...body.acknowledged, "thinkingEffort"]
+      : body.acknowledged;
     const result = admin.updateAgentConfirmed({
-      agentId, expectedRevision: body.expectedRevision, patch, acknowledged: body.acknowledged,
+      agentId, expectedRevision: body.expectedRevision, patch, acknowledged,
     });
     return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
   }
@@ -4054,12 +4058,15 @@ async function routeRequest(
     const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
       .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
     const agentId = decodeURIComponent(agentSelfApply[1]!);
-    // An effort the Agent's model does not offer is refused here, as on the Agent API, instead of failing at the next run.
-    await admin.assertAgentPatchThinkingEffort(agentId, patch, provisionsRoot);
+    // Explicit unsupported effort is refused; switching model with an unsupported stored effort falls back to "auto".
+    const effortFellBack = await admin.assertAgentPatchThinkingEffort(agentId, patch, provisionsRoot);
     if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
     await admin.refreshKnowledgeEntitlements();
+    const acknowledged = effortFellBack && body.acknowledged.includes("modelId") && !body.acknowledged.includes("thinkingEffort")
+      ? [...body.acknowledged, "thinkingEffort"]
+      : body.acknowledged;
     const result = admin.applyAgentAssistantPatch({
-      agentId, expectedRevision: body.expectedRevision, patch, acknowledged: body.acknowledged, source: "self", actor: body.actor,
+      agentId, expectedRevision: body.expectedRevision, patch, acknowledged, source: "self", actor: body.actor,
     });
     return jsonResponse(200, { revision: result.agent.revision, items: result.items });
   }
@@ -4082,11 +4089,13 @@ async function routeRequest(
     const patch = Object.fromEntries(
       Object.entries(rawPatch).filter(([, value]) => value !== undefined),
     ) as Partial<AgentCreateInput>;
-    const ack = mcpAckRequired(admin.agent(decodeURIComponent(agentMatch[1]!)).mcpServers, patch.mcpServers, acknowledged);
+    const agentId = decodeURIComponent(agentMatch[1]!);
+    await admin.assertAgentPatchThinkingEffort(agentId, patch, provisionsRoot);
+    const ack = mcpAckRequired(admin.agent(agentId).mcpServers, patch.mcpServers, acknowledged);
     if (ack !== null) return ack;
     await admin.refreshKnowledgeEntitlements();
     return jsonResponse(200, admin.agentView(admin.updateAgent(
-      decodeURIComponent(agentMatch[1]!),
+      agentId,
       expectedRevision,
       patch,
     )));

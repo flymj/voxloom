@@ -24,7 +24,7 @@ function fixture() {
       return { agent: state.def, items };
     },
     // update_agent / create_agent validate the saved thinkingEffort against the model's offer; the fixture model offers any.
-    assertAgentPatchThinkingEffort: async () => {},
+    assertAgentPatchThinkingEffort: async () => false,
     assertThinkingEffortOffered: async () => {},
     setAgentEnabled: (_id: string, enabled: boolean) => ({ ...state.def, enabled }),
   };
