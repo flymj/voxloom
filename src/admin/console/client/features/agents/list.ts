@@ -18,6 +18,7 @@ export function kindText(agent: Pick<AgentDraft, "kind">): string {
 export function createAgentList(filters: ListFilters, actions: {
   title?: string; remove?(agent: AgentRecord): void; create(): void; reload(): void; select(id: string | null): void;
   edit(id: string): void; toggle(agent: AgentRecord): void; assistant(id: string): void;
+  share?(agent: AgentRecord): void;
   /** Active session bindings of an Agent; null while unknown, absent when the audience has none (operator). */
   sessionCount?(agentId: string): number | null;
 }) {
@@ -70,6 +71,7 @@ export function createAgentList(filters: ListFilters, actions: {
     ...(operator ? {} : { rowMenu: (agent: AgentRecord) => [
       { label: "编辑", onClick: () => actions.edit(agent.agentId) },
       { label: "配置助手", onClick: () => actions.assistant(agent.agentId) },
+      ...(actions.share && agent.kind === "local" && agent.enabled ? [{ label: "分享 A2A", onClick: () => actions.share?.(agent), disabled: busy }] : []),
       { label: agent.enabled ? "停用" : "启用", onClick: () => actions.toggle(structuredClone(agent)), disabled: busy },
       ...(actions.remove ? [{ label: "删除", onClick: () => actions.remove?.(structuredClone(agent)), danger: true, disabled: busy || agent.enabled }] : []),
     ] }),
@@ -130,6 +132,11 @@ export function createAgentList(filters: ListFilters, actions: {
     const assist = button("配置助手", () => actions.assistant(agent.agentId));
     const toggle = button(agent.enabled ? "停用 Agent" : "启用 Agent", () => actions.toggle(structuredClone(agent)));
     edit.disabled = busy; assist.disabled = busy; toggle.disabled = busy; buttons.append(edit, assist, toggle);
+    if (actions.share && agent.kind === "local" && agent.enabled) {
+      const share = button("分享 A2A", () => actions.share?.(agent));
+      share.disabled = busy;
+      buttons.append(share);
+    }
     if (actions.remove) {
       const remove = button("删除 Agent", () => actions.remove?.(structuredClone(agent)));
       remove.disabled = busy || agent.enabled; buttons.append(remove);

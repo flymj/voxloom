@@ -44,7 +44,7 @@ interface FixtureOptions {
   /** Executor console options (the model-sync seam only; there is no link configured). */
   executor?: NonNullable<Parameters<typeof startAdminConsole>[0]["executor"]>;
   a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]>;
-  sshA2aIngress?: FixtureOptions["a2aIngress"];
+  sshA2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["sshA2aIngress"]>;
   port?: number;
   codingModels?: Array<Record<string, unknown>>;
   /** The fixture's model declares image input (`image_input`), so a run may carry images. */

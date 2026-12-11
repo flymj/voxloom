@@ -32,10 +32,17 @@ export function personalSshA2aIngress(env: Record<string, string | undefined>): 
   });
 }
 
-export function consoleA2aIngress(env: Record<string, string | undefined>, hostname: string): (PersonalA2aIngress & { ownerId: string }) | undefined {
+/** A TLS listener for a multi-account Console or the existing single-owner mode. */
+export type ConsoleA2aIngress = PersonalA2aIngress & { ownerId?: string };
+
+export function consoleA2aIngress(env: Record<string, string | undefined>, hostname: string): ConsoleA2aIngress | undefined {
   const ingress = personalA2aIngress(env);
   if (ingress === undefined) return undefined;
   const ownerId = env.VOXLOOM_PERSONAL_A2A_OWNER;
+  if (env.VOXLOOM_CONSOLE_A2A_SHARED === "1") {
+    if (ownerId !== undefined) throw new Error("A shared A2A listener cannot specify a single owner.");
+    return ingress;
+  }
   if (hostname !== "127.0.0.1" || ownerId === undefined || ownerId.trim() === "" || ownerId.length > 128) {
     throw new Error("A standalone Console A2A listener requires a loopback Console and an explicit owner account.");
   }
