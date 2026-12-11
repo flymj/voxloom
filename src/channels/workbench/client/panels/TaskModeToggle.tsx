@@ -6,10 +6,12 @@ import { useStore } from "../state/StoreProvider.tsx";
 import { activeAgent, type WorkbenchState } from "../state/store.ts";
 import type { StageAction } from "./stage-action.ts";
 
-/** The owner's private-task switch: not for shared Agents and rooms, not for the operator token (no account to run as), not before the conversation is installed. */
-export function taskModeVisible(state: WorkbenchState): boolean {
-  const agent = activeAgent(state);
-  return agent !== null && !agent.shared && state.auth.mode !== "operator" && state.auth.user !== null && Boolean(agent.installationId);
+/**
+ * The legacy private-task switch is retired from the Workbench UI: signed-in 1:1
+ * Agent conversations always run on the unified ConversationRun backbone.
+ */
+export function taskModeVisible(_state: WorkbenchState): boolean {
+  return false;
 }
 
 /** The header action for the switch, or null where it is not offered. It stays disabled while a change is on its way. */

@@ -2139,6 +2139,8 @@
     ],
     "optionalRowKeys": [
       "capabilities",
+      "contextWindow",
+      "contextWindowSource",
       "reasoning"
     ],
     "responseKeys": [

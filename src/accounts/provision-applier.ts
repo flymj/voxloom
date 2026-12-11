@@ -453,7 +453,13 @@ async function syncProvisionModels(
     const declaredCaps = provision.modelCapabilities?.[modelId];
     const currentVision = typeof currentModel.supports_vision === "boolean" ? currentModel.supports_vision : undefined;
     const currentPdf = typeof currentModel.supports_pdf === "boolean" ? currentModel.supports_pdf : undefined;
-    const capsCurrent = declaredCaps?.imageInput === currentVision && declaredCaps?.pdfInput === currentPdf;
+    const currentLimits = isRecord(currentModel.limits) ? currentModel.limits : {};
+    const currentContextWindow = typeof currentLimits.context === "number" && Number.isSafeInteger(currentLimits.context)
+      ? currentLimits.context
+      : (typeof currentModel.context_window === "number" && Number.isSafeInteger(currentModel.context_window) ? currentModel.context_window : undefined);
+    const capsCurrent = declaredCaps?.imageInput === currentVision
+      && declaredCaps?.pdfInput === currentPdf
+      && declaredCaps?.contextWindow === currentContextWindow;
     if (retainedModel && currentModel.api_format === provision.apiFormat && profileCurrent && capsCurrent) {
       models.add(modelId);
       modelIds[modelId] = runtimeId;
@@ -478,6 +484,8 @@ async function syncProvisionModels(
           : currentVision !== undefined ? { supports_vision: null } : {}),
         ...(declaredCaps?.pdfInput !== undefined ? { supports_pdf: declaredCaps.pdfInput }
           : currentPdf !== undefined ? { supports_pdf: null } : {}),
+        ...(declaredCaps?.contextWindow !== undefined ? { context_window: declaredCaps.contextWindow }
+          : currentContextWindow !== undefined ? { context_window: null } : {}),
         ...(retainedModel && Array.isArray(currentModel.purpose) ? { purpose: currentModel.purpose } : {}),
         api_format: provision.apiFormat,
         // `{}` clears a profile this provisioning declared earlier; nothing declared and nothing stored sends nothing.
@@ -487,7 +495,7 @@ async function syncProvisionModels(
       models.add(modelId);
       modelIds[modelId] = runtimeId;
       const storedModel = snapshot.catalog[runtimeId];
-      snapshot.catalog[runtimeId] = {
+      const updatedSnapshot: Record<string, unknown> = {
         ...(typeof storedModel === "object" && storedModel !== null ? storedModel : {}),
         provider: runtimeProviderId,
         model: modelId,
@@ -496,6 +504,18 @@ async function syncProvisionModels(
         ...(declaredCaps?.imageInput !== undefined ? { supports_vision: declaredCaps.imageInput } : {}),
         ...(declaredCaps?.pdfInput !== undefined ? { supports_pdf: declaredCaps.pdfInput } : {}),
       };
+      if (declaredCaps?.contextWindow !== undefined) {
+        updatedSnapshot.limits = { ...(isRecord(updatedSnapshot.limits) ? updatedSnapshot.limits : {}), context: declaredCaps.contextWindow };
+      } else if (currentContextWindow !== undefined) {
+        delete updatedSnapshot.context_window;
+        if (isRecord(updatedSnapshot.limits)) {
+          const nextLimits = { ...updatedSnapshot.limits };
+          delete nextLimits.context;
+          if (Object.keys(nextLimits).length === 0) delete updatedSnapshot.limits;
+          else updatedSnapshot.limits = nextLimits;
+        }
+      }
+      snapshot.catalog[runtimeId] = updatedSnapshot;
     } catch (error) {
       errors.push(`model ${runtimeId}: ${message(error)}`);
     }

@@ -286,7 +286,7 @@ export const AGENT_API_MARKETPLACE = {
  * runs hold the executor, is refused with the retryable reason `executor_model_pending`. The field is left out where the host does not
  * supervise the executor. `models.changed` is published again when the value flips, so a client can wait on it instead of polling.
  */
-export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["capabilities", "reasoning"], responseKeys: ["models"], optionalResponseKeys: ["executorCurrent"], max: 128 } as const;
+export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["capabilities", "contextWindow", "contextWindowSource", "reasoning"], responseKeys: ["models"], optionalResponseKeys: ["executorCurrent"], max: 128 } as const;
 export const AGENT_API_PROVIDERS = {
   responseKeys: ["defaultModel", "providers", "revision"],
   rowKeys: ["apiFormat", "apiKeyConfigured", "baseUrl", "label", "models", "providerId", "sharedModels"],

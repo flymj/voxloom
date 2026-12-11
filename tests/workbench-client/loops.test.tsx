@@ -103,11 +103,9 @@ describe("the action and its panel", () => {
     expect(button(o, "stop")!.disabled).toBe(true);
   });
 
-  test("a disabled Agent has no form, only the line saying so; an enabled one with no loops says how it works", async () => {
+  test("a disabled Agent with no loops hides the header action cleanly", async () => {
     const off = await open(list([], false));
-    await off.click(action(off));
-    expect(strip(off)!.querySelector("form")).toBeNull();
-    expect(status(off)).toBe("该 Agent 尚未开启持续任务能力。");
+    expect(off.$('[data-action-key="loops"]')).toBeNull();
   });
 
   test("an enabled Agent with nothing running shows the form and the explanation", async () => {
@@ -150,7 +148,7 @@ describe("polling", () => {
     held[1]!(Response.json({ loops: [], enabled: false }));
     await app.settle();
     expect(o.$("body")!.textContent).not.toContain("旧会话的任务");
-    expect(o.$('[data-action-key="loops"]')!.textContent).toBe("持续任务");
+    expect(o.$('[data-action-key="loops"]')).toBeNull();
   });
 
   test("unmounting leaves no timer running", async () => {

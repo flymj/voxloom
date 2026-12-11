@@ -50,7 +50,10 @@ const metadataKeys = new Set([
   "reasoning_profile",
   "reasoning_profile_source",
   "limits",
+  "provider_limits",
+  "default_limits",
   "context_window",
+  "context_window_source",
   "max_output_tokens",
   "default_temperature",
   "default_max_tokens",
@@ -139,7 +142,33 @@ function declaredCapabilitiesPatch(
   const patch: Record<string, unknown> = { capabilities: resolved.capabilities };
   if (declared?.imageInput !== undefined) patch.supports_vision = declared.imageInput;
   if (declared?.pdfInput !== undefined) patch.supports_pdf = declared.pdfInput;
+  if (declared?.contextWindow !== undefined) {
+    patch.context_window = declared.contextWindow;
+    patch.context_window_source = "explicit";
+    patch.limits = { ...record(carried?.limits), context: declared.contextWindow };
+  }
   return patch;
+}
+
+function stripDroppedExplicitContextWindow(
+  entry: Record<string, unknown>,
+  entries: ReadonlyArray<{ providerId: string; modelCapabilities?: DeclaredModelCapabilities | undefined }>,
+  providerId: string,
+  upstreamModel: string,
+): Record<string, unknown> {
+  const declared = entries.find((p) => p.providerId === providerId)?.modelCapabilities?.[upstreamModel];
+  if (declared?.contextWindow !== undefined || entry.context_window_source !== "explicit") return entry;
+  const next = { ...entry };
+  delete next.context_window;
+  delete next.context_window_source;
+  const existingLimits = record(next.limits);
+  if ("context" in existingLimits) {
+    const rest = { ...existingLimits };
+    delete rest.context;
+    if (Object.keys(rest).length === 0) delete next.limits;
+    else next.limits = rest;
+  }
+  return next;
 }
 export function planPlatformModels(input: {
   snapshot: Record<string, unknown>;
@@ -204,12 +233,12 @@ export function planPlatformModels(input: {
       modelId,
       providerId,
       upstreamModel,
-      entry: {
+      entry: stripDroppedExplicitContextWindow({
         ...safeMetadata(m),
         ...(!text(m.model) ? { model: upstreamModel } : {}),
         ...declaredCapabilitiesPatch(entries, providerId, upstreamModel, m),
         ...declaredProfile(entries, providerId, upstreamModel, m),
-      },
+      }, entries, providerId, upstreamModel),
     });
   }
   for (const p of entries)

@@ -12,18 +12,23 @@ import { McpToolError } from "./tools.ts";
 const MAX_MODELS = 128;
 
 function acpModelRows(acpModels: readonly AcpModelPreset[]) {
-  return acpModels.map((preset) => ({
-    modelId: preset.modelId as string,
-    label: preset.label,
-    providerId: "acp",
-    upstreamModel: preset.id as string | null,
-    capabilities: preset.supportsImageInput
-      ? ["text_generation", "streaming", "tool_use", "image_input"]
-      : ["text_generation", "streaming", "tool_use"],
-    supportsVision: preset.supportsImageInput as boolean | undefined,
-    supportsPdf: false as boolean | undefined,
-    shared: true,
-  }));
+  return acpModels.map((preset) => {
+    const window = llmGateway.resolveModelContextWindow(null, preset.id);
+    return {
+      modelId: preset.modelId as string,
+      label: preset.label,
+      providerId: "acp",
+      upstreamModel: preset.id as string | null,
+      capabilities: preset.supportsImageInput
+        ? ["text_generation", "streaming", "tool_use", "image_input"]
+        : ["text_generation", "streaming", "tool_use"],
+      supportsVision: preset.supportsImageInput as boolean | undefined,
+      supportsPdf: false as boolean | undefined,
+      contextWindow: window.tokens,
+      contextWindowSource: window.source,
+      shared: true,
+    };
+  });
 }
 
 export function listTenantModels(
@@ -65,16 +70,20 @@ export function listTenantModels(
       const providerId = typeof row.provider === "string" ? row.provider
         : typeof row.provider_id === "string" ? row.provider_id : "";
       if (providerId === "") return [];
+      const upstreamModel = typeof row.model === "string" ? row.model
+        : typeof row.upstream_model === "string" ? row.upstream_model : null;
+      const resolvedWindow = llmGateway.resolveModelContextWindow(row, upstreamModel ?? modelId);
       return [{
         modelId,
         label: typeof row.label === "string" && row.label !== "" ? row.label : modelId,
         providerId,
-        upstreamModel: typeof row.model === "string" ? row.model
-          : typeof row.upstream_model === "string" ? row.upstream_model : null,
+        upstreamModel,
         capabilities: Array.isArray(row.capabilities)
           ? row.capabilities.filter((item): item is string => typeof item === "string").slice(0, 32) : [],
         supportsVision: typeof row.supports_vision === "boolean" ? row.supports_vision : undefined,
         supportsPdf: typeof row.supports_pdf === "boolean" ? row.supports_pdf : undefined,
+        contextWindow: resolvedWindow.tokens,
+        contextWindowSource: resolvedWindow.source,
         shared: shared.has(modelId),
       }];
     });
@@ -100,6 +109,8 @@ export interface ModelCapabilitiesView {
   source: "user" | "probed" | "inferred";
 }
 
+export type ModelContextWindowSource = llmGateway.ContextWindowSource;
+
 export function listTenantModelChoices(
   platformPaths: VoxLoomPaths,
   userId: string,
@@ -109,22 +120,29 @@ export function listTenantModelChoices(
   label: string;
   default: boolean;
   capabilities: ModelCapabilitiesView;
+  contextWindow: number;
+  contextWindowSource: ModelContextWindowSource;
 }> {
   // No catalog yet means no model was added yet (a fresh install): an empty list (unless host ACP CLIs are detected).
   // A catalog that exists but cannot be read is still `unavailable`.
   const modelsFile = join(prepareAccountTenant(platformPaths, userId).paths.root, "runtime", "runtime-models.json");
   if (!existsSync(modelsFile)) {
     if (acpModels.length === 0) return [];
-    return acpModels.map((preset) => ({
-      modelId: preset.modelId,
-      label: preset.label,
-      default: false,
-      capabilities: {
-        imageInput: preset.supportsImageInput,
-        pdfInput: false,
-        source: "inferred" as const,
-      },
-    }));
+    return acpModels.map((preset) => {
+      const window = llmGateway.resolveModelContextWindow(null, preset.id);
+      return {
+        modelId: preset.modelId,
+        label: preset.label,
+        default: false,
+        capabilities: {
+          imageInput: preset.supportsImageInput,
+          pdfInput: false,
+          source: "inferred" as const,
+        },
+        contextWindow: window.tokens,
+        contextWindowSource: window.source,
+      };
+    });
   }
   const rows = listTenantModels(platformPaths, userId, acpModels);
   let defaultModelId: string | null = null;
@@ -149,6 +167,8 @@ export function listTenantModelChoices(
         pdfInput: resolved.pdfInput,
         source: resolved.source,
       },
+      contextWindow: typeof row.contextWindow === "number" ? row.contextWindow : llmGateway.DEFAULT_FALLBACK_CONTEXT_WINDOW_TOKENS,
+      contextWindowSource: (typeof row.contextWindowSource === "string" ? row.contextWindowSource : "fallback") as ModelContextWindowSource,
     };
   });
 }

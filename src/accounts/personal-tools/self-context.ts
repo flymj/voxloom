@@ -228,13 +228,13 @@ export function selfContextSection(input: SelfContextInput): string {
     ...(input.scheduleThreadAvailable === true
       ? [
         "- 本次可用的定时任务投递位置：agent_thread（默认，结果直接回到当前应用对话）、task_page（仅在任务列表记录）。",
-        ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始；完成（或失败）后系统会在当前应用对话里唤醒你，把结果交给你，由你用自己的话向用户汇报并继续后续工作（若你指定了 task_page，则只在任务列表记录，不唤醒你）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
+        ...(available.includes("run_in_background") ? ["- 长任务：多步工具调用、深度调研、资料整理和构建分析一律直接在当前对话内执行到底（支持实时进度和用户中途插话），不要主动拆到后台。仅当用户明确要求“放到后台/先别占着对话”时，才调用 agent_self.run_in_background；调用后用一句话告知用户并结束本轮，后台任务无当前对话上下文，mission 必须自包含。"] : []),
       ]
       : [
         `- 本次可用的定时任务投递位置：task_page（仅在任务列表记录）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
           ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
           : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,
-        ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果以 AI 卡片发回本会话（或你指定且可用的 initiator / task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
+        ...(available.includes("run_in_background") ? ["- 长任务：多步工具调用、深度调研、资料整理和构建分析默认直接在当前对话内执行到底，不要主动拆到后台。仅当用户明确要求后台处理时，才调用 agent_self.run_in_background（约 1 秒后作为独立任务开始，结果发回本会话或你指定的目标），调用后用一句话告知用户并结束本轮；后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
       ]),
     ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
     ...(available.includes("watch_create") ? ["- 异步任务监控（Watch）：当调用任意外部 MCP 工具或启动长耗时异步操作并返回进行中的回执（如 queued/running/in_progress + 任务 ID 或标准 MCP Task 句柄）时，切勿在当前轮次里循环等待；调用 agent_self.watch_create 注册通用后台监控（优先用 mcp_tool 绑定只读查询工具或 mcp_task 跟踪标准任务，零模型开销；仅在需多步推理判断时用 agent_check），告知用户后立即结束本轮。达到条件、失败或超时时，系统会在原应用对话里唤醒你（作为本对话的新一轮，带着结果），由你向用户汇报并继续；不要自己轮询。"] : []),

@@ -162,7 +162,8 @@ describe("the header action and the panel", () => {
 
   test("协作 arriving after the header was fitted moves into the menu instead of pushing the other actions out of the header", async () => {
     restore = stubHeaderLayout(app, { width: 150 }, 100);
-    const o = await openPanels(app, { agents: [directAgent("a", "甲")], routes: [list([callOf("c1", { state: "completed" })])] });
+    const loopsEnabled: Route = (call) => (call.path.includes("/loops") && call.method === "GET" ? Response.json({ loops: [], enabled: true }) : undefined);
+    const o = await openPanels(app, { agents: [directAgent("a", "甲")], routes: [loopsEnabled, list([callOf("c1", { state: "completed" })])] });
     await waitFor(() => o.store.getState().session !== null && $('[data-stage-more]') !== null, "the menu button");
     await o.click($("[data-stage-more]"));
     await waitFor(() => $$('[role="menu"] [role^="menuitem"]').some((item) => item.textContent === "协作 · 1"), "协作 in the menu");

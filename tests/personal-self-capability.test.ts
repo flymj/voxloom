@@ -249,3 +249,12 @@ test("twin_context is granted, strict on args, and its result is validated again
   result = { ...good, leaked: true };
   await expect(provider.invoke(context(), "twin_context", {})).rejects.toMatchObject({ code: "self_failed" });
 });
+
+test("streaming 1:1 threads withhold run_in_background while keeping schedule_* and watch_* grants", () => {
+  const withBg = selfBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!;
+  expect(withBg.grants[0]!.operations).toContain("run_in_background");
+  const withoutBg = selfBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 3, background: false })!;
+  expect(withoutBg.grants[0]!.operations).not.toContain("run_in_background");
+  expect(withoutBg.grants[0]!.operations).toContain("schedule_create");
+  expect(withoutBg.grants[0]!.operations).toContain("watch_create");
+});

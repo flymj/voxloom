@@ -455,10 +455,28 @@ function build(
         "supports_pdf",
         "compatibility",
         "compatibility_sources",
+        "provider_limits",
+        "default_limits",
+        "limits",
+        "context_window",
+        "context_window_source",
       ]) {
         if (key === "supports_vision" && declaredCaps?.imageInput !== undefined) continue;
         if (key === "supports_pdf" && declaredCaps?.pdfInput !== undefined) continue;
         if (key === "capabilities" && declaredCaps !== undefined) continue;
+        if (key === "limits" && current.context_window_source === "explicit" && declaredCaps?.contextWindow === undefined) {
+          if (current.limits && typeof current.limits === "object" && !Array.isArray(current.limits)) {
+            const { context: _dropped, ...rest } = current.limits as Record<string, unknown>;
+            if (Object.keys(rest).length > 0) row.limits = structuredClone(rest);
+          }
+          continue;
+        }
+        if (
+          (key === "limits" || key === "context_window" || key === "context_window_source")
+          && (declaredCaps?.contextWindow !== undefined || current.context_window_source === "explicit")
+        ) {
+          continue;
+        }
         if (Object.hasOwn(current, key))
           row[key] = structuredClone(current[key]);
       }
@@ -476,6 +494,16 @@ function build(
         row.capabilities = nextCaps;
         if (declaredCaps.imageInput !== undefined) row.supports_vision = declaredCaps.imageInput;
         if (declaredCaps.pdfInput !== undefined) row.supports_pdf = declaredCaps.pdfInput;
+        if (declaredCaps.contextWindow !== undefined) {
+          const existingLimits = row.limits && typeof row.limits === "object" && !Array.isArray(row.limits)
+            ? structuredClone(row.limits as Record<string, unknown>)
+            : (current.limits && typeof current.limits === "object" && !Array.isArray(current.limits)
+              ? structuredClone(current.limits as Record<string, unknown>)
+              : {});
+          row.limits = { ...existingLimits, context: declaredCaps.contextWindow };
+          row.context_window = declaredCaps.contextWindow;
+          row.context_window_source = "explicit";
+        }
       }
     }
   } catch {

@@ -1353,9 +1353,10 @@ export interface SkillSourceHostsResult {
 /** The thinking-depth control one model offers: its supported effort levels, the model's own default, and whether thinking may be turned off at all. Absent when the model exposes no effort control (or the server is older than this field). */
 export interface ModelReasoning { levels: string[]; default?: string; offAllowed?: boolean }
 export interface ModelCapabilities { imageInput: boolean; pdfInput: boolean; source: "user" | "probed" | "inferred" }
-export interface ModelChoice { modelId: string; label: string; default: boolean; reasoning?: ModelReasoning; capabilities?: ModelCapabilities }
+export type ModelContextWindowSource = "explicit" | "provider" | "default" | "family_default" | "fallback";
+export interface ModelChoice { modelId: string; label: string; default: boolean; reasoning?: ModelReasoning; capabilities?: ModelCapabilities; contextWindow?: number; contextWindowSource?: ModelContextWindowSource }
 
-export type DeclaredModelCapabilities = Record<string, { imageInput?: boolean; pdfInput?: boolean }>;
+export type DeclaredModelCapabilities = Record<string, { imageInput?: boolean; pdfInput?: boolean; contextWindow?: number }>;
 
 export interface ProviderSummary {
   providerId: string;
@@ -1400,7 +1401,7 @@ export interface ImagegenProviderListResult {
 }
 
 export type ProviderDiscoverResult =
-  | { status: "listed"; models: string[] }
+  | { status: "listed"; models: string[]; contextWindows?: Record<string, number> }
   | { status: "auth_required"; message: string }
   | { status: "unreachable"; message: string };
 

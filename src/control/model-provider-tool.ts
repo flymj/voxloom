@@ -76,6 +76,7 @@ function describeCapabilities(caps: DeclaredModelCapabilities): string {
     const parts: string[] = [];
     if (item.imageInput !== undefined) parts.push(`看图=${item.imageInput ? "开" : "关"}`);
     if (item.pdfInput !== undefined) parts.push(`PDF=${item.pdfInput ? "开" : "关"}`);
+    if (item.contextWindow !== undefined) parts.push(`上下文=${item.contextWindow >= 1_000_000 ? `${(item.contextWindow / 1_000_000).toFixed(item.contextWindow % 1_000_000 === 0 ? 0 : 1)}M` : `${Math.round(item.contextWindow / 1_000)}k`}`);
     return `${clip(model, 60)}: ${parts.join(", ")}`;
   }).join("；");
 }

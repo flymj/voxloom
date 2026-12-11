@@ -168,6 +168,8 @@ export const linkSchemas = {
     self: z.boolean().optional(),
     /** Presence adds the personal memory operations to agent_self; set only for a run the parent bound a memory store to. Meaningful only with `self`. */
     selfMemory: z.boolean().optional(),
+    /** Explicitly false on streaming 1:1 threads to hide `run_in_background` from agent_self grants. Meaningful only with `self`. */
+    selfBackground: z.boolean().optional(),
     /** Presence grants voxloom_admin; the parent retains the actual port. */
     admin: z.boolean().optional(),
     /** Presence adds the voxloom_operator grant to voxloom_admin; set only for an operator account's run. */
@@ -375,6 +377,8 @@ export const linkSchemas = {
       catalog: boundedRecord(512, z.object({
         id: z.string().min(1).max(128), provider: providerId, model: z.string().min(1).max(200), api_format: apiFormat,
         label: z.string().min(1).max(420), capabilities: z.array(z.enum(MODEL_CAPABILITIES)).max(8), supports_vision: z.boolean().optional(), supports_pdf: z.boolean().optional(),
+        context_window: z.number().int().min(4_096).max(10_000_000).optional(),
+        context_window_source: z.enum(["explicit", "provider", "default", "family_default", "fallback"]).optional(),
       }).strict()),
     }).strict(),
     provisions: z.object({
@@ -465,11 +469,15 @@ export function buildExecutorModelConfig(platformRoot: string): ExecutorModelCon
       const supportsPdf = declaredCaps?.pdfInput !== undefined
         ? declaredCaps.pdfInput
         : (typeof metadata.supports_pdf === "boolean" ? metadata.supports_pdf : undefined);
+      const resolvedWindow = declaredCaps?.contextWindow !== undefined
+        ? { tokens: declaredCaps.contextWindow, source: "explicit" as const }
+        : llmGateway.resolveModelContextWindow(metadata, model);
       catalog[id] = {
         id, provider: provider.providerId, model, api_format: provider.apiFormat, label: `${provider.label} ${model}`,
         capabilities: [...capabilities],
         ...(supportsVision === undefined ? {} : { supports_vision: supportsVision }),
         ...(supportsPdf === undefined ? {} : { supports_pdf: supportsPdf }),
+        ...(resolvedWindow.source === "fallback" ? {} : { context_window: resolvedWindow.tokens, context_window_source: resolvedWindow.source }),
       };
     }
     stateProviders[provider.providerId] = { digest: entryDigest(provider), models: [...provider.models], runtimeProviderId: provider.providerId, modelIds };
@@ -611,6 +619,7 @@ export interface ExecutorLinkServer {
     self?: SelfExecutionPort;
     /** The run holds a bound personal memory store: the executor also grants agent_self.memory_*. Meaningful only with `self`. */
     selfMemory?: true;
+    selfBackground?: false;
     /** Host-only voxloom_admin port bound to the tracked task. Never serialized to the executor. */
     admin?: AdminExecutionPort;
     /** The run's account is a platform operator: the executor also grants voxloom_operator. Meaningful only with `admin`. */
@@ -1545,7 +1554,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, selfMemory, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, a2aInbox, imagegen, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
+      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, selfMemory, selfBackground, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, a2aInbox, imagegen, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
       if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined || taskConnector !== undefined || a2aInbox !== undefined || imagegen !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1609,6 +1618,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),
           ...(self === undefined || selfMemory !== true ? {} : { selfMemory: true }),
+          ...(self === undefined || selfBackground !== false ? {} : { selfBackground: false }),
           ...(admin === undefined ? {} : { admin: true }),
           ...(admin === undefined || adminOperator !== true ? {} : { adminOperator: true }),
           ...(agents === undefined ? {} : { agents: true }),
