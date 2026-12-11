@@ -9,6 +9,11 @@ export const RUN_OUTCOME_KINDS: readonly RunOutcomeKind[] = ["notify", "silent",
 export const NO_REPLY = "NO_REPLY";
 export function isSilentResult(text: string): boolean { return text.trim() === NO_REPLY; }
 
+/** An already delivered peer answer is final when the coordinating Agent adds no answer. */
+export function peerReplyCoversResult(peerShown: boolean, text: string | null): boolean {
+  return peerShown && (text === null || isSilentResult(text));
+}
+
 /** What the host knows about where a run came from. Never model or caller input. */
 export interface SilenceSource {
   /** Set for a schedule occurrence, personal (`routine:`) or conversation-bound. */
