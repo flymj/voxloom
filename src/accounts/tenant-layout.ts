@@ -177,6 +177,7 @@ function addApplicationReadPaths(allowRead: (path: string, directory?: boolean) 
     for (const part of ["package.json", "tsconfig.json"]) allowRead(join(root, part), false);
   };
   packageCode(application);
+  for (const provider of ["a1", "dws"]) allowRead(join(application, "plugins", provider, "auth/protocol.ts"), false);
   const core = join(application, "node_modules/@aerie/agent-core");
   packageCode(core);
   try {
