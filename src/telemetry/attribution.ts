@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { RunAttribution, TelemetrySource } from "./store.ts";
@@ -39,7 +40,8 @@ export class TelemetryAttributionStore {
     this.#db.exec("PRAGMA busy_timeout=5000;");
     const version = (this.#db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
     if (version !== 0 && version !== 1) { this.#db.close(); throw new Error("Unsupported telemetry attribution schema"); }
-    this.#db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    configureSqliteJournalMode(this.#db, { path, synchronous: "FULL" });
+    this.#db.exec(`
       CREATE TABLE IF NOT EXISTS submissions (
         runtime_identity TEXT NOT NULL, session_id TEXT NOT NULL, client_request_id TEXT NOT NULL,
         public_run_id TEXT, started_at INTEGER NOT NULL, attribution_json TEXT NOT NULL,

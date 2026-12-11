@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { bestEffortFsync } from "../storage/sqlite-mode.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { delimiter as pathDelimiter, dirname } from "node:path";
 import type { inProcess } from "@aerie/agent-core";
@@ -126,7 +127,7 @@ export class AcpTranscriptStore {
       const fd = openSync(tmp, "w", 0o600);
       try {
         writeSync(fd, `${payload}\n`);
-        fsyncSync(fd);
+        bestEffortFsync(fd);
       } finally {
         closeSync(fd);
       }

@@ -1,4 +1,5 @@
 import { replyPathPolicy } from "../../presentation/public-path-policy.ts";
+import { configureSqliteJournalMode } from "../../storage/sqlite-mode.ts";
 import type { ScheduleOrigin } from "./schedule-conversation.ts";
 import { taskImages } from "./task-images.ts";
 import { taskFiles, taskFilesIdentity } from "./task-files.ts";
@@ -827,7 +828,8 @@ export class ChannelTaskLedger {
         const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
         if (!Number.isInteger(version) || version < 0 || version > CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         const migrating = version >= 1 && version < CHANNEL_LEDGER_SCHEMA_VERSION;
-        database.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=${migrating ? "OFF" : "ON"}; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;`);
+        configureSqliteJournalMode(database, { path, synchronous: "FULL" });
+        database.exec(`PRAGMA foreign_keys=${migrating ? "OFF" : "ON"}; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;`);
         database.transaction(() => {
           const again = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
           if (again === 0) {

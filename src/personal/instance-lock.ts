@@ -25,6 +25,27 @@ function readHolder(path: string): { holder: InstanceLockHolder | null; raw: str
   return { holder: null, raw };
 }
 
+const HARDLINK_UNSUPPORTED = new Set(["EPERM", "EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL"]);
+
+function claimLockAtomic(temp: string, path: string, body: string): boolean {
+  try {
+    linkSync(temp, path);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return false;
+    if (typeof code !== "string" || !HARDLINK_UNSUPPORTED.has(code)) throw error;
+    // Shared/FUSE filesystems without hardlink support: fall back to atomic O_CREAT|O_EXCL.
+    let fd: number;
+    try { fd = openSync(path, "wx", 0o600); } catch (openError) {
+      if ((openError as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw openError;
+    }
+    try { writeSync(fd, body); } finally { closeSync(fd); }
+    return true;
+  }
+}
+
 /** Throws {@link InstanceLockHeld} when a live process holds it. A lock of a dead (or unreadable) holder is replaced. */
 export function acquireInstanceLock(root: string, pid: number = process.pid): InstanceLock {
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -35,9 +56,7 @@ export function acquireInstanceLock(root: string, pid: number = process.pid): In
   try { writeSync(fd, body); } finally { closeSync(fd); }
   try {
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      try { linkSync(temp, path); break; } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
+      if (claimLockAtomic(temp, path, body)) break;
       const { holder, raw } = readHolder(path);
       if (holder !== null && alive(holder.pid)) throw new InstanceLockHeld(holder);
       // Stale (dead holder or unreadable file): remove it only if it is still the file we judged.

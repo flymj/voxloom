@@ -6,8 +6,9 @@
  */
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { bestEffortFsync } from "../../storage/sqlite-mode.ts";
 import {
   AGENT_ARTIFACT_LIMITS, AgentArtifactError, type AgentArtifactErrorCode, type AgentArtifactKind, type AgentArtifactView,
 } from "./agent-artifact-protocol.ts";
@@ -387,7 +388,7 @@ export class ArtifactStore {
     try {
       let offset = 0;
       while (offset < bytes.byteLength) offset += writeSync(fd, bytes, offset, bytes.byteLength - offset);
-      fsyncSync(fd);
+      bestEffortFsync(fd);
     } finally { closeSync(fd); }
   }
   #unlink(path: string): void {

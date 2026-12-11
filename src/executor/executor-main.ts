@@ -450,7 +450,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const args = parseExecutorArgs(argv);
     const secret = checkStartup(args);
     watchExecutorLifeline();
-    const paths = resolvePaths(args["--data-dir"], {});
+    const paths = resolvePaths(realpathSync(args["--data-dir"]), {});
     mkdirSync(paths.workspacesDir, { recursive: true, mode: 0o700 });
     workspaceBindings = new ExecutorWorkspaceBindings(paths.root);
     const sessionStore = new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json"));

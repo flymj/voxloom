@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import type { GroupSkillInstallScope } from "./group-skill-install.ts";
@@ -21,7 +22,8 @@ export class GroupSkillRunStore {
     try { if (!fstatSync(fd).isFile()) throw new Error("Unsafe Host Skill scope store"); fchmodSync(fd, 0o600); }
     finally { closeSync(fd); }
     this.#db = new Database(file);
-    this.#db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS host_skill_scopes (client_request_id TEXT PRIMARY KEY, authority_json TEXT NOT NULL)");
+    configureSqliteJournalMode(this.#db, { path: file });
+    this.#db.exec("CREATE TABLE IF NOT EXISTS host_skill_scopes (client_request_id TEXT PRIMARY KEY, authority_json TEXT NOT NULL)");
   }
   freeze(clientRequestId: string, authority: SkillRunAuthority): void {
     this.#db.query("INSERT OR IGNORE INTO host_skill_scopes(client_request_id,authority_json) VALUES (?,?)").run(clientRequestId, JSON.stringify(authority));

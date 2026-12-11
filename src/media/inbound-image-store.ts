@@ -4,8 +4,6 @@ import {
   constants,
   fchmodSync,
   fstatSync,
-  fsyncSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -18,6 +16,7 @@ import {
 import { join, resolve } from "node:path";
 
 import type { RuntimeImageAttachment } from "../intake/intake-model.ts";
+import { bestEffortFsync, publishFileExclusive } from "../storage/sqlite-mode.ts";
 
 const MAX_IMAGES = 8;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -187,24 +186,20 @@ export function storeInboundImages(
     assertPrivate(fstatSync(directoryFd), true);
     const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     created = true;
+    const payload = JSON.stringify({ version: 1, inboxId, images: validated });
     try {
       fchmodSync(fd, 0o600);
-      writeFileSync(fd, JSON.stringify({ version: 1, inboxId, images: validated }), "utf8");
-      fsyncSync(fd);
+      writeFileSync(fd, payload, "utf8");
+      bestEffortFsync(fd);
     } finally {
       closeSync(fd);
     }
-    try {
-      // A hard link publishes the complete file atomically and cannot replace an existing snapshot.
-      linkSync(temporary, join(directory, name));
-      published = true;
-    } catch (error) {
-      if (!hasCode(error, "EEXIST")) throw error;
-    }
+    // Publish the complete file without replacing an existing snapshot (hard link, with O_CREAT|O_EXCL fallback).
+    published = publishFileExclusive(temporary, join(directory, name), payload, 0o600);
   } finally {
     try {
       if (created) unlinkSync(temporary);
-      fsyncSync(directoryFd);
+      bestEffortFsync(directoryFd);
     } finally {
       closeSync(directoryFd);
     }

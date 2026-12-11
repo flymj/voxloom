@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { configureSqliteJournalMode } from '../storage/sqlite-mode.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -23,8 +24,9 @@ export class WorkbenchLoopTransport {
   readonly #db:Database;
   constructor(root:string) {
     const dir=join(root,'control');mkdirSync(dir,{recursive:true,mode:0o700});const path=join(dir,'workbench-loops-ipc.sqlite');
-    this.#db=new Database(path,{create:true});chmodSync(path,0o600);
-    this.#db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY,body TEXT NOT NULL,expires INTEGER NOT NULL,state TEXT NOT NULL,generation INTEGER NOT NULL,reply TEXT)");
+    this.#db=new Database(path,{create:true});try{chmodSync(path,0o600);}catch{/* best effort */}
+    configureSqliteJournalMode(this.#db,{path});
+    this.#db.exec("CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY,body TEXT NOT NULL,expires INTEGER NOT NULL,state TEXT NOT NULL,generation INTEGER NOT NULL,reply TEXT)");
   }
   close(){this.#db.close();}
   enqueue(command:LoopCommand,now:number,expires:number):string {

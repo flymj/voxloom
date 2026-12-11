@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -87,7 +88,7 @@ export class TelemetryStore {
     const version = (this.db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
     if (version !== 0 && version !== 1 && version !== SCHEMA_VERSION) { this.db.close(); throw new Error("Unsupported telemetry schema"); }
     if (options.readonly) { if (version !== SCHEMA_VERSION) { this.db.close(); throw new Error("Telemetry schema is not initialized"); } return; }
-    this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    configureSqliteJournalMode(this.db, { path, synchronous: "FULL" });
     // Fresh opens get the current shape directly; v1 (or a partially created older)
     // database is migrated in place inside one transaction.
     this.db.transaction(() => this.#migrate(version)).immediate();

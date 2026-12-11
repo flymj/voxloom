@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../../../storage/sqlite-mode.ts";
 import { createHash } from "node:crypto";
 import { closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
@@ -31,7 +32,8 @@ export class TwinResourceFence {
     valid(path);
     const db = new Database(path, { strict: true });
     try {
-      db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON");
+      configureSqliteJournalMode(db, { path, synchronous: "FULL" });
+      db.exec("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON");
       if (created) db.transaction(() => { db.exec("CREATE TABLE revoked_scope (key TEXT PRIMARY KEY, recorded_at INTEGER NOT NULL); PRAGMA user_version=1"); })();
       if (db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version !== 1 || !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='revoked_scope'").get() || db.query<{ integrity_check: string }, []>("PRAGMA integrity_check(1)").get()?.integrity_check !== "ok") throw Error("twin_fence_storage_invalid");
       this.db = db;

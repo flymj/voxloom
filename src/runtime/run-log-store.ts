@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  accessSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync,
+  accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync,
   openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { z } from "zod";
 import { redactRunLogText, RunLogRedactor, type RedactorEvent } from "./run-log-redactor.ts";
+import { bestEffortFsync } from "../storage/sqlite-mode.ts";
 
 export interface RunLogIdentity {
   provider: string; installationId: string; bindingEpoch: number;
@@ -781,7 +782,7 @@ export class RunLogStore {
         const stat = fstatSync(fd);
         createdFiles.set(path, `${stat.dev}:${stat.ino}`);
       }
-      this.checkDirectory(dirname(path)); writeFileSync(fd, data, "utf8"); fsyncSync(fd);
+      this.checkDirectory(dirname(path)); writeFileSync(fd, data, "utf8"); bestEffortFsync(fd);
     } finally { closeSync(fd); }
     this.syncDirectory(dirname(path));
   }
@@ -806,7 +807,7 @@ export class RunLogStore {
   }
   private syncDirectory(path: string): void {
     const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+    try { bestEffortFsync(fd); } finally { closeSync(fd); }
   }
   private rethrowWrite(error: unknown): never {
     if (error instanceof RunLogCaptureError) throw error;

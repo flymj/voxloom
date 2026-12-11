@@ -10,6 +10,13 @@ import {
   type DwsGateRouteRequest, type NativeCliRouteRequest, type NativeCliWireResult,
 } from "./native-cli-contract.ts";
 import { pumpDrain, pumpWrite, type NativeCliPumpSocket } from "./native-cli-pump.ts";
+import { ephemeralLocalDir, isPathOnNetworkFilesystem } from "../storage/sqlite-mode.ts";
+
+function runtimeIpcRoot(executorRoot: string): string {
+  return isPathOnNetworkFilesystem(executorRoot)
+    ? ephemeralLocalDir("exec-ipc", executorRoot, { mode: 0o700 })
+    : executorRoot;
+}
 
 export type { NativeCliName, NativeCliRouteRequest, NativeCliStatus, NativeCliWireResult } from "./native-cli-contract.ts";
 
@@ -167,10 +174,11 @@ export interface ExecutorNativeCliWiring {
  * run_command shell child resolves `dws`/`a1` to the parent-owned host.
  */
 export function setupExecutorNativeCli(options: ExecutorNativeCliWiringOptions): ExecutorNativeCliWiring {
-  const socketPath = join(options.executorRoot, "native-cli.sock");
+  const ipcRoot = runtimeIpcRoot(options.executorRoot);
+  const socketPath = join(ipcRoot, "native-cli.sock");
   try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
   const server = startNativeCliSocketServer({ socketPath, ...(options.idleTimeoutSeconds === undefined ? {} : { idleTimeoutSeconds: options.idleTimeoutSeconds }), hasRun: options.hasRun, route: options.route, ...(options.pluginRoute===undefined?{}:{pluginRoute:options.pluginRoute}) });
-  const binDir = materializeNativeCliBin({ executorRoot: options.executorRoot, socketPath, bun: process.execPath });
+  const binDir = materializeNativeCliBin({ executorRoot: ipcRoot, socketPath, bun: process.execPath });
   const previous = process.env.PATH ?? "";
   process.env.PATH = previous === "" ? binDir : `${binDir}:${previous}`;
   return {
@@ -192,7 +200,7 @@ export function materializePluginCliBin(input:{executorRoot:string;socketPath:st
     if(!/^[a-z][a-z0-9-]{0,63}$/.test(binding.alias) || aliases.has(binding.alias)) throw Error("plugin_alias_conflict");
     aliases.add(binding.alias);
   }
-  const root=realpathSync(input.executorRoot), parent=join(root,"plugin-command-bins");
+  const root=realpathSync(runtimeIpcRoot(input.executorRoot)), parent=join(root,"plugin-command-bins");
   mkdirSync(parent,{recursive:true,mode:0o700});
   if(lstatSync(parent).isSymbolicLink() || realpathSync(parent)!==parent || lstatSync(parent).uid!==process.getuid!()) throw Error("plugin_command_refused");
   const dir=mkdtempSync(join(parent,`${input.runRef}-`));
@@ -222,7 +230,7 @@ export function materializePluginCliBin(input:{executorRoot:string;socketPath:st
  */
 export function materializeDwsGateBin(input: { executorRoot: string; socketPath: string; bun: string; runRef: string }) {
   if (!NATIVE_CLI_RUN_REF.test(input.runRef)) throw Error("dws_gate_refused");
-  const root = realpathSync(input.executorRoot);
+  const root = realpathSync(runtimeIpcRoot(input.executorRoot));
   const parent = join(root, "dws-gate-bins");
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (lstatSync(parent).isSymbolicLink() || realpathSync(parent) !== parent || lstatSync(parent).uid !== process.getuid!()) {
@@ -263,7 +271,8 @@ export function setupExecutorDwsGate(options: {
   hasRun(runRef: string): boolean;
   dwsGateRoute(request: DwsGateRouteRequest, signal: AbortSignal): Promise<NativeCliWireResult>;
 }): ExecutorNativeCliWiring {
-  const socketPath = join(options.executorRoot, "dws-gate.sock");
+  const ipcRoot = runtimeIpcRoot(options.executorRoot);
+  const socketPath = join(ipcRoot, "dws-gate.sock");
   try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
   const server = startNativeCliSocketServer({
     socketPath,
@@ -272,7 +281,7 @@ export function setupExecutorDwsGate(options: {
     route: async () => { throw new Error("native_cli_run_unknown"); },
     dwsGateRoute: options.dwsGateRoute,
   });
-  const binDir = join(options.executorRoot, "dws-gate-bin");
+  const binDir = join(ipcRoot, "dws-gate-bin");
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   chmodSync(binDir, 0o700);
   const source = fileURLToPath(new URL("../main.ts", import.meta.url));

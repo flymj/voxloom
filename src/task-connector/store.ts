@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -347,7 +348,8 @@ export class TaskConnectorStore {
   static open(path: string): TaskConnectorStore {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const db = new Database(path, { create: true, strict: true });
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+    configureSqliteJournalMode(db, { path });
+    db.exec("PRAGMA foreign_keys=ON;");
     const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
     if (version > SCHEMA_VERSION) {
       db.close();

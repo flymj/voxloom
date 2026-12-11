@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureSqliteJournalMode } from "../../storage/sqlite-mode.ts";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { PackPlan } from "./packer.ts";
@@ -135,7 +136,7 @@ export class KbCreateStore {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     chmodSync(dirname(path), 0o700);
     const db = new Database(path, { create: true });
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;");
+    configureSqliteJournalMode(db, { path, synchronous: "NORMAL" });
     db.exec(SCHEMA);
     try { chmodSync(path, 0o600); } catch { /* best effort */ }
     return new KbCreateStore(db);

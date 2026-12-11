@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attemptFailureFromData, ModelFailureTracker, modelFailureReasonLine, type AttemptFailure } from "../src/runtime/model-failure-reason.ts";
+import { attemptFailureFromData, executorFailureReasonLine, ModelFailureTracker, modelFailureReasonLine, type AttemptFailure } from "../src/runtime/model-failure-reason.ts";
 
 const a = (data: Record<string, unknown>): AttemptFailure => attemptFailureFromData(data);
 
@@ -74,4 +74,24 @@ test("discarded-response harness retries are counted without double-counting gat
   expect(t.line()).toBe("模型服务返回错误：internal_server_error（已重试 1 次）");
   t.observe("model.request.attempt.completed", {});
   expect(t.line()).toBeNull();
+});
+
+test("model.error with a specific code produces a fallback line when status and transport cause are absent", () => {
+  const t = new ModelFailureTracker();
+  t.observe("model.error", { code: "provider_timeout" });
+  expect(t.line()).toBe("模型调用失败：provider_timeout（未重试）");
+});
+
+test("executorFailureReasonLine extracts safe static label and allowlisted error code only", () => {
+  expect(executorFailureReasonLine([
+    { kind: "executor.run.accepted" },
+    { kind: "executor.input_rejected", detail: { error: "Error: workspace_binding_invalid at /mnt/nas/secret/path" } },
+  ])).toBe("执行服务拒绝了运行输入（workspace_binding_invalid）");
+  expect(executorFailureReasonLine([
+    { kind: "executor.runtime_unavailable", detail: { error: "SQLiteError: SQLITE_IOERR_SHMOPEN /secret/db.sqlite sk-ant-SECRET" } },
+  ])).toBe("执行服务内的 Runtime 未能启动（SQLITE_IOERR_SHMOPEN）");
+  expect(executorFailureReasonLine([
+    { kind: "executor.run.start_failed", detail: { error: "https://internal.host/secret?key=123" } },
+  ])).toBe("Runtime 未能在时限内开始运行");
+  expect(executorFailureReasonLine([{ kind: "executor.run.accepted" }])).toBeNull();
 });
