@@ -173,7 +173,7 @@ function addApplicationReadPaths(allowRead: (path: string, directory?: boolean) 
   const application = resolve(import.meta.dir, "../..");
   const packageCode = (root: string) => {
     allowRead(root, false);
-    for (const part of ["src", "assets", "contracts", "skills", "node_modules"]) allowRead(join(root, part));
+    for (const part of ["src", "assets", "contracts", "skills", "node_modules", "sdk/agent-client/src"]) allowRead(join(root, part));
     for (const part of ["package.json", "tsconfig.json"]) allowRead(join(root, part), false);
   };
   packageCode(application);
