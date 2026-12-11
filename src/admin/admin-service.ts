@@ -3543,14 +3543,27 @@ export class AdminService {
   }
 
   /**
-   * The same check for an Agent patch: the effort that will be saved (the patch's, or the stored one when only the model changes)
-   * against the model that will be saved (the patch's, else the current one). Pass `thinkingEffort: null` with the new model to reset.
+   * Checks (and resolves) `thinkingEffort` for an Agent patch against the effective model:
+   * - Explicit `patch.thinkingEffort`: strictly verified against `patch.modelId ?? current.modelId` (throws if unsupported).
+   * - Model-only switch (`patch.modelId` set, `patch.thinkingEffort` omitted): if the stored `current.thinkingEffort`
+   *   is not offered by the new model, falls back `patch.thinkingEffort = "auto"` so switching models always succeeds.
+   * Returns `true` when `patch.thinkingEffort` was automatically fallen back to `"auto"`.
    */
-  async assertAgentPatchThinkingEffort(agentId: string, patch: { modelId?: string | undefined; thinkingEffort?: string | null | undefined }, provisionsRoot: string): Promise<void> {
-    if (patch.thinkingEffort === undefined && patch.modelId === undefined) return;
+  async assertAgentPatchThinkingEffort(agentId: string, patch: { modelId?: string | undefined; thinkingEffort?: string | null | undefined }, provisionsRoot: string): Promise<boolean> {
+    if (patch.thinkingEffort === undefined && patch.modelId === undefined) return false;
     const current = this.agent(agentId);
-    const effort = patch.thinkingEffort !== undefined ? patch.thinkingEffort : current.thinkingEffort;
-    await this.assertThinkingEffortOffered(patch.modelId ?? current.modelId, effort, provisionsRoot);
+    if (patch.thinkingEffort !== undefined) {
+      await this.assertThinkingEffortOffered(patch.modelId ?? current.modelId, patch.thinkingEffort, provisionsRoot);
+      return false;
+    }
+    try {
+      await this.assertThinkingEffortOffered(patch.modelId!, current.thinkingEffort, provisionsRoot);
+      return false;
+    } catch (error) {
+      if (!(error instanceof ThinkingEffortUnsupportedError)) throw error;
+      patch.thinkingEffort = "auto";
+      return true;
+    }
   }
 
   /**

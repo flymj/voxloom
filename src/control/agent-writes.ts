@@ -226,15 +226,15 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
           name: toggled.displayName, enabled: toggled.enabled,
         });
       }
-      const patch = {
+      const patch: Partial<AgentCreateInput> = {
         ...(displayName === undefined ? {} : { displayName }), ...(model === undefined ? {} : { modelId: model }),
         ...(instructions === undefined ? {} : { instructions }),
         ...(access === undefined ? {} : { pzoneAccess: access as "off" | "registered" | "public" }),
         ...(a2aPublished === undefined ? {} : { a2aPublished }),
         ...configuration,
       };
-      // The effort that will be saved must be one the model that will be saved offers (also when only the model changes).
-      await deps.admin.assertAgentPatchThinkingEffort(ref.agentId, { modelId: model, thinkingEffort: configuration.thinkingEffort as string | null | undefined }, deps.provisionsRoot);
+      // Explicit unsupported effort is refused; switching model when stored effort is unsupported falls back to "auto".
+      await deps.admin.assertAgentPatchThinkingEffort(ref.agentId, patch, deps.provisionsRoot);
       if (dryRun) return ok({ ...deps.admin.previewAgentPatch(ref.agentId, expectedRevision, patch), dryRun: true });
       // An owner-interactive run carries the owner's presence: confirm-tier items are pre-acknowledged.
       // D3 (instructions wait for an explicit owner decision) is enforced at the chat door's preview, before this call.
