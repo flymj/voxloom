@@ -187,7 +187,7 @@ export class P2pTransport {
 
     return Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
       const fallbackTimer = AbortSignal.timeout(this.#directFallbackTimeoutMs);
-      const directSignal = init?.signal !== undefined ? AbortSignal.any([init.signal, fallbackTimer]) : fallbackTimer;
+      const directSignal = init?.signal ? AbortSignal.any([init.signal, fallbackTimer]) : fallbackTimer;
       try {
         return await direct(input, { ...init, signal: directSignal });
       } catch (error) {
