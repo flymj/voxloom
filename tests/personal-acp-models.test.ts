@@ -100,12 +100,16 @@ describe("ACP host model discovery and routing", () => {
         label: "Qoder CLI (ACP)",
         default: false,
         capabilities: { imageInput: true, pdfInput: false, source: "inferred" },
+        contextWindow: 128_000,
+        contextWindowSource: "fallback",
       },
       {
         modelId: "acp:aerie",
         label: "Aerie (ACP)",
         default: false,
         capabilities: { imageInput: false, pdfInput: false, source: "inferred" },
+        contextWindow: 128_000,
+        contextWindowSource: "fallback",
       },
     ]);
     expect(listTenantModels(paths, userId, acpPresets).map((row) => row.modelId)).toEqual([

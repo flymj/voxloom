@@ -133,18 +133,9 @@ describe("the client against a real Workbench", () => {
       if (state().activeAgentId === null) await o.click(o.$(`[data-agent="${server.agent.agentId}"]`));
       await until(() => state().activeAgentId === server.agent.agentId, "agent open");
 
-      // Task mode: the switch follows the server's answer; a change behind its back is a conflict that refreshes it.
-      const task = () => o.$('[data-action-key="task-mode"]')!;
-      expect(task().getAttribute("aria-pressed")).toBe("true");
-      await o.click(task());
-      await until(() => task().getAttribute("aria-pressed") === "false", "task mode off");
-      expect((await server.direct("/threads", "POST", { agentId: server.agent.agentId })).body["taskMode"]).toBe("conversation");
-      const behind = await server.direct(`/conversations/${encodeURIComponent(server.conversation)}/task-mode`, "POST", { taskMode: "private_task", expectedRevision: state().session!.agents[0]!.installationRevision });
-      expect(behind.status).toBe(200);
-      await o.click(task());
-      await until(() => state().toast !== null, "conflict toast");
-      expect(state().toast!.text).toBe("内容已变化，已为你刷新，请重试。");
-      expect(task().getAttribute("aria-pressed")).toBe("true");
+      // Unified 1:1 conversation facade: signed-in owner chats run on private_task without a legacy dual-mode toggle.
+      expect(o.$('[data-action-key="task-mode"]')).toBeNull();
+      expect(state().session!.agents.find((agent) => agent.agentId === server.agent.agentId)?.taskMode).toBe("private_task");
 
       // Sharing: the dialog shows what the server holds; saving changes it for the Group.
       expect(server.accounts.workbenchAgentShare(server.owner.user.userId, server.agent.agentId).groupIds).toEqual([server.group.groupId]);

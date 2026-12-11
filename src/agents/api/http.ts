@@ -22,7 +22,7 @@ import { ownerFieldsProblem } from "../../control/owner-fields.ts";
 import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, requireRevision, requireString, taskPayload, type McpPrincipal } from "../../control/catalog.ts";
 import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseRunImages, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
-import type { ModelReasoningInfo } from "../../mcp/inbound/models.ts";
+import type { ModelCapabilitiesView, ModelContextWindowSource, ModelReasoningInfo } from "../../mcp/inbound/models.ts";
 import { apiThreadOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
 import { createScheduleDeliveryAdapter } from "../../accounts/personal-tools/schedule-delivery-adapter.ts";
 import { describeSchedule, isoWithZone, scheduleDestinationView, type ScheduleDestinationView } from "../../accounts/personal-tools/schedule-store.ts";
@@ -70,7 +70,7 @@ export interface AgentApiProviderSummary {
 }
 
 export type AgentApiProviderDiscoverResult =
-  | { status: "listed"; models: string[] }
+  | { status: "listed"; models: string[]; contextWindows?: Record<string, number> }
   | { status: "auth_required"; message: string }
   | { status: "unreachable"; message: string };
 
@@ -184,7 +184,7 @@ export interface AgentApiOptions {
    */
   deliveryAdapters?: () => readonly DeliveryAdapter[];
   /** The caller's model catalog with the default marked (`GET /models`), optionally each model's reasoning profile. Absent: that route answers `unavailable`. */
-  models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }> | Promise<Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }>>;
+  models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo; capabilities?: ModelCapabilitiesView; contextWindow?: number; contextWindowSource?: ModelContextWindowSource }> | Promise<Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo; capabilities?: ModelCapabilitiesView; contextWindow?: number; contextWindowSource?: ModelContextWindowSource }>>;
   /**
    * Whether the executor that runs Agents has read the model configuration that is current now (`GET /models` `executorCurrent`): a model
    * that was just added is listed at once but a run can use it only once this is true. null: the host does not supervise the executor

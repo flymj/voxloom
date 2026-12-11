@@ -482,9 +482,10 @@ const TOOL_SPECS: McpToolSpec[] = [
       budget: { type: "object", properties: { min: { type: "integer", minimum: 1 }, max: { type: "integer", minimum: 1 } }, required: ["min", "max"], additionalProperties: false, description: "Thinking-token bounds; required for the three budget formats." },
       effortLevels: { type: "array", maxItems: 7, uniqueItems: true, items: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max", "none"] }, description: "Budget formats (anthropic_thinking, bailian_thinking): the levels an Agent may pick." },
     }, additionalProperties: false } },
-    modelCapabilities: { type: "object", maxProperties: 128, description: "Optional multimodal capability overrides per upstream model id ({ imageInput?: boolean, pdfInput?: boolean }). Omit a key for automatic detection.", additionalProperties: { type: "object", properties: {
+    modelCapabilities: { type: "object", maxProperties: 128, description: "Optional per-model capability and context window overrides keyed by upstream model id ({ imageInput?: boolean, pdfInput?: boolean, contextWindow?: integer }). Omit a key for automatic detection.", additionalProperties: { type: "object", properties: {
       imageInput: { type: "boolean" },
       pdfInput: { type: "boolean" },
+      contextWindow: { type: "integer", minimum: 4096, maximum: 10000000 },
     }, additionalProperties: false } },
   }, required: ["providerId", "label", "baseUrl", "models"], additionalProperties: false } },
   { name: "update_model_provider", description: "Operator only. Add a keyless model provider (such as local Ollama/LM Studio) or update a provider's non-secret fields (label, baseUrl, apiFormat, models, sharedModels, reasoning, modelCapabilities) without touching its API key; `reasoning` and `modelCapabilities` replace declarations ({} clears them). Supply revision from GET /providers for optimistic concurrency.", inputSchema: { type: "object", properties: {
@@ -502,9 +503,10 @@ const TOOL_SPECS: McpToolSpec[] = [
       budget: { type: "object", properties: { min: { type: "integer", minimum: 1 }, max: { type: "integer", minimum: 1 } }, required: ["min", "max"], additionalProperties: false, description: "Thinking-token bounds; required for the three budget formats." },
       effortLevels: { type: "array", maxItems: 7, uniqueItems: true, items: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max", "none"] }, description: "Budget formats (anthropic_thinking, bailian_thinking): the levels an Agent may pick." },
     }, additionalProperties: false } },
-    modelCapabilities: { type: "object", maxProperties: 128, description: "Optional multimodal capability overrides per upstream model id ({ imageInput?: boolean, pdfInput?: boolean }). Pass {} to reset to automatic detection.", additionalProperties: { type: "object", properties: {
+    modelCapabilities: { type: "object", maxProperties: 128, description: "Optional per-model capability and context window overrides keyed by upstream model id ({ imageInput?: boolean, pdfInput?: boolean, contextWindow?: integer }). Pass {} to reset to automatic detection.", additionalProperties: { type: "object", properties: {
       imageInput: { type: "boolean" },
       pdfInput: { type: "boolean" },
+      contextWindow: { type: "integer", minimum: 4096, maximum: 10000000 },
     }, additionalProperties: false } },
     revision: { type: "integer", minimum: 1, description: "Optional provisions revision for optimistic concurrency." },
   }, required: ["providerId"], additionalProperties: false } },

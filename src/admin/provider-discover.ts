@@ -1,32 +1,60 @@
 import type { ProviderProvision } from "../config/provisions.ts";
 
 export type ProviderDiscoverResult =
-  | { status: "listed"; models: string[] }
+  | { status: "listed"; models: string[]; contextWindows?: Record<string, number> }
   | { status: "auth_required"; message: string }
   | { status: "unreachable"; message: string };
 
 const MAX_RESPONSE_CHARS = 512 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
+const MIN_CONTEXT_WINDOW = 4_096;
+const MAX_CONTEXT_WINDOW = 10_000_000;
 
-function extractModelIds(payload: unknown): string[] {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return [];
+function extractContextWindow(obj: Record<string, unknown>): number | undefined {
+  const limits = typeof obj.limits === "object" && obj.limits !== null && !Array.isArray(obj.limits)
+    ? (obj.limits as Record<string, unknown>)
+    : null;
+  for (const raw of [
+    obj.context_window,
+    obj.context_length,
+    obj.contextWindow,
+    obj.max_model_len,
+    obj.input_token_limit,
+    limits?.context,
+  ]) {
+    const num = typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : raw;
+    if (typeof num === "number" && Number.isSafeInteger(num) && num >= MIN_CONTEXT_WINDOW && num <= MAX_CONTEXT_WINDOW) {
+      return num;
+    }
+  }
+  return undefined;
+}
+
+function extractDiscoveredModels(payload: unknown): { models: string[]; contextWindows: Record<string, number> } {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return { models: [], contextWindows: {} };
   const record = payload as Record<string, unknown>;
   const rawList = Array.isArray(record.data) ? record.data : Array.isArray(record.models) ? record.models : null;
-  if (rawList === null) return [];
+  if (rawList === null) return { models: [], contextWindows: {} };
   const models: string[] = [];
+  const contextWindows: Record<string, number> = {};
   for (const item of rawList) {
     let rawId: unknown;
+    let obj: Record<string, unknown> | null = null;
     if (typeof item === "string") rawId = item;
     else if (typeof item === "object" && item !== null && !Array.isArray(item)) {
-      const obj = item as Record<string, unknown>;
+      obj = item as Record<string, unknown>;
       rawId = obj.id ?? obj.name;
     }
     if (typeof rawId !== "string") continue;
     const trimmed = rawId.trim();
     if (trimmed === "" || trimmed.length > 200) continue;
     if (!models.includes(trimmed)) models.push(trimmed);
+    if (obj !== null && contextWindows[trimmed] === undefined) {
+      const ctx = extractContextWindow(obj);
+      if (ctx !== undefined) contextWindows[trimmed] = ctx;
+    }
   }
-  return models;
+  return { models, contextWindows };
 }
 
 function scrubSecret(text: string, secret: string): string {
@@ -88,11 +116,15 @@ export async function discoverProviderModels(
       if (text.length > MAX_RESPONSE_CHARS) {
         return { status: "unreachable", message: "Model list response exceeded size limit." };
       }
-      const models = extractModelIds(JSON.parse(text));
+      const { models, contextWindows } = extractDiscoveredModels(JSON.parse(text));
       if (models.length === 0) {
         return { status: "unreachable", message: "Endpoint responded, but returned no model IDs." };
       }
-      return { status: "listed", models };
+      return {
+        status: "listed",
+        models,
+        ...(Object.keys(contextWindows).length > 0 ? { contextWindows } : {}),
+      };
     } catch (error) {
       const detail = scrubSecret(error instanceof Error ? error.message : String(error), provider.apiKey);
       lastUnreachable = { status: "unreachable", message: `Could not reach ${endpoint}: ${detail}` };

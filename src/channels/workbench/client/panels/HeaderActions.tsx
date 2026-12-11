@@ -13,7 +13,6 @@ import { ShareDialogHost } from "./ShareDialog.tsx";
 import { useConsentCount } from "./use-consent.ts";
 import type { StageAction } from "./stage-action.ts";
 import { useActionFit } from "./use-action-fit.ts";
-import { useTaskModeAction } from "./TaskModeToggle.tsx";
 
 export const MORE_ATTRIBUTE = "data-stage-more";
 
@@ -59,7 +58,7 @@ export interface HeaderActionsProps {
 }
 
 /**
- * The conversation's actions: private-task switch, continuous tasks, collaboration, group sharing and the room roster. They sit in the
+ * The conversation's actions: active/enabled automation loops, collaboration, group sharing and the room roster. They sit in the
  * header while they fit; the ones that do not fit move into a "more" menu, last first.
  */
 export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activityOpen, onToggleActivity }: HeaderActionsProps) {
@@ -67,17 +66,15 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activ
   const agent = activeAgent(state);
   const [dialog, setDialog] = useState<"share" | "room" | "consent" | null>(null);
   const slot = useRef<HTMLDivElement>(null);
-  const task = useTaskModeAction();
   const operator = state.auth.mode === "operator";
   // Only the person who opened a group-shared Agent decides which of their own Agents it may consult.
   const consultable = agent !== null && agent !== undefined && agent.shared === true && !agent.isRoom && !operator && agent.agentId.startsWith("shared:");
   const consent = useConsentCount(consultable ? agent.agentId : null);
   const actions: StageAction[] = [];
-  if (task) actions.push(task);
-  if (agent && !operator) {
+  if (agent && !operator && (loops.enabled || loops.items.length > 0 || loops.failed)) {
     actions.push({
       key: "loops",
-      label: loops.loaded && loops.items.length > 0 ? t("wb.head.loopsCount", { count: loops.items.length }) : t("wb.head.loops"),
+      label: loops.items.length > 0 ? t("wb.head.loopsCount", { count: loops.items.length }) : t("wb.head.loops"),
       icon: <Repeat2 size={15} aria-hidden="true" />,
       expanded: loopsOpen,
       onSelect: onToggleLoops,

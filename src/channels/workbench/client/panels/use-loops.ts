@@ -10,6 +10,8 @@ export interface Loops {
   loaded: boolean;
   /** The Agent may start loops; false hides the create form. */
   enabled: boolean;
+  /** The last read failed (5xx / malformed payload), so the error remains inspectable. */
+  failed: boolean;
   items: LoopView[];
   notice: string;
   /** A request of the panel is on its way. */
@@ -18,7 +20,7 @@ export interface Loops {
   control: (loopId: string, action: LoopAction) => Promise<void>;
 }
 
-const NONE: Loops = { loaded: false, enabled: false, items: [], notice: "", busy: false, create: async () => false, control: async () => {} };
+const NONE: Loops = { loaded: false, enabled: false, failed: false, items: [], notice: "", busy: false, create: async () => false, control: async () => {} };
 
 function failure(error: unknown): string {
   return error instanceof Error && error.message ? error.message : t("wb.loop.unavailable");
@@ -31,7 +33,7 @@ function failure(error: unknown): string {
  */
 export function useLoops(conversationId: string | null, open: boolean): Loops {
   const { context } = useStore();
-  const [state, setState] = useState<Omit<Loops, "create" | "control">>({ loaded: false, enabled: false, items: [], notice: "", busy: false });
+  const [state, setState] = useState<Omit<Loops, "create" | "control">>({ loaded: false, enabled: false, failed: false, items: [], notice: "", busy: false });
   const epoch = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const busy = useRef(false);
@@ -46,18 +48,18 @@ export function useLoops(conversationId: string | null, open: boolean): Loops {
       const payload = await context.api.request<LoopList>(base);
       if (mine !== epoch.current) return;
       if (!Array.isArray(payload?.loops) || payload.loops.some((row) => !validLoop(row))) throw new Error(t("wb.loop.badShape"));
-      patch((current) => ({ loaded: true, items: payload.loops, enabled: payload.enabled === true, notice: payload.loops.length ? (keepNotice ? current.notice : "") : t(payload.enabled ? "wb.loop.hintEnabled" : "wb.loop.hintDisabled") }));
+      patch((current) => ({ loaded: true, failed: false, items: payload.loops, enabled: payload.enabled === true, notice: payload.loops.length ? (keepNotice ? current.notice : "") : t(payload.enabled ? "wb.loop.hintEnabled" : "wb.loop.hintDisabled") }));
     } catch (error) {
       if (mine !== epoch.current || isAbortError(error)) return;
       const gone = error instanceof WorkbenchApiError && [401, 403, 404].includes(error.status);
-      patch({ loaded: true, notice: failure(error), ...(gone ? { items: [], enabled: false } : {}) });
+      patch({ loaded: true, failed: true, notice: failure(error), ...(gone ? { items: [], enabled: false } : {}) });
     }
   }, [conversationId, base, context, patch]);
 
   useEffect(() => {
     epoch.current += 1;
     busy.current = false;
-    setState({ loaded: false, enabled: false, items: [], notice: "", busy: false });
+    setState({ loaded: false, enabled: false, failed: false, items: [], notice: "", busy: false });
     return () => { epoch.current += 1; };
   }, [conversationId]);
 

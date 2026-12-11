@@ -191,6 +191,8 @@ export interface SelfCapabilityRun {
   selfBinding: inProcess.HostCapabilityBinding | null;
   /** The parent bound a personal memory store to this run: memory_search / memory_get / memory_note are granted. */
   selfMemoryEnabled?: boolean;
+  /** False on streaming 1:1 threads so `run_in_background` is withheld from agent_self grants. */
+  selfBackgroundEnabled?: boolean;
 }
 export interface SelfCapabilityOptions {
   runForClientRequestId(id: string): SelfCapabilityRun | undefined;
@@ -202,12 +204,17 @@ export function selfBindingForDispatch(input: {
   enabled: boolean; personal: unknown | null; clientRequestId: string; instructionRevision: number;
   /** Grant the memory operations too; the parent decides (a bound store), the executor only relays. */
   memory?: boolean;
+  /** False on streaming 1:1 threads (Flybots / Workbench) so models run deep work directly in-thread instead of splitting contextless background jobs. */
+  background?: boolean;
 }): inProcess.HostCapabilityBinding | null {
   if (!input.enabled || input.personal === null || !Number.isSafeInteger(input.instructionRevision) || input.instructionRevision < 1) return null;
+  const scheduleOps = input.background === false
+    ? SCHEDULE_OPERATIONS.filter((op) => op !== "run_in_background")
+    : SCHEDULE_OPERATIONS;
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...WATCH_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? [...MEMORY_OPERATIONS, ...GROUP_FILE_OPERATIONS] : [])] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...scheduleOps, ...WATCH_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? [...MEMORY_OPERATIONS, ...GROUP_FILE_OPERATIONS] : [])] }],
   };
 }
 
@@ -305,7 +312,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       schedule_delete: { description: "删除定时任务。expected_revision 来自 schedule_list；删除前先向用户确认。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_history: { description: "查看定时任务最近的运行记录（最多 20 条）：每次是已创建任务还是被跳过及原因。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id"], properties: { schedule_id: { type: "string" }, limit: readLimitParameter(20) } } },
       run_in_background: {
-        description: `把一项长时间运行（多步工具调用、构建、调研等）或用户明确要求后台处理的任务转入后台。系统约 1 秒内以独立任务开始运行 mission，按你创建它时的当前权限执行；完成后结果发回发起本任务的对话或会话（不可用时依次回退到发起人私聊或 Console 任务页）。report_to 可显式指定投递位置，含义：${SCHEDULE_DESTINATION_DESCRIPTION}调用成功后，立刻用一句话告知用户任务已转入后台以及结果会发到哪里，并结束本轮，不要等待或轮询。后台任务看不到当前对话，mission 必须自包含，写全需要的背景、约束和期望产出。`,
+        description: `仅在用户明确要求“放到后台/异步另起任务”时使用；普通多步工具调用、调研、分析和构建应直接在当前对话内执行到底，不要主动调用本工具。系统约 1 秒内以独立任务开始运行 mission，按你创建它时的当前权限执行；完成后结果发回发起本任务的对话或会话（不可用时依次回退到发起人私聊或 Console 任务页）。report_to 可显式指定投递位置，含义：${SCHEDULE_DESTINATION_DESCRIPTION}调用成功后，立刻用一句话告知用户任务已转入后台以及结果会发到哪里，并结束本轮，不要等待或轮询。后台任务看不到当前对话，mission 必须自包含，写全需要的背景、约束和期望产出。`,
         parameters: { type: "object", additionalProperties: false, required: ["mission"], properties: {
           mission: { type: "string", minLength: 1, maxLength: 8_192 }, report_to: { enum: ["conversation", "initiator", "task_page", "agent_thread"] } } },
       },

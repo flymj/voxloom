@@ -9,9 +9,13 @@
  */
 import { z } from "zod";
 
+export const MODEL_CONTEXT_WINDOW_MIN = 4_096;
+export const MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
+
 export const declaredModelCapabilitySchema = z.object({
   imageInput: z.boolean().optional(),
   pdfInput: z.boolean().optional(),
+  contextWindow: z.number().int().min(MODEL_CONTEXT_WINDOW_MIN).max(MODEL_CONTEXT_WINDOW_MAX).optional(),
 }).strict();
 
 export const declaredModelCapabilitiesSchema = z
@@ -33,6 +37,10 @@ export function normalizeDeclaredModelCapabilities(
     const entry: DeclaredModelCapability = {};
     if (typeof caps.imageInput === "boolean") entry.imageInput = caps.imageInput;
     if (typeof caps.pdfInput === "boolean") entry.pdfInput = caps.pdfInput;
+    if (typeof caps.contextWindow === "number" && Number.isSafeInteger(caps.contextWindow)
+      && caps.contextWindow >= MODEL_CONTEXT_WINDOW_MIN && caps.contextWindow <= MODEL_CONTEXT_WINDOW_MAX) {
+      entry.contextWindow = caps.contextWindow;
+    }
     if (Object.keys(entry).length > 0) out[model] = entry;
   }
   return out;
@@ -50,6 +58,6 @@ export function checkModelCapabilitiesDeclaration(
   const where = path.length === 0 ? "modelCapabilities" : `modelCapabilities.${path.map((part) => part.slice(0, 60)).join(".")}`;
   return {
     ok: false,
-    message: `${where}: ${issue.message}. Declare { "<model>": { "imageInput"?: boolean, "pdfInput"?: boolean } }.`,
+    message: `${where}: ${issue.message}. Declare { "<model>": { "imageInput"?: boolean, "pdfInput"?: boolean, "contextWindow"?: integer } }.`,
   };
 }

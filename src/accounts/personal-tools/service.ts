@@ -1560,9 +1560,21 @@ export class PersonalToolsService implements PersonalHttpService {
     return `本轮以共享账号 ${account} 的身份运行，发起人是 ${requester}；只可使用共享插件 ${delegation.pluginIds.join("、")}；结果公开在本群。网页访问按本轮实际提供的联网工具执行，不因群成员未绑定账号而禁用。需要查阅 CI 日志时，先检查并使用已共享的 a1 能力和实际工具回执；不能仅凭链接格式断言无法读取。不要要求群成员注册、绑定个人账号或安装个人插件来使用本群已共享的能力。若共享能力不可用，明确说明共享账号未连接、未共享、权限不足或实际访问失败；无法确认时先检查，不猜测。`;
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
-  #implementedSelfOperations(tracked?: Tracked, ownerId?: string): ReadonlySet<string> {
+  #implementedSelfOperations(tracked?: Tracked, ownerId?: string, source?: PersonalRequestSource): ReadonlySet<string> {
     if (tracked?.managedCloudChild === true) return new Set(["describe"]);
     const ops = new Set<string>(["describe", "twin_context", ...SCHEDULE_OPERATIONS, ...(this.#rehearsal ? [] : WATCH_OPERATIONS)]);
+    const effectiveUserId = ownerId ?? (tracked ? principalAccountId(tracked.authority) : "");
+    // Streaming 1:1 threads (Flybots / Agent API conversations and Workbench 1:1) run long work directly in-thread
+    // with live progress + mid-run steering, so `run_in_background` is hidden to prevent contextless task splits.
+    const isStreamingThread =
+      (source !== undefined && (
+        (effectiveUserId !== "" && apiConversationOf(source, effectiveUserId) !== null)
+        || source.agentApi?.management === true
+        || (source.provider === "workbench" && source.installation?.conversationKind !== "group")
+      ))
+      || tracked?.self?.scheduleThreadAvailable === true
+      || (tracked?.self?.sourceProvider === "workbench" && tracked.installationRef?.conversationKind !== "group");
+    if (isStreamingThread) ops.delete("run_in_background");
     if (!this.#rehearsal && (tracked !== undefined || ownerId !== undefined) && this.#ownerMessages?.available(tracked ? principalAccountId(tracked.authority) : ownerId!,tracked?.requestId)) ops.add("send_owner_message");
     if (this.#channelPublisher?.sendDingTalkMessage && this.#channelPublisher?.dingTalkMessageStatus && !this.#rehearsal) for (const op of DINGTALK_MESSAGE_OPERATIONS) ops.add(op);
     if (this.#updateAgent !== undefined) ops.add("update_config");
@@ -4638,7 +4650,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   #refreshSelfOperations(tracked: Tracked, request: PersonalAdmittedRequest): void {
     if (tracked.self === null) return;
-    tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, ...(request.source.watch === undefined ? {} : { watchOrigin: request.source.watch }), implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source, this.#workbenchDelegation(tracked) !== null) });
+    tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, ...(request.source.watch === undefined ? {} : { watchOrigin: request.source.watch }), implemented: this.#implementedSelfOperations(tracked, undefined, request.source), admin: this.#adminStatusInput(tracked, request.source, this.#workbenchDelegation(tracked) !== null) });
   }
 
   /**
@@ -4677,7 +4689,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
       // A consulted Agent or dry-run test run never gets the write capability, whatever its directories allow.
       executorVerified: this.#inProcess === null && executorVerified && tracked.dryRun !== true && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
-      self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
+      self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId, request.source) : new Set(["describe"]),
         adminTools: this.#adminToolsForRun(tracked, request.source), adminRefusal: this.#adminRefusal(tracked, request.source, delegation !== null),
         adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId),
         ...(selfHostEnvironment === undefined ? {} : { hostEnvironment: selfHostEnvironment }) },
@@ -6208,11 +6220,12 @@ export class PersonalToolsService implements PersonalHttpService {
             ...(describeHostEnv === undefined ? {} : { hostEnvironment: describeHostEnv }),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
-            operations: selfOperationStatuses({ owned, sourceProvider, ...(currentRequest.source.watch === undefined ? {} : { watchOrigin: currentRequest.source.watch }), implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
+            operations: selfOperationStatuses({ owned, sourceProvider, ...(currentRequest.source.watch === undefined ? {} : { watchOrigin: currentRequest.source.watch }), implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked, undefined, currentRequest.source), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
           });
         } } satisfies SelfExecutionPort,
         // The run holds a bound personal memory store: the executor also grants agent_self.memory_* (decided here, never by the child).
-        ...(this.#implementedSelfOperations(tracked).has("memory_search") ? { selfMemory: true as const } : {}),
+        ...(this.#implementedSelfOperations(tracked, undefined, request.source).has("memory_search") ? { selfMemory: true as const } : {}),
+        ...(this.#implementedSelfOperations(tracked, undefined, request.source).has("run_in_background") ? {} : { selfBackground: false as const }),
         // voxloom_admin: the control plane as the run's own account. Present only when the run is eligible; the port re-checks liveness per call.
         ...(() => {
           if (this.#adminRefusal(tracked, request.source, delegation !== null) !== null || this.#admin === null) return {};
