@@ -31,6 +31,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
+import { toDataURL } from "qrcode";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import MarkdownIt from "markdown-it";
 import { reportSigningKey, verifyArtifactSignature, verifyReportSignature } from "./report-link.ts";
@@ -81,7 +82,7 @@ import { resolveLocalExecution } from "../config/local-execution.ts";
 import { computeRequireDedicated, decideChannelAdmission, taskPermissionSource, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import type { ExecutorModelSync } from "../executor/model-sync.ts";
-import { AccountHttp } from "../accounts/http.ts";
+import { AccountHttp, AccountHttpError, accountFailure, accountJson, readAccountJson } from "../accounts/http.ts";
 import { PersonalAgentResolver, personalAgentView } from "../accounts/personal-tools/agents.ts";
 import { CAPABILITY_MISSING_TEXT, peerCardOf, publicCapabilitySummary, type AgentPeerCard } from "../accounts/agent-capability.ts";
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
@@ -229,7 +230,7 @@ import { AgentBundleService } from "../agents/bundle/service.ts";
 import { kbJobSource } from "../agents/bundle/knowledge.ts";
 import { AGENT_API_PATH } from "../agents/api/contract.ts";
 import { AgentApiError } from "../agents/api/contract.ts";
-import type { PersonalA2aIngress } from "../personal/a2a-ingress.ts";
+import type { ConsoleA2aIngress, PersonalA2aIngress } from "../personal/a2a-ingress.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeControlTool, type ControlContext } from "../control/execute.ts";
 import type { PlatformPort } from "../control/operator-tools.ts";
@@ -745,7 +746,7 @@ export async function startAdminConsole(options: {
    * `serve` on the same data directory. The Runtime is not started for it until a Dream is actually due. An object carries test seams.
    */
   memoryUpkeep?: true | MemoryUpkeepSeams;
-  a2aIngress?: PersonalA2aIngress & { ownerId: string };
+  a2aIngress?: ConsoleA2aIngress;
   sshA2aIngress?: PersonalA2aIngress & { ownerId: string };
   /** C3: optional self-hosted P2P relay configuration (defaults to VOXLOOM_P2P_RELAY_URL env). */
   p2pRelay?: P2pRelayConfig;
@@ -1863,7 +1864,7 @@ export async function startAdminConsole(options: {
           publishedAgent: (agentId, audience) => {
             for (const row of catalog?.rows() ?? []) {
               if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || (!row.a2aPublished && audience !== options.sshA2aIngress?.origin)) continue;
-              if (defaultIngress !== undefined && row.ownerAccountId !== defaultIngress.ownerId) continue;
+              if (defaultIngress?.ownerId !== undefined && row.ownerAccountId !== defaultIngress.ownerId) continue;
               return { ownerAccountId: row.ownerAccountId, view: { ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name,
                 access: row.pzoneAccess, serviceProfile: row.serviceProfile, kind: row.kind, a2aCardUrl: row.a2aCardUrl === "" ? null : row.a2aCardUrl, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished, maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds } };
             }
@@ -1879,8 +1880,8 @@ export async function startAdminConsole(options: {
             // serves the group link too (other people's engines), with the same bounds: its routes need a bearer token minted for one (group, engine) or an invitation secret.
             maxRequestBodySize: BLOB_CHUNK_MAX_BYTES + 64 * 1024,
             async fetch(request) {
-              if (groupLinkHandler !== null) { const linked = await groupLinkHandler(request); if (linked !== null) return linked; }
-              if (contactLinkHandler !== null) { const answered = await contactLinkHandler(request); if (answered !== null) return answered; }
+              if (configured.ownerId !== undefined && groupLinkHandler !== null) { const linked = await groupLinkHandler(request); if (linked !== null) return linked; }
+              if (configured.ownerId !== undefined && contactLinkHandler !== null) { const answered = await contactLinkHandler(request); if (answered !== null) return answered; }
               return await a2a.handle(request, configured.origin) ?? new Response(null, { status: 404 });
             },
           });
@@ -2616,6 +2617,72 @@ export async function startAdminConsole(options: {
         activeTwinHost.setDraftObserver((owner, draft) => agentEvents.publish(owner, { type: "twin.draft", draftId: draft.id, status: draft.status }));
         activeTwinHost.setActivityObserver((owner, taskId) => agentEvents.publish(owner, { type: "twin.draft", draftId: taskId, status: "pending" }));
       }
+      const issueA2aInvite = async (userId: string, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, inviteOptions?: { label?: string | null; wakeOnInbound?: boolean }) => {
+        const sharing = ssh ? options.sshA2aIngress : options.a2aIngress;
+        if (sharing === undefined) throw new AgentApiError("unavailable", "The requested personal A2A listener is disabled.");
+        if ((sharing.ownerId !== undefined && userId !== sharing.ownerId) || !agentResolver?.ownsAgent(userId, agentId)) {
+          throw new AgentApiError("not_found", "Agent not found.");
+        }
+        const ref = { ownerAccountId: userId, agentId };
+        const agent = agentResolver.get(userId, ref);
+        if (agent === null || agent.kind !== "local") {
+          throw new AgentApiError("not_granted", "Only an enabled local Agent can be shared.");
+        }
+        if (agent.revision !== revision) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
+        const certPin = certSha256Hex(new X509Certificate(sharing.tls.cert).raw);
+        if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before publishing an Agent.");
+        if (!ssh && !agent.a2aPublished) {
+          if (accountContext.workers !== null) {
+            const publish = workerAgentCall(accountContext.workers, "POST", "/owner-apply");
+            const result = await publish(userId, agentId, {
+              expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
+            });
+            if (result.status === 409) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
+            if (result.status !== 200) throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
+          } else {
+            const tenant = prepareAccountTenant(options.paths, userId);
+            const tenantReg = Registry.open(tenant.paths.registryDb);
+            try {
+              const tenantAdmin = new AdminService({
+                registry: tenantReg, workspaces: new WorkspaceManager(tenant.paths.workspacesDir),
+                credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths,
+                ownerAccountId: userId, ...(runtimeConfig === undefined ? {} : { runtimeConfig }),
+              });
+              tenantAdmin.updateAgentConfirmed({
+                agentId, expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
+              });
+            } catch (error) {
+              if (error instanceof AdminRevisionConflictError || error instanceof RevisionConflictError) {
+                throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
+              }
+              throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
+            } finally {
+              tenantReg.close();
+            }
+          }
+        }
+        if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before creating an A2A Key.");
+        const issued = registry.accounts().issueAccessToken(userId, sharing.origin, Date.now(), {
+          scope: "a2a",
+          agents: [ref],
+          ...(inviteOptions?.label !== undefined ? { label: inviteOptions.label } : {}),
+          ...(inviteOptions?.wakeOnInbound !== undefined ? { wakeOnInbound: inviteOptions.wakeOnInbound } : {}),
+        });
+        return {
+          name: agent.name,
+          address: `${sharing.origin}/a2a/agents/${encodeURIComponent(agentId)}`,
+          key: issued.token,
+          expiresAt: issued.expiresAt,
+          tokenId: issued.tokenId,
+          label: issued.label ?? null,
+          wakeOnInbound: issued.wakeOnInbound === true,
+          certPin,
+        };
+      };
+      if (options.a2aIngress !== undefined && accountContext.a2a != null && stopA2aIngress !== null && serveWebUi) {
+        accountContext.issueWebA2aInvite = (userId, agentId, revision, authorized) =>
+          issueA2aInvite(userId, agentId, revision, authorized);
+      }
       accountContext.agentApi = new AgentApiHttp({
         ...(activeTwinHost ? {
           dingTalkDuties: activeTwinHost.instanceHttp.agentDuties,
@@ -2818,67 +2885,12 @@ export async function startAdminConsole(options: {
         imagegenProviders: {
           list: ({ includeBaseUrl }) => presentImagegenProvisions(readProvisionsRoot(options.paths.root), { includeBaseUrl }),
         },
-        ...(stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, inviteOptions?: { label?: string | null; wakeOnInbound?: boolean }) => {
-          const sharing = ssh ? options.sshA2aIngress : options.a2aIngress;
-          if (sharing === undefined) throw new AgentApiError("unavailable", "The requested personal A2A listener is disabled.");
-          if (principal.userId !== sharing.ownerId || !agentResolver?.ownsAgent(principal.userId, agentId)) {
-            throw new AgentApiError("not_found", "Agent not found.");
-          }
-          const ref = { ownerAccountId: principal.userId, agentId };
-          const agent = agentResolver.get(principal.userId, ref);
-          if (agent === null || agent.kind !== "local") {
-            throw new AgentApiError("not_granted", "Only an enabled local Agent can be shared.");
-          }
-          if (agent.revision !== revision) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
-          if (!ssh && !agent.a2aPublished) {
-            if (accountContext.workers !== null) {
-              const publish = workerAgentCall(accountContext.workers, "POST", "/owner-apply");
-              const result = await publish(principal.userId, agentId, {
-                expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
-              });
-              if (result.status === 409) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
-              if (result.status !== 200) throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
-            } else {
-              const tenant = prepareAccountTenant(options.paths, principal.userId);
-              const tenantReg = Registry.open(tenant.paths.registryDb);
-              try {
-                const tenantAdmin = new AdminService({
-                  registry: tenantReg, workspaces: new WorkspaceManager(tenant.paths.workspacesDir),
-                  credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths,
-                  ownerAccountId: principal.userId, ...(runtimeConfig === undefined ? {} : { runtimeConfig }),
-                });
-                tenantAdmin.updateAgentConfirmed({
-                  agentId, expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
-                });
-              } catch (error) {
-                if (error instanceof AdminRevisionConflictError || error instanceof RevisionConflictError) {
-                  throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
-                }
-                throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
-              } finally {
-                tenantReg.close();
-              }
-            }
-          }
-          if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before creating an A2A Key.");
-          const issued = registry.accounts().issueAccessToken(principal.userId, sharing.origin, Date.now(), {
-            scope: "a2a",
-            agents: [ref],
-            ...(inviteOptions?.label !== undefined ? { label: inviteOptions.label } : {}),
-            ...(inviteOptions?.wakeOnInbound !== undefined ? { wakeOnInbound: inviteOptions.wakeOnInbound } : {}),
-          });
-          let certPin: string | undefined;
-          try { certPin = certSha256Hex(new X509Certificate(sharing.tls.cert).raw); } catch { /* optional pin */ }
-          return {
-            address: `${sharing.origin}/a2a/agents/${encodeURIComponent(agentId)}`,
-            key: issued.token,
-            expiresAt: issued.expiresAt,
-            tokenId: issued.tokenId,
-            label: issued.label ?? null,
-            wakeOnInbound: issued.wakeOnInbound === true,
-            ...(certPin === undefined ? {} : { certPin }),
-          };
-        } }),
+        ...(stopA2aIngress === null ? {} : {
+          a2aInvite: async (principal, agentId, revision, authorized, ssh, inviteOptions) => {
+            const { name: _name, ...invite } = await issueA2aInvite(principal.userId, agentId, revision, authorized, ssh, inviteOptions);
+            return invite;
+          },
+        }),
         a2aPreview: (input) => a2aAdmin.preview(input),
         a2aInvites: {
           list: (principal) => a2aAdmin.listInvites(principal.userId),
@@ -3230,6 +3242,9 @@ interface ConsoleAccountContext {
   connector?: ConnectorHttp | null;
   /** Inbound A2A endpoint (`/a2a/...`, API-key auth); null in an account worker or without a personal service. */
   a2a: A2aInboundServer | null;
+  issueWebA2aInvite?: (userId: string, agentId: string, revision: number, authorized: () => boolean) => Promise<{
+    name: string; address: string; key: string; expiresAt: number; certPin: string;
+  }>;
   /** Inbound MCP endpoint (`/api/mcp/v1`, personal `mcp`-scoped bearer only). Parent and account workers each mount one. */
   mcpInbound?: McpInboundHttp | null;
   /** Owner-door Agent API (`/api/agent/v1`), parent only; same bearer as MCP. */
@@ -3389,6 +3404,18 @@ function knowledgeSensitiveAgentRoute(path: string, method: string): boolean {
   return method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/(?:assistant\/(?:apply|message)|owner-apply|self-apply|restore|skills\/apply)$/u.test(path);
 }
 
+const webA2aInviteInput = z.object({
+  agentId: z.string().min(1).max(128).refine(value => !value.includes("\u0000")),
+  expectedRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+}).strict();
+
+const webA2aInviteFailures: Record<string, [number, string]> = {
+  unauthorized: [401, "请重新登录个人帐号。"],
+  not_found: [404, "找不到你拥有的 Agent。"],
+  not_granted: [403, "只能分享你拥有且已启用的本地 Agent。"],
+  revision_conflict: [409, "Agent 已更新，请重新打开分享。"],
+};
+
 async function handleRequest(
   request: Request,
   admin: AdminService,
@@ -3429,7 +3456,7 @@ async function handleRequest(
   if (mcpInbound != null) return mcpInbound;
   const loginLink = await accounts.loginLinks?.handle(request);
   if (loginLink != null) return loginLink;
-  const a2a = await accounts.a2a?.handle(request);
+  const a2a = await accounts.a2a?.handle(request, origin);
   if (a2a != null) return a2a;
   const personal = await accounts.personal?.handle(request);
   if (personal != null) return personal;
@@ -3443,6 +3470,38 @@ async function handleRequest(
   if (agentExportsResponse != null) return agentExportsResponse;
   const grantShares = await accounts.grantShares?.handle(request);
   if (grantShares != null) return grantShares;
+  if (url.pathname === "/api/auth/v1/a2a-invites") {
+    if (request.method !== "POST") return accountJson(405, { code: "method_not_allowed" }, { allow: "POST" });
+    try {
+      const user = request.headers.has("authorization") ? null : accounts.auth?.user(request);
+      if (user == null) throw new AccountHttpError(401, "unauthorized", "请登录个人帐号。");
+      if (request.headers.get("x-voxloom-account-id") !== user.userId) {
+        throw new AccountHttpError(409, "account_changed", "帐号已切换，请刷新页面。");
+      }
+      if (request.headers.get("origin") !== origin) {
+        throw new AccountHttpError(403, "origin_rejected", "请求来源不匹配。");
+      }
+      if (!accounts.issueWebA2aInvite) {
+        throw new AccountHttpError(503, "unavailable", "当前部署尚未开启 HTTPS A2A 分享入口。");
+      }
+      const input = await readAccountJson(request, 1024);
+      const parsed = webA2aInviteInput.safeParse(input);
+      if (!parsed.success) throw new AccountHttpError(400, "invalid_request", "Agent 或版本号无效。");
+      const { agentId, expectedRevision } = parsed.data;
+      const result = await accounts.issueWebA2aInvite(user.userId, agentId, expectedRevision,
+        () => !request.signal.aborted && accounts.auth?.user(request)?.userId === user.userId);
+      const connection = JSON.stringify({
+        format: "flybots.a2a.v1", name: result.name.trim().slice(0, 80),
+        agentUrl: result.address, key: result.key, pin: result.certPin,
+      });
+      const qr = await toDataURL(connection, { width: 280, margin: 4 }).catch(() => null);
+      return accountJson(201, { connection, qr, expiresAt: result.expiresAt });
+    } catch (error) {
+      if (!(error instanceof AgentApiError)) return accountFailure(error);
+      const failure = webA2aInviteFailures[error.code] ?? [503, "暂时无法生成邀请，请稍后重试。"];
+      return accountJson(failure[0], { code: error.code, message: failure[1] });
+    }
+  }
   const authentication = await accounts.auth?.handle(request);
   if (authentication != null) return authentication;
   if (!/^\/api\/admin\/v1(?:\/|$)/u.test(url.pathname)) {

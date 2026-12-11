@@ -1,3 +1,4 @@
+import { openA2aShare } from "./features/agents/a2a-share.ts";
 import { createSessionController, type AuthMode, type SessionView } from "./core/session.ts";
 import { createEditor, type EditorDocument } from "./core/editor.ts";
 import { ApiError, staleScope } from "./core/errors.ts";
@@ -136,6 +137,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   let editorReloading = false;
   let sessionCounts: Map<string, number> | null = null, assistantRequested = false;
   let createUI: { close(): void; refreshModels(): void } | null = null;
+  let a2aShareUI: Drawer | null = null;
   let assistantUI: { panel: Drawer; close(): void } | null = null;
   let historyUI: ReturnType<typeof createAgentHistory> | null = null;
   const dialogs = createDialogs(root);
@@ -221,7 +223,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     records = []; models = { options: [], efforts: {} }; loaded = false; loading = false;
     listMessage = ""; modelMessage = ""; actionBusy = false;
     filters = { search: "", kind: "all", enabled: "all" }; listScroll = 0; returnHash = "#agents";
-    listUI = null; pageHost = null; shellMessage = null; sessionCounts = null; assistantRequested = false; closeCreate();
+    listUI = null; pageHost = null; shellMessage = null; sessionCounts = null; assistantRequested = false; closeCreate(); a2aShareUI?.close();
     if (!initialRestore) { currentHash = "#agents"; landingPending = true; replaceHash(currentHash); }
   }
   const session = createSessionController({
@@ -801,6 +803,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     }
   }
   function renderRoute() {
+    a2aShareUI?.close();
     if (!ready || !pageHost) return;
     // Refusal copy belongs to the navigation that was declined. Once a route is
     // on screen, leaving that copy up reads as a complaint about the new page.
@@ -850,6 +853,19 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         edit: id => { if (activeList()) void navigate(editHash(id)); },
         toggle: target => { if (activeList()) void toggle(target); },
         assistant: id => { if (activeList()) void navigate(assistantHash(id)); },
+        ...(participant ? { share: (agent: AgentRecord) => {
+          if (!activeList() || a2aShareUI) return;
+          a2aShareUI = openA2aShare(agent, async () => {
+            try {
+              return await request("/api/auth/v1/a2a-invites", { method: "POST", body: {
+                agentId: agent.agentId, expectedRevision: agent.revision,
+              } });
+            } finally {
+              if (activeList()) void reloadList();
+            }
+          }, () => { a2aShareUI = null; });
+        } } : {}),
+
       });
       listUI = list;
       workspaceNavigation = null;

@@ -104,6 +104,19 @@ a session are operator actions. A personal Agent is a local Agent; QCA and A2A
 options, chat-access scope, code-path disclosure and the
 service profile are not shown.
 
+Personal accounts can select **分享 A2A** on an enabled Agent in the Agents list
+to publish it and generate a Flybots invite with a QR code and a copyable
+connection. The key is scoped to that Agent and can be revoked in
+**我的账号 → 访问 Key**. Flybots can import the connection as a Remote A2A Agent.
+
+For a multi-account Console, set `VOXLOOM_CONSOLE_A2A_SHARED=1` and configure
+`VOXLOOM_PERSONAL_A2A_ORIGIN` (the reachable HTTPS origin with an explicit port),
+`VOXLOOM_PERSONAL_A2A_CERT`, and `VOXLOOM_PERSONAL_A2A_KEY` (PEM files).
+This listener serves A2A; the Console stays on its configured origin. On a
+single-owner Console, use the existing `VOXLOOM_PERSONAL_A2A_OWNER` setting
+instead of shared mode.
+
+
 **Operator shell** (the console token): 用户与授权 (帐号 / 用户组 / 平台 Agent /
 协作团队) · 供给 (平台供给 / 知识库 / MCP 服务 / Skill 库 / 执行机器)
 · 群接入 (会话管理 / 帐号接入概览 / 入站连接 / 推送机器人) · 运行与健康 (需要处理 /
