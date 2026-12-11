@@ -224,8 +224,16 @@ export interface AgentApiOptions {
   };
   /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
-  /** This engine's identity and, when it has one, the address of its group-link listener (capability `groupLinks`). */
-  engine?: { info: { id: string; publicKey: string; fingerprint: string }; link?: { origin: string; certPin?: string }; /** G5: the PUBLIC A2A listener, where engines of other people reach the group link. */ publicLink?: { origin: string; certPin?: string } };
+  /** This engine's identity and, when it has one, the address of its group-link listener (capability `groupLinks`) and C3 P2P relay. */
+  engine?: {
+    info: { id: string; publicKey: string; fingerprint: string };
+    link?: { origin: string; certPin?: string };
+    /** G5: the PUBLIC A2A listener, where engines of other people reach the group link. */
+    publicLink?: { origin: string; certPin?: string };
+    /** C3: end-to-end encrypted P2P relay address and live connection status. */
+    relayLink?: { url: string; certPin?: string };
+    relayStatus?: () => { configured: boolean; connected: boolean; url?: string };
+  };
   /**
    * The account event stream (`GET /events`, `capabilities.accountEvents`). Absent: the route answers
    * `unavailable`. The host calls `hub.nudge()` after any write the Agent list or model list may show; Change events are published to the hub directly.
@@ -474,11 +482,15 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }), ...(this.options.contacts?.available() === true ? { contacts: true } : {}) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
-            ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
-              ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
-            ] }) } }),
+            ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined && this.options.engine.relayLink === undefined ? {} : { links: [
+              ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]),
+              ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
+              ...(this.options.engine.relayLink === undefined ? [] : [{ kind: "relay", origin: this.options.engine.relayLink.url, ...(this.options.engine.relayLink.certPin === undefined ? {} : { certPin: this.options.engine.relayLink.certPin }) }]),
+            ] }),
+            ...(this.options.engine.relayStatus === undefined ? {} : { relay: this.options.engine.relayStatus() }),
+          } }),
           ...(hostEnvironment === undefined ? {} : { hostEnvironment }) });
       }
       // Token-scoped push wake endpoint (`POST /watches/wake/:token`): authenticated by the 256-bit random token in the path.

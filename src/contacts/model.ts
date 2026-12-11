@@ -1,11 +1,12 @@
 /**
- * Contacts between people on different engines (C1 of Flybots design 2026-12-10-p2p-contacts.md).
+ * Contacts between people on different engines (C1–C4 of Flybots design 2026-12-10-p2p-contacts.md).
  *
- * A contact is a standing, two-way relation between one account on this engine and one account on another engine. It starts from a contact
- * card: a one-time code the inviter's engine mints and the inviter hands over out of band (QR, chat, mail). The invitee's engine reads the code,
- * calls the inviter's engine over pinned TLS, proves it holds the code's one-time secret and signs the request with its own engine key. The
- * inviter sees a request with the invitee's name and engine fingerprint and accepts or declines. Nothing here grants an Agent, a group or a
- * file: C2 adds what a contact may see. Pure types and limits; no I/O.
+ * - C1: Contact cards (`vxc1_…`), two-way pairing, signed `VoxContact v1` calls.
+ * - Direct chat: 1-click idempotent 1:1 DM group per active contact over the contact link.
+ * - C2: Per-contact Agent grants (visibility, daily run budgets, `allowGroupInvites`) and A2A 1.0 over the contact link.
+ * - C3: Key-dialed cards and links (`vxp2p://<engineId>` + relay URL) working behind NAT without a public IP.
+ * - C4: Group invitations sent and received directly over the contact link.
+ * Pure types and limits; no I/O.
  */
 
 export const CONTACT_CODE_PREFIX = "vxc1_";
@@ -25,6 +26,12 @@ export const CONTACT_LIMITS = {
   pendingInMax: 50,
   /** Contacts per account, in any live state. */
   contactsMax: 500,
+  /** C2: maximum local Agents granted to a single contact. */
+  grantsAgentsMax: 32,
+  /** C2: maximum daily runs cap per granted Agent (null = unlimited). */
+  dailyRunsMax: 10_000,
+  /** C4: maximum pending group invitations tracked per account. */
+  groupInvitesPendingMax: 100,
   /** How often an engine asks the other side about a request it sent, and re-sends a notice it could not deliver. */
   syncMs: 60_000,
   /** A request this engine sent stops being followed this long after it was sent; the inviter can still answer it and the next manual refresh reads it. */
@@ -34,6 +41,7 @@ export const CONTACT_LIMITS = {
   bodyMaxBytes: 64 * 1024,
   inviteIdPattern: "^ci_[A-Za-z0-9_-]{16}$",
   contactIdPattern: "^ct_[A-Za-z0-9_-]{22}$",
+  groupInviteIdPattern: "^cgi_[A-Za-z0-9_-]{16}$",
   accountIdPattern: "^[A-Za-z0-9._:-]{1,128}$",
 } as const;
 
@@ -58,8 +66,10 @@ export class ContactError extends Error {
 
 /** The distinct reasons a contact call is refused with. */
 export const CONTACT_REASONS = [
-  "contacts_full", "engine_key_mismatch", "invalid_code", "invalid_link", "invite_expired", "invite_invalid", "invite_locked", "invite_revoked", "invite_used", "invites_full",
-  "no_engine", "no_public_origin", "not_found", "own_code", "peer_unreachable", "peer_unsupported", "pending_full", "private_address", "signature_refused", "state_conflict",
+  "a2a_unavailable", "agent_not_granted", "budget_exceeded", "contacts_full", "engine_key_mismatch", "group_invites_disabled", "groups_unavailable",
+  "invalid_code", "invalid_link", "invite_expired", "invite_invalid", "invite_locked", "invite_revoked", "invite_used", "invites_full",
+  "no_engine", "no_public_origin", "not_active", "not_found", "not_group_admin", "own_code", "peer_unreachable", "peer_unsupported", "pending_full",
+  "private_address", "signature_refused", "state_conflict",
 ] as const;
 
 /** The person on the other side, as the owner's client may see it: a name and a fingerprint to compare by eye; never an id, key or address. */
@@ -83,6 +93,8 @@ export interface ContactView {
   noticePending?: boolean;
   /** The note the inviter wrote on the card (shown to both). */
   note?: string;
+  /** 1:1 direct chat group id linked to this contact, once started or joined. */
+  dmGroupId?: string;
 }
 
 export interface ContactInviteView {
@@ -109,4 +121,65 @@ export interface ContactCodePreview {
   /** A live contact or request with this person already exists here. */
   existing: ContactView | null;
   note?: string;
+}
+
+// ---- Direct chat & C2 / C4 views -----------------------------------------------------------------------------------------------
+
+export interface ContactChatResult {
+  groupId: string;
+  /** True when a brand-new 1:1 chat group was created on this press; false when an existing chat was reopened. */
+  created: boolean;
+  /** True when the peer was offline and will join automatically once they sync. */
+  pending: boolean;
+}
+
+export interface ContactAgentGrantInput {
+  ownerAccountId: string;
+  agentId: string;
+  /** Maximum new runs this contact may start per UTC day; null or omitted means unlimited. */
+  dailyRuns?: number | null;
+}
+
+export interface ContactAgentGrantView {
+  agent: { ownerAccountId: string; agentId: string };
+  name: string;
+  dailyRuns: number | null;
+  usedToday: number;
+}
+
+export interface ContactGrantsView {
+  contactId: string;
+  /** Whether this contact may invite you to groups or start 1:1 chats (default true). */
+  allowGroupInvites: boolean;
+  agents: ContactAgentGrantView[];
+  updatedAt: number;
+}
+
+export interface ContactPeerAgentView {
+  agentId: string;
+  name: string;
+  description: string;
+  streaming: boolean;
+  dailyRuns: number | null;
+  usedToday: number;
+}
+
+export type ContactGroupInviteKind = "dm" | "group";
+export type ContactGroupInviteState = "pending" | "accepted" | "declined" | "revoked" | "expired";
+export const CONTACT_GROUP_INVITE_KINDS: readonly ContactGroupInviteKind[] = ["dm", "group"];
+export const CONTACT_GROUP_INVITE_STATES: readonly ContactGroupInviteState[] = ["accepted", "declined", "expired", "pending", "revoked"];
+
+export interface ContactGroupInviteView {
+  inviteId: string;
+  contactId: string;
+  direction: "in" | "out";
+  kind: ContactGroupInviteKind;
+  groupId: string;
+  groupName: string;
+  peer: ContactPeerView;
+  state: ContactGroupInviteState;
+  note?: string;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
 }

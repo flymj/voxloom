@@ -12,6 +12,7 @@ import {
 } from "./model.ts";
 
 import type { SignedPersonLink } from "./identity.ts";
+import { normalizeRelayUrl } from "../p2p/crypto.ts";
 
 // ---- the reducer -------------------------------------------------------------------------------------------------------------
 
@@ -333,27 +334,31 @@ export function personOfEngine(state: GroupState, engineId: string): MemberState
   return null;
 }
 
-/** Whether `links` is a well formed list of an engine's addresses (https origins, bounded). */
+/** Whether `links` is a well formed list of an engine's addresses (https origins or C3 relay origins, bounded). */
 export function validEngineLinks(links: unknown): boolean {
   if (links === undefined) return true;
   if (!Array.isArray(links) || links.length > 4) return false;
   return links.every(link => {
     if (typeof link !== "object" || link === null) return false;
     const item = link as { scope?: unknown; origin?: unknown; certPin?: unknown };
-    if (item.scope !== "public" && item.scope !== "person") return false;
+    if (item.scope !== "public" && item.scope !== "person" && item.scope !== "relay") return false;
     if (typeof item.origin !== "string") return false;
-    try { const url = new URL(item.origin); if (url.protocol !== "https:" || url.origin !== item.origin) return false; } catch { return false; }
+    if (item.scope === "relay") {
+      if (normalizeRelayUrl(item.origin) !== item.origin) return false;
+    } else {
+      try { const url = new URL(item.origin); if (url.protocol !== "https:" || url.origin !== item.origin) return false; } catch { return false; }
+    }
     return item.certPin === undefined || (typeof item.certPin === "string" && item.certPin.length <= 200);
   });
 }
 
 /**
- * Whether `candidate` can act as the home for every other member engine: it has a `public` address, or a `person` address and the engine
+ * Whether `candidate` can act as the home for every other member engine: it has a `public` or `relay` (C3) address, or a `person` address and the engine
  * is the same person's. An engine that never advertised serves nobody.
  */
 export function canServeAll(state: GroupState, candidate: string): boolean {
   const links = state.engineLinks?.[candidate] ?? [];
-  if (links.some(link => link.scope === "public")) return true;
+  if (links.some(link => link.scope === "public" || link.scope === "relay")) return true;
   if (!links.some(link => link.scope === "person")) return false;
   const me = personOfEngine(state, candidate);
   return me !== null && memberEngineIds(state).every(id => id === candidate || personOfEngine(state, id) === me);

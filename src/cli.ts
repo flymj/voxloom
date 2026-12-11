@@ -3369,6 +3369,11 @@ export async function runCli(
       });
       return { code: result.code, stdout: "", stderr: "" };
     }
+    if (command === "relay") {
+      const { runRelayCommand } = await import("./p2p/relay-server.ts");
+      const code = await runRelayCommand(args);
+      return { code, stdout: "", stderr: "" };
+    }
     if (command === "tick") {
       const options = parseOptions(args, ["--max-jobs"], ["--until-idle"]);
       const result = await runAutomationTick(invocation.paths, {

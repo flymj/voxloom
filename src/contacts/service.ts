@@ -1,41 +1,75 @@
 /**
- * Contacts (C1 of Flybots design 2026-12-10-p2p-contacts.md): the owner's side and the link side of one engine.
+ * Contacts (C1–C4 of Flybots design 2026-12-10-p2p-contacts.md): the owner's side and the link side of one engine.
  *
- * Owner side (Agent API, management preset): mint a contact card, read one, connect with it, list contacts and requests, accept, decline, remove.
- * Link side (`/api/contact-link/v1` on the engine's public A2A listener): another engine presents a card's secret, asks about a request it sent,
- * or tells this engine that its side changed. Every link call is signed by the calling engine's key; the key is learned from the first request
- * (which also proves the one-time secret) and pinned from then on.
- *
- * Who can reach whom: the inviter's engine must have a public address (it is in the card). The invitee's engine may have none: it then asks the
- * inviter's engine about its request every {@link CONTACT_LIMITS.syncMs} until it is answered, and learns of a removal the next time it looks.
+ * - C1: Contact cards (`vxc1_…`), two-way pairing, signed `VoxContact v1` calls.
+ * - Direct chat: 1-click idempotent 1:1 DM group per active contact, working both ways (even when one side has no public IP,
+ *   and across NAT when C3 relay is enabled).
+ * - C2: Per-contact Agent grants (`allowGroupInvites`, local Agents + daily run budgets) and A2A 1.0 JSON-RPC/SSE carried
+ *   directly over the signed contact link (no 14-day bearer keys).
+ * - C3: Key-dialed cards and links (`vxp2p://<engineId>` + E2E-encrypted relay) with automatic direct-then-relay dialing.
+ * - C4: Group invitations sent, received, accepted, and declined directly over the contact link.
  */
 import { isIP } from "node:net";
 import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { isDisallowedSpecialAddress, isLoopback, resolveAndCheckOutboundUrl } from "../accounts/personal-tools/net-policy.ts";
+import type { PersonalAgentView } from "../accounts/personal-tools/http-contract.ts";
+import { decodeInvitationCode } from "../groups/invitations.ts";
+import { GroupError } from "../groups/model.ts";
 import { fingerprintOf, isEngineId, isPublicKey, type EngineIdentity } from "../groups/identity.ts";
+import { isP2pOrigin, normalizeRelayCertPin, normalizeRelayUrl, p2pOriginOf } from "../p2p/crypto.ts";
 import {
-  cleanText, contactSecretMatches, decodeContactCode, digestContactSecret, encodeContactCode, newContactId, newContactSecret, newInviteId, parseContactAuth,
-  signContactAuth, verifyContactAuth, type ContactCodeBody,
+  cleanText, contactSecretMatches, decodeContactCode, digestContactSecret, encodeContactCode, newContactGroupInviteId, newContactId, newContactSecret, newInviteId,
+  parseContactAuth, signContactAuth, verifyContactAuth, type ContactCodeBody,
 } from "./card.ts";
 import {
-  CONTACT_LIMITS, CONTACT_LINK_PATH, ContactError, type ContactCodePreview, type ContactInviteCreated, type ContactInviteView, type ContactState, type ContactView, type PeerState,
+  CONTACT_LIMITS, CONTACT_LINK_PATH, ContactError,
+  type ContactAgentGrantInput, type ContactChatResult, type ContactCodePreview, type ContactGrantsView, type ContactGroupInviteKind,
+  type ContactGroupInviteState, type ContactGroupInviteView, type ContactInviteCreated, type ContactInviteView, type ContactPeerAgentView,
+  type ContactState, type ContactView, type PeerState,
 } from "./model.ts";
-import type { ContactRow, ContactStore } from "./store.ts";
+import { utcDayKey, type ContactGroupInviteRow, type ContactRow, type ContactStore, type StoredAgentGrant } from "./store.ts";
 
 const DAY_MS = 86_400_000;
+const AGENT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 
 export interface ContactPeerAddress {
   origin: string;
-  certPin: string;
+  certPin?: string | null;
   /** The IP the address policy approved for `origin`: the TCP connection goes there and nowhere else (no second DNS lookup). */
   resolvedAddress?: string;
+  /** C3: target engine identity for key-dialed E2E relay fallback or relay-only dialing. */
+  engineId?: string;
+  publicKey?: string;
+  relayUrl?: string | null;
+  relayCertPin?: string | null;
+}
+
+export interface ContactGroupPort {
+  hasLiveGroup(accountId: string, groupId: string): boolean;
+  groupName(accountId: string, groupId: string): string | null;
+  createDmGroup(accountId: string, name: string): { groupId: string };
+  createInvitation(accountId: string, groupId: string, input: { note?: string; expiresInDays?: number }): { invitationId: string; code: string; expiresAt: number };
+  revokeInvitation(accountId: string, groupId: string, invitationId: string): void;
+  acceptInvitation(accountId: string, input: { code: string; agents: Array<{ ownerAccountId: string; agentId: string }>; asHumanOnly?: boolean }): Promise<{ groupId: string; joinSeq: number; history: "all" | "from_join" }>;
+  declineInvitation(accountId: string, input: { code: string }): Promise<{ invitationId: string; state: "declined" }>;
+}
+
+export interface ContactAgentPort {
+  listOwnedLocal(accountId: string): Array<{ ownerAccountId: string; agentId: string; name: string; description: string; view: PersonalAgentView }>;
+  getOwnedLocal(accountId: string, agentId: string): { ownerAccountId: string; agentId: string; name: string; description: string; view: PersonalAgentView } | null;
+  contactCardOf(ownerAccountId: string, view: PersonalAgentView, interfaceUrl: string): unknown;
+  handleContactRpc(request: Request, input: { contactId: string; ownerAccountId: string; view: PersonalAgentView }): Promise<{ response: Response; isNewTask: boolean }>;
 }
 
 export interface ContactServiceOptions {
   store: ContactStore;
-  /** This engine's identity and, when it has one, its public A2A listener (where other people's engines reach it). */
-  engine?: { identity: EngineIdentity; publicLink?: { origin: string; certPin?: string } };
+  /** This engine's identity and, when present, its public A2A listener and/or C3 P2P relay. */
+  engine?: { identity: EngineIdentity; publicLink?: { origin: string; certPin?: string }; relayLink?: { url: string; certPin?: string } };
   directory: { accountLabel(accountId: string): string | null; accountEnabled(accountId: string): boolean };
+  /** Optional groups port for 1-click Contact DM and C4 group invitations over the contact link. */
+  groups?: ContactGroupPort;
+  /** Optional local Agents & A2A port for C2 per-contact Agent grants and A2A over the contact link. */
+  agents?: ContactAgentPort;
   /** The fetch used to reach one peer address. Default: pinned TLS to exactly that origin and certificate. */
   transport?: (peer: ContactPeerAddress) => typeof fetch;
   /** Told whenever a contact of the account changed (the Agent API turns it into `contact.changed`). */
@@ -55,16 +89,37 @@ const peerStateOf = (state: ContactState): PeerState => state === "pending_in" |
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const idPattern = new RegExp(CONTACT_LIMITS.contactIdPattern, "u");
 const invitePattern = new RegExp(CONTACT_LIMITS.inviteIdPattern, "u");
+const groupInvitePattern = new RegExp(CONTACT_LIMITS.groupInviteIdPattern, "u");
 const accountPattern = new RegExp(CONTACT_LIMITS.accountIdPattern, "u");
 
-/** The address a peer engine offered, when it is one this engine may store: https, an origin only, and a pin. Null otherwise. */
-function addressOf(value: unknown): ContactPeerAddress | null {
-  if (!isRecord(value) || typeof value.origin !== "string" || typeof value.certPin !== "string") return null;
-  let url: URL;
-  try { url = new URL(value.origin); } catch { return null; }
-  const pin = normalizeCertPin(value.certPin);
-  if (url.protocol !== "https:" || url.origin !== value.origin || pin === null) return null;
-  return { origin: url.origin, certPin: pin };
+/** The direct and/or relay address a peer engine offered, when valid. Null otherwise. */
+function offeredLinkOf(value: unknown, peerEngineId: string): { origin: string; certPin: string | null; relayUrl: string | null; relayCertPin: string | null } | null {
+  if (!isRecord(value)) return null;
+  const relayUrl = value.relayUrl === undefined ? null : normalizeRelayUrl(value.relayUrl);
+  if (value.relayUrl !== undefined && relayUrl === null) return null;
+  const relayCertPin = value.relayCertPin === undefined ? null : (normalizeRelayCertPin(value.relayCertPin) ?? null);
+  if (typeof value.origin === "string" && typeof value.certPin === "string") {
+    let url: URL;
+    try { url = new URL(value.origin); } catch { return null; }
+    const pin = normalizeCertPin(value.certPin);
+    if (url.protocol === "https:" && url.origin === value.origin && pin !== null) {
+      return { origin: url.origin, certPin: pin, relayUrl, relayCertPin };
+    }
+  }
+  if (relayUrl !== null) {
+    return { origin: p2pOriginOf(peerEngineId), certPin: null, relayUrl, relayCertPin };
+  }
+  return null;
+}
+
+function mapGroupError(error: unknown): ContactError {
+  if (error instanceof ContactError) return error;
+  if (error instanceof GroupError) {
+    const code = error.code === "not_found" ? "not_found" : error.code === "not_granted" ? "not_granted" : error.code === "unavailable" ? "unavailable" : error.code === "revision_conflict" ? "revision_conflict" : "invalid_request";
+    const reason = error.reason === "not_admin" ? "not_group_admin" : error.reason;
+    return new ContactError(code, reason, error.message);
+  }
+  return new ContactError("unavailable", "groups_unavailable", error instanceof Error ? error.message : "Group operation failed.");
 }
 
 export class ContactService {
@@ -97,6 +152,14 @@ export class ContactService {
     try { this.#options.publish?.(accountId, contactId); } catch { /* a listener never breaks a contact change */ }
   }
 
+  /** Helper for L0 A2A inbox caller-label resolution (`contact:<contactId>` -> peer display name). */
+  labelForContact(accountId: string, contactId: string): string | null {
+    if (!idPattern.test(contactId)) return null;
+    const row = this.#store.contact(contactId);
+    if (row === null || row.accountId !== accountId) return null;
+    return row.peerDisplayName;
+  }
+
   view(row: ContactRow): ContactView {
     return {
       contactId: row.contactId,
@@ -108,6 +171,7 @@ export class ContactService {
       ...(row.endedBy === null || (row.state !== "removed" && row.state !== "declined") ? {} : { endedBy: row.endedBy }),
       ...(row.noticePending === null ? {} : { noticePending: true }),
       ...(row.note === null ? {} : { note: row.note }),
+      ...(row.dmGroupId === null ? {} : { dmGroupId: row.dmGroupId }),
     };
   }
 
@@ -118,15 +182,72 @@ export class ContactService {
     return row;
   }
 
+  #ownActive(accountId: string, contactId: unknown): ContactRow {
+    const row = this.#own(accountId, contactId);
+    if (row.state !== "active") throw new ContactError("not_granted", "not_active", "Only an active contact can be used here.");
+    return row;
+  }
+
+  #hasReachableSelf(): boolean {
+    const link = this.#options.engine?.publicLink;
+    const hasPublic = link !== undefined && link.certPin !== undefined && normalizeCertPin(link.certPin) !== null;
+    return hasPublic || this.#options.engine?.relayLink !== undefined;
+  }
+
+  /** Resolves a dialable peer address for `row` (direct `https://`, C3 key-dialed `vxp2p://`, or both). Null when unreachable. */
+  async #dialTargetFor(row: ContactRow): Promise<ContactPeerAddress | null> {
+    if (row.peerContactId === null) return null;
+    const relayUrl = row.peerRelayUrl ?? this.#options.engine?.relayLink?.url ?? null;
+    const relayCertPin = row.peerRelayUrl !== null ? row.peerRelayCertPin : (this.#options.engine?.relayLink?.certPin ?? null);
+
+    // Direct `https://` origin offered by a peer (`direction === "in"`) must pass outbound IP/DNS policy every time before dialing.
+    if (row.peerOrigin !== null && !isP2pOrigin(row.peerOrigin) && row.peerCertPin !== null) {
+      let resolvedAddress: string | undefined;
+      if (row.direction === "in") {
+        const usable = await this.#peerLinkUsable({ origin: row.peerOrigin, certPin: row.peerCertPin });
+        if (usable === null) {
+          if (relayUrl !== null) {
+            return { origin: p2pOriginOf(row.peerEngineId), certPin: null, engineId: row.peerEngineId, publicKey: row.peerPublicKey, relayUrl, relayCertPin };
+          }
+          return null;
+        }
+        resolvedAddress = usable.address;
+      }
+      return {
+        origin: row.peerOrigin,
+        certPin: row.peerCertPin,
+        ...(resolvedAddress === undefined ? {} : { resolvedAddress }),
+        engineId: row.peerEngineId,
+        publicKey: row.peerPublicKey,
+        ...(relayUrl === null ? {} : { relayUrl, relayCertPin }),
+      };
+    }
+
+    // Relay-only (C3 key-dialed): no direct public address needed on either side!
+    if (relayUrl !== null) {
+      return {
+        origin: p2pOriginOf(row.peerEngineId),
+        certPin: null,
+        engineId: row.peerEngineId,
+        publicKey: row.peerPublicKey,
+        relayUrl,
+        relayCertPin,
+      };
+    }
+    return null;
+  }
+
   // ---- the owner's side: cards ----------------------------------------------------------------------------------------------
 
-  /** `POST /contacts/invites`: a new contact card of this account. */
+  /** `POST /contacts/invites`: a new contact card of this account (uses public A2A address, C3 relay, or both). */
   createInvite(accountId: string, input: { expiresInDays?: unknown; note?: unknown }): ContactInviteCreated {
     const identity = this.#engine();
     const link = this.#options.engine?.publicLink;
     const certPin = link?.certPin === undefined ? null : normalizeCertPin(link.certPin);
-    if (link === undefined || certPin === null) {
-      throw new ContactError("unavailable", "no_public_origin", "This engine has no public address other people's engines can reach, so it cannot hand out a contact card. Turn on A2A sharing first.");
+    const hasPublic = link !== undefined && certPin !== null;
+    const relay = this.#options.engine?.relayLink;
+    if (!hasPublic && relay === undefined) {
+      throw new ContactError("unavailable", "no_public_origin", "This engine has no public address or P2P relay other people's engines can reach, so it cannot hand out a contact card. Turn on A2A sharing or configure a P2P relay first.");
     }
     const now = this.#now();
     let expiresAt = now + CONTACT_LIMITS.defaultDays * DAY_MS;
@@ -147,7 +268,13 @@ export class ContactService {
     const inviteId = newInviteId();
     const secret = newContactSecret();
     this.#store.insertInvite({ inviteId, accountId, secretDigest: digestContactSecret(secret), note: note ?? null, createdAt: now, expiresAt });
-    const code = encodeContactCode({ origin: link.origin, certPin, engineId: identity.id, publicKey: identity.publicKey, accountId, displayName: this.#label(accountId), inviteId, secret, ...(note === undefined ? {} : { note }) });
+    const code = encodeContactCode({
+      origin: hasPublic ? link!.origin : p2pOriginOf(identity.id),
+      ...(hasPublic ? { certPin: certPin! } : {}),
+      ...(relay === undefined ? {} : { relayUrl: relay.url, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) }),
+      engineId: identity.id, publicKey: identity.publicKey, accountId, displayName: this.#label(accountId), inviteId, secret,
+      ...(note === undefined ? {} : { note }),
+    });
     return { inviteId, code, expiresAt };
   }
 
@@ -176,7 +303,14 @@ export class ContactService {
       peer: { displayName: code.displayName, engineFingerprint: fingerprintOf(code.publicKey) },
       existing: live === null ? null : this.view(live),
       ...(code.note === undefined ? {} : { note: code.note }),
-      address: { origin: code.origin, certPin: code.certPin },
+      address: {
+        origin: code.origin,
+        ...(code.certPin === undefined ? {} : { certPin: code.certPin }),
+        ...(code.relayUrl === undefined ? {} : { relayUrl: code.relayUrl }),
+        ...(code.relayCertPin === undefined ? {} : { relayCertPin: code.relayCertPin }),
+        engineId: code.engineId,
+        publicKey: code.publicKey,
+      },
     };
   }
 
@@ -210,12 +344,21 @@ export class ContactService {
     const contactId = newContactId();
     this.#store.insertContact({
       contactId, accountId, direction: "out", state: "pending_out", peerEngineId: code.engineId, peerPublicKey: code.publicKey, peerAccountId: code.accountId,
-      peerDisplayName: code.displayName, peerOrigin: code.origin, peerCertPin: code.certPin, peerContactId: null, inviteId: code.inviteId, note: code.note ?? null,
+      peerDisplayName: code.displayName, peerOrigin: code.origin, peerCertPin: code.certPin ?? null,
+      peerRelayUrl: code.relayUrl ?? null, peerRelayCertPin: code.relayCertPin ?? null,
+      peerContactId: null, inviteId: code.inviteId, note: code.note ?? null,
       endedBy: null, noticePending: null, createdAt: now, updatedAt: now,
     });
     let answer: Record<string, unknown>;
     try {
-      answer = await this.#call({ origin: code.origin, certPin: code.certPin }, code.engineId, "POST", "/requests", code.inviteId, {
+      answer = await this.#call({
+        origin: code.origin,
+        certPin: code.certPin ?? null,
+        engineId: code.engineId,
+        publicKey: code.publicKey,
+        relayUrl: code.relayUrl ?? null,
+        relayCertPin: code.relayCertPin ?? null,
+      }, code.engineId, "POST", "/requests", code.inviteId, {
         inviteId: code.inviteId, secret: code.secret, contactId, to: code.accountId,
         from: { accountId, displayName: this.#label(accountId), publicKey: identity.publicKey },
         ...this.#ownLinkField(),
@@ -261,7 +404,7 @@ export class ContactService {
 
   /** Writes this side's new state, then tells the other engine when it can be reached (else the other engine reads it when it asks). */
   async #settle(row: ContactRow, state: "active" | "declined" | "removed", endedBy: "you" | "them"): Promise<ContactView> {
-    const reachable = row.peerOrigin !== null && row.peerCertPin !== null && row.peerContactId !== null;
+    const reachable = row.peerContactId !== null && (row.peerOrigin !== null || row.peerRelayUrl !== null || this.#options.engine?.relayLink !== undefined);
     const updated = this.#store.update(row.contactId, row.revision, {
       state, ...(state === "active" ? {} : { endedBy }), noticePending: reachable && endedBy === "you" ? state : null,
     }, this.#now());
@@ -271,20 +414,24 @@ export class ContactService {
     return this.view(this.#store.contact(row.contactId) ?? updated);
   }
 
-  #ownLinkField(): { link?: ContactPeerAddress } {
+  #ownLinkField(): { link?: { origin?: string; certPin?: string; relayUrl?: string; relayCertPin?: string } } {
     const link = this.#options.engine?.publicLink;
     const certPin = link?.certPin === undefined ? null : normalizeCertPin(link.certPin);
-    return link === undefined || certPin === null ? {} : { link: { origin: link.origin, certPin } };
+    const relay = this.#options.engine?.relayLink;
+    if (link !== undefined && certPin !== null) {
+      return { link: { origin: link.origin, certPin, ...(relay === undefined ? {} : { relayUrl: relay.url, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) }) } };
+    }
+    if (relay !== undefined) {
+      return { link: { relayUrl: relay.url, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) } };
+    }
+    return {};
   }
 
   /**
    * Whether an address a peer engine OFFERED (in its request) may be dialed, and the IP to dial. Never loopback, link-local / metadata,
-   * unspecified or multicast, whether written literally or reached through a name that resolves there (`localtest.me`, `127.0.0.1.nip.io`):
-   * those would point this engine at itself or its host. A private (LAN) address only when this engine's own public address is private too
-   * (both people on one network). Null: not dialed; the peer follows the relation by asking instead. The answer's `address` pins the TCP
-   * connection to the IP that passed, so a name cannot be re-pointed between this check and the connect (DNS rebinding).
+   * unspecified or multicast, whether written literally or reached through a name that resolves there (`localtest.me`, `127.0.0.1.nip.io`).
    */
-  async #peerLinkUsable(link: ContactPeerAddress): Promise<{ address: string | undefined } | null> {
+  async #peerLinkUsable(link: { origin: string; certPin?: string | null }): Promise<{ address: string | undefined } | null> {
     let url: URL;
     try { url = new URL(link.origin); } catch { return null; }
     const host = url.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
@@ -301,23 +448,17 @@ export class ContactService {
   }
 
   async #deliverNotice(row: ContactRow): Promise<void> {
-    if (row.noticePending === null || row.peerOrigin === null || row.peerCertPin === null || row.peerContactId === null) return;
-    // An address the peer offered is checked again before every dial (a name may resolve elsewhere by now). Unusable: the peer asks instead.
-    let resolvedAddress: string | undefined;
-    if (row.direction === "in") {
-      const usable = await this.#peerLinkUsable({ origin: row.peerOrigin, certPin: row.peerCertPin });
-      if (usable === null) {
-        const current = this.#store.contact(row.contactId);
-        if (current !== null && current.noticePending !== null) this.#store.update(current.contactId, current.revision, { noticePending: null }, this.#now());
-        return;
-      }
-      resolvedAddress = usable.address;
+    if (row.noticePending === null || row.peerContactId === null) return;
+    const target = await this.#dialTargetFor(row);
+    if (target === null) {
+      const current = this.#store.contact(row.contactId);
+      if (current !== null && current.noticePending !== null) this.#store.update(current.contactId, current.revision, { noticePending: null }, this.#now());
+      return;
     }
     try {
-      await this.#call({ origin: row.peerOrigin, certPin: row.peerCertPin, ...(resolvedAddress === undefined ? {} : { resolvedAddress }) }, row.peerEngineId, "POST", `/contacts/${encodeURIComponent(row.peerContactId)}/notice`, row.peerContactId,
+      await this.#call(target, row.peerEngineId, "POST", `/contacts/${encodeURIComponent(row.peerContactId)}/notice`, row.peerContactId,
         { state: row.noticePending, contactId: row.contactId });
     } catch (error) {
-      // The peer forgot this relation: there is nobody left to tell.
       if (!(error instanceof ContactError && error.code === "not_found")) return;
     }
     const current = this.#store.contact(row.contactId);
@@ -325,17 +466,468 @@ export class ContactService {
     this.#changed(row.accountId, row.contactId);
   }
 
+  // ---- 1-click Direct Chat (DM) with an active contact ----------------------------------------------------------------------
+
+  /**
+   * `POST /contacts/:id/chat`: opens or starts a 1:1 direct chat group with this active contact.
+   * - Reopens the existing live 1:1 DM group if already linked (idempotent).
+   * - Accepts any pending incoming DM invite from this contact automatically.
+   * - If this engine can host (public A2A listener or C3 relay), creates a 2-person group (`history: "all"`) and delivers the invite
+   *   immediately (peer auto-joins as human-only) or queues it for their next sync.
+   * - If this engine cannot host (no public listener and no C3 relay yet), asks the peer over the contact link to open/return the DM
+   *   group and immediately auto-joins as human-only — so 1-click chat works from EITHER side!
+   */
+  async openChat(accountId: string, contactId: unknown): Promise<ContactChatResult> {
+    const groups = this.#options.groups;
+    if (groups === undefined) throw new ContactError("unavailable", "groups_unavailable", "Group chat is not available on this engine.");
+    const row = this.#ownActive(accountId, contactId);
+    const now = this.#now();
+
+    // 1. Existing live DM group?
+    if (row.dmGroupId !== null && groups.hasLiveGroup(accountId, row.dmGroupId)) {
+      return { groupId: row.dmGroupId, created: false, pending: false };
+    }
+
+    // 2. Pending incoming DM invite from this contact?
+    const pendingIn = this.#store.pendingGroupInvitesForContact(row.contactId, "in", now).find(item => item.kind === "dm" && item.invitationCode !== null);
+    if (pendingIn !== undefined && pendingIn.invitationCode !== null) {
+      const joined = await this.#acceptVerifiedCode(accountId, row, pendingIn.invitationCode, [], true);
+      this.#store.setGroupInviteState(pendingIn.inviteId, "accepted", this.#now(), { clearCode: true });
+      this.#linkDmGroup(row.contactId, joined.groupId);
+      return { groupId: joined.groupId, created: false, pending: false };
+    }
+
+    // 3. Can this engine host a group for the peer?
+    if (this.#hasReachableSelf()) {
+      const myName = this.#label(accountId);
+      const groupName = `${myName} & ${row.peerDisplayName}`.slice(0, 120);
+      let createdGroup: { groupId: string };
+      let inv: { invitationId: string; code: string; expiresAt: number };
+      try {
+        createdGroup = groups.createDmGroup(accountId, groupName);
+        inv = groups.createInvitation(accountId, createdGroup.groupId, { note: "Direct chat", expiresInDays: CONTACT_LIMITS.maxDays });
+      } catch (error) {
+        throw mapGroupError(error);
+      }
+      const inviteId = newContactGroupInviteId();
+      const inviteRow: ContactGroupInviteRow = {
+        inviteId, accountId, contactId: row.contactId, direction: "out", kind: "dm", groupId: createdGroup.groupId, groupName,
+        invitationId: inv.invitationId, invitationCode: inv.code, note: "Direct chat", state: "pending", deliveryPending: true,
+        createdAt: now, updatedAt: now, expiresAt: inv.expiresAt,
+      };
+      this.#store.insertGroupInvite(inviteRow);
+      this.#linkDmGroup(row.contactId, createdGroup.groupId);
+      const delivered = await this.#deliverGroupInvite(row, inviteRow);
+      return { groupId: createdGroup.groupId, created: true, pending: !delivered };
+    }
+
+    // 4. This engine cannot host (behind NAT without C3 relay yet): ask the peer's engine to open the DM group and join immediately!
+    const target = await this.#dialTargetFor(row);
+    if (target === null || row.peerContactId === null) {
+      throw new ContactError("unavailable", "no_public_origin", "Neither computer has a reachable address or P2P relay. Turn on A2A sharing or configure a P2P relay in Network.");
+    }
+    const answer = await this.#call(target, row.peerEngineId, "POST", `/contacts/${encodeURIComponent(row.peerContactId)}/dm`, row.peerContactId, {});
+    const code = typeof answer.invitationCode === "string" ? answer.invitationCode : null;
+    const remoteGroupId = typeof answer.groupId === "string" ? answer.groupId : null;
+    if (code === null || remoteGroupId === null) {
+      throw new ContactError("unavailable", "peer_unsupported", "The other person's VoxLoom does not support direct contact chat yet.");
+    }
+    if (groups.hasLiveGroup(accountId, remoteGroupId)) {
+      this.#linkDmGroup(row.contactId, remoteGroupId);
+      return { groupId: remoteGroupId, created: false, pending: false };
+    }
+    const joined = await this.#acceptVerifiedCode(accountId, row, code, [], true);
+    this.#linkDmGroup(row.contactId, joined.groupId);
+    return { groupId: joined.groupId, created: answer.created === true, pending: false };
+  }
+
+  #linkDmGroup(contactId: string, groupId: string): void {
+    const current = this.#store.contact(contactId);
+    if (current === null || current.dmGroupId === groupId) return;
+    this.#store.update(current.contactId, current.revision, { dmGroupId: groupId }, this.#now());
+    this.#changed(current.accountId, current.contactId);
+  }
+
+  async #acceptVerifiedCode(
+    accountId: string,
+    row: ContactRow,
+    code: string,
+    agents: Array<{ ownerAccountId: string; agentId: string }>,
+    asHumanOnly: boolean,
+  ): Promise<{ groupId: string; joinSeq: number; history: "all" | "from_join" }> {
+    const groups = this.#options.groups;
+    if (groups === undefined) throw new ContactError("unavailable", "groups_unavailable", "Group chat is not available on this engine.");
+    let decoded: ReturnType<typeof decodeInvitationCode>;
+    try { decoded = decodeInvitationCode(code); } catch {
+      throw new ContactError("invalid_request", "invalid_code", "The group invitation code from this contact is malformed.");
+    }
+    if (decoded.engineId !== row.peerEngineId || decoded.publicKey !== row.peerPublicKey) {
+      throw new ContactError("not_granted", "engine_key_mismatch", "This group invitation does not belong to the contact's verified computer.");
+    }
+    try {
+      return await groups.acceptInvitation(accountId, { code, agents, asHumanOnly });
+    } catch (error) {
+      if (error instanceof GroupError && error.reason === "already_member" && groups.hasLiveGroup(accountId, decoded.groupId)) {
+        return { groupId: decoded.groupId, joinSeq: 0, history: "all" };
+      }
+      throw mapGroupError(error);
+    }
+  }
+
+  // ---- C2: Per-contact Agent grants & A2A over the contact link -------------------------------------------------------------
+
+  getGrants(accountId: string, contactId: unknown): ContactGrantsView {
+    const row = this.#own(accountId, contactId);
+    const stored = this.#store.grants(row.contactId);
+    const day = utcDayKey(this.#now());
+    const owned = new Map((this.#options.agents?.listOwnedLocal(accountId) ?? []).map(a => [`${a.ownerAccountId}/${a.agentId}`, a]));
+    const agents = stored.agents
+      .filter(g => g.ownerAccountId === accountId && owned.has(`${g.ownerAccountId}/${g.agentId}`))
+      .map(g => ({
+        agent: { ownerAccountId: g.ownerAccountId, agentId: g.agentId },
+        name: owned.get(`${g.ownerAccountId}/${g.agentId}`)!.name,
+        dailyRuns: g.dailyRuns,
+        usedToday: this.#store.usageToday(row.contactId, g.ownerAccountId, g.agentId, day),
+      }));
+    return { contactId: row.contactId, allowGroupInvites: stored.allowGroupInvites, agents, updatedAt: stored.updatedAt };
+  }
+
+  setGrants(accountId: string, contactId: unknown, input: { allowGroupInvites?: unknown; agents?: unknown }): ContactGrantsView {
+    const row = this.#own(accountId, contactId);
+    const current = this.#store.grants(row.contactId);
+    let allowGroupInvites = current.allowGroupInvites;
+    if (input.allowGroupInvites !== undefined) {
+      if (typeof input.allowGroupInvites !== "boolean") throw new ContactError("invalid_request", "invalid_request", "allowGroupInvites must be a boolean.");
+      allowGroupInvites = input.allowGroupInvites;
+    }
+    let nextAgents: StoredAgentGrant[] = current.agents;
+    if (input.agents !== undefined) {
+      if (!Array.isArray(input.agents) || input.agents.length > CONTACT_LIMITS.grantsAgentsMax) {
+        throw new ContactError("invalid_request", "invalid_request", `agents must be an array of at most ${CONTACT_LIMITS.grantsAgentsMax} items.`);
+      }
+      const owned = new Map((this.#options.agents?.listOwnedLocal(accountId) ?? []).map(a => [`${a.ownerAccountId}/${a.agentId}`, a]));
+      const seen = new Set<string>();
+      const parsed: StoredAgentGrant[] = [];
+      for (const raw of input.agents as ContactAgentGrantInput[]) {
+        if (!isRecord(raw) || typeof raw.ownerAccountId !== "string" || typeof raw.agentId !== "string" || !AGENT_ID_RE.test(raw.agentId)) {
+          throw new ContactError("invalid_request", "invalid_request", "Each granted agent needs ownerAccountId and agentId.");
+        }
+        if (raw.ownerAccountId !== accountId) {
+          throw new ContactError("not_granted", "agent_not_granted", "You can only share your own local Agents with a contact.");
+        }
+        const key = `${raw.ownerAccountId}/${raw.agentId}`;
+        if (seen.has(key)) continue;
+        if (this.#options.agents !== undefined && !owned.has(key)) {
+          throw new ContactError("not_found", "not_found", `Local Agent ${raw.agentId} was not found.`);
+        }
+        let dailyRuns: number | null = null;
+        if (raw.dailyRuns !== undefined && raw.dailyRuns !== null) {
+          if (typeof raw.dailyRuns !== "number" || !Number.isInteger(raw.dailyRuns) || raw.dailyRuns < 1 || raw.dailyRuns > CONTACT_LIMITS.dailyRunsMax) {
+            throw new ContactError("invalid_request", "invalid_request", `dailyRuns must be an integer from 1 to ${CONTACT_LIMITS.dailyRunsMax}, or null.`);
+          }
+          dailyRuns = raw.dailyRuns;
+        }
+        seen.add(key);
+        parsed.push({ ownerAccountId: raw.ownerAccountId, agentId: raw.agentId, dailyRuns });
+      }
+      nextAgents = parsed;
+    }
+    this.#store.putGrants({ contactId: row.contactId, allowGroupInvites, agents: nextAgents, updatedAt: this.#now() });
+    this.#changed(accountId, row.contactId);
+    return this.getGrants(accountId, row.contactId);
+  }
+
+  /** `GET /contacts/:id/peer-agents`: asks the contact's engine which Agents they granted to you. */
+  async listPeerAgents(accountId: string, contactId: unknown): Promise<ContactPeerAgentView[]> {
+    const row = this.#ownActive(accountId, contactId);
+    const target = await this.#dialTargetFor(row);
+    if (target === null || row.peerContactId === null) {
+      throw new ContactError("unavailable", "peer_unreachable", "This contact's computer has no reachable address or P2P relay.");
+    }
+    const answer = await this.#call(target, row.peerEngineId, "GET", `/contacts/${encodeURIComponent(row.peerContactId)}/agents`, row.peerContactId);
+    const rawList = Array.isArray(answer.agents) ? answer.agents : [];
+    const out: ContactPeerAgentView[] = [];
+    for (const item of rawList) {
+      if (!isRecord(item) || typeof item.agentId !== "string" || !AGENT_ID_RE.test(item.agentId)) continue;
+      out.push({
+        agentId: item.agentId,
+        name: cleanText(item.name, 120) ?? item.agentId,
+        description: cleanText(item.description, 400, true) ?? "",
+        streaming: item.streaming !== false,
+        dailyRuns: typeof item.dailyRuns === "number" && Number.isInteger(item.dailyRuns) && item.dailyRuns > 0 ? item.dailyRuns : null,
+        usedToday: typeof item.usedToday === "number" && Number.isInteger(item.usedToday) && item.usedToday >= 0 ? item.usedToday : 0,
+      });
+    }
+    return out;
+  }
+
+  /** `GET /contacts/:id/peer-agents/:agentId/card`: fetches the contact's granted Agent's A2A 1.0 AgentCard. */
+  async peerAgentCard(accountId: string, contactId: unknown, agentId: unknown): Promise<Record<string, unknown>> {
+    if (typeof agentId !== "string" || !AGENT_ID_RE.test(agentId)) throw new ContactError("invalid_request", "invalid_request", "Invalid agentId.");
+    const row = this.#ownActive(accountId, contactId);
+    const target = await this.#dialTargetFor(row);
+    if (target === null || row.peerContactId === null) {
+      throw new ContactError("unavailable", "peer_unreachable", "This contact's computer has no reachable address or P2P relay.");
+    }
+    return await this.#call(target, row.peerEngineId, "GET", `/contacts/${encodeURIComponent(row.peerContactId)}/agents/${encodeURIComponent(agentId)}/card`, row.peerContactId);
+  }
+
+  /** `POST /contacts/:id/peer-agents/:agentId/rpc`: proxies one A2A 1.0 JSON-RPC request (JSON or SSE stream) over the signed contact link. */
+  async peerAgentRpc(accountId: string, contactId: unknown, agentId: unknown, request: Request): Promise<Response> {
+    if (typeof agentId !== "string" || !AGENT_ID_RE.test(agentId)) throw new ContactError("invalid_request", "invalid_request", "Invalid agentId.");
+    const row = this.#ownActive(accountId, contactId);
+    const target = await this.#dialTargetFor(row);
+    if (target === null || row.peerContactId === null) {
+      throw new ContactError("unavailable", "peer_unreachable", "This contact's computer has no reachable address or P2P relay.");
+    }
+    const suffix = `/contacts/${encodeURIComponent(row.peerContactId)}/agents/${encodeURIComponent(agentId)}/a2a`;
+    const bodyText = await request.text();
+    const a2aVersion = request.headers.get("a2a-version") ?? "1.0";
+    return await this.#callRaw(target, row.peerEngineId, "POST", suffix, row.peerContactId, {
+      body: bodyText,
+      headers: { "content-type": "application/json", "a2a-version": a2aVersion },
+      signal: request.signal,
+    });
+  }
+
+  // ---- C4: Group invitations directly from the contact list -----------------------------------------------------------------
+
+  #groupInviteView(row: ContactGroupInviteRow, contact: ContactRow | null, now: number): ContactGroupInviteView {
+    const state: ContactGroupInviteState = row.state === "pending" && now > row.expiresAt ? "expired" : row.state;
+    return {
+      inviteId: row.inviteId,
+      contactId: row.contactId,
+      direction: row.direction,
+      kind: row.kind,
+      groupId: row.groupId,
+      groupName: row.groupName,
+      peer: {
+        displayName: contact?.peerDisplayName ?? "Someone",
+        engineFingerprint: contact !== null ? fingerprintOf(contact.peerPublicKey) : "",
+      },
+      state,
+      ...(row.note === null ? {} : { note: row.note }),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      expiresAt: row.expiresAt,
+    };
+  }
+
+  /** `POST /contacts/:id/group-invites`: invites an active contact to an existing group directly over the contact link (C4). */
+  async inviteToGroup(accountId: string, contactId: unknown, input: { groupId?: unknown; note?: unknown; expiresInDays?: unknown }): Promise<ContactGroupInviteView> {
+    const groups = this.#options.groups;
+    if (groups === undefined) throw new ContactError("unavailable", "groups_unavailable", "Group chat is not available on this engine.");
+    const row = this.#ownActive(accountId, contactId);
+    if (typeof input.groupId !== "string" || !/^[A-Za-z0-9_-]{26}$/u.test(input.groupId)) {
+      throw new ContactError("invalid_request", "invalid_request", "groupId must be a valid group id.");
+    }
+    let note: string | undefined;
+    if (input.note !== undefined) {
+      const cleaned = cleanText(input.note, CONTACT_LIMITS.noteMaxChars);
+      if (cleaned === null) throw new ContactError("invalid_request", "invalid_request", `note must be 1 to ${CONTACT_LIMITS.noteMaxChars} characters.`);
+      note = cleaned;
+    }
+    const groupName = groups.groupName(accountId, input.groupId);
+    if (groupName === null) throw new ContactError("not_found", "not_found", "Group not found.");
+    let inv: { invitationId: string; code: string; expiresAt: number };
+    try {
+      inv = groups.createInvitation(accountId, input.groupId, {
+        ...(note === undefined ? {} : { note }),
+        ...(typeof input.expiresInDays === "number" ? { expiresInDays: input.expiresInDays } : {}),
+      });
+    } catch (error) {
+      throw mapGroupError(error);
+    }
+    const now = this.#now();
+    const inviteId = newContactGroupInviteId();
+    const record: ContactGroupInviteRow = {
+      inviteId, accountId, contactId: row.contactId, direction: "out", kind: "group", groupId: input.groupId, groupName,
+      invitationId: inv.invitationId, invitationCode: inv.code, note: note ?? null, state: "pending", deliveryPending: true,
+      createdAt: now, updatedAt: now, expiresAt: inv.expiresAt,
+    };
+    this.#store.insertGroupInvite(record);
+    try {
+      await this.#deliverGroupInvite(row, record, { rethrowRefusal: true });
+    } catch (error) {
+      // Peer explicitly refused (e.g. `group_invites_disabled`): revoke underlying group invite and mark declined/revoked.
+      try { groups.revokeInvitation(accountId, input.groupId, inv.invitationId); } catch { /* ignore */ }
+      this.#store.setGroupInviteState(inviteId, "revoked", this.#now(), { clearCode: true, deliveryPending: false });
+      throw error;
+    }
+    this.#changed(accountId, row.contactId);
+    return this.#groupInviteView(this.#store.groupInvite(inviteId) ?? record, row, this.#now());
+  }
+
+  /** `GET /contacts/group-invites`: incoming and outgoing group invitations exchanged over contact links (never returns codes). */
+  listGroupInvites(accountId: string): ContactGroupInviteView[] {
+    const now = this.#now();
+    const contacts = new Map(this.#store.contactsOf(accountId).map(c => [c.contactId, c]));
+    return this.#store.groupInvitesOf(accountId).map(row => this.#groupInviteView(row, contacts.get(row.contactId) ?? null, now));
+  }
+
+  /** `POST /contacts/group-invites/:inviteId/accept`: accepts a pending incoming group invitation from a contact. */
+  async acceptGroupInvite(
+    accountId: string,
+    inviteId: unknown,
+    input: { agents?: unknown; asHumanOnly?: unknown },
+  ): Promise<{ groupId: string; joinSeq: number; history: "all" | "from_join" }> {
+    if (typeof inviteId !== "string" || !groupInvitePattern.test(inviteId)) throw new ContactError("not_found", "not_found", "Group invitation not found.");
+    const inv = this.#store.groupInvite(inviteId);
+    if (inv === null || inv.accountId !== accountId || inv.direction !== "in") throw new ContactError("not_found", "not_found", "Group invitation not found.");
+    if (inv.state !== "pending" || inv.invitationCode === null) throw new ContactError("revision_conflict", "state_conflict", "This group invitation is no longer pending.");
+    if (this.#now() > inv.expiresAt) {
+      this.#store.setGroupInviteState(inv.inviteId, "expired", this.#now(), { clearCode: true });
+      throw new ContactError("not_granted", "invite_expired", "This group invitation has expired.");
+    }
+    const row = this.#ownActive(accountId, inv.contactId);
+    const rawAgents = Array.isArray(input.agents) ? input.agents : [];
+    const agents: Array<{ ownerAccountId: string; agentId: string }> = [];
+    for (const item of rawAgents) {
+      if (!isRecord(item) || typeof item.ownerAccountId !== "string" || typeof item.agentId !== "string") {
+        throw new ContactError("invalid_request", "invalid_request", "agents must contain {ownerAccountId, agentId}.");
+      }
+      agents.push({ ownerAccountId: item.ownerAccountId, agentId: item.agentId });
+    }
+    const asHumanOnly = input.asHumanOnly === true || agents.length === 0;
+    const joined = await this.#acceptVerifiedCode(accountId, row, inv.invitationCode, agents, asHumanOnly);
+    this.#store.setGroupInviteState(inv.inviteId, "accepted", this.#now(), { clearCode: true });
+    if (inv.kind === "dm") this.#linkDmGroup(row.contactId, joined.groupId);
+    else this.#changed(accountId, row.contactId);
+    return joined;
+  }
+
+  /** `POST /contacts/group-invites/:inviteId/decline`: declines a pending incoming group invitation from a contact. */
+  async declineGroupInvite(accountId: string, inviteId: unknown): Promise<ContactGroupInviteView> {
+    if (typeof inviteId !== "string" || !groupInvitePattern.test(inviteId)) throw new ContactError("not_found", "not_found", "Group invitation not found.");
+    const inv = this.#store.groupInvite(inviteId);
+    if (inv === null || inv.accountId !== accountId || inv.direction !== "in") throw new ContactError("not_found", "not_found", "Group invitation not found.");
+    const row = this.#store.contact(inv.contactId);
+    if (inv.state === "pending" && inv.invitationCode !== null && this.#options.groups !== undefined) {
+      await this.#options.groups.declineInvitation(accountId, { code: inv.invitationCode }).catch(() => undefined);
+    }
+    const updated = this.#store.setGroupInviteState(inv.inviteId, "declined", this.#now(), { clearCode: true }) ?? inv;
+    this.#changed(accountId, inv.contactId);
+    return this.#groupInviteView(updated, row, this.#now());
+  }
+
+  async #deliverGroupInvite(row: ContactRow, invite: ContactGroupInviteRow, options?: { rethrowRefusal?: boolean }): Promise<boolean> {
+    if (invite.invitationCode === null || row.peerContactId === null) return false;
+    const target = await this.#dialTargetFor(row);
+    if (target === null) return false;
+    try {
+      const answer = await this.#call(target, row.peerEngineId, "POST", `/contacts/${encodeURIComponent(row.peerContactId)}/group-invites`, row.peerContactId, {
+        inviteId: invite.inviteId,
+        kind: invite.kind,
+        groupId: invite.groupId,
+        groupName: invite.groupName,
+        invitationId: invite.invitationId,
+        invitationCode: invite.invitationCode,
+        expiresAt: invite.expiresAt,
+        ...(invite.note === null ? {} : { note: invite.note }),
+      });
+      const accepted = answer.state === "accepted";
+      this.#store.setGroupInviteState(invite.inviteId, accepted ? "accepted" : "pending", this.#now(), {
+        deliveryPending: false,
+        ...(accepted ? { clearCode: true } : {}),
+      });
+      return true;
+    } catch (error) {
+      if (options?.rethrowRefusal === true && error instanceof ContactError && error.code === "not_granted") throw error;
+      return false;
+    }
+  }
+
+  async #pullGroupInvites(row: ContactRow): Promise<void> {
+    if (row.state !== "active" || row.peerContactId === null) return;
+    const target = await this.#dialTargetFor(row);
+    if (target === null) return;
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.#call(target, row.peerEngineId, "GET", `/contacts/${encodeURIComponent(row.peerContactId)}/group-invites`, row.peerContactId);
+    } catch { return; }
+    const list = Array.isArray(answer.invites) ? answer.invites : [];
+    for (const raw of list) {
+      if (!isRecord(raw)) continue;
+      try { await this.#ingestInboundGroupInvite(row, raw); } catch { /* skip malformed/refused item */ }
+    }
+  }
+
+  async #ingestInboundGroupInvite(row: ContactRow, body: Record<string, unknown>): Promise<{ inviteId: string; state: ContactGroupInviteState; groupId: string }> {
+    const grants = this.#store.grants(row.contactId);
+    if (!grants.allowGroupInvites) {
+      throw new ContactError("not_granted", "group_invites_disabled", "This contact has turned off group invitations from you.");
+    }
+    const kind: ContactGroupInviteKind = body.kind === "dm" ? "dm" : "group";
+    const groupId = typeof body.groupId === "string" && /^[A-Za-z0-9_-]{26}$/u.test(body.groupId) ? body.groupId : null;
+    const groupName = cleanText(body.groupName, 120);
+    const invitationId = typeof body.invitationId === "string" ? body.invitationId : null;
+    const invitationCode = typeof body.invitationCode === "string" ? body.invitationCode : null;
+    const expiresAt = typeof body.expiresAt === "number" && Number.isFinite(body.expiresAt) ? body.expiresAt : this.#now() + 7 * DAY_MS;
+    const note = body.note === undefined ? null : cleanText(body.note, CONTACT_LIMITS.noteMaxChars);
+    if (groupId === null || groupName === null || invitationId === null || invitationCode === null) {
+      throw new ContactError("invalid_request", "invalid_request", "Group invitation requires groupId, groupName, invitationId and invitationCode.");
+    }
+    // Verify the invitation code belongs to THIS contact's pinned engine before storing or joining!
+    let decoded: ReturnType<typeof decodeInvitationCode>;
+    try { decoded = decodeInvitationCode(invitationCode); } catch {
+      throw new ContactError("invalid_request", "invalid_code", "Malformed group invitation code.");
+    }
+    if (decoded.groupId !== groupId || decoded.engineId !== row.peerEngineId || decoded.publicKey !== row.peerPublicKey) {
+      throw new ContactError("not_granted", "engine_key_mismatch", "Group invitation does not match this contact's engine identity.");
+    }
+    const existing = this.#store.groupInvitesOf(row.accountId).find(item => item.direction === "in" && item.contactId === row.contactId && item.invitationId === invitationId);
+    if (existing !== undefined) {
+      return { inviteId: existing.inviteId, state: existing.state, groupId: existing.groupId };
+    }
+    const now = this.#now();
+    const inviteId = typeof body.inviteId === "string" && groupInvitePattern.test(body.inviteId) && this.#store.groupInvite(body.inviteId) === null
+      ? body.inviteId
+      : newContactGroupInviteId();
+
+    // Direct 1:1 DM from an active contact auto-joins as human-only (zero Agents attached, zero model cost).
+    if (kind === "dm" && this.#options.groups !== undefined) {
+      try {
+        const joined = await this.#acceptVerifiedCode(row.accountId, row, invitationCode, [], true);
+        this.#store.insertGroupInvite({
+          inviteId, accountId: row.accountId, contactId: row.contactId, direction: "in", kind: "dm", groupId: joined.groupId, groupName,
+          invitationId, invitationCode: null, note, state: "accepted", deliveryPending: false, createdAt: now, updatedAt: now, expiresAt,
+        });
+        this.#linkDmGroup(row.contactId, joined.groupId);
+        return { inviteId, state: "accepted", groupId: joined.groupId };
+      } catch {
+        // If auto-join couldn't finish yet (transient), keep it pending so the next open/sync joins cleanly.
+      }
+    }
+
+    this.#store.insertGroupInvite({
+      inviteId, accountId: row.accountId, contactId: row.contactId, direction: "in", kind, groupId, groupName,
+      invitationId, invitationCode, note, state: "pending", deliveryPending: false, createdAt: now, updatedAt: now, expiresAt,
+    });
+    this.#changed(row.accountId, row.contactId);
+    return { inviteId, state: "pending", groupId };
+  }
+
   // ---- following what the other side did ------------------------------------------------------------------------------------
 
-  /** One pass: deliver notices that failed before, and ask other engines about requests this engine sent. Never throws. */
+  /** One pass: deliver notices and queued group/DM invites, ask about pending requests, and pull pending invites. Never throws. */
   async sync(): Promise<void> {
     if (this.#syncing !== null) return await this.#syncing;
     this.#syncing = (async () => {
-      for (const row of this.#store.followed(this.#now(), CONTACT_LIMITS.followMs)) {
+      const now = this.#now();
+      for (const row of this.#store.followed(now, CONTACT_LIMITS.followMs)) {
         try {
           if (row.noticePending !== null) await this.#deliverNotice(row);
           else if (row.state === "pending_out") await this.#askAbout(row);
         } catch { /* the next pass tries again */ }
+      }
+      for (const invite of this.#store.pendingDeliveryGroupInvites(now)) {
+        try {
+          const row = this.#store.contact(invite.contactId);
+          if (row !== null && row.state === "active") await this.#deliverGroupInvite(row, invite);
+        } catch { /* retry next pass */ }
+      }
+      for (const row of this.#store.activeContacts().slice(0, 50)) {
+        try { await this.#pullGroupInvites(row); } catch { /* retry next pass */ }
       }
     })().finally(() => { this.#syncing = null; });
     return await this.#syncing;
@@ -355,10 +947,12 @@ export class ContactService {
   }
 
   async #askAbout(row: ContactRow): Promise<void> {
-    if (row.peerOrigin === null || row.peerCertPin === null || row.peerContactId === null) return;
+    if (row.peerContactId === null) return;
+    const target = await this.#dialTargetFor(row);
+    if (target === null) return;
     let answer: Record<string, unknown>;
     try {
-      answer = await this.#call({ origin: row.peerOrigin, certPin: row.peerCertPin }, row.peerEngineId, "GET", `/contacts/${encodeURIComponent(row.peerContactId)}`, row.peerContactId);
+      answer = await this.#call(target, row.peerEngineId, "GET", `/contacts/${encodeURIComponent(row.peerContactId)}`, row.peerContactId);
     } catch (error) {
       if (error instanceof ContactError && error.code === "not_found") this.#applyPeerState(row, "removed");
       return;
@@ -394,11 +988,47 @@ export class ContactService {
 
   // ---- calling another engine -----------------------------------------------------------------------------------------------
 
+  #fetcherFor(peer: ContactPeerAddress): typeof fetch {
+    if (this.#options.transport !== undefined) return this.#options.transport(peer);
+    if (isP2pOrigin(peer.origin) || typeof peer.certPin !== "string" || peer.certPin === "") {
+      throw new ContactError("unavailable", "peer_unreachable", "Reaching this contact requires a P2P relay transport.");
+    }
+    return createPinnedTlsFetch({ certPin: peer.certPin, expectedOrigin: peer.origin, ...(peer.resolvedAddress === undefined ? {} : { resolvedAddress: peer.resolvedAddress }) });
+  }
+
+  async #callRaw(
+    peer: ContactPeerAddress,
+    audience: string,
+    method: "GET" | "POST",
+    suffix: string,
+    subject: string,
+    options?: { body?: string; headers?: Record<string, string>; signal?: AbortSignal },
+  ): Promise<Response> {
+    const identity = this.#engine();
+    const path = `${CONTACT_LINK_PATH}${suffix}`;
+    const fetcher = this.#fetcherFor(peer);
+    const timeout = AbortSignal.timeout(this.#options.callTimeoutMs ?? 60_000);
+    const signal = options?.signal !== undefined ? AbortSignal.any([options.signal, timeout]) : timeout;
+    try {
+      return await fetcher(`${peer.origin}${path}`, {
+        method,
+        headers: {
+          ...(options?.headers ?? {}),
+          authorization: signContactAuth(identity, { audience, subject, method, path, at: this.#now() }),
+        },
+        ...(options?.body === undefined ? {} : { body: options.body }),
+        redirect: "manual",
+        signal,
+      });
+    } catch {
+      throw new ContactError("unavailable", "peer_unreachable", "The other person's engine cannot be reached (it may be offline, or its address or certificate is not the one on the card). Try again when they are online.");
+    }
+  }
+
   async #call(peer: ContactPeerAddress, audience: string, method: "GET" | "POST", suffix: string, subject: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
     const identity = this.#engine();
     const path = `${CONTACT_LINK_PATH}${suffix}`;
-    const fetcher = this.#options.transport !== undefined ? this.#options.transport(peer)
-      : createPinnedTlsFetch({ certPin: peer.certPin, expectedOrigin: peer.origin, ...(peer.resolvedAddress === undefined ? {} : { resolvedAddress: peer.resolvedAddress }) });
+    const fetcher = this.#fetcherFor(peer);
     let response: Response;
     try {
       response = await fetcher(`${peer.origin}${path}`, {
@@ -457,7 +1087,7 @@ export class ContactService {
     const to = body.to;
     const peerContactId = body.contactId;
     const publicKey = from.publicKey;
-    const offered = addressOf(body.link);
+    const offered = offeredLinkOf(body.link, engineId);
     const now = this.#now();
     // The secret is checked outside the transaction so that a wrong one is counted even though the call is refused.
     const presented = this.#store.invite(inviteId);
@@ -468,22 +1098,46 @@ export class ContactService {
       throw new ContactError("not_granted", "invite_invalid", "This contact card is not valid here.");
     }
     // Only a caller that proved the card's secret gets its offered address looked at (a DNS lookup is not free).
-    const peerLink = offered !== null && await this.#peerLinkUsable(offered) !== null ? offered : null;
+    let peerOrigin: string | null = null;
+    let peerCertPin: string | null = null;
+    let peerRelayUrl: string | null = null;
+    let peerRelayCertPin: string | null = null;
+    if (offered !== null) {
+      if (offered.relayUrl !== null) {
+        // Accept peer's relay URL if it equals our own configured relay or passes outbound policy.
+        const ownRelay = this.#options.engine?.relayLink?.url;
+        if (offered.relayUrl === ownRelay || await this.#peerLinkUsable({ origin: offered.relayUrl }) !== null) {
+          peerRelayUrl = offered.relayUrl;
+          peerRelayCertPin = offered.relayCertPin;
+        }
+      }
+      if (!isP2pOrigin(offered.origin) && offered.certPin !== null) {
+        if (await this.#peerLinkUsable({ origin: offered.origin, certPin: offered.certPin }) !== null) {
+          peerOrigin = offered.origin;
+          peerCertPin = offered.certPin;
+        }
+      }
+      if (peerOrigin === null && peerRelayUrl !== null) {
+        peerOrigin = p2pOriginOf(engineId);
+      }
+    }
     const outcome = this.#store.transaction((): { row: ContactRow; fresh: boolean } => {
       const invite = this.#store.invite(inviteId)!;
       const known = this.#store.knownKey(engineId);
       if (known !== null && known !== publicKey) throw new ContactError("not_granted", "engine_key_mismatch", "This engine is known here under another key.");
       const live = this.#store.live(to, engineId, from.accountId as string);
-      // A taken-back or expired card changes nothing, not even an existing relation's addresses. A card used by THIS relation may be retried.
       const usedHere = invite.state === "used" && live !== null && invite.usedByContact === live.contactId;
       if (invite.state === "revoked") throw new ContactError("not_granted", "invite_revoked", "The person withdrew this contact card.");
       if (now > invite.expiresAt && !usedHere) throw new ContactError("not_granted", "invite_expired", "This contact card has expired. Ask for a new one.");
       if (invite.state === "used" && !usedHere) throw new ContactError("not_granted", "invite_used", "This contact card was already used. Ask for a new one.");
       if (live !== null) {
-        // The same person asking again (a retried call): the same row. A person already a contact: say so; the card stays usable.
         if (live.state === "active" || live.state === "pending_in") {
-          if (live.peerContactId !== peerContactId) {
-            const patched = this.#store.update(live.contactId, live.revision, { peerContactId, ...(peerLink === null ? {} : { peerOrigin: peerLink.origin, peerCertPin: peerLink.certPin }) }, now);
+          if (live.peerContactId !== peerContactId || (peerRelayUrl !== null && live.peerRelayUrl !== peerRelayUrl)) {
+            const patched = this.#store.update(live.contactId, live.revision, {
+              peerContactId,
+              ...(peerOrigin === null ? {} : { peerOrigin, peerCertPin }),
+              ...(peerRelayUrl === null ? {} : { peerRelayUrl, peerRelayCertPin }),
+            }, now);
             return { row: patched ?? live, fresh: false };
           }
           return { row: live, fresh: false };
@@ -496,7 +1150,7 @@ export class ContactService {
       const contactId = newContactId();
       this.#store.insertContact({
         contactId, accountId: to, direction: "in", state: "pending_in", peerEngineId: engineId, peerPublicKey: publicKey, peerAccountId: from.accountId as string,
-        peerDisplayName: displayName, peerOrigin: peerLink?.origin ?? null, peerCertPin: peerLink?.certPin ?? null, peerContactId, inviteId, note: invite.note,
+        peerDisplayName: displayName, peerOrigin, peerCertPin, peerRelayUrl, peerRelayCertPin, peerContactId, inviteId, note: invite.note,
         endedBy: null, noticePending: null, createdAt: now, updatedAt: now,
       });
       this.#store.setInviteState(inviteId, "used", now, contactId);
@@ -519,6 +1173,13 @@ export class ContactService {
     return row;
   }
 
+  /** Same as `#peerRow`, and requires the contact relation to be `active`. */
+  #activePeerRow(header: string | null, contactId: string, method: string, path: string): ContactRow {
+    const row = this.#peerRow(header, contactId, method, path);
+    if (row.state !== "active") throw new ContactError("not_granted", "not_active", "This contact is not active.");
+    return row;
+  }
+
   /** `GET /contacts/:id`: the calling engine asks how this side stands. */
   linkStatus(header: string | null, method: string, path: string, contactId: string): Record<string, unknown> {
     const row = this.#peerRow(header, contactId, method, path);
@@ -535,6 +1196,127 @@ export class ContactService {
     }
     const after = this.#applyPeerState(current, body.state);
     return { contactId: after.contactId, state: peerStateOf(after.state) };
+  }
+
+  /** `GET /contacts/:id/agents` (C2): lists local Agents granted to this active contact. */
+  linkAgents(header: string | null, method: string, path: string, contactId: string): { agents: ContactPeerAgentView[] } {
+    const row = this.#activePeerRow(header, contactId, method, path);
+    const grants = this.#store.grants(row.contactId);
+    const day = utcDayKey(this.#now());
+    const agents: ContactPeerAgentView[] = [];
+    for (const grant of grants.agents) {
+      if (grant.ownerAccountId !== row.accountId) continue;
+      const info = this.#options.agents?.getOwnedLocal(row.accountId, grant.agentId);
+      if (info === null || info === undefined) continue;
+      agents.push({
+        agentId: info.agentId,
+        name: info.name,
+        description: info.description,
+        streaming: true,
+        dailyRuns: grant.dailyRuns,
+        usedToday: this.#store.usageToday(row.contactId, row.accountId, info.agentId, day),
+      });
+    }
+    return { agents };
+  }
+
+  /** `GET /contacts/:id/agents/:agentId/card` (C2): returns the A2A 1.0 AgentCard for one granted Agent. */
+  linkAgentCard(header: string | null, method: string, path: string, contactId: string, agentId: string): Record<string, unknown> {
+    const row = this.#activePeerRow(header, contactId, method, path);
+    if (!AGENT_ID_RE.test(agentId)) throw new ContactError("not_found", "not_found", "Agent not found.");
+    const grants = this.#store.grants(row.contactId);
+    const grant = grants.agents.find(g => g.ownerAccountId === row.accountId && g.agentId === agentId);
+    if (grant === undefined) throw new ContactError("not_granted", "agent_not_granted", "This Agent is not shared with you.");
+    const info = this.#options.agents?.getOwnedLocal(row.accountId, agentId);
+    if (info === null || info === undefined || this.#options.agents === undefined) throw new ContactError("not_found", "not_found", "Agent not found.");
+    const base = this.#options.engine?.publicLink?.origin ?? p2pOriginOf(this.#engine().id);
+    const interfaceUrl = `${base}${CONTACT_LINK_PATH}/contacts/${encodeURIComponent(row.contactId)}/agents/${encodeURIComponent(agentId)}/a2a`;
+    return this.#options.agents.contactCardOf(row.accountId, info.view, interfaceUrl) as Record<string, unknown>;
+  }
+
+  /** `POST /contacts/:id/agents/:agentId/a2a` (C2): executes A2A 1.0 JSON-RPC (JSON or SSE) under per-contact grants & daily budget. */
+  async linkAgentA2a(header: string | null, method: string, path: string, contactId: string, agentId: string, request: Request): Promise<Response> {
+    const row = this.#activePeerRow(header, contactId, method, path);
+    if (!AGENT_ID_RE.test(agentId)) throw new ContactError("not_found", "not_found", "Agent not found.");
+    const grants = this.#store.grants(row.contactId);
+    const grant = grants.agents.find(g => g.ownerAccountId === row.accountId && g.agentId === agentId);
+    if (grant === undefined) throw new ContactError("not_granted", "agent_not_granted", "This Agent is not shared with you.");
+    if (this.#options.agents === undefined) throw new ContactError("unavailable", "a2a_unavailable", "A2A execution is not available on this engine.");
+    const info = this.#options.agents.getOwnedLocal(row.accountId, agentId);
+    if (info === null) throw new ContactError("not_found", "not_found", "Agent not found.");
+
+    // Peek at the request body to check daily budget BEFORE admitting a new task.
+    const rawBody = await request.text();
+    let parsed: unknown;
+    try { parsed = JSON.parse(rawBody); } catch { parsed = undefined; }
+    const rec = isRecord(parsed) ? parsed : null;
+    const isSend = rec !== null && (rec.method === "SendMessage" || rec.method === "SendStreamingMessage");
+    const msg = isRecord(rec?.params) && isRecord(rec.params.message) ? rec.params.message : null;
+    const isNewTask = isSend && !(typeof msg?.taskId === "string" && msg.taskId !== "");
+    const day = utcDayKey(this.#now());
+    if (isNewTask && grant.dailyRuns !== null) {
+      const used = this.#store.usageToday(row.contactId, row.accountId, agentId, day);
+      if (used >= grant.dailyRuns) {
+        throw new ContactError("not_granted", "budget_exceeded", "Your daily run budget for this Agent is used up; it resets at 00:00 UTC.");
+      }
+    }
+    const headers = new Headers(request.headers);
+    if (!headers.has("a2a-version")) headers.set("a2a-version", "1.0");
+    const cloned = new Request(request.url, { method: request.method, headers, body: rawBody, signal: request.signal });
+    const { response, isNewTask: admittedNew } = await this.#options.agents.handleContactRpc(cloned, {
+      contactId: row.contactId, ownerAccountId: row.accountId, view: info.view,
+    });
+    if (admittedNew && response.ok) {
+      this.#store.bumpUsage(row.contactId, row.accountId, agentId, day);
+    }
+    return response;
+  }
+
+  /** `POST /contacts/:id/dm`: peer asks this reachable engine to open/return their 1:1 DM group + fresh invitation code. */
+  linkOpenDm(header: string | null, method: string, path: string, contactId: string): Record<string, unknown> {
+    const row = this.#activePeerRow(header, contactId, method, path);
+    const grants = this.#store.grants(row.contactId);
+    if (!grants.allowGroupInvites) throw new ContactError("not_granted", "group_invites_disabled", "This contact has turned off direct chat and group invitations from you.");
+    const groups = this.#options.groups;
+    if (groups === undefined) throw new ContactError("unavailable", "groups_unavailable", "Group chat is not available on this engine.");
+    let groupId: string;
+    let created = false;
+    if (row.dmGroupId !== null && groups.hasLiveGroup(row.accountId, row.dmGroupId)) {
+      groupId = row.dmGroupId;
+    } else {
+      const myName = this.#label(row.accountId);
+      const groupName = `${myName} & ${row.peerDisplayName}`.slice(0, 120);
+      try { groupId = groups.createDmGroup(row.accountId, groupName).groupId; } catch (error) { throw mapGroupError(error); }
+      created = true;
+      this.#linkDmGroup(row.contactId, groupId);
+    }
+    let inv: { invitationId: string; code: string; expiresAt: number };
+    try { inv = groups.createInvitation(row.accountId, groupId, { note: "Direct chat", expiresInDays: CONTACT_LIMITS.maxDays }); } catch (error) { throw mapGroupError(error); }
+    return { groupId, created, invitationId: inv.invitationId, invitationCode: inv.code, expiresAt: inv.expiresAt };
+  }
+
+  /** `GET /contacts/:id/group-invites` (C4): lets the peer pull pending outbound group/DM invitations queued for them. */
+  linkListGroupInvites(header: string | null, method: string, path: string, contactId: string): { invites: Array<Record<string, unknown>> } {
+    const row = this.#activePeerRow(header, contactId, method, path);
+    const pending = this.#store.pendingGroupInvitesForContact(row.contactId, "out", this.#now()).filter(item => item.invitationCode !== null);
+    return {
+      invites: pending.map(item => ({
+        inviteId: item.inviteId,
+        kind: item.kind,
+        groupId: item.groupId,
+        groupName: item.groupName,
+        invitationId: item.invitationId,
+        invitationCode: item.invitationCode,
+        expiresAt: item.expiresAt,
+        ...(item.note === null ? {} : { note: item.note }),
+      })),
+    };
+  }
+
+  /** `POST /contacts/:id/group-invites` (C4): receives a DM or group invitation pushed over the signed contact link. */
+  async linkReceiveGroupInvite(header: string | null, method: string, path: string, contactId: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const row = this.#activePeerRow(header, contactId, method, path);
+    return await this.#ingestInboundGroupInvite(row, body);
   }
 }
 

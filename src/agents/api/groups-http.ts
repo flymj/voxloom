@@ -12,6 +12,7 @@ import { checkOutboundUrl } from "../../accounts/personal-tools/net-policy.ts";
 import type { AgentAttestation, HomeDelivery } from "../../groups/service.ts";
 import { handleBlobRequest } from "../../groups/blob-http.ts";
 import { decodeInvitationCode } from "../../groups/invitations.ts";
+import { isP2pOrigin } from "../../p2p/crypto.ts";
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
@@ -158,7 +159,9 @@ async function handlePeopleRoutes(context: GroupsRouteContext): Promise<Response
     if (body.allowPrivate !== undefined && typeof body.allowPrivate !== "boolean") throw invalid("allowPrivate must be a boolean.");
     // The address in the code is where this engine will connect: the same policy as an A2A peer (loopback is an ordinary peer; a private LAN address only when the person said so).
     const code = decodeInvitationCode(body.code);
-    const decision = await checkOutboundUrl(new URL(code.origin), body.allowPrivate === true ? { allowPrivate: true } : {});
+    const dialOrigin = isP2pOrigin(code.origin) ? code.relayUrl : code.origin;
+    if (dialOrigin === undefined) throw new AgentApiError("invalid_request", "This invitation names no reachable address or relay.", "invalid_link");
+    const decision = await checkOutboundUrl(new URL(dialOrigin), body.allowPrivate === true ? { allowPrivate: true } : {});
     if (decision !== "ok") throw new AgentApiError("invalid_request", decision === "private" ? "The invitation's address is on a private network. If you trust it, accept with allowPrivate: true." : "This engine may not call the invitation's address.", decision === "private" ? "private_address" : "invalid_link");
     if (action === "preview") return json({ card: await service.previewInvitation(accountId, { code: body.code }) });
     if (action === "decline") return json(await service.declineInvitation(accountId, { code: body.code }));

@@ -21,6 +21,7 @@ import { inspectHostEnvironment } from "./host-tools-probe.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
 import { rotateLocalKey } from "./local-key.ts";
 import { personalA2aIngress, personalSshA2aIngress } from "./a2a-ingress.ts";
+import { p2pRelayConfigFromEnv } from "../p2p/transport.ts";
 import { OwnerRefused, resolveOwner, type PersonalOwner } from "./owner.ts";
 
 export const UP_EXIT = Object.freeze({ ok: 0, failed: 1, refused: 2, alreadyRunning: 7 } as const);
@@ -204,6 +205,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const nativeDws = personalDwsPin({ enabled: options.nativeDwsProfiles === true, hostEnv, ownerAccountId: owner.accountId, path: resolvedEnv.PATH ?? "" });
     const a2aIngress = personalA2aIngress(env);
     const sshA2aIngress = personalSshA2aIngress(env);
+    const p2pRelay = p2pRelayConfigFromEnv(env);
     // What the supervised executor has read of the model configuration; the host feeds it, gates run admission on it and reports it.
     const modelSync = new ExecutorModelSync();
     // 2. Console on loopback only, registration closed while we run.
@@ -215,6 +217,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       ...(hostEnv ? { dwsGateHostEnv: resolvedEnv } : {}),
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),
+      ...(p2pRelay === undefined ? {} : { p2pRelay }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile, modelSync } }),
     });
     const origin = host.origin;

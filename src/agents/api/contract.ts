@@ -2,7 +2,7 @@
  * Agent API v1 constants (design 2026-11-14-self-contained-agent-design.md D3-D5). The generated contract
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
-import { CONTACT_CODE_PREFIX, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
+import { CONTACT_CODE_PREFIX, CONTACT_GROUP_INVITE_KINDS, CONTACT_GROUP_INVITE_STATES, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
 
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
@@ -55,12 +55,22 @@ export const AGENT_API_ROUTES = [
   { method: "DELETE", path: "/contacts/:id", auth: true },
   { method: "POST", path: "/contacts/:id/accept", auth: true },
   { method: "POST", path: "/contacts/:id/decline", auth: true },
+  { method: "POST", path: "/contacts/:id/chat", auth: true },
+  { method: "GET", path: "/contacts/:id/grants", auth: true },
+  { method: "PUT", path: "/contacts/:id/grants", auth: true },
+  { method: "GET", path: "/contacts/:id/peer-agents", auth: true },
+  { method: "GET", path: "/contacts/:id/peer-agents/:agentId/card", auth: true },
+  { method: "POST", path: "/contacts/:id/peer-agents/:agentId/rpc", auth: true },
+  { method: "POST", path: "/contacts/:id/group-invites", auth: true },
   { method: "POST", path: "/contacts/connect", auth: true },
   { method: "POST", path: "/contacts/preview", auth: true },
   { method: "POST", path: "/contacts/sync", auth: true },
   { method: "GET", path: "/contacts/invites", auth: true },
   { method: "POST", path: "/contacts/invites", auth: true },
   { method: "DELETE", path: "/contacts/invites/:id", auth: true },
+  { method: "GET", path: "/contacts/group-invites", auth: true },
+  { method: "POST", path: "/contacts/group-invites/:inviteId/accept", auth: true },
+  { method: "POST", path: "/contacts/group-invites/:inviteId/decline", auth: true },
   { method: "GET", path: "/presence", auth: true },
   { method: "PUT", path: "/presence", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/controls", auth: true },
@@ -667,10 +677,15 @@ export const AGENT_API_GROUP_PEOPLE = {
  */
 export const AGENT_API_CONTACTS = {
   capability: "contacts",
+  chatCapability: "contactChat",
+  grantsCapability: "contactGrants",
+  groupsCapability: "contactGroups",
+  relayCapability: "p2pRelay",
   codePrefix: CONTACT_CODE_PREFIX,
   limits: {
     defaultDays: CONTACT_LIMITS.defaultDays, maxDays: CONTACT_LIMITS.maxDays, noteMaxChars: CONTACT_LIMITS.noteMaxChars, openInvitesMax: CONTACT_LIMITS.openInvitesMax,
     failuresMax: CONTACT_LIMITS.failuresMax, pendingInMax: CONTACT_LIMITS.pendingInMax, contactsMax: CONTACT_LIMITS.contactsMax, syncMs: CONTACT_LIMITS.syncMs,
+    grantsAgentsMax: CONTACT_LIMITS.grantsAgentsMax, dailyRunsMax: CONTACT_LIMITS.dailyRunsMax,
   },
   createInviteFields: ["expiresInDays", "note"],
   createdInviteKeys: ["code", "expiresAt", "inviteId"],
@@ -681,18 +696,33 @@ export const AGENT_API_CONTACTS = {
   previewKeys: ["existing", "peer", "privateAddress"],
   previewOptionalKeys: ["note"],
   connectFields: ["allowPrivate", "code"],
+  setGrantsFields: ["agents", "allowGroupInvites"],
+  inviteToGroupFields: ["expiresInDays", "groupId", "note"],
+  acceptGroupInviteFields: ["agents", "asHumanOnly"],
   contactViewKeys: ["contactId", "createdAt", "direction", "peer", "state", "updatedAt"],
-  contactViewOptionalKeys: ["endedBy", "note", "noticePending"],
+  contactViewOptionalKeys: ["dmGroupId", "endedBy", "note", "noticePending"],
   peerKeys: ["displayName", "engineFingerprint"],
   states: [...CONTACT_STATES],
   directions: ["in", "out"],
   endedBy: ["them", "you"],
+  groupInviteKinds: [...CONTACT_GROUP_INVITE_KINDS],
+  groupInviteStates: [...CONTACT_GROUP_INVITE_STATES],
   /** The distinct reasons a contact call is refused with (`details.toolCode`). */
   reasons: [...CONTACT_REASONS],
   link: {
     path: CONTACT_LINK_PATH,
     auth: { scheme: "VoxContact", version: "v1", windowMs: CONTACT_LIMITS.authWindowMs },
-    routes: ["GET /contacts/:id", "POST /contacts/:id/notice", "POST /requests"],
+    routes: [
+      "GET /contacts/:id",
+      "GET /contacts/:id/agents",
+      "GET /contacts/:id/agents/:agentId/card",
+      "GET /contacts/:id/group-invites",
+      "POST /contacts/:id/agents/:agentId/a2a",
+      "POST /contacts/:id/dm",
+      "POST /contacts/:id/group-invites",
+      "POST /contacts/:id/notice",
+      "POST /requests",
+    ],
     peerStates: ["active", "declined", "pending", "removed"],
   },
 } as const;
@@ -703,13 +733,13 @@ export const AGENT_API_META = {
   optionalKeys: ["engine", "hostEnvironment"],
   /** `engine` (capability `groupLinks`): this engine's identity. `link` is where other engines of the same person reach its group-link listener. */
   engineKeys: ["fingerprint", "id", "publicKey"],
-  engineOptionalKeys: ["link", "links"],
+  engineOptionalKeys: ["link", "links", "relay"],
   engineLinkKeys: ["origin"],
   engineLinkOptionalKeys: ["certPin"],
-  /** G5: `engine.links[]` lists every address a group link can use: `ssh` (this person's own machines through ssh forwards, loopback) and `public` (the public A2A listener, for other people). `link` stays the ssh one. */
+  /** G5/C3: `engine.links[]` lists every address a group link can use: `ssh`, `public`, and `relay` (C3 E2E key-dialed relay). */
   engineLinksEntryKeys: ["kind", "origin"],
   engineLinksEntryOptionalKeys: ["certPin"],
-  engineLinkKinds: ["public", "ssh"],
+  engineLinkKinds: ["public", "relay", "ssh"],
   hostEnvironmentKeys: ["mode", "detectedTools"],
   hostEnvironmentModes: ["host", "isolated"],
   detectedToolKeys: ["id", "cli", "binary"],

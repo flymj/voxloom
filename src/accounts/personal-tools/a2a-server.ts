@@ -97,7 +97,7 @@ const TEXT = {
 } as const;
 
 class ClientUser implements User {
-  constructor(readonly tokenId: string, readonly userId: string, readonly agents: readonly AgentGrantRef[], readonly ssh = false) {}
+  constructor(readonly tokenId: string, readonly userId: string, readonly agents: readonly AgentGrantRef[], readonly ssh = false, readonly contactGranted = false) {}
   get isAuthenticated(): boolean { return true; }
   /** The SDK scopes its event buses by this name, so it is the key id. */
   get userName(): string { return this.tokenId; }
@@ -529,6 +529,49 @@ export class A2aInboundServer {
     void this.#options.service.cancelTask(record.userId, record.requestId).catch(() => undefined);
   }
 
+  /** C2: builds an owner-safe A2A 1.0 AgentCard for an Agent granted over a signed contact link (no bearer token needed on the link). */
+  contactCardOf(ownerAccountId: string, view: PersonalAgentView, interfaceUrl: string): AgentCard {
+    const base = this.#cardOf(view.agentId, view, this.#options.origin);
+    return {
+      ...base,
+      supportedInterfaces: [{ url: interfaceUrl, protocolBinding: "JSONRPC", protocolVersion: "1.0", tenant: "" }],
+      securitySchemes: {},
+      securityRequirements: [],
+    };
+  }
+
+  /**
+   * C2: executes one A2A 1.0 JSON-RPC request authenticated by a signed `VoxContact v1` contact link (no 14-day bearer key).
+   * Scopes task persistence to `contact:<contactId>` so contacts stay isolated from each other and from bearer-key callers,
+   * while reusing the full A2A 1.0 streaming, approval, L0 inbox, and Scheme B inbound routing pipeline.
+   */
+  async handleContactRpc(
+    request: Request,
+    input: { contactId: string; ownerAccountId: string; view: PersonalAgentView },
+  ): Promise<{ response: Response; isNewTask: boolean }> {
+    const agentId = input.view.agentId;
+    if (input.view.kind !== "local" || !AGENT_ID.test(agentId)) return { response: plain(403), isNewTask: false };
+    const client: A2aClientIdentity = {
+      tokenId: `contact:${input.contactId}`,
+      userId: input.ownerAccountId,
+      agents: [{ ownerAccountId: input.ownerAccountId, agentId }],
+    };
+    const published: A2aPublishedAgent = { ownerAccountId: input.ownerAccountId, view: input.view };
+    if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) return { response: plain(415), isNewTask: false };
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > MAX_BODY) return { response: plain(413), isNewTask: false };
+    const body = await request.text();
+    if (Buffer.byteLength(body, "utf8") > MAX_BODY) return { response: plain(413), isNewTask: false };
+    let parsed: unknown;
+    try { parsed = JSON.parse(body); } catch { parsed = undefined; }
+    const record = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    const isSend = record !== null && (record.method === "SendMessage" || record.method === "SendStreamingMessage");
+    const msg = (record?.params as { message?: { taskId?: unknown } } | undefined)?.message;
+    const isNewTask = isSend && !(typeof msg?.taskId === "string" && msg.taskId !== "");
+    const response = await this.#runRpc(request, body, record, client, published, false, true);
+    return { response, isNewTask };
+  }
+
   async #rpc(request: Request, agentId: string, origin: string): Promise<Response> {
     const client = this.#options.authenticate(request, origin);
     if (client === null) return new Response(null, { status: 401, headers: { ...HEADERS, "WWW-Authenticate": "Bearer" } });
@@ -539,11 +582,23 @@ export class A2aInboundServer {
     if (Number.isFinite(declared) && declared > MAX_BODY) return plain(413);
     const body = await request.text();
     if (Buffer.byteLength(body, "utf8") > MAX_BODY) return plain(413);
-
-    const bundle = this.#bundle(agentId, published);
     let parsed: unknown;
     try { parsed = JSON.parse(body); } catch { parsed = undefined; }
     const record = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    return await this.#runRpc(request, body, record, client, published, origin === this.#options.privateCardOrigin);
+  }
+
+  async #runRpc(
+    request: Request,
+    body: string,
+    record: Record<string, unknown> | null,
+    client: A2aClientIdentity,
+    published: A2aPublishedAgent,
+    isPrivateOrigin: boolean,
+    contactGranted = false,
+  ): Promise<Response> {
+    const agentId = published.view.agentId;
+    const bundle = this.#bundle(agentId, published);
     if (record !== null) {
       if (typeof record.method === "string" && !METHODS.has(record.method)) {
         return Response.json({ jsonrpc: "2.0", id: rpcId(record.id), error: { code: -32601, message: "Invalid method." } }, { headers: HEADERS });
@@ -554,7 +609,7 @@ export class A2aInboundServer {
     const headers: Record<string, string> = {};
     request.headers.forEach((value, key) => { if (key !== "authorization" && key !== "cookie") headers[key] = value; });
     const context = defaultServerCallContextBuilder({
-      extensions: undefined, user: new ClientUser(client.tokenId, client.userId, client.agents, origin === this.#options.privateCardOrigin), headers,
+      extensions: undefined, user: new ClientUser(client.tokenId, client.userId, client.agents, isPrivateOrigin, contactGranted), headers,
       ...(request.headers.get("A2A-Version") ? { requestedVersion: request.headers.get("A2A-Version")! } : {}),
     });
     try { validateVersion(context.requestedVersion, bundle.card, "JSONRPC"); }
@@ -795,7 +850,7 @@ class Projector implements AgentExecutor {
     const plans = await this.#plan(message);
     if (body === "" && !plans.some(plan => plan.file !== null)) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, plans.length === 0 ? TEXT.textOnly : TEXT.attachments);
     const view = this.server.resolve(client.userId, this.agent);
-    if (view === null || (!view.a2aPublished && !client.ssh)) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.notAdmitted);
+    if (view === null || (!view.a2aPublished && !client.ssh && !client.contactGranted)) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.notAdmitted);
     const imported = this.#publish(plans, ctx, client.userId);
     const text = [body, imported.section].filter(chunk => chunk !== "").join("\n\n");
     let admitted: PersonalTaskView;
