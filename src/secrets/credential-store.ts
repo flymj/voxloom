@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -33,6 +34,17 @@ interface CredentialDocument {
 
 const LOCK_TIMEOUT_MS = 10_000;
 
+function ensureMode(path: string, mode: number, optional = false): void {
+  let current: number;
+  try {
+    current = statSync(path).mode & 0o777;
+  } catch (error) {
+    if (optional && (error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (current !== mode) chmodSync(path, mode);
+}
+
 function withCredentialLock<T>(path: string, operation: () => T): T {
   const lockPath = `${path}.mutex.sqlite`;
   try {
@@ -40,7 +52,7 @@ function withCredentialLock<T>(path: string, operation: () => T): T {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  chmodSync(lockPath, 0o600);
+  ensureMode(lockPath, 0o600);
   const mutex = new Database(lockPath, { create: true });
   try {
     mutex.exec(`PRAGMA busy_timeout = ${LOCK_TIMEOUT_MS}`);
@@ -346,8 +358,10 @@ export class CredentialStore {
   static open(path: string): CredentialStore {
     const parent = dirname(path);
     mkdirSync(parent, { recursive: true, mode: 0o700 });
-    chmodSync(parent, 0o700);
-    if (existsSync(path)) chmodSync(path, 0o600);
+    // Avoid no-op chmod(2) calls: on Linux, chmod unconditionally bumps stat.ctimeNs,
+    // which falsely trips knowledge-scope file-stamp fences during concurrent reads.
+    ensureMode(parent, 0o700);
+    ensureMode(path, 0o600, true);
     return new CredentialStore(path);
   }
 

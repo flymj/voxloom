@@ -4,9 +4,12 @@
  * stays testable with fakes.
  */
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
+import type { LoggedEvent } from "../accounts/personal-tools/run-events/model.ts";
 import type { PersonalToolsService } from "../accounts/personal-tools/service.ts";
 import { McpToolError } from "../control/catalog.ts";
 import { submitTask, type TaskOpsAgents } from "../control/task-ops.ts";
+import { MONOLOGUE_WINDOW_LINES, monologueFromRunEvents, monologueFromTrace } from "../presentation/run-narration.ts";
+import type { TraceStep } from "../trace/run-trace.ts";
 import type { AgentRef } from "./model.ts";
 import type { GroupAgentInfo, GroupDirectory, GroupTurnPort, TurnPoll } from "./service.ts";
 import { TurnRefused } from "./service.ts";
@@ -73,6 +76,34 @@ const OFFLINE_DETAIL = "This Qoder Cloud Agent is online at Qoder only while its
 
 export function createGroupTurnPort(deps: { service: PersonalToolsService; agents: TaskOpsAgents }): GroupTurnPort {
   const { service, agents } = deps;
+  const TRACE_POLL_MS = 500;
+  const MAX_TRACE_STEPS = 400;
+  const traceCache = new Map<string, { at: number; after: number; steps: TraceStep[]; monologue: string[] }>();
+  const a2aEventsCache = new Map<string, LoggedEvent[]>();
+  const readLocalMonologue = async (accountId: string, runId: string): Promise<string[]> => {
+    const key = `${accountId}:${runId}`;
+    const now = Date.now();
+    const cached = traceCache.get(key);
+    if (cached !== undefined && now - cached.at < TRACE_POLL_MS) return cached.monologue;
+    const entry = cached ?? { at: 0, after: 0, steps: [], monologue: [] };
+    entry.at = now;
+    try {
+      for (let guard = 0; guard < 5; guard += 1) {
+        const page = await service.trace(accountId, runId, { after: entry.after, limit: 200 });
+        if (page.steps.length > 0) entry.steps.push(...page.steps);
+        entry.after = page.nextAfter;
+        if (!page.hasMore) break;
+      }
+      if (entry.steps.length > MAX_TRACE_STEPS * 2) entry.steps = entry.steps.slice(-MAX_TRACE_STEPS);
+      entry.monologue = monologueFromTrace(entry.steps, { limit: MONOLOGUE_WINDOW_LINES }).lines;
+    } catch { /* best effort */ }
+    traceCache.set(key, entry);
+    return entry.monologue;
+  };
+  const dropRunCaches = (accountId: string, runId: string): void => {
+    traceCache.delete(`${accountId}:${runId}`);
+    a2aEventsCache.delete(`${accountId}:${runId}`);
+  };
   const answerOf = (accountId: string, runId: string): { text: string | null; reason?: string } => {
     // After a restart the in-memory result is gone: the run's event log still holds the committed answer.
     try {
@@ -134,35 +165,53 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
   };
   const a2aPoll = async (accountId: string, runId: string, cursor: number): Promise<TurnPoll> => {
     const requestId = runId.slice(A2A_RUN.length);
+    const cacheKey = `${accountId}:${requestId}`;
     const view = await service.task(accountId, requestId);
     const deltas: string[] = [];
     let next = cursor;
+    let monologue: string[] = [];
     try {
       const page = service.taskEventsPage(accountId, requestId, cursor, 200);
-      if (!page.expired) for (const logged of page.events) { next = logged.readSeq; if (logged.event.kind === "body.delta") deltas.push(logged.event.delta); }
+      if (!page.expired) {
+        const held = a2aEventsCache.get(cacheKey) ?? [];
+        for (const logged of page.events) {
+          next = logged.readSeq;
+          if (logged.event.kind === "body.delta") deltas.push(logged.event.delta);
+          held.push(logged);
+        }
+        if (held.length > 400) held.splice(0, held.length - 400);
+        a2aEventsCache.set(cacheKey, held);
+        if (view.status !== "completed" && view.status !== "failed" && view.status !== "cancelled") {
+          monologue = monologueFromRunEvents(held, { limit: MONOLOGUE_WINDOW_LINES }).lines;
+        }
+      }
     } catch { /* streaming is best effort */ }
     switch (view.status) {
       case "completed": {
+        dropRunCaches(accountId, requestId);
         const answer = view.result?.text !== undefined ? { text: view.result.text } : answerOf(accountId, requestId);
         return { state: "done", cursor: next, deltas, status: "completed", text: answer.text };
       }
       case "cancelled": {
+        dropRunCaches(accountId, requestId);
         // Cancelled by this engine (Stop, the room's removal): `owner_cancelled`. Cancelled by the provider on its own is a failure of the turn.
         const reason = answerOf(accountId, requestId).reason;
         if (reason === "remote_cancelled") return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: A2A_FAILURES.remote_cancelled!.reason, detail: A2A_FAILURES.remote_cancelled!.detail };
         return { state: "done", cursor: next, deltas, status: "cancelled", text: null, reason: "cancelled" };
       }
       case "failed": {
+        dropRunCaches(accountId, requestId);
         const known = A2A_FAILURES[answerOf(accountId, requestId).reason ?? ""] ?? A2A_FAILED_GENERIC;
         return known.outcome === "unavailable" ? { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: known.reason, detail: known.detail }
           : { state: "done", cursor: next, deltas, status: "failed", text: null, reason: known.reason, detail: known.detail };
       }
       // The Agent asked its caller a question. A group has no one to answer it per turn (the room's people answer in the room): the turn ends and says what was asked; the service cancels the parked run.
       case "waiting_for_input": case "waiting_for_approval":
+        dropRunCaches(accountId, requestId);
         return { state: "refused", cursor: next, deltas, outcome: "failed", reason: "a2a_needs_input", detail: `The A2A Agent asked a question instead of answering: ${Array.from(view.question ?? "").slice(0, TURN_DETAIL_MAX_CHARS - 90).join("")}` };
-      case "unavailable": case "waiting_for_account": return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "a2a_unavailable", detail: "This engine cannot call A2A Agents right now. Try again later." };
-      case "unknown": return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: A2A_FAILURES.interrupted_by_restart!.reason, detail: A2A_FAILURES.interrupted_by_restart!.detail };
-      default: return { state: "running", cursor: next, deltas };
+      case "unavailable": case "waiting_for_account": dropRunCaches(accountId, requestId); return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "a2a_unavailable", detail: "This engine cannot call A2A Agents right now. Try again later." };
+      case "unknown": dropRunCaches(accountId, requestId); return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: A2A_FAILURES.interrupted_by_restart!.reason, detail: A2A_FAILURES.interrupted_by_restart!.detail };
+      default: return { state: "running", cursor: next, deltas, ...(monologue.length > 0 ? { monologue } : {}) };
     }
   };
   return {
@@ -194,23 +243,27 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
       } catch { /* streaming is best effort */ }
       switch (view.status) {
         case "completed": {
+          dropRunCaches(accountId, runId);
           const answer = view.result?.text !== undefined ? { text: view.result.text } : answerOf(accountId, runId);
           return { state: "done", cursor: next, deltas, status: "completed", text: answer.text };
         }
-        case "failed": return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: answerOf(accountId, runId).reason ?? "run_failed" };
-        case "cancelled": return { state: "done", cursor: next, deltas, status: "cancelled", text: null, reason: "cancelled" };
-        case "waiting_for_account": return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "account_not_connected" };
+        case "failed": dropRunCaches(accountId, runId); return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: answerOf(accountId, runId).reason ?? "run_failed" };
+        case "cancelled": dropRunCaches(accountId, runId); return { state: "done", cursor: next, deltas, status: "cancelled", text: null, reason: "cancelled" };
+        case "waiting_for_account": dropRunCaches(accountId, runId); return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "account_not_connected" };
         // Parked for the Agent's owner: the run stays as it is (an ordinary personal run waiting for an approval or an answer) and the owner decides through the run routes.
         case "waiting_for_approval": return { state: "waiting", cursor: next, deltas, kind: "approval" };
         case "waiting_for_input": return { state: "waiting", cursor: next, deltas, kind: "input" };
-        case "unavailable": return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "executor_unavailable" };
-        default: return { state: "running", cursor: next, deltas };
+        case "unavailable": dropRunCaches(accountId, runId); return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "executor_unavailable" };
+        default: {
+          const monologue = await readLocalMonologue(accountId, runId);
+          return { state: "running", cursor: next, deltas, ...(monologue.length > 0 ? { monologue } : {}) };
+        }
       }
     },
     async cancel(accountId, runId) {
       if (runId.startsWith(QCA_RUN)) await service.cancelQcaGroupTurn(accountId, runId.slice(QCA_RUN.length));
-      else if (runId.startsWith(A2A_RUN)) await service.cancelTask(accountId, runId.slice(A2A_RUN.length));
-      else await service.cancelTask(accountId, runId);
+      else if (runId.startsWith(A2A_RUN)) { dropRunCaches(accountId, runId.slice(A2A_RUN.length)); await service.cancelTask(accountId, runId.slice(A2A_RUN.length)); }
+      else { dropRunCaches(accountId, runId); await service.cancelTask(accountId, runId); }
     },
   };
 }

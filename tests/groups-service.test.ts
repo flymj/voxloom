@@ -861,3 +861,40 @@ test("an A2A member has no group memory: it cannot propose a pin or stage a file
   expect(h.service.shareLimits(group.groupId, BUILDER)).not.toBeNull();
   await expect(h.service.stageShare(group.groupId, imported, { name: "a.txt", bytes: new Uint8Array([1]) })).rejects.toMatchObject({ code: "not_found" });
 });
+
+test("turn.typing carries deduplicated rolling monologue until answer deltas begin", async () => {
+  const h = harness(() => "hold");
+  let polls = 0;
+  const service = new GroupService({
+    store: h.store,
+    directory: { agent: (_a, ref) => ({ ref, name: "Builder", kind: "local", enabled: true }), accountLabel: () => "alice", accountEnabled: () => true },
+    turns: {
+      start: async () => ({ runId: "run-mono" }),
+      poll: async (_a, _r, cursor) => {
+        polls += 1;
+        if (polls === 1 || polls === 2) return { state: "running", cursor, deltas: [], monologue: ["先看下失败用例范围。"] };
+        if (polls === 3) return { state: "running", cursor, deltas: [], monologue: ["先看下失败用例范围。", "确认是公共基线问题，准备整理结论。"] };
+        if (polls === 4) return { state: "running", cursor: cursor + 1, deltas: ["最终结论："], monologue: ["这条不应在正文开始后再发"] };
+        return { state: "done", cursor: cursor + 1, deltas: ["公共基线回归。"], status: "completed", text: "最终结论：公共基线回归。" };
+      },
+      cancel: async () => {},
+    },
+    pollMs: 5,
+  });
+  const { groupId } = service.create(ALICE, { name: "Mono", agents: [BUILDER] });
+  const liveFrames: Array<{ type: string; monologue?: readonly string[]; delta?: string }> = [];
+  const off = service.subscribe(ALICE, groupId, (item) => {
+    if ("eventId" in item) return;
+    if (item.type === "turn.typing") liveFrames.push({ type: item.type, ...(item.monologue === undefined ? {} : { monologue: item.monologue }) });
+    if (item.type === "message.delta") liveFrames.push({ type: item.type, delta: item.delta });
+  });
+  service.post(ALICE, groupId, { eventId: "event-mono-0001", text: "帮忙看看" });
+  await service.idle();
+  off();
+  const withMonologue = liveFrames.filter(f => f.type === "turn.typing" && f.monologue !== undefined);
+  expect(withMonologue.map(f => f.monologue)).toEqual([
+    ["先看下失败用例范围。"],
+    ["先看下失败用例范围。", "确认是公共基线问题，准备整理结论。"],
+  ]);
+  expect(liveFrames.filter(f => f.type === "message.delta").map(f => f.delta)).toEqual(["最终结论：", "公共基线回归。"]);
+});

@@ -77,7 +77,7 @@ export class WorkbenchPrivateStore {
       .get(connectionId, conversationId) as { card_json: string | null } | null;
     const card = parse(row?.card_json ?? null);
     if (card === null || typeof card.requestId !== "string" || typeof card.state !== "string") return null;
-    const recent = Array.isArray(card.recent) ? card.recent.filter((item): item is string => typeof item === "string").slice(0, 2) : [];
+    const recent = Array.isArray(card.recent) ? card.recent.filter((item): item is string => typeof item === "string").slice(0, 3) : [];
     return { requestId: card.requestId, state: card.state as WorkbenchTaskState, since: typeof card.since === "number" ? card.since : 0, step: typeof card.step === "string" ? card.step : "", ...(recent.length > 0 ? { recent } : {}) };
   }
 

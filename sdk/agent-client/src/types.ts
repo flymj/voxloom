@@ -790,7 +790,7 @@ export type GroupEvent = GroupEventBase & (
 );
 /** Wire-only frames: no id, never replayed or logged. */
 export type GroupLiveFrame =
-  | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number }
+  | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; monologue?: readonly string[] }
   | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string }
   | { type: "presence.changed"; groupId: string; presence: GroupPresence }
   /** SDK 1.4.22: the home ended this engine's link for good (you left, you were removed, the group was deleted). Said once; the copy stays as it is. */

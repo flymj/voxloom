@@ -164,27 +164,30 @@ function shareSources(paths: VoxLoomPaths, credentials: CredentialStore, options
 
 export function resolveKnowLoomScopeSources(paths: VoxLoomPaths, credentials: CredentialStore, options: KnowLoomScopeSourceOptions = {}): KnowLoomScopeSources {
   try {
-    const before = stampVersions(paths);
-    const endpoint = resolveKnowLoomEndpoint(paths);
-    const self = endpoint.url === "" ? null : { url: endpoint.url, token: endpoint.token, version: before.self };
-    const sources = new Map<string, KnowLoomScopeSource>();
-    // Preserve the existing file validation/versioning semantics, but never turn
-    // these distributable tenant bytes into authorization on their own.
-    sharedKnowledgeSources(paths.root);
-    for (const entry of options.entitlements?.() ?? []) {
-      sources.set(`p:${entry.knowledgeId}`, {
-        kind: "provisioned", label: entry.label, url: entry.url, token: entry.token,
-        kbIds: [...entry.kbIds], version: before.provisioned,
-      });
+    // Bounded re-read if a credential/settings file rotated mid-snapshot; never weakens cross-call ABA detection.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const before = stampVersions(paths);
+      const endpoint = resolveKnowLoomEndpoint(paths);
+      const self = endpoint.url === "" ? null : { url: endpoint.url, token: endpoint.token, version: before.self };
+      const sources = new Map<string, KnowLoomScopeSource>();
+      // Preserve the existing file validation/versioning semantics, but never turn
+      // these distributable tenant bytes into authorization on their own.
+      sharedKnowledgeSources(paths.root);
+      for (const entry of options.entitlements?.() ?? []) {
+        sources.set(`p:${entry.knowledgeId}`, {
+          kind: "provisioned", label: entry.label, url: entry.url, token: entry.token,
+          kbIds: [...entry.kbIds], version: before.provisioned,
+        });
+      }
+      for (const entry of resolveUserKnowledgeSources(paths, credentials)) {
+        sources.set(`u:${entry.sourceId}`, {
+          kind: "user", label: entry.label, url: entry.url, token: entry.token, kbIds: null, version: before.user,
+        });
+      }
+      shareSources(paths, credentials, options, sources);
+      if (stampVersions(paths).all === before.all) return { self, sources, version: before.all };
     }
-    for (const entry of resolveUserKnowledgeSources(paths, credentials)) {
-      sources.set(`u:${entry.sourceId}`, {
-        kind: "user", label: entry.label, url: entry.url, token: entry.token, kbIds: null, version: before.user,
-      });
-    }
-    shareSources(paths, credentials, options, sources);
-    if (stampVersions(paths).all !== before.all) throw new Error("connection source changed");
-    return { self, sources, version: before.all };
+    throw new Error("connection source changed");
   } catch {
     throw new Error("Knowledge connection unavailable");
   }

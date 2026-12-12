@@ -149,7 +149,10 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
       const version = stamps();
       const platform = Registry.openReadOnly(platformPaths.registryDb);
       const currentOwnerFile = tenantRegistryFile(platformPaths, agent.ownerAccountId);
-      const owner = currentOwnerFile === ownerFile ? Registry.openReadOnly(ownerFile) : null;
+      const sameRegistry = currentOwnerFile === ownerFile && ownerFile === platformPaths.registryDb;
+      const owner = currentOwnerFile === ownerFile
+        ? (sameRegistry ? platform : Registry.openReadOnly(ownerFile))
+        : null;
       try {
         if (platform === null || owner === null) return deny("personal_knowledge_agent_unavailable");
         const accounts = platform.accounts();
@@ -190,7 +193,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         if (stamps() !== version || accounts.authorizationVersion() !== authorizationVersion
           || owner.getAgent(agent.agentId)?.revision !== live.revision) return deny();
         return { version: JSON.stringify([version, authorizationVersion, live.revision, channelVersion, twin?.fingerprint ?? null]), fileVersion: version, provisions, lent, installationId: lentInstallationId };
-      } finally { owner?.close(); platform?.close(); }
+      } finally { if (owner !== platform) owner?.close(); platform?.close(); }
     };
     authority();
     const callerPaths = prepareAccountTenant(platformPaths, userId).paths;

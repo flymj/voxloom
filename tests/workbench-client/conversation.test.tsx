@@ -124,11 +124,11 @@ describe("streaming and status", () => {
 
   test("a running private task shows state, elapsed time and the latest steps; other states show neither clock nor step", async () => {
     const { event } = await open({ messages: [msg("m1", "inbound", "go")] });
-    event({ type: "status", phase: "task", requestId: "r1", state: "running", since: Date.now() - 125_000, step: "个人操作开始", recent: ["a1", "a2", "a3"] });
+    event({ type: "status", phase: "task", requestId: "r1", state: "running", since: Date.now() - 125_000, step: "个人操作开始", recent: ["a1", "a2", "a3", "a4"] });
     const status = $("[data-row=status]")!;
     expect(status.querySelector("[data-status-label]")!.textContent).toMatch(/^任务执行中 · 已用 2 分 \d+ 秒$/);
     expect(status.querySelector("[data-status-step]")!.textContent).toBe("个人操作开始");
-    expect(status.querySelectorAll("[data-status-recent]")).toHaveLength(2);
+    expect(status.querySelectorAll("[data-status-recent]")).toHaveLength(3);
     expect($("[data-stage-status]")!.textContent).toMatch(/任务执行中 · 已用 2 分/);
     event({ type: "status", phase: "task", requestId: "r1", state: "waiting_for_input", since: 1, step: "stale" });
     expect($("[data-row=status]")!.textContent).toContain("等待你回答");

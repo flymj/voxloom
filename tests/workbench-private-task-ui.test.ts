@@ -136,12 +136,12 @@ describe("running state", () => {
     expect(() => f.deliver({ kind: "status", text: "x", cardJson: f.statusCard("exploding") })).toThrow();
   });
 
-  test("an optional `recent` list (at most two strings) rides along; without it the event and snapshot are unchanged", async () => {
+  test("an optional `recent` list (at most three strings) rides along; without it the event and snapshot are unchanged", async () => {
     const f = await fixture();
-    const card = (extra: Record<string, unknown>) => JSON.stringify({ kind: "status", requestId: REQUEST, state: "running", since: 5_000, step: "正在搜索：x", ...extra });
-    f.deliver({ kind: "status", dedupeKey: `status:${REQUEST}`, text: "任务执行中", cardJson: card({ recent: ["开始处理", "搜索了 1 次", "第三条", 7, ""] }) });
-    expect(f.events.at(-1)).toMatchObject({ type: "status", step: "正在搜索：x", recent: ["开始处理", "搜索了 1 次"] });
-    expect((await f.messages()).task).toMatchObject({ step: "正在搜索：x", recent: ["开始处理", "搜索了 1 次"] });
+    const card = (extra: Record<string, unknown>) => JSON.stringify({ kind: "status", requestId: REQUEST, state: "running", since: 5_000, step: "正在排查基线差异", ...extra });
+    f.deliver({ kind: "status", dedupeKey: `status:${REQUEST}`, text: "任务执行中", cardJson: card({ recent: ["第一句思考", "第二句思考", "第三句思考", "第四句超限", 7, ""] }) });
+    expect(f.events.at(-1)).toMatchObject({ type: "status", step: "正在排查基线差异", recent: ["第一句思考", "第二句思考", "第三句思考"] });
+    expect((await f.messages()).task).toMatchObject({ step: "正在排查基线差异", recent: ["第一句思考", "第二句思考", "第三句思考"] });
     f.deliver({ kind: "status", dedupeKey: `status:${REQUEST}`, text: "任务执行中", cardJson: card({ recent: "nope" }) });
     expect(f.events.at(-1)).not.toHaveProperty("recent");
     expect((await f.messages()).task).not.toHaveProperty("recent");
