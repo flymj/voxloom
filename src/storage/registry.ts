@@ -2150,6 +2150,8 @@ export class Registry {
     let db: Database | undefined;
     try {
       db = new Database(path, { readonly: true, create: false });
+      // Connection-local read wait (no DB write): prevents spurious null under concurrent WAL writes/checkpoints.
+      db.exec("PRAGMA busy_timeout=5000");
       const row = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
       // v90 only adds a marker used by delivery recovery writes. Dormant v89
       // tenant databases can still serve queries before their next writable open.

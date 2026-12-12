@@ -10,8 +10,8 @@ import type { WorkbenchApprovalCard, WorkbenchApprovalState, WorkbenchPrivateSto
 const STATES: readonly WorkbenchTaskState[] = ["queued", "running", "waiting_for_input", "waiting_for_approval", "account_needed"];
 const FINAL: Record<string, Exclude<WorkbenchApprovalState, "pending">> = { approved: "approved", rejected: "rejected", expired: "expired" };
 const STEP_MAX = 200;
-const RECENT_MAX = 2;
-const RECENT_CHARS = 120;
+const RECENT_MAX = 3;
+const RECENT_CHARS = 160;
 const ITEM_MAX = 64;
 
 const text = (value: unknown, max: number): string => (typeof value === "string" ? value.slice(0, max) : "");
@@ -131,7 +131,7 @@ export class WorkbenchPrivateTasks implements WorkbenchPrivateTaskSink {
       const requestId = text(card.requestId, 64);
       const state = STATES.find((item) => item === card.state);
       if (requestId === "" || state === undefined) throw new PrivateTaskSendRejected("card invalid");
-      // `recent` is optional (older hosts omit it): at most two short strings, else dropped.
+      // `recent` is optional (older hosts omit it): up to three earlier monologue thoughts, else dropped.
       const recent = Array.isArray(card.recent) ? card.recent.slice(0, RECENT_MAX).flatMap((item) => (typeof item === "string" && item.trim() !== "" ? [item.slice(0, RECENT_CHARS)] : [])) : [];
       const status = { requestId, state, since: Number.isSafeInteger(card.since) ? card.since as number : now, step: text(card.step, STEP_MAX), ...(recent.length > 0 ? { recent } : {}) };
       store.putStatus(connectionId, conversationId, status, now);

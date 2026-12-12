@@ -71,7 +71,7 @@ export function prepareAccountTenant(platformPaths: VoxLoomPaths, accountId: str
   for (const directory of [root, home, temporary, projects]) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     validatePath(directory);
-    chmodSync(directory, 0o700);
+    if ((lstatSync(directory).mode & 0o777) !== 0o700) chmodSync(directory, 0o700);
   }
   const platformRoot = realpathSync(platformPaths.root);
   if (realpathSync(root) !== join(platformRoot, "users", accountId)) {

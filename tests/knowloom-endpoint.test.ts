@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -259,4 +259,22 @@ test("scope sources: no tenant endpoint means no self source", () => {
   const resolved = endpoints.resolveKnowLoomScopeSources(paths, CredentialStore.open(paths.credentialsFile));
   expect(resolved.self).toBeNull();
   expect(resolved.sources.size).toBe(0);
+});
+
+test("repeated CredentialStore.open never churns credentials.json ctime or trips scope source versions", async () => {
+  const root = tenant(), paths = resolvePaths(root, {});
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  writeSettings(paths, { knowloomMcpUrl: "http://127.0.0.1:49152/mcp/", knowledgeSources: [{ sourceId: "mine", label: "Mine", url: "https://user.example.test/mcp" }] });
+  credentials.putKnowledgeSourceToken("mine", "u".repeat(40));
+  const before = endpoints.resolveKnowLoomScopeSources(paths, credentials);
+  const beforeCtime = lstatSync(paths.credentialsFile, { bigint: true }).ctimeNs;
+  await Bun.sleep(15);
+  // Concurrent read-only opens (e.g. 60s redaction refresh or sibling tasks) must not chmod an already-0600 file.
+  expect(CredentialStore.open(paths.credentialsFile).secretValues().length).toBeGreaterThan(0);
+  expect(lstatSync(paths.credentialsFile, { bigint: true }).ctimeNs).toBe(beforeCtime);
+  expect(endpoints.resolveKnowLoomScopeSources(paths, credentials).version).toBe(before.version);
+  // Loose permissions are still tightened on open.
+  chmodSync(paths.credentialsFile, 0o644);
+  CredentialStore.open(paths.credentialsFile);
+  expect(lstatSync(paths.credentialsFile).mode & 0o777).toBe(0o600);
 });

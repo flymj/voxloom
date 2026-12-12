@@ -105,7 +105,7 @@ export interface GroupDirectory {
 }
 
 export type TurnPoll =
-  | { state: "running"; cursor: number; deltas: string[] }
+  | { state: "running"; cursor: number; deltas: string[]; monologue?: readonly string[] }
   | { state: "done"; cursor: number; deltas: string[]; status: "completed" | "failed" | "cancelled"; text: string | null; reason?: string; detail?: string }
   /** The run is parked for its owner: an approval of one of its actions, or a question only the owner can answer. */
   | { state: "waiting"; cursor: number; deltas: string[]; kind: WaitKind }
@@ -1160,6 +1160,8 @@ export class GroupService implements BlobService {
     const waitKey = `${groupId}|${grant.seq}`;
     let deadline = Date.now() + (this.#options.turnTimeoutMs ?? GROUP_TURN_TIMEOUT_MS);
     let cursor = 0;
+    let answerStarted = false;
+    let lastMonologueKey = "";
     /** When the current wait for the owner began (null while the run is working), and the last wait kind the log shows for this turn. */
     let waitingSince: number | null = null;
     let loggedKind: WaitKind | null = waitsOfGrant(this.#store.events(groupId, grant.seq), grant.seq).at(-1)?.body.kind ?? null;
@@ -1183,7 +1185,15 @@ export class GroupService implements BlobService {
         try { poll = await this.#options.turns.poll(accountId, runId, cursor); }
         catch { end("failed", "poll_failed"); return; }
         cursor = poll.cursor;
+        if (poll.deltas.length > 0) answerStarted = true;
         for (const delta of poll.deltas) this.#liveOwn(groupId, { type: "message.delta", groupId, agent, chainId, grantSeq: grant.seq, delta });
+        if (!answerStarted && poll.state === "running" && poll.monologue !== undefined && poll.monologue.length > 0) {
+          const key = JSON.stringify(poll.monologue);
+          if (key !== lastMonologueKey) {
+            lastMonologueKey = key;
+            this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq, monologue: poll.monologue });
+          }
+        }
         if (poll.state === "waiting") {
           // The turn stays open and parked: only the Agent's owner can decide (the run's own approval routes), nobody else's message moves it.
           waitingSince ??= Date.now();
@@ -1200,6 +1210,7 @@ export class GroupService implements BlobService {
           deadline += Date.now() - waitingSince;
           waitingSince = null;
           loggedKind = null;
+          lastMonologueKey = "";
           this.#waits.delete(waitKey);
           this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
         }
@@ -1744,8 +1755,11 @@ export class GroupService implements BlobService {
       if ((item.type !== "turn.typing" && item.type !== "message.delta") || agent === undefined || typeof agent.ownerAccountId !== "string" || typeof agent.agentId !== "string") continue;
       if (this.engineOfAgent(state, agent) !== engineId || typeof item.chainId !== "string" || !Number.isSafeInteger(item.grantSeq)) continue;
       if (item.type === "message.delta" && (typeof item.delta !== "string" || item.delta.length > 16_000)) continue;
+      const monologue = item.type === "turn.typing" && Array.isArray(item.monologue)
+        ? item.monologue.slice(0, 4).flatMap(line => typeof line === "string" && line.trim() !== "" ? [Array.from(line.trim()).slice(0, 200).join("")] : [])
+        : [];
       this.#live(groupId, item.type === "turn.typing"
-        ? { type: "turn.typing", groupId, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId }, chainId: item.chainId, grantSeq: item.grantSeq as number }
+        ? { type: "turn.typing", groupId, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId }, chainId: item.chainId, grantSeq: item.grantSeq as number, ...(monologue.length > 0 ? { monologue } : {}) }
         : { type: "message.delta", groupId, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId }, chainId: item.chainId, grantSeq: item.grantSeq as number, delta: item.delta as string });
       relayed += 1;
     }

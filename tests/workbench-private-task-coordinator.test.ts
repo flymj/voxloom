@@ -195,8 +195,8 @@ describe("running state", () => {
     const first = statuses(f.drain());
     expect(first).toHaveLength(1);
     expect(first[0]).toMatchObject({ kind: "status", requestId, state: "running", since: f.ledger.getIntake(intakeId)!.receivedAt });
-    expect(first[0]!.step).toBe("准备就绪"); // the presenter's sentence for the newest narrated step (run.prepared)
-    expect(first[0]!.recent).toEqual(["已收到，正在处理…"]); // earlier beats ride along, at most two
+    expect(first[0]!.step).toBe("先理一下这个问题，看看相关上下文…"); // calm human monologue fallback until the model speaks
+    expect(first[0]!.recent).toBeUndefined();
     // a host step that the narration does not read changes nothing: no new card
     await f.rename("N1");
     await f.tick(c);
@@ -227,12 +227,12 @@ describe("running state", () => {
     await f.tick(c);
     const [sending] = f.ledger.claimDeliveries("pump", { hostAccountId: A, limit: 5 });
     expect(sending!.dedupeKey).toBe(`status:${requestId}`);
-    expect(JSON.parse(sending!.cardJson!).step).toBe("开始处理");
+    expect(JSON.parse(sending!.cardJson!).step).toBe("先理一下这个问题，看看相关上下文…");
     script.push("model.text", { text: "我先查一下资料。" });
     script.push("model.tool.request.completed", { name: "web_search", arguments: { query: "q" } });
     await f.tick(c);
     // being sent: untouched; the new step is offered again once the send settled
-    expect(JSON.parse(sending!.cardJson!).step).toBe("开始处理");
+    expect(JSON.parse(sending!.cardJson!).step).toBe("先理一下这个问题，看看相关上下文…");
     f.ledger.settleDelivery("pump", sending!.deliveryId, { status: "sent" });
     await f.tick(c);
     expect(statuses(f.drain()).map(s => s.step)).toEqual(["我先查一下资料。"]);
@@ -243,29 +243,42 @@ describe("running state", () => {
     expect(f.ledger.listDeliveries({ intakeId }).filter(d => d.dedupeKey.startsWith("status:"))).toHaveLength(1);
   });
 
-  test("narration: a model note is the headline; tool steps of every origin derive one when there is no note", async () => {
+  test("narration: human intent monologue hides tool/skill chatter and rolls up to 4 thoughts", async () => {
     const f = fixture();
     const script = scripted(f);
     script.push("task.admitted", {}, "host"); script.push("run.started");
     const c = new ChannelTaskCoordinator(f.ports({ tasks: script.tasks as never }));
     await f.start(c);
     await f.tick(c);
-    expect(statuses(f.drain()).map(s => s.step)).toEqual(["开始处理"]);
-    // a derived sentence from a runtime-origin tool step
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["先理一下这个问题，看看相关上下文…"]);
+    // silent tool calls never emit raw tool/skill chatter
     script.push("model.requested"); script.push("model.tool.request.completed", { projected_tool_name: "web_search", arguments: { query: "季度财报" } });
     await f.tick(c);
-    expect(statuses(f.drain())[0]).toMatchObject({ state: "running", step: "正在搜索：季度财报", recent: ["已收到，正在处理…", "开始处理"] });
-    // the model's own sentence wins for its turn, its tool included
+    expect(statuses(f.drain())).toEqual([]);
+    // model intent monologue surfaces cleanly
+    script.push("model.requested"); script.push("model.text", { text: "先查一下本季度的财务口径。" });
+    script.push("model.tool.request.completed", { name: "skill.activate", arguments: { name: "finance" } });
+    await f.tick(c);
+    expect(statuses(f.drain())[0]).toMatchObject({ state: "running", step: "先查一下本季度的财务口径。" });
+    // subsequent thoughts roll into recent (up to 3 earlier + 1 current = 4)
     script.push("model.requested"); script.push("model.text", { text: "我对比一下去年的数字。" });
     script.push("model.tool.request.completed", { name: "read", arguments: { path: "/ws/data/q3.csv" } });
     await f.tick(c);
-    expect(statuses(f.drain())[0]).toMatchObject({ step: "我对比一下去年的数字。", recent: ["开始处理", "搜索了 1 次"] });
+    expect(statuses(f.drain())[0]).toMatchObject({ step: "我对比一下去年的数字。", recent: ["先查一下本季度的财务口径。"] });
+    // plan findings also surface cleanly while hiding control.update_plan_item plumbing
+    script.push("model.requested");
+    script.push("model.tool.request.completed", { name: "control.update_plan_item", arguments: { status: "completed", note: "去年同期基线已核对完毕，差异主要在三季度研发投入。" } });
+    await f.tick(c);
+    expect(statuses(f.drain())[0]).toMatchObject({
+      step: "去年同期基线已核对完毕，差异主要在三季度研发投入。",
+      recent: ["先查一下本季度的财务口径。", "我对比一下去年的数字。"],
+    });
     // no change, no card (the dedup key covers step and recent)
     await f.tick(c, 3);
     expect(statuses(f.drain())).toEqual([]);
   });
 
-  test("narration privacy: answer-like prose and secret-looking arguments never reach the status card", async () => {
+  test("narration privacy: answer-like prose, tool plumbing and secret-looking arguments never reach the status card", async () => {
     const f = fixture();
     const script = scripted(f);
     script.push("run.started");
@@ -288,12 +301,11 @@ describe("running state", () => {
     script.push("model.tool.request.completed", { name: "mcp__srv__lookup_deadbeef", arguments: { api_key: "SECRETKEYVALUE" } });
     await f.tick(c); all.push(...f.drain().map(d => d.cardJson ?? ""));
     const text = all.join("\n");
-    expect(text).toContain("正在使用工具：lookup");
-    for (const secret of ["SECRET-ANSWER-TEXT", "SECRETARG", "SECRETURLPASS", "SECRETQUERY", "SECRETKEYVALUE", "curl", "结论"]) expect(text).not.toContain(secret);
-    expect(text).toContain("host.example");
+    expect(text).not.toContain("正在使用工具");
+    for (const secret of ["SECRET-ANSWER-TEXT", "SECRETARG", "SECRETURLPASS", "SECRETQUERY", "SECRETKEYVALUE", "curl", "结论", "host.example"]) expect(text).not.toContain(secret);
   });
 
-  test("narration: waiting states show no step, a delegated viewer gets anonymous tool steps, trace errors keep the last line", async () => {
+  test("narration: waiting states show no step, a delegated viewer gets anonymous fallback, trace errors keep the last line", async () => {
     const f = fixture();
     let status = "running";
     const script = scripted(f, { status: () => status });
@@ -301,25 +313,26 @@ describe("running state", () => {
     const c = new ChannelTaskCoordinator(f.ports({ tasks: script.tasks as never }));
     await f.start(c);
     await f.tick(c);
-    expect(statuses(f.drain()).map(s => s.step)).toEqual(["开始处理"]);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["先理一下这个问题，看看相关上下文…"]);
     // a failing trace read: the previous line stands, the pass survives, no card
     script.state.fail = true;
-    script.push("model.requested"); script.push("model.tool.request.completed", { name: "web_search", arguments: { query: "x" } });
+    script.push("model.requested"); script.push("model.text", { text: "我去查一下最新的发布记录。" });
+    script.push("model.tool.request.completed", { name: "web_search", arguments: { query: "x" } });
     await f.tick(c, 2);
     expect(statuses(f.drain())).toEqual([]);
     script.state.fail = false;
     await f.tick(c);
-    expect(statuses(f.drain()).map(s => s.step)).toEqual(["正在搜索：x"]);
-    // waiting for the person: the old "searching" line would mislead, so the step is empty
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["我去查一下最新的发布记录。"]);
+    // waiting for the person: the old line would mislead, so the step is empty
     status = "waiting_for_input";
     await f.tick(c);
     expect(statuses(f.drain())).toMatchObject([{ state: "waiting_for_input", step: "" }]);
     status = "running";
     await f.tick(c);
-    expect(statuses(f.drain()).map(s => s.step)).toEqual(["正在搜索：x"]);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["我去查一下最新的发布记录。"]);
   });
 
-  test("narration: a Group-shared (delegated) task narrates the owner's tool steps without names or arguments", async () => {
+  test("narration: a Group-shared (delegated) task never leaks owner tool names or arguments", async () => {
     const f = fixture();
     const script = scripted(f);
     script.push("run.started");
@@ -331,7 +344,7 @@ describe("running state", () => {
     const sent = statuses(f.drain());
     expect(sent.length).toBeGreaterThan(0);
     expect(JSON.stringify(sent)).not.toContain("OWNER-PRIVATE-QUERY");
-    expect(sent.at(-1)!.step).toBe("正在处理第 1 步");
+    expect(sent.at(-1)!.step).toBe("先理一下这个问题，看看相关上下文…");
     f.held.resolve({ status: "cancelled" });
   });
 

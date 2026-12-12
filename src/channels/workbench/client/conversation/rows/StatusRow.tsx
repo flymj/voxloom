@@ -17,7 +17,7 @@ function StatusRowView({ row }: { row: StatusRowModel }) {
       <StatusActivityRow
         label={task ? taskLabel(task, now) : row.label}
         {...(running && task?.step ? { step: task.step } : {})}
-        {...(running && task?.recent ? { recent: task.recent.slice(0, 2) } : {})}
+        {...(running && task?.recent ? { recent: task.recent.slice(0, 3) } : {})}
       />
     </article>
   );

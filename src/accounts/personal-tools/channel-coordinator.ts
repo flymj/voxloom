@@ -36,7 +36,7 @@ import { followupMessageId, followupOfMessageId } from "./agent-calls.ts";
 import { AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { PersonalTraceStore } from "../../trace/trace-store.ts";
 import type { TraceJson, TraceStep, TraceStepInput } from "../../trace/run-trace.ts";
-import { narrate, narrationFromTrace } from "../../presentation/run-narration.ts";
+import { MONOLOGUE_FALLBACK_ZH, MONOLOGUE_WINDOW_LINES, monologueFromTrace } from "../../presentation/run-narration.ts";
 import { log, rateLimited } from "../../observability/logger.ts";
 import { principalAccountId, type RunAuthority } from "../run-authority.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
@@ -234,7 +234,18 @@ function compactNarrationStep(item: TraceStep): TraceStep {
   const d = obj(item.detail);
   let detail: Record<string, TraceJson> | undefined;
   if (item.kind === "model.text") detail = pick(d, ["text"]);
-  else if (item.kind === "model.tool.request.completed") detail = { ...pick(d, ["projected_tool_name", "name"]), arguments: pick(obj(d.arguments), ["query", "url", "path", "file_path"]) };
+  else if (item.kind === "model.tool.request.completed") {
+    const rawArgs = obj(d.arguments);
+    const args: Record<string, TraceJson> = pick(rawArgs, ["query", "question", "purpose", "note", "status", "title", "url", "path", "file_path"]);
+    if (Array.isArray(rawArgs.items)) {
+      const items = rawArgs.items.slice(0, 6).flatMap((entry) => {
+        const title = obj(entry).title;
+        return typeof title === "string" && title.trim() !== "" ? [{ title: title.slice(0, 120) }] : [];
+      });
+      if (items.length > 0) args.items = items;
+    }
+    detail = { ...pick(d, ["projected_tool_name", "name"]), arguments: args };
+  }
   return { seq: item.seq, at: item.at, origin: item.origin, kind: item.kind, level: item.level, title: "", ...(detail === undefined ? {} : { detail }) };
 }
 const DECISION_STALE_MS = 60_000;
@@ -2182,9 +2193,13 @@ export class ChannelTaskCoordinator {
         }
         if (changed) {
           w.live.steps = trimNarrationSteps(w.live.steps);
-          const view = narrate(narrationFromTrace(w.live.steps));
-          w.live.step = Array.from(view.headline.replace(STEP_CONTROL, " ").trim()).slice(0, 80).join("");
-          w.live.recent = view.recent.slice(-2).map(r => Array.from(r.replace(STEP_CONTROL, " ").trim()).slice(0, 80).join("")).filter(r => r !== "");
+          const view = monologueFromTrace(w.live.steps, { limit: MONOLOGUE_WINDOW_LINES });
+          const raw = view.lines.length > 0 ? view.lines : (w.live.steps.length > 0 ? [MONOLOGUE_FALLBACK_ZH] : []);
+          const cleaned = raw
+            .map(r => Array.from(r.replace(STEP_CONTROL, " ").trim()).slice(0, 140).join(""))
+            .filter(r => r !== "");
+          w.live.step = cleaned.at(-1) ?? "";
+          w.live.recent = cleaned.slice(0, -1).slice(-3);
         }
       } catch { /* the step line is best effort */ }
     }

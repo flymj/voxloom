@@ -268,7 +268,7 @@ export const RESERVED_EVENT_TYPES = ["reaction.set"] as const;
 
 /** Frames that exist only on the wire, never in the log (typing, streaming): no `id:` line, so a resume cursor never points at one. */
 export type LiveFrame =
-  | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number }
+  | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; monologue?: readonly string[] }
   | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string }
   /** G2: the engines' presence changed (live state, never logged). */
   | { type: "presence.changed"; groupId: string; presence: GroupPresence }
