@@ -446,6 +446,43 @@ describe("Mode B (agent_check), self-watch security & NO_REPLY silence", () => {
     expect(store.get("u1", watchId)?.nextCheckAt).toBeNull();
   });
 
+  test("a running agent_check defers its own next check without delaying another watch", async () => {
+    const db = new Database(":memory:");
+    const store = new PersonalWatchStore(db);
+    const now = 1_700_000_000_000;
+    const admitted: string[] = [];
+    const running = new Set<string>();
+    const host = new PersonalWatchHost({
+      store,
+      isCheckInFlight: async (_userId: string, requestId: string) => running.has(requestId),
+      admit: async (_userId, input) => {
+        admitted.push(input.watchId);
+        const requestId = `req-${admitted.length}`;
+        running.add(requestId);
+        return { requestId };
+      },
+      isUserEnabled: () => true,
+      loadAgent: () => makeAgent(),
+    });
+    const create = (title: string, initialDelaySeconds: number) => store.create({
+      userId: "u1", ownerAccountId: "u1", agentId: "agent-1", title,
+      probe: { kind: "agent_check", instruction: "check" },
+      cadence: { initialDelaySeconds, intervalSeconds: 10, backoff: "fixed" },
+      onWake: { message: "report", includePayload: false },
+      destination: { kind: "task_page" }, createdFromRequestId: "req-origin", now,
+    }).record.watchId;
+    const first = create("first", 10);
+    const other = create("other", 20);
+    await host.tick(now + 10_000);
+    await host.tick(now + 20_000);
+    expect(admitted).toEqual([first, other]);
+    expect(store.get("u1", first)?.checksRun).toBe(1);
+    running.delete("req-1");
+    await host.tick(now + 22_000);
+    expect(admitted).toEqual([first, other, first]);
+    db.close();
+  });
+
   test("agent_check prompt requires ending the watch and closing spawned resources when the target is terminal", async () => {
     const db = new Database(":memory:");
     const store = new PersonalWatchStore(db);

@@ -99,9 +99,13 @@ export function executorFailureReasonLine(
 ): string | null {
   for (let index = steps.length - 1; index >= 0; index -= 1) {
     const step = steps[index]!;
+    const rawError = rec(step.detail).error;
+    if (step.kind === "executor.workspace_busy" ||
+        (step.kind === "executor.input_rejected" && typeof rawError === "string" && /\bworkspace_busy\b/u.test(rawError))) {
+      return "工作区正被另一个运行占用（workspace_busy）";
+    }
     const label = EXECUTOR_FAILURE_LABELS[step.kind];
     if (label === undefined) continue;
-    const rawError = rec(step.detail).error;
     const matched = typeof rawError === "string" ? KNOWN_ERROR_CODE_RE.exec(rawError)?.[1] : undefined;
     return matched === undefined ? label : `${label}（${matched}）`;
   }

@@ -69,6 +69,7 @@ export interface PersonalWatchHostOptions {
   store: PersonalWatchStore;
   mcpHost?: Pick<McpMountHost, "callReadTool" | "pollTask"> | undefined;
   admit(userId: string, input: WatchWakeAdmission): Promise<{ requestId: string }>;
+  isCheckInFlight?(userId: string, requestId: string): Promise<boolean>;
   /**
    * A wake for an `agent_thread` destination goes here instead of `admit`: a durable queue that gives the conversation's own Agent a real turn once the conversation
    * is free. Returns false when it could not be queued (then the fresh-session `admit` is the fallback, as before). Absent: `admit` as before.
@@ -194,6 +195,7 @@ export class PersonalWatchHost {
   readonly #o: PersonalWatchHostOptions;
   #timer: ReturnType<typeof setInterval> | null = null;
   #active: Promise<{ checked: number; triggered: number; expired: number; failed: number }> | null = null;
+  readonly #processing = new Set<string>();
   #stopping = false;
 
   constructor(options: PersonalWatchHostOptions) {
@@ -294,6 +296,29 @@ export class PersonalWatchHost {
     watch: WatchRecord,
     now: number,
   ): Promise<"continue" | "triggered" | "expired" | "failed" | "skipped"> {
+    if (this.#processing.has(watch.watchId)) return "skipped";
+    const current = this.#o.store.get(watch.userId, watch.watchId);
+    if (current?.status !== "active" || current.nextCheckAt === null || current.nextCheckAt > now) return "skipped";
+    this.#processing.add(watch.watchId);
+    try {
+      return await this.#processDueWatch(current, now);
+    } finally {
+      this.#processing.delete(watch.watchId);
+    }
+  }
+
+  async #processDueWatch(
+    watch: WatchRecord,
+    now: number,
+  ): Promise<"continue" | "triggered" | "expired" | "failed" | "skipped"> {
+    const probe = watch.probe.kind === "event" ? watch.probe.fallbackProbe : watch.probe;
+    if (probe?.kind === "agent_check" && watch.triggeredRequestId !== null && this.#o.isCheckInFlight !== undefined) {
+      if (await this.#o.isCheckInFlight(watch.userId, watch.triggeredRequestId)) {
+        this.#o.store.deferAgentCheck(watch, Math.min(watch.expiresAt, now + (this.#o.pollMs ?? 2_000)));
+        return "skipped";
+      }
+      if (this.#o.store.get(watch.userId, watch.watchId)?.status !== "active") return "skipped";
+    }
     if (watch.checksRun >= watch.cadence.maxChecks) {
       const settled = this.#o.store.transitionTerminal(watch.watchId, "expired", { now });
       if (settled !== null) await this.#wakeAgent(settled, "expired", undefined, undefined, `maxchecks:${now}`);
@@ -311,17 +336,14 @@ export class PersonalWatchHost {
       return "failed";
     }
 
-    const effectiveProbe: WatchProbe | null =
-      watch.probe.kind === "event" ? (watch.probe.fallbackProbe ?? null) : watch.probe;
-    if (effectiveProbe === null) return "skipped";
-
-    if (effectiveProbe.kind === "agent_check") {
+    if (probe === undefined) return "skipped";
+    if (probe.kind === "agent_check") {
       return await this.#runAgentCheck(watch, agent, now);
     }
-    if (effectiveProbe.kind === "mcp_task") {
-      return await this.#runMcpTaskProbe(watch, agent, effectiveProbe, now);
+    if (probe.kind === "mcp_task") {
+      return await this.#runMcpTaskProbe(watch, agent, probe, now);
     }
-    return await this.#runMcpToolProbe(watch, agent, effectiveProbe, now);
+    return await this.#runMcpToolProbe(watch, agent, probe, now);
   }
 
   async #runMcpToolProbe(

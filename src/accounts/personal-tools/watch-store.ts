@@ -649,7 +649,14 @@ export class PersonalWatchStore {
     return this.getById(watchId);
   }
 
-  /** Advances next_check_at for an agent_check before dispatching so a slow LLM run does not double-fire. */
+  deferAgentCheck(watch: WatchRecord, nextCheckAt: number): void {
+    this.#db.query(`
+      UPDATE personal_watches SET next_check_at = ?
+      WHERE watch_id = ? AND status = 'active' AND triggered_request_id = ? AND next_check_at = ?
+    `).run(nextCheckAt, watch.watchId, watch.triggeredRequestId, watch.nextCheckAt);
+  }
+
+  /** Records a dispatched agent check and advances its cadence. */
   recordAgentCheckDispatched(watchId: string, input: { now: number; nextCheckAt: number; requestId: string }): WatchRecord | null {
     const res = this.#db.query(`
       UPDATE personal_watches

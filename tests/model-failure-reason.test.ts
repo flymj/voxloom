@@ -82,6 +82,13 @@ test("model.error with a specific code produces a fallback line when status and 
   expect(t.line()).toBe("模型调用失败：provider_timeout（未重试）");
 });
 
+test("workspace contention survives the generic input rejection in the trace", () => {
+  const busy = { kind: "executor.workspace_busy", detail: { reason: "workspace_busy" } };
+  const expected = "工作区正被另一个运行占用（workspace_busy）";
+  expect(executorFailureReasonLine([busy])).toBe(expected);
+  expect(executorFailureReasonLine([busy, { kind: "executor.input_rejected", detail: { error: "workspace_busy" } }])).toBe(expected);
+});
+
 test("executorFailureReasonLine extracts safe static label and allowlisted error code only", () => {
   expect(executorFailureReasonLine([
     { kind: "executor.run.accepted" },
