@@ -795,21 +795,30 @@ test("a live writer fences the stable workspace across different Runtime session
   const next = await dispatch("b".repeat(64)); expect((await finalOf(f, next.runRef)).status).toBe("completed");
 }, 240_000);
 
-test("a second schedule waits out a short write hold on the shared agent workspace instead of failing immediately", async () => {
-  const slow = { hold: true }; const f = await fixture({ script: [], slow, deadlineMs: 4_000 });
+test("background schedules on one workspace wait in order without blocking each other", async () => {
+  const slow = { hold: true }; const f = await fixture({ script: [], slow, deadlineMs: 8_000 });
   const workspace = { version: 1 as const, accountId: "account-lock", agentOwnerId: "owner", agentId: "agent", contextKey: "e".repeat(64) };
   const dispatch = (key: string, trace?: (steps: TraceWireStep[]) => void) => f.server.dispatchRun({ input: f.input({ requestedCapabilities: ["read", "write"], telemetry: { source: "routine" } }), personal: f.personal(), workspace, session: { key }, ...(trace ? { trace } : {}) });
   const first = await dispatch("a".repeat(64));
   await until(() => f.llm.log.requests > 0);
   const steps: TraceWireStep[] = [];
-  const second = dispatch("b".repeat(64), batch => steps.push(...batch));
-  await until(() => steps.some(step => step.kind === "executor.workspace_wait"), 15_000);
-  await tick(1_500);
-  slow.hold = false;
-  expect((await finalOf(f, first.runRef)).status).toBe("completed");
-  const started = await second;
-  expect((await finalOf(f, started.runRef)).status).toBe("completed");
-  expect(steps.some(step => step.kind === "executor.workspace_busy")).toBe(false);
+  const order: string[] = [];
+  const second = dispatch("b".repeat(64), batch => steps.push(...batch)).then(run => { order.push("second"); return run; });
+  void second.catch(() => {});
+  try {
+    await until(() => steps.some(step => step.kind === "executor.workspace_wait"), 5_000);
+    const thirdSteps: TraceWireStep[] = [];
+    const third = dispatch("c".repeat(64), batch => thirdSteps.push(...batch)).then(run => { order.push("third"); return run; });
+    void third.catch(() => {});
+    await until(() => thirdSteps.some(step => step.kind === "executor.workspace_wait"), 5_000);
+    expect(order).toEqual([]);
+    slow.hold = false;
+    expect((await finalOf(f, first.runRef)).status).toBe("completed");
+    const queued = await Promise.all([second, third]);
+    expect(order).toEqual(["second", "third"]);
+    for (const run of queued) expect((await finalOf(f, run.runRef)).status).toBe("completed");
+    expect([...steps, ...thirdSteps].some(step => step.kind === "executor.workspace_busy")).toBe(false);
+  } finally { slow.hold = false; }
 }, 240_000);
 
 test("foreground chat can dispatch while an Agent exchange is still running", async () => {

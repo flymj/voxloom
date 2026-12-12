@@ -457,6 +457,19 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
 
     let channel: LinkChannel | null = null;
     const runs = new Map<string, RunRecord>();
+    const workspaceWaiters = new Set<RunRecord>();
+    const workspaceConflict = (record: RunRecord): boolean => {
+      const dir = record.workspaceDir!;
+      const overlaps = (other: RunRecord): boolean => other !== record && other.workspaceDir !== null &&
+        (record.workspaceWrite || other.workspaceWrite) &&
+        (other.workspaceDir === dir || other.workspaceDir.startsWith(`${dir}/`) || dir.startsWith(`${other.workspaceDir}/`));
+      for (const other of runs.values()) if (other.workspaceActive && overlaps(other)) return true;
+      for (const other of workspaceWaiters) {
+        if (other === record) break;
+        if (!other.cancelled && overlaps(other)) return true;
+      }
+      return false;
+    };
     const byClient = new Map<string, RunRecord>();
     const revokedPluginClients = new Set<string>();
     /**
@@ -771,7 +784,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     // ---- run management
-    const sanitize = (raw: Record<string, unknown>, record: RunRecord): { input: GenericRunInput; workspaceWaitMs: number } => {
+    const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
       const input: Record<string, unknown> = { ...raw };
       for (const key of FORBIDDEN_INPUT) delete input[key];
       // textGuards arrives only from the authenticated parent link (installation record); normalise to the five booleans.
@@ -887,34 +900,15 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       // The model's relative paths resolve against the Runtime's root: `<dir>/runtime-root` for an allocation (read-only)
       // session, the directory itself when it is the repository root of a write session. agent_artifacts uses the same root.
       const selectedRoot = realpathSync(dir);
-      // Readers may run together; a writer excludes every other active execution.
-      // Compare canonical roots rather than session keys so adopted aliases cannot bypass the fence.
-      const workspaceConflict = (): boolean => [...runs.values()].some(other => other !== record && other.workspaceActive && other.workspaceDir !== null && (other.workspaceDir === selectedRoot || other.workspaceDir.startsWith(`${selectedRoot}/`) || selectedRoot.startsWith(`${other.workspaceDir}/`)) && (wantsWrite || other.workspaceWrite));
-      let workspaceWaitMs = 0;
-      if (workspaceConflict()) {
-        // A short wait rides out a finishing occupant (schedules on one Agent share this root); only a hold that
-        // outlasts the run's own budget is reported busy. Interactive chat keeps failing fast.
-        const telemetrySource = raw.telemetry !== null && typeof raw.telemetry === "object" ? (raw.telemetry as { source?: unknown }).source : undefined;
-        const interactive = telemetrySource !== "routine" && telemetrySource !== "schedule";
-        const waitUntil = record.deadlineAt === null ? Date.now() : Math.min(record.deadlineAt, Date.now() + WORKSPACE_WAIT_MS);
-        if (!interactive && waitUntil - Date.now() >= 1_000) {
-          workspaceWaitMs = waitUntil - Date.now();
-          record.tracer.note("executor.workspace_wait", "该工作区正被另一次运行使用，等待其结束后开始", { wait_ms: workspaceWaitMs });
-        } else {
-          record.tracer.note("executor.workspace_busy", "该工作区已有运行正在使用，请在其结束后重试", { reason: "workspace_busy" }, "warn");
-          throw Error("workspace_busy");
-        }
-      }
-      record.workspaceDir = wantsWrite || binding !== null ? selectedRoot : join(dir, "runtime-root");
+      record.workspaceDir = wantsWrite || binding !== null ? selectedRoot : join(selectedRoot, "runtime-root");
       record.workspaceWrite = wantsWrite;
-      record.workspaceActive = true;
-      if (!wantsWrite && binding !== null) return { input: { ...base, requestedCapabilities: ["read"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput, workspaceWaitMs };
-      if (!wantsWrite) return { input: { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput, workspaceWaitMs };
-      return { input: { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput, workspaceWaitMs };
+      if (!wantsWrite && binding !== null) return { ...base, requestedCapabilities: ["read"], repositoryRoot: selectedRoot } as unknown as GenericRunInput;
+      if (!wantsWrite) return { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput;
+      return { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: selectedRoot } as unknown as GenericRunInput;
     };
 
     const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {
-      if(record.cancelled || record.workspaceActive)throw new Error("run_failed");
+      if(record.cancelled || record.workspaceActive || workspaceWaiters.has(record))throw new Error("run_failed");
       const version=++record.executionVersion;
       let executionStarted = false;
       let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
@@ -933,23 +927,29 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         }
         if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
         let input: GenericRunInput;
-        let workspaceWaitMs = 0;
-        try { const prepared = sanitize(raw, record); input = reconcileInstructionBlocks(prepared.input); workspaceWaitMs = prepared.workspaceWaitMs; }
+        try { input = reconcileInstructionBlocks(sanitize(raw, record)); }
         catch (error) { await traceFailure(record, "executor.input_rejected", "执行服务拒绝了运行输入", error); throw new Error("run_failed"); }
-        if (workspaceWaitMs > 0) {
-          const waitUntil = Date.now() + workspaceWaitMs;
-          const conflicts = (): boolean => [...runs.values()].some(other => other !== record && other.workspaceActive && other.workspaceDir !== null && record.workspaceDir !== null && (other.workspaceDir === record.workspaceDir || other.workspaceDir.startsWith(`${record.workspaceDir}/`) || record.workspaceDir.startsWith(`${other.workspaceDir}/`)) && (record.workspaceWrite || other.workspaceWrite));
-          while (conflicts()) {
-            if (record.cancelled || record.executionVersion !== version) { record.workspaceActive = false; throw new Error("run_failed"); }
-            if (Date.now() >= waitUntil) break;
-            await sleep(200);
+        if (workspaceConflict(record)) {
+          const source = (raw.telemetry as { source?: unknown } | null | undefined)?.source;
+          const now = Date.now();
+          const waitUntil = Math.min(record.deadlineAt ?? Infinity, now + WORKSPACE_WAIT_MS);
+          const mayWait = (source === "routine" || source === "schedule") && waitUntil - now >= 1_000;
+          if (mayWait) {
+            workspaceWaiters.add(record);
+            try {
+              record.tracer.note("executor.workspace_wait", "该工作区正被另一次运行使用，等待其结束后开始", { wait_ms: waitUntil - now });
+              while (!record.cancelled && record.executionVersion === version && workspaceConflict(record) && Date.now() < waitUntil) await sleep(200);
+            } finally {
+              workspaceWaiters.delete(record);
+            }
+            if (record.cancelled || record.executionVersion !== version) throw new Error("run_failed");
           }
-          if (conflicts()) {
-            record.workspaceActive = false;
-            record.tracer.note("executor.workspace_busy", "该工作区已有运行正在使用，请在其结束后重试", { reason: "workspace_busy" }, "warn");
-            throw new Error("workspace_busy");
+          if (!mayWait || Date.now() >= waitUntil) {
+            await traceFailure(record, "executor.workspace_busy", "该工作区已有运行正在使用，请在其结束后重试");
+            throw new Error("run_failed");
           }
         }
+        record.workspaceActive = true;
         record.tracer.note("executor.run.accepted", record.current === null ? "执行服务已接收运行" : "执行服务继续运行（收到回复）", {
           kind: record.kind, capabilities: input.requestedCapabilities, model: input.modelId, private_model: record.privateModel !== null,
           max_wall_seconds: (input.limits as { max_wall_seconds?: unknown } | undefined)?.max_wall_seconds,

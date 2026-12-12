@@ -1529,6 +1529,15 @@ export async function startAdminConsole(options: {
           store: service.watches(),
           mcpHost: mcpMount,
           admit: async (userId, input) => ({ requestId: (await service.admitWatchTask(userId, input)).request.requestId }),
+          isCheckInFlight: async (userId, taskId) => {
+            try {
+              const { status } = await service.task(userId, taskId);
+              return status === "running" || status === "queued" || status.startsWith("waiting_");
+            } catch (error) {
+              if (error instanceof PersonalControlError && error.code === "NOT_FOUND") return false;
+              throw error;
+            }
+          },
           enqueueWake: (userId, input) => service.enqueueWatchWake(userId, input),
           isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
           loadAgent: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
