@@ -242,10 +242,10 @@ test("production pump reads PersonalTraceStore for live tool trace and honors se
     { at: 1000, origin: "runtime", kind: "task.admitted", level: "info", title: "task.admitted" },
     { at: 1001, origin: "runtime", kind: "run.started", level: "info", title: "run.started" },
     { at: 1002, origin: "runtime", kind: "model.requested", level: "info", title: "model.requested" },
-    {
-      at: 1003, origin: "runtime", kind: "model.tool.request.completed", level: "info", title: "tool",
-      detail: { name: "grep", arguments: { pattern: "HolmesError" } },
-    },
+    { at: 1003, origin: "runtime", kind: "model.text", level: "info", title: "model.text", detail: { text: "先排查下 Holmes 日志里的失败签名，确认是不是基线波动。" } },
+    { at: 1004, origin: "runtime", kind: "model.tool.request.completed", level: "info", title: "tool", detail: { name: "skill.activate", arguments: { skill_id: "a1:usage" } } },
+    { at: 1005, origin: "runtime", kind: "model.requested", level: "info", title: "model.requested" },
+    { at: 1006, origin: "runtime", kind: "model.tool.request.completed", level: "info", title: "tool", detail: { name: "grep", arguments: { pattern: "HolmesError" } } },
   ]);
   const log = new RunEventLog(dir);
   const listeners = new Set<() => void>();
@@ -268,8 +268,9 @@ test("production pump reads PersonalTraceStore for live tool trace and honors se
   ledger.publishStreamVersion(intakeId, 1, "running");
   pump.start();
   clock += 1000; for (const listener of listeners) listener(); await Bun.sleep(10);
-  expect(updates.at(-1)?.progress).toEqual(["正在搜索：HolmesError"]);
-  expect(updates.at(-1)?.content).not.toContain("思考中");
+  expect(updates.at(-1)?.progress).toEqual([]);
+  expect(updates.at(-1)?.content).toContain("> **思考与排查中**\n>\n> 先排查下 Holmes 日志里的失败签名，确认是不是基线波动。");
+  expect(updates.at(-1)?.content).not.toMatch(/skill|grep|正在使用工具|正在搜索/);
 
   // 1800 chars > configured groupChars=1500 => folds to digest + signed report link (whereas default 2500 would inline).
   log.appendBatch(TASK, USER, true, [

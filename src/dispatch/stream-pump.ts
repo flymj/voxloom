@@ -24,7 +24,18 @@ import type {
   StreamUpdate,
 } from "../channels/contracts.ts";
 import { replyPathPolicy } from "../presentation/public-path-policy.ts";
-import { narrate, narrationFromRunEvents, narrationFromTrace, narrationRecap, type NarrationView } from "../presentation/run-narration.ts";
+import {
+  formatMonologueMarkdown,
+  MONOLOGUE_WINDOW_LINES,
+  monologueFromRunEvents,
+  monologueFromTrace,
+  narrate,
+  narrationFromRunEvents,
+  narrationFromTrace,
+  narrationRecap,
+  type MonologueView,
+  type NarrationView,
+} from "../presentation/run-narration.ts";
 import type { TraceStep } from "../trace/run-trace.ts";
 import { channelDeliveryCode, isRetryableSendError, isUnknownOutcomeSendError } from "./private-task-delivery.ts";
 import { CHANNEL_OUTBOX_BODY_MAX_CHARS, type StreamTailClaim, type StreamTailState, type TailKind } from "../accounts/personal-tools/channel-ledger.ts";
@@ -43,8 +54,6 @@ const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 const DEFAULT_CREATE_TIMEOUT_MS = 15_000;
 export const GROUP_PROGRESS_LIMIT = 5;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
-const LIVE_TRACE_LIMIT = 3;
-const BOOKKEEPING_BEATS = new Set(["已收到，正在处理…", "准备就绪", "开始处理", "Got it, working on it…", "Ready", "Getting started"]);
 
 /** Markdown tables are not rendered by the task card client; turn each row into a readable bullet. */
 export function cardSafeMarkdown(text: string): string {
@@ -74,10 +83,6 @@ export function cardSafeMarkdown(text: string): string {
     output.push(line);
   }
   return output.join("\n");
-}
-function clipProgressItem(text: string): string {
-  const chars = Array.from(text);
-  return chars.length > GROUP_PROGRESS_ITEM_CHARS ? `${chars.slice(0, GROUP_PROGRESS_ITEM_CHARS - 1).join("")}…` : text;
 }
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
@@ -436,6 +441,35 @@ export class StreamDeliveryPump {
       if (custom !== undefined && Number.isSafeInteger(custom) && custom >= 1) return custom;
     } catch { /* fall back to default threshold */ }
     return resolveLongReplyThreshold(conversationKind);
+  }
+
+  #monologueView(record: StreamRecordView, page: ReadPage): MonologueView {
+    const sanitize = (text: string) => replyPathPolicy().sanitize(text);
+    const sanitizedEvents = page.events.map(logged =>
+      logged.event.kind === "body.commit"
+        ? { ...logged, event: { ...logged.event, text: sanitize(logged.event.text) } }
+        : logged,
+    );
+    const runEventLast = narrationFromRunEvents(sanitizedEvents, { requireAnswerForReplying: true }).at(-1);
+    const replying = runEventLast?.kind === "lifecycle" && runEventLast.code === "replying";
+    const eventView = monologueFromRunEvents(sanitizedEvents, { replying, limit: MONOLOGUE_WINDOW_LINES });
+
+    if (this.#traceSteps !== undefined) {
+      try {
+        const steps = this.#traceSteps(record.streamId);
+        if (steps !== null && steps !== undefined && steps.length > 0) {
+          const traceView = monologueFromTrace(steps, { replying, limit: MONOLOGUE_WINDOW_LINES });
+          if (traceView.active) {
+            if (!traceView.hasModelThoughts && eventView.hasModelThoughts) return eventView;
+            const lines = traceView.lines.map(sanitize).filter(line => line.trim() !== "");
+            if (lines.length > 0) {
+              return { lines, active: true, hasModelThoughts: traceView.hasModelThoughts };
+            }
+          }
+        }
+      } catch { /* fall back to run-events monologue */ }
+    }
+    return eventView;
   }
 
   #narrationView(record: StreamRecordView, page: ReadPage): NarrationView {
@@ -1372,18 +1406,16 @@ export class StreamDeliveryPump {
     const answerVisible = (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "");
     const groupReply = record.conversationKind === "group" && answerVisible;
     const structuredProgress = record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true;
-    // Something to say beyond the bare "received" state: a usable model note or at least one tool step.
-    const narrated = view.toolSteps > 0 || view.source === "model";
-    const recent = narrated ? view.recent.filter(line => !BOOKKEEPING_BEATS.has(line)).slice(-(LIVE_TRACE_LIMIT - 1)) : [];
-    const rows = narrated ? [...recent, view.headline].slice(-LIVE_TRACE_LIMIT).map(clipProgressItem) : [];
-    const progress = structuredProgress ? (!claim.terminal && !allowsQuestion && allowsCommitted && !degraded ? rows : []) : undefined;
-    const progressText = !structuredProgress && !claim.terminal && allowsCommitted && !answerVisible && narrated && recent.length > 0 ? `进展\n${recent.map(line => `- ${clipProgressItem(line)}`).join("\n")}` : "";
-    // The one current sentence, rewritten in place. Native rows already carry it as their last row.
-    const activityText = !structuredProgress && narrated && !claim.terminal && allowsCommitted && !answerVisible && !degraded ? clipProgressItem(view.headline) : "";
+    // Human-style inner monologue ("人的自言自语"): rolling 4-thought Markdown blockquote in the card body,
+    // replacing plain-text tool/skill chatter. Always clear native plain-text progress rows so they never duplicate or show raw text.
+    const monologue = this.#monologueView(record, page);
+    const showMonologue = monologue.active && !claim.terminal && !allowsQuestion && !degraded && allowsCommitted && !answerVisible;
+    const progress = structuredProgress ? [] : undefined;
+    const monologueBlock = showMonologue ? formatMonologueMarkdown(monologue.lines) : "";
     const suspended = status === "waiting_input" || status === "waiting_approval" || status === "waiting_account";
     const completedTerminal = claim.terminal && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed");
-    // Suppress redundant body "思考中" once live trace rows are showing (the card header already shows "思考中").
-    const hideRedundantRunningStatus = !claim.terminal && status === "running" && narrated && !degraded && allowsCommitted && !answerVisible;
+    // Suppress redundant body "思考中" once the Markdown monologue block is showing.
+    const hideRedundantRunningStatus = !claim.terminal && status === "running" && showMonologue;
     const statusText = completedTerminal
       ? (answerVisible || degraded || allowsQuestion ? "" : record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "结果仅向发起人提供，请查看私聊或控制台。" : this.#terminalText(record))
       : groupReply && !claim.terminal
@@ -1393,10 +1425,10 @@ export class StreamDeliveryPump {
           : status === null || hideRedundantRunningStatus ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || status === "waiting_account" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`;
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
-      committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
+      committed: allowsCommitted ? committed : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
-      stageText: activityText,
+      stageText: monologueBlock,
       quote: this.#questionQuote(record),
       statusText,
       question: allowsQuestion ? question : null,

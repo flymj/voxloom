@@ -1,5 +1,20 @@
 import { expect, test } from "bun:test";
-import { acceptNote, classifyTool, narrate, narrationFromRunEvents, narrationFromTrace, narrationRecap, NARRATION_RULE, type NarrationInput } from "../src/presentation/run-narration.ts";
+import {
+  acceptMonologue,
+  acceptNote,
+  classifyTool,
+  formatMonologueMarkdown,
+  MONOLOGUE_FALLBACK_ZH,
+  MONOLOGUE_REPLYING_ZH,
+  monologueFromRunEvents,
+  monologueFromTrace,
+  narrate,
+  narrationFromRunEvents,
+  narrationFromTrace,
+  narrationRecap,
+  NARRATION_RULE,
+  type NarrationInput,
+} from "../src/presentation/run-narration.ts";
 import { RunTraceProjector, type TraceStep } from "../src/trace/run-trace.ts";
 import type { LoggedEvent, UserRunEvent } from "../src/accounts/personal-tools/run-events/model.ts";
 
@@ -324,4 +339,71 @@ test("classifyTool covers grep/glob, knowledge/memory, A2A, and dws domains; tra
     { kind: "note", text: "" },
     { kind: "tool", name: "grep", args: { pattern: "EPIPE" } },
   ]);
+});
+
+test("human intent monologue keeps both finding and next-step intent, hides skill/tool plumbing, extracts plan milestones, and caps at 4 lines", () => {
+  // Keeps BOTH finding + next-step sentences (unlike acceptNote which dropped earlier sentences).
+  expect(acceptMonologue("失败签名已定位：onnx 精度分片 118 个子例全挂。接下来做跨分支对照，确认是否公共基线回归。"))
+    .toBe("失败签名已定位：onnx 精度分片 118 个子例全挂。接下来做跨分支对照，确认是否公共基线回归。");
+  // Rejects code fences, headings, host paths, raw skill/mcp plumbing names.
+  expect(acceptMonologue("调用 skill.activate 加载一下")).toBeNull();
+  expect(acceptMonologue("读取 /Users/alice/secret.env")).toBeNull();
+  expect(acceptMonologue("## 标题\n正文")).toBeNull();
+
+  const t = (kind: string, detail?: Record<string, unknown>): TraceStep => ({
+    seq: 1, at: 1, origin: "runtime", kind, level: "info", title: kind,
+    ...(detail ? { detail: detail as TraceStep["detail"] } : {}),
+  });
+
+  // Model thought stays sticky across silent skill/bash turns; plan notes become natural lines; tool-free final text is never emitted.
+  const view = monologueFromTrace([
+    t("task.admitted"),
+    t("run.started"),
+    t("model.requested"),
+    t("model.text", { text: "先看下这笔 MR 的流水线状态。" }),
+    t("model.tool.request.completed", { name: "control.submit_plan", arguments: { items: [{ id: "p1", title: "查流水线", status: "in_progress" }] } }),
+    t("model.requested"),
+    t("model.tool.request.completed", { name: "skill.activate", arguments: { skill_id: "a1:usage" } }),
+    t("model.requested"),
+    t("model.tool.request.completed", { name: "bash", arguments: { command: "a1 ci run list" } }),
+    t("model.requested"),
+    t("model.tool.request.completed", { name: "control.update_plan_item", arguments: { changes: [{ id: "p1", status: "completed", note: "确认只有 onnx 精度分片失败。" }] } }),
+    t("model.requested"),
+    t("model.text", { text: "这是最终答案草稿，不应进入独白。" }),
+  ]);
+  expect(view.lines).toEqual([
+    "先看下这笔 MR 的流水线状态。",
+    "确认只有 onnx 精度分片失败。",
+  ]);
+  expect(view.hasModelThoughts).toBe(true);
+  expect(formatMonologueMarkdown(view.lines)).toBe(
+    "> **思考与排查中**\n>\n> 先看下这笔 MR 的流水线状态。\n>\n> 确认只有 onnx 精度分片失败。",
+  );
+
+  // Silent-only tool runs without any model note or plan fall back to calm human opening, never tool names.
+  const silent = monologueFromTrace([
+    t("model.requested"),
+    t("model.tool.request.completed", { name: "skill.search", arguments: { query: "a1" } }),
+    t("model.requested"),
+    t("model.tool.request.completed", { name: "bash", arguments: { command: "ls -la" } }),
+  ]);
+  expect(silent.lines).toEqual([MONOLOGUE_FALLBACK_ZH]);
+  expect(silent.hasModelThoughts).toBe(false);
+
+  // Silent KB query extracts natural-language question intent when nothing else has been spoken yet.
+  const kbSilent = monologueFromTrace([
+    t("model.requested"),
+    t("model.tool.request.completed", { name: "mcp_knowloom_deadbeef", arguments: { question: "HOLMES_DAILY_BRANCH 在 CI 中代表什么含义？" } }),
+  ]);
+  expect(kbSilent.lines).toEqual(["先查一下：HOLMES_DAILY_BRANCH 在 CI 中代表什么含义？"]);
+
+  // Run-event monologue rolls at 4 lines and appends natural closing thought on replying.
+  const evView = monologueFromRunEvents([
+    progress("p1", "想法1"),
+    progress("p2", "想法2"),
+    progress("p3", "想法3"),
+    progress("p4", "想法4"),
+    stage("tool_batch"),
+  ], { replying: true });
+  expect(evView.lines).toEqual(["想法2", "想法3", "想法4", MONOLOGUE_REPLYING_ZH]);
 });

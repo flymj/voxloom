@@ -363,16 +363,19 @@ test.each(["permission_denied", "attestation_rejected", "completion_verification
   expect(f.calls.at(-1)!.content).not.toContain("UNSAFE");
 });
 
-test("group progress is one current sentence plus two earlier beats, final streaming replaces it, and history remains durable",async()=>{
+test("group progress renders a rolling 4-thought Markdown monologue, final streaming replaces it, and history remains durable",async()=>{
  const f=fixture("group");let seq=0;
  const append=(event:UserRunEvent)=>f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:++seq},event}]);
  for(let i=1;i<=12;i++)append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`进展${i}：已核对第${i}项事实，继续检查剩余事项。`});
  f.ledger.publishStreamVersion(f.id,1,"progress");f.pump("group",true);await f.tick();
- let card=f.calls.at(-1)!.content;expect(card).toContain("进展12：");expect(card).toContain("进展11：");expect(card).toContain("进展10：");expect(card).not.toContain("进展9：");
+ let card=f.calls.at(-1)!.content;
+ expect(card).toContain("> **思考与排查中**");
+ expect(card).toContain("进展12：");expect(card).toContain("进展11：");expect(card).toContain("进展10：");expect(card).toContain("进展9：");expect(card).not.toContain("进展8：");
  append({kind:"body.commit",purpose:"progress",outputId:"p13",text:"进展13：已确认边界，接下来整理适用方案。"});
  f.ledger.publishStreamVersion(f.id,2,"progress-next");await f.tick();
- card=f.calls.at(-1)!.content;expect(card).toContain("进展13：");expect(card).toContain("进展12：");expect(card).toContain("进展11：");expect(card).not.toContain("进展10：");
- expect(card.split("\n").filter(line=>line.startsWith("- "))).toHaveLength(2);
+ card=f.calls.at(-1)!.content;
+ expect(card).toContain("进展13：");expect(card).toContain("进展12：");expect(card).toContain("进展11：");expect(card).toContain("进展10：");expect(card).not.toContain("进展9：");
+ expect(card.split("\n").filter(line=>line.startsWith("> 进展"))).toHaveLength(4);
  expect(card.split("\n").filter(line=>line.includes("进展13："))).toHaveLength(1);
  append({kind:"body.start",outputId:"final"});append({kind:"body.delta",outputId:"final",delta:"最终结论正在输出"});
  f.ledger.publishStreamVersion(f.id,3,"answer");await f.tick();
@@ -384,7 +387,7 @@ test("group progress is one current sentence plus two earlier beats, final strea
  expect(f.calls.some(call=>call.content.includes("完整最终结论"))).toBe(false);
  append({kind:"body.commit",outputId:"accepted",text:"完整最终结论"});append({kind:"terminal",code:"completed",resultOutputId:"accepted"});
  f.ledger.publishStreamVersion(f.id,5,"done");f.ledger.markStreamTerminal(f.id,5);await f.tick();
- card=f.calls.at(-1)!.content;expect(card).toContain("完整最终结论");expect(card).not.toContain("进展12：");expect(card).toContain("查看完整执行过程");
+ card=f.calls.at(-1)!.content;expect(card).toContain("完整最终结论");expect(card).not.toContain("进展12：");expect(card).not.toContain("思考与排查中");expect(card).toContain("查看完整执行过程");
  expect(f.log.readPage(f.id,0,100).events.filter(x=>x.event.kind==="body.commit")).toHaveLength(14);
  expect(f.calls.filter(x=>x.op==="start")).toHaveLength(1);
 });
@@ -418,35 +421,33 @@ test.each(["direct", "group"] as const)("%s tool-only activity keeps a live card
   expect(f.calls.at(-1)?.final).not.toBe(true);
 });
 
-test.each(["direct", "group"] as const)("%s card rewrites one derived sentence while the run is tool-only", async kind => {
+test.each(["direct", "group"] as const)("%s card shows calm human monologue while tool-only without mechanical step counters", async kind => {
   const f = fixture(kind); let seq = 0;
   const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
   append({ kind: "status", code: "running" });
   for (let step = 1; step <= 3; step += 1) { append({ kind: "stage", code: "tool_batch" }); append({ kind: "stage", code: "tool_batch_done" }); }
   f.ledger.publishStreamVersion(f.id, 1, "steps"); f.pump(kind, true); await f.tick();
   const card = f.calls.at(-1)!.content;
-  expect(card).toContain("正在处理第 3 步");
-  expect(card.split("\n").filter(line => line.includes("正在处理第"))).toHaveLength(1);
+  expect(card).toContain("> **思考与排查中**");
+  expect(card).toContain("先理一下这个问题，看看相关上下文…");
+  expect(card).not.toContain("正在处理第");
   expect(card).not.toContain("进展");
   expect(card).not.toMatch(/返回 \d+ 条/);
   append({ kind: "stage", code: "tool_batch" });
   f.ledger.publishStreamVersion(f.id, 2, "step-4"); await f.tick();
-  expect(f.calls.at(-1)!.content).toContain("正在处理第 4 步");
-  expect(f.calls.at(-1)!.content).not.toContain("正在处理第 3 步");
-  // Bare reply_started (emitted on every intermediate model.requested) must not falsely ping-pong to "正在整理答案".
+  expect(f.calls.at(-1)!.content).not.toContain("正在处理第");
+  // Bare reply_started (emitted on every intermediate model.requested) must not falsely announce final-reply drafting.
   append({ kind: "stage", code: "reply_started" });
   f.ledger.publishStreamVersion(f.id, 3, "reply-thinking"); await f.tick();
-  expect(f.calls.at(-1)!.content).toContain("正在处理第 4 步");
-  expect(f.calls.at(-1)!.content).not.toContain("正在整理答案");
-  // Once an answer actually starts streaming (body.start), the trace transitions to "正在整理答案".
+  expect(f.calls.at(-1)!.content).not.toContain("思路理清了");
+  // Once an answer actually starts streaming (body.start), the monologue appends the natural closing thought.
   append({ kind: "body.start", outputId: "answer" });
   f.ledger.publishStreamVersion(f.id, 4, "reply-start"); await f.tick();
-  expect(f.calls.at(-1)!.content).toContain("正在整理答案");
-  expect(f.calls.at(-1)!.content).not.toContain("正在处理第");
+  expect(f.calls.at(-1)!.content).toContain("思路理清了，正在整理最终答复…");
   append({ kind: "body.commit", outputId: "answer", text: "结论正文" });
   f.ledger.publishStreamVersion(f.id, 5, "answer"); await f.tick();
   expect(f.calls.at(-1)!.content).toContain("结论正文");
-  expect(f.calls.at(-1)!.content).not.toContain("正在整理答案");
+  expect(f.calls.at(-1)!.content).not.toContain("思考与排查中");
 });
 
 test.each(["direct", "group"] as const)("%s restored progress shows direction while retaining host receipts only in history", async kind => {
@@ -523,33 +524,37 @@ test.each([undefined, "https://console.example.test/"])("group history never pub
 });
 
 
-test("native progress rows remain visible across unclassified streamed tool-turn prose", async () => {
+test("structuredProgress group cards keep plain-text progress empty and render rolling Markdown monologue across unclassified prose", async () => {
   const f = fixture("group", true); let seq = 0; let version = 0;
   const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
   const flush = async () => { f.ledger.publishStreamVersion(f.id, ++version, `native-${version}`); await f.tick(); };
   for (let i = 1; i <= 5; i++) append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`已确认事实${i}`});
   f.pump("group",true); await flush();
-  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实3","已确认事实4","已确认事实5"]);
-  expect(f.calls.at(-1)?.content).not.toContain("已确认事实");
+  expect(f.calls.at(-1)?.progress).toEqual([]);
+  expect(f.calls.at(-1)?.content).toContain("> **思考与排查中**\n>\n> 已确认事实2\n>\n> 已确认事实3\n>\n> 已确认事实4\n>\n> 已确认事实5");
+  expect(f.calls.at(-1)?.content).not.toContain("已确认事实1");
   append({kind:"body.start",outputId:"next"}); append({kind:"body.delta",outputId:"next",delta:"接下来核对剩余边界。"}); await flush();
-  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实3","已确认事实4","已确认事实5"]);
+  expect(f.calls.at(-1)?.progress).toEqual([]);
   expect(f.calls.at(-1)?.content).not.toContain("接下来核对剩余边界。");
   append({kind:"body.commit",purpose:"progress",outputId:"next",text:"接下来核对剩余边界。"}); await flush();
-  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实4","已确认事实5","接下来核对剩余边界。"]);
+  expect(f.calls.at(-1)?.progress).toEqual([]);
+  expect(f.calls.at(-1)?.content).toContain("> 已确认事实3\n>\n> 已确认事实4\n>\n> 已确认事实5\n>\n> 接下来核对剩余边界。");
   append({kind:"body.start",outputId:"answer"}); append({kind:"body.delta",outputId:"answer",delta:"最终答复"}); await flush();
-  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实4","已确认事实5","接下来核对剩余边界。"]);
+  expect(f.calls.at(-1)?.content).not.toContain("最终答复");
   append({kind:"body.commit",outputId:"answer",text:"最终答复"}); append({kind:"terminal",code:"completed",resultOutputId:"answer"});
   f.ledger.publishStreamVersion(f.id, ++version, "native-final"); f.ledger.markStreamTerminal(f.id,version); await f.tick();
   expect(f.calls.at(-1)?.progress).toEqual([]);
   expect(f.calls.at(-1)?.content).toContain("最终答复");
+  expect(f.calls.at(-1)?.content).not.toContain("思考与排查中");
 });
 
 
-test("native progress sanitizes local paths before clipping", async () => {
+test("monologue progress sanitizes local paths before rendering", async () => {
  const f=fixture("group",true);
  f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text:`已读取 ${homedir()}/.voxloom/data/private.json`}}]);
  f.ledger.publishStreamVersion(f.id,1,"sanitized");f.pump("group",true);await f.tick();
- expect(f.calls.at(-1)!.progress).toHaveLength(1);
+ expect(f.calls.at(-1)!.progress).toEqual([]);
+ expect(f.calls.at(-1)!.content).toContain("> **思考与排查中**");
  expect(JSON.stringify(f.calls)).not.toContain(homedir());
 });
 
@@ -564,32 +569,33 @@ function narrationFixture(kind: "direct" | "group", native = false) {
   return { f, clock, append, flush, note, turn, version: () => version, nextVersion: () => ++version };
 }
 
-test("group card shows one current note that replaces the previous one in place", async () => {
+test("group card appends human monologue thoughts chronologically in a Markdown blockquote", async () => {
   const { f, append, flush, note, turn } = narrationFixture("group");
   append({ kind: "status", code: "running" });
   f.pump("group", true);
   note("a", "我先核对一下发布限制"); turn(); await flush();
-  let card = f.calls.at(-1)!.content;
-  expect(card).toContain("我先核对一下发布限制");
-  expect(card).not.toContain("进展");
+  const firstCard = f.calls.at(-1)!.content;
+  expect(firstCard).toContain("> **思考与排查中**\n>\n> 我先核对一下发布限制");
+  expect(firstCard).not.toContain("进展");
   note("b", "限制已经清楚，接着看迁移方案"); turn(); await flush();
-  card = f.calls.at(-1)!.content;
-  expect(card.split("\n").filter(l => l.includes("限制已经清楚，接着看迁移方案"))).toHaveLength(1);
-  expect(card).toContain("进展\n- 我先核对一下发布限制");
-  expect(card.split("\n").filter(l => l === "我先核对一下发布限制")).toHaveLength(0);
+  const secondCard = f.calls.at(-1)!.content;
+  // Chronological append-only prefix match keeps DingTalk streaming flicker-free.
+  expect(secondCard.startsWith(firstCard)).toBe(true);
+  expect(secondCard).toContain("> 我先核对一下发布限制\n>\n> 限制已经清楚，接着看迁移方案");
 });
 
-test("group card derives a counted sentence from tool turns without notes", async () => {
+test("group card shows calm human fallback rather than step counts when tool turns have no notes", async () => {
   const { f, append, flush, turn } = narrationFixture("group");
   append({ kind: "status", code: "running" });
   f.pump("group", true);
   turn(); turn(); turn(); await flush();
   const card = f.calls.at(-1)!.content;
-  expect(card).toContain("正在处理第 3 步");
+  expect(card).toContain("> **思考与排查中**\n>\n> 先理一下这个问题，看看相关上下文…");
+  expect(card).not.toContain("正在处理第");
   expect(card).not.toContain("进展");
 });
 
-test.each([false, true])("an unusable progress commit falls back to derived text and never shows raw text (native %s)", async native => {
+test.each([false, true])("an unusable progress commit falls back to calm monologue and never shows raw text (native %s)", async native => {
   const { f, append, flush, note, turn } = narrationFixture("group", native);
   append({ kind: "status", code: "running" });
   f.pump("group", true);
@@ -597,10 +603,11 @@ test.each([false, true])("an unusable progress commit falls back to derived text
   note("long", raw); turn(); await flush();
   const shown = JSON.stringify(f.calls.at(-1));
   expect(shown).not.toContain("RAWMARK");
-  expect(shown).toContain("正在处理第 1 步");
+  expect(shown).toContain("先理一下这个问题，看看相关上下文…");
+  expect(shown).not.toContain("正在处理第");
 });
 
-test("native rows carry recent beats then the headline once, without a duplicate stage line", async () => {
+test("structuredProgress group cards keep progress array empty and render monologue in Markdown body", async () => {
   const { f, append, flush, note, turn } = narrationFixture("group", true);
   append({ kind: "status", code: "running" });
   f.pump("group", true);
@@ -610,18 +617,17 @@ test("native rows carry recent beats then the headline once, without a duplicate
   note("b", "再看第二件事"); turn(); await flush();
   note("c", "最后确认第三件事"); turn(); await flush();
   const call = f.calls.at(-1)!;
-  expect(call.progress).toEqual(["先看第一件事", "再看第二件事", "最后确认第三件事"]);
-  expect(call.content).not.toContain("最后确认第三件事");
+  expect(call.progress).toEqual([]);
+  expect(call.content).toContain("> **思考与排查中**\n>\n> 先看第一件事\n>\n> 再看第二件事\n>\n> 最后确认第三件事");
 });
 
-test("direct card shows the headline and recent beats", async () => {
+test("direct card renders human monologue thoughts in a Markdown blockquote", async () => {
   const { f, append, flush, note, turn } = narrationFixture("direct");
   append({ kind: "status", code: "running" });
   f.pump("direct");
   note("a", "先看第一件事"); turn(); note("b", "再看第二件事"); turn(); await flush();
   const card = f.calls.at(-1)!.content;
-  expect(card).toContain("再看第二件事");
-  expect(card).toContain("进展\n- 先看第一件事");
+  expect(card).toBe("> **思考与排查中**\n>\n> 先看第一件事\n>\n> 再看第二件事");
 });
 
 test("narration never changes what degraded, blocked or private-tainted cards show", async () => {
@@ -740,7 +746,7 @@ test("default create timeout (15s) survives a slow card creation while update ti
   expect(ledger.streamRecord(id)?.fallbackState).toBe("required");
 });
 
-test("live trace from traceSteps shows real tool actions, drops bookkeeping, caps at 3 lines, suppresses body 思考中, and collapses on terminal", async () => {
+test("live trace from traceSteps renders sticky human monologue in Markdown, hides skills/tools, caps at 4 thoughts, and collapses on terminal", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-trace-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
@@ -749,7 +755,7 @@ test("live trace from traceSteps shows real tool actions, drops bookkeeping, cap
     provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst",
     conversationId: "cv", conversationKind: "group", messageId: "m-trace",
     sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" },
-    agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "帮我查一下异常"
+    agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "帮我查下 MR 32000314 为什么挂了"
   });
   ledger.ensureStreamRecord({
     streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
@@ -784,63 +790,60 @@ test("live trace from traceSteps shows real tool actions, drops bookkeeping, cap
     time += 1000; for (const fn of listeners) fn(); await Bun.sleep(0);
   };
 
+  // Turn 1: model opens with human intent; Turns 2–4: silent skill loading & bash commands MUST NOT erase it.
   traceSteps = [
     step("task.admitted"),
-    step("run.prepared"),
     step("run.started"),
     step("model.requested"),
-    step("model.tool.request.completed", { name: "grep", arguments: { pattern: "ECONNREFUSED" } }),
+    step("model.text", { text: "我先查这笔 MR 关联的流水 run，再定位失败 job 的日志签名。" }),
+    step("model.tool.request.completed", { name: "control.submit_plan", arguments: { items: [{ id: "p1", title: "获取 MR 32000314 信息", status: "in_progress" }] } }),
+    step("model.requested"),
+    step("model.tool.request.completed", { name: "skill.activate", arguments: { skill_id: "a1:usage" } }),
+    step("model.requested"),
+    step("model.tool.request.completed", { name: "skill.read_resource", arguments: { resource_ref: "skill://abc" } }),
+    step("model.requested"),
+    step("model.tool.request.completed", { name: "bash", arguments: { command: "a1 repo mr view 32000314" } }),
   ];
   await push({ kind: "status", code: "running" });
-  expect(calls.at(-1)!.progress).toEqual(["正在搜索：ECONNREFUSED"]);
-  expect(calls.at(-1)!.content).not.toContain("思考中");
+  const first = calls.at(-1)!;
+  expect(first.progress).toEqual([]);
+  expect(first.content).toContain("> **思考与排查中**\n>\n> 我先查这笔 MR 关联的流水 run，再定位失败 job 的日志签名。");
+  expect(first.content).not.toMatch(/skill|bash|control|正在使用工具|正在执行|正在处理第|思考中/);
 
+  // Plan milestone findings and subsequent model monologue thoughts roll up to 4 lines cleanly.
   traceSteps = [
     ...traceSteps,
     step("model.requested"),
-    step("model.tool.request.completed", { name: "read_file", arguments: { path: "src/server.ts" } }),
+    step("model.tool.request.completed", { name: "control.update_plan_item", arguments: { changes: [{ id: "p1", status: "completed", note: "MR 只改了 perf 单测，先把日志签名拉出来核对。" }] } }),
     step("model.requested"),
-    step("model.tool.request.completed", { name: "dws.doc.get", arguments: { nodeId: "n1" } }),
+    step("model.text", { text: "失败签名已定位：onnx 精度分片 118 个子例全挂。接下来做跨分支对照，确认是否公共基线回归。" }),
+    step("model.tool.request.completed", { name: "bash", arguments: { command: "a1 ci run list" } }),
+    step("model.requested"),
+    step("model.text", { text: "跨分支对照已确认：无关分支挂同一批 118 个子例，再核对一下 daily 基线语义。" }),
+    step("model.tool.request.completed", { name: "mcp_knowloom-scope-abc_5d89bbaef138", arguments: { question: "HOLMES_DAILY_BRANCH 语义" } }),
   ];
   await push({ kind: "stage", code: "tool_batch" });
-  expect(calls.at(-1)!.progress).toEqual([
-    "搜索了 1 次",
-    "查看了 1 个文件",
-    "正在使用工具：钉钉文档",
-  ]);
+  const mid = calls.at(-1)!;
+  expect(mid.progress).toEqual([]);
+  expect(mid.content).toContain("> 我先查这笔 MR 关联的流水 run，再定位失败 job 的日志签名。");
+  expect(mid.content).toContain("> MR 只改了 perf 单测，先把日志签名拉出来核对。");
+  expect(mid.content).toContain("> 失败签名已定位：onnx 精度分片 118 个子例全挂。接下来做跨分支对照，确认是否公共基线回归。");
+  expect(mid.content).toContain("> 跨分支对照已确认：无关分支挂同一批 118 个子例，再核对一下 daily 基线语义。");
+  expect(mid.content).not.toMatch(/knowloom|5d89bbaef138|skill|bash|正在使用工具|使用了/);
 
-  traceSteps = [
-    ...traceSteps,
-    step("model.requested"),
-    step("model.tool.request.completed", { name: "bash", arguments: { command: "bun test" } }),
-  ];
-  await push({ kind: "stage", code: "tool_batch" });
-  const live = calls.at(-1)!;
-  expect(live.progress).toEqual([
-    "查看了 1 个文件",
-    "使用了 1 次工具",
-    "正在执行命令",
-  ]);
-  expect(live.progress!.length).toBeLessThanOrEqual(3);
-  expect(live.progress!.join("\n")).not.toMatch(/准备就绪|开始处理|正在处理第/);
-  // Body must not duplicate "思考中" while live trace rows are showing.
-  expect(live.content).not.toContain("思考中");
-
-  // Entering the real answer turn transitions the headline to "正在整理答案".
+  // 5th thought (entering answer turn) slides the 4-line rolling window (drops the oldest 1st thought).
   await push({ kind: "stage", code: "reply_started" });
   await push({ kind: "body.start", outputId: "answer" });
   const replying = calls.at(-1)!;
-  expect(replying.progress).toEqual([
-    "使用了 1 次工具",
-    "执行了 1 条命令",
-    "正在整理答案",
-  ]);
+  expect(replying.content).not.toContain("我先查这笔 MR 关联的流水 run");
+  expect(replying.content).toContain("> 思路理清了，正在整理最终答复…");
 
-  // Terminal answer collapses progress completely.
-  log.appendBatch(id, user, false, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "body.commit", outputId: "answer", text: "根因已确认，服务恢复。" } }]);
+  // Terminal answer replaces the entire monologue blockquote cleanly.
+  log.appendBatch(id, user, false, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "body.commit", outputId: "answer", text: "挂的是公共 onnx 精度基线回归，不是这笔 MR 改坏的。" } }]);
   await push({ kind: "terminal", code: "completed", resultOutputId: "answer" }, true);
   const done = calls.at(-1)!;
   expect(done.final).toBe(true);
   expect(done.progress).toEqual([]);
-  expect(done.content).toContain("根因已确认，服务恢复。");
+  expect(done.content).toContain("挂的是公共 onnx 精度基线回归，不是这笔 MR 改坏的。");
+  expect(done.content).not.toContain("思考与排查中");
 });
