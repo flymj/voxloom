@@ -269,7 +269,8 @@ test("production pump reads PersonalTraceStore for live tool trace and honors se
   pump.start();
   clock += 1000; for (const listener of listeners) listener(); await Bun.sleep(10);
   expect(updates.at(-1)?.progress).toEqual([]);
-  expect(updates.at(-1)?.content).toContain("> **思考与排查中**\n>\n> 先排查下 Holmes 日志里的失败签名，确认是不是基线波动。");
+  expect(updates.at(-1)?.content).toContain("> 先排查下 Holmes 日志里的失败签名，确认是不是基线波动。");
+  expect(updates.at(-1)?.content).not.toContain("思考与排查中");
   expect(updates.at(-1)?.content).not.toMatch(/skill|grep|正在使用工具|正在搜索/);
 
   // 1800 chars > configured groupChars=1500 => folds to digest + signed report link (whereas default 2500 would inline).

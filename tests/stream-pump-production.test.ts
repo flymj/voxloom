@@ -369,8 +369,8 @@ test("group progress renders a rolling 4-thought Markdown monologue, final strea
  for(let i=1;i<=12;i++)append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`进展${i}：已核对第${i}项事实，继续检查剩余事项。`});
  f.ledger.publishStreamVersion(f.id,1,"progress");f.pump("group",true);await f.tick();
  let card=f.calls.at(-1)!.content;
- expect(card).toContain("> **思考与排查中**");
- expect(card).toContain("进展12：");expect(card).toContain("进展11：");expect(card).toContain("进展10：");expect(card).toContain("进展9：");expect(card).not.toContain("进展8：");
+ expect(card).not.toContain("思考与排查中");
+ expect(card).toContain("> 进展12：");expect(card).toContain("> 进展11：");expect(card).toContain("> 进展10：");expect(card).toContain("> 进展9：");expect(card).not.toContain("进展8：");
  append({kind:"body.commit",purpose:"progress",outputId:"p13",text:"进展13：已确认边界，接下来整理适用方案。"});
  f.ledger.publishStreamVersion(f.id,2,"progress-next");await f.tick();
  card=f.calls.at(-1)!.content;
@@ -428,8 +428,8 @@ test.each(["direct", "group"] as const)("%s card shows calm human monologue whil
   for (let step = 1; step <= 3; step += 1) { append({ kind: "stage", code: "tool_batch" }); append({ kind: "stage", code: "tool_batch_done" }); }
   f.ledger.publishStreamVersion(f.id, 1, "steps"); f.pump(kind, true); await f.tick();
   const card = f.calls.at(-1)!.content;
-  expect(card).toContain("> **思考与排查中**");
-  expect(card).toContain("先理一下这个问题，看看相关上下文…");
+  expect(card).not.toContain("思考与排查中");
+  expect(card).toContain("> 先理一下这个问题，看看相关上下文…");
   expect(card).not.toContain("正在处理第");
   expect(card).not.toContain("进展");
   expect(card).not.toMatch(/返回 \d+ 条/);
@@ -531,7 +531,8 @@ test("structuredProgress group cards keep plain-text progress empty and render r
   for (let i = 1; i <= 5; i++) append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`已确认事实${i}`});
   f.pump("group",true); await flush();
   expect(f.calls.at(-1)?.progress).toEqual([]);
-  expect(f.calls.at(-1)?.content).toContain("> **思考与排查中**\n>\n> 已确认事实2\n>\n> 已确认事实3\n>\n> 已确认事实4\n>\n> 已确认事实5");
+  expect(f.calls.at(-1)?.content).toContain("> 已确认事实2\n>\n> 已确认事实3\n>\n> 已确认事实4\n>\n> 已确认事实5");
+  expect(f.calls.at(-1)?.content).not.toContain("思考与排查中");
   expect(f.calls.at(-1)?.content).not.toContain("已确认事实1");
   append({kind:"body.start",outputId:"next"}); append({kind:"body.delta",outputId:"next",delta:"接下来核对剩余边界。"}); await flush();
   expect(f.calls.at(-1)?.progress).toEqual([]);
@@ -554,7 +555,8 @@ test("monologue progress sanitizes local paths before rendering", async () => {
  f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text:`已读取 ${homedir()}/.voxloom/data/private.json`}}]);
  f.ledger.publishStreamVersion(f.id,1,"sanitized");f.pump("group",true);await f.tick();
  expect(f.calls.at(-1)!.progress).toEqual([]);
- expect(f.calls.at(-1)!.content).toContain("> **思考与排查中**");
+ expect(f.calls.at(-1)!.content).toContain("> 已读取");
+ expect(f.calls.at(-1)!.content).not.toContain("思考与排查中");
  expect(JSON.stringify(f.calls)).not.toContain(homedir());
 });
 
@@ -575,7 +577,8 @@ test("group card appends human monologue thoughts chronologically in a Markdown 
   f.pump("group", true);
   note("a", "我先核对一下发布限制"); turn(); await flush();
   const firstCard = f.calls.at(-1)!.content;
-  expect(firstCard).toContain("> **思考与排查中**\n>\n> 我先核对一下发布限制");
+  expect(firstCard).toContain("> 我先核对一下发布限制");
+  expect(firstCard).not.toContain("思考与排查中");
   expect(firstCard).not.toContain("进展");
   note("b", "限制已经清楚，接着看迁移方案"); turn(); await flush();
   const secondCard = f.calls.at(-1)!.content;
@@ -590,7 +593,8 @@ test("group card shows calm human fallback rather than step counts when tool tur
   f.pump("group", true);
   turn(); turn(); turn(); await flush();
   const card = f.calls.at(-1)!.content;
-  expect(card).toContain("> **思考与排查中**\n>\n> 先理一下这个问题，看看相关上下文…");
+  expect(card).toContain("> 先理一下这个问题，看看相关上下文…");
+  expect(card).not.toContain("思考与排查中");
   expect(card).not.toContain("正在处理第");
   expect(card).not.toContain("进展");
 });
@@ -618,7 +622,8 @@ test("structuredProgress group cards keep progress array empty and render monolo
   note("c", "最后确认第三件事"); turn(); await flush();
   const call = f.calls.at(-1)!;
   expect(call.progress).toEqual([]);
-  expect(call.content).toContain("> **思考与排查中**\n>\n> 先看第一件事\n>\n> 再看第二件事\n>\n> 最后确认第三件事");
+  expect(call.content).toContain("> 先看第一件事\n>\n> 再看第二件事\n>\n> 最后确认第三件事");
+  expect(call.content).not.toContain("思考与排查中");
 });
 
 test("direct card renders human monologue thoughts in a Markdown blockquote", async () => {
@@ -627,7 +632,7 @@ test("direct card renders human monologue thoughts in a Markdown blockquote", as
   f.pump("direct");
   note("a", "先看第一件事"); turn(); note("b", "再看第二件事"); turn(); await flush();
   const card = f.calls.at(-1)!.content;
-  expect(card).toBe("> **思考与排查中**\n>\n> 先看第一件事\n>\n> 再看第二件事");
+  expect(card).toBe("> 先看第一件事\n>\n> 再看第二件事");
 });
 
 test("narration never changes what degraded, blocked or private-tainted cards show", async () => {
@@ -641,7 +646,7 @@ test("narration never changes what degraded, blocked or private-tainted cards sh
 });
 
 for (const kind of ["direct", "group"] as const) {
-  test(`${kind} completed plain answer puts its display-only recap in generationMeta without polluting content or publicReply`, async () => {
+  test(`${kind} completed plain answer stays purely conversational with no tool-count or elapsed footer`, async () => {
     const { f, clock, append, note, turn } = narrationFixture(kind);
     f.pump(kind, true);
     append({ kind: "status", code: "running" });
@@ -654,7 +659,7 @@ for (const kind of ["direct", "group"] as const) {
     const last = f.calls.at(-1)!;
     expect(last.content).toContain("最终答复正文");
     expect(last.content).not.toContain("用时");
-    expect(last.generationMeta).toMatch(/用时 \d+ 秒/);
+    expect(last.generationMeta).toBeUndefined();
     if (kind === "group") {
       const reply = f.ledger.publicReply(f.id)?.body;
       expect(reply).toContain("最终答复正文");
@@ -677,10 +682,10 @@ async function finishedRun(kind: "direct" | "group", answer: string, setup?: (f:
   return n.f;
 }
 
-test("recap is present in generationMeta on a plain completed answer and absent when the answer is split", async () => {
+test("tool-count recap footer stays absent on both plain and split completed answers", async () => {
   const plain = await finishedRun("group", "短答案");
   expect(plain.calls.at(-1)!.content).not.toContain("用时");
-  expect(plain.calls.at(-1)!.generationMeta).toBe("使用 1 次工具，用时 20 秒");
+  expect(plain.calls.at(-1)!.generationMeta).toBeUndefined();
   const long = await finishedRun("group", "开头\n\n" + "核对完整正文。\n".repeat(1600) + "\n结尾");
   expect(long.calls.at(-1)!.content).toContain("后续内容见下方消息");
   expect(long.calls.at(-1)!.content).not.toContain("用时");
@@ -807,8 +812,8 @@ test("live trace from traceSteps renders sticky human monologue in Markdown, hid
   await push({ kind: "status", code: "running" });
   const first = calls.at(-1)!;
   expect(first.progress).toEqual([]);
-  expect(first.content).toContain("> **思考与排查中**\n>\n> 我先查这笔 MR 关联的流水 run，再定位失败 job 的日志签名。");
-  expect(first.content).not.toMatch(/skill|bash|control|正在使用工具|正在执行|正在处理第|思考中/);
+  expect(first.content).toContain("> 我先查这笔 MR 关联的流水 run，再定位失败 job 的日志签名。");
+  expect(first.content).not.toMatch(/思考与排查中|skill|bash|control|正在使用工具|正在执行|正在处理第|思考中/);
 
   // Plan milestone findings and subsequent model monologue thoughts roll up to 4 lines cleanly.
   traceSteps = [

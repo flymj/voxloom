@@ -727,9 +727,11 @@ export function monologueFromRunEvents(
   };
 }
 
-/** Renders the rolling monologue thoughts as a clean, append-friendly Markdown blockquote. */
-export function formatMonologueMarkdown(lines: readonly string[], heading = "思考与排查中"): string {
+/** Renders the rolling monologue thoughts as a clean, headerless, append-friendly Markdown blockquote. */
+export function formatMonologueMarkdown(lines: readonly string[], heading = ""): string {
   const cleanLines = lines.map(line => line.trim()).filter(line => line !== "");
   if (cleanLines.length === 0) return "";
-  return `> **${heading}**\n>\n${cleanLines.map(line => `> ${line}`).join("\n>\n")}`;
+  const cleanHeading = heading.trim();
+  const prefix = cleanHeading === "" ? "" : `> **${cleanHeading}**\n>\n`;
+  return `${prefix}${cleanLines.map(line => `> ${line}`).join("\n>\n")}`;
 }

@@ -29,12 +29,8 @@ import {
   MONOLOGUE_WINDOW_LINES,
   monologueFromRunEvents,
   monologueFromTrace,
-  narrate,
   narrationFromRunEvents,
-  narrationFromTrace,
-  narrationRecap,
   type MonologueView,
-  type NarrationView,
 } from "../presentation/run-narration.ts";
 import type { TraceStep } from "../trace/run-trace.ts";
 import { channelDeliveryCode, isRetryableSendError, isUnknownOutcomeSendError } from "./private-task-delivery.ts";
@@ -470,37 +466,6 @@ export class StreamDeliveryPump {
       } catch { /* fall back to run-events monologue */ }
     }
     return eventView;
-  }
-
-  #narrationView(record: StreamRecordView, page: ReadPage): NarrationView {
-    if (this.#traceSteps !== undefined) {
-      try {
-        const steps = this.#traceSteps(record.streamId);
-        if (steps !== null && steps !== undefined && steps.length > 0) {
-          const traceInputs = narrationFromTrace(steps);
-          const lastTrace = traceInputs.at(-1);
-          if (lastTrace !== undefined && lastTrace.kind !== "lifecycle") {
-            const runEventLast = narrationFromRunEvents(page.events, { requireAnswerForReplying: true }).at(-1);
-            if (runEventLast?.kind === "lifecycle" && runEventLast.code === "replying") {
-              traceInputs.push({ kind: "lifecycle", code: "replying" });
-            }
-          }
-          const traceView = narrate(traceInputs);
-          if (traceView.toolSteps > 0 || traceView.source === "model") {
-            const sanitize = (text: string) => replyPathPolicy().sanitize(text);
-            return {
-              ...traceView,
-              headline: sanitize(traceView.headline),
-              recent: traceView.recent.map(sanitize),
-            };
-          }
-        }
-      } catch { /* fall back to run-events narration */ }
-    }
-    return narrate(narrationFromRunEvents(
-      page.events.map(logged => logged.event.kind === "body.commit" ? { ...logged, event: { ...logged.event, text: replyPathPolicy().sanitize(logged.event.text) } } : logged),
-      { requireAnswerForReplying: true },
-    ));
   }
 
   /** A long terminal answer with a signed link earns a model digest; everything else keeps the mechanical head. */
@@ -1311,9 +1276,6 @@ export class StreamDeliveryPump {
     let status: StatusCode | null = null;
     let question: string | null = null;
     let questionInteraction: StreamStart["questionInteraction"];
-    // One shared presenter turns the run's notes and real tool steps into concise live trace lines.
-    const view = this.#narrationView(record, page);
-    let fullAnswerShown = false;
     for (const logged of page.events) {
       const event = logged.event;
       if (event.kind === "status") { status = event.code; if (event.code !== "waiting_input") { question = null; questionInteraction = undefined; } }
@@ -1351,7 +1313,6 @@ export class StreamDeliveryPump {
           display = `${keyAnswer}\n\n…（重点摘要，完整报告见下方产物）`;
         } else {
           const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
-          fullAnswerShown = tail === "";
           display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
           if (tail !== "" && allowsCommitted) tailChunks = splitAnswerMessages(tail, ANSWER_MESSAGE_CHARS);
         }
@@ -1367,7 +1328,6 @@ export class StreamDeliveryPump {
         });
         const missingLinks = links.filter(link => !linked.has(link.url));
         if (missingLinks.length > 0) display += `\n\n**产物报告：**\n${missingLinks.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
-        fullAnswerShown = fullAnswerShown && missingLinks.length === 0;
         committed.push(record.conversationKind === "group" ? cardSafeMarkdown(display) : display);
       }
     } else {
@@ -1436,11 +1396,7 @@ export class StreamDeliveryPump {
     const history = record.conversationKind === "group" && (claim.terminal || (suspended && !allowsQuestion)) ? this.#historyLink(record) : "";
     const body = replyPathPolicy().sanitize(payload);
     let clean = body + history;
-    // Display-only recap for a completed plain answer: emitted in the card's dedicated generationMeta footer so the answer body and copy button stay clean, never part of publicReply or any stored answer text.
-    const terminalEvent = page.events.find(e => e.event.kind === "terminal" && e.event.code === "completed");
-    const recap = claim.terminal && fullAnswerShown && allowsCommitted && !degraded && terminalEvent !== undefined && page.events[0] !== undefined
-      ? narrationRecap(view, terminalEvent.at - page.events[0].at) : "";
-    let generationMeta: string | undefined = recap === "" ? undefined : replyPathPolicy().sanitize(recap);
+    // Keep completed answers purely conversational: no tool-count or elapsed-time footer.
     const publicClean = clean;
     // Private task pages enforce the owner's access. Keep the full durable answer there,
     // and update this same card with its entry point instead of exceeding a verified limit.
@@ -1450,7 +1406,6 @@ export class StreamDeliveryPump {
       const entry = `${head}内容超过卡片显示长度，请在任务页查看全文。${this.#historyLink(record)}`;
       if (entry.length <= maxChars) {
         clean = entry;
-        generationMeta = undefined;
       }
     }
     // The progress window is bounded above; the answer is never a lossy tail preview.
@@ -1465,6 +1420,6 @@ export class StreamDeliveryPump {
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
     const waitingForInput = (allowsQuestion || suspended) && !page.events.some(e => e.event.kind === "terminal");
-    return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(generationMeta === undefined ? {} : { generationMeta }), ...(allowsQuestion && waitingForInput && questionInteraction ? { questionInteraction } : {}) };
+    return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(allowsQuestion && waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }
