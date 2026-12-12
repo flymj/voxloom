@@ -199,8 +199,12 @@ export function createProjector() {
     if (!isTerminalState(state)) out.push(...status(snapshot.status));
     for (const item of snapshot.artifacts ?? []) out.push(...artifact(item));
     if (state === "TASK_STATE_COMPLETED" && snapshot.status?.message === undefined && resultOutputId === undefined && out.every(event => event.kind !== "body.commit")) {
-      // A peer that answers only in the history: its last agent message is the answer.
-      const last = [...(snapshot.history ?? [])].reverse().find(item => isAgentRole(item.role) && textOfParts(item.parts) !== "" && dataOfParts(item.parts).stage === undefined);
+      // A peer that answers only in the history: its last agent message is the answer (never a stage or working progress note).
+      const last = [...(snapshot.history ?? [])].reverse().find(item => {
+        if (!isAgentRole(item.role) || textOfParts(item.parts) === "") return false;
+        const data = dataOfParts(item.parts);
+        return data.stage === undefined && data.kind !== "progress";
+      });
       if (last !== undefined) out.push(...message(last));
     }
     if (isTerminalState(state)) out.push(...status(snapshot.status));

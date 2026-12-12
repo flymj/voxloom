@@ -590,6 +590,7 @@ export function monologueFromTrace(
         }
       }
       // Extract human goal titles & phase notes from plan control steps (never surface control tool names).
+      const emittedFromModelText = turnEmitted;
       for (const tool of activeTools) {
         const lower = tool.name.toLowerCase();
         if (lower === "control.submit_plan" && tool.args !== null && Array.isArray(tool.args.items)) {
@@ -604,7 +605,7 @@ export function monologueFromTrace(
               activeTitle = title;
             }
           }
-          if (!turnEmitted && activeTitle !== null) {
+          if (!emittedFromModelText && !turnEmitted && activeTitle !== null) {
             pushMonologueLine(allLines, clipMonologue(`先着手：${activeTitle}`, MAX_MONOLOGUE_CHARS));
             hasModelThoughts = true;
             turnEmitted = true;
@@ -615,28 +616,32 @@ export function monologueFromTrace(
             : Array.isArray(tool.args.items)
               ? tool.args.items
               : [tool.args];
+          let emittedNote = false;
+          let emittedNextStep = false;
           for (const rawChange of rawChanges) {
             const change = plainObject(rawChange);
             if (change === null) continue;
             const note = acceptPlanThought(change.note);
-            if (note !== null && !turnEmitted) {
+            if (note !== null && !emittedFromModelText && !emittedNote) {
               pushMonologueLine(allLines, note);
               hasModelThoughts = true;
               turnEmitted = true;
-            } else if (!turnEmitted && change.status === "in_progress") {
+              emittedNote = true;
+            } else if (!emittedFromModelText && !emittedNextStep && change.status === "in_progress") {
               const id = typeof change.id === "string" ? change.id : "";
               const title = acceptPlanThought(change.title) ?? (id !== "" ? planTitles.get(id) ?? null : null);
               if (title !== null) {
                 pushMonologueLine(allLines, clipMonologue(`接着核查：${title}`, MAX_MONOLOGUE_CHARS));
                 hasModelThoughts = true;
                 turnEmitted = true;
+                emittedNextStep = true;
               }
             }
           }
         }
       }
-      // Only when no model monologue or plan milestone has ever been spoken yet, try a natural-language question/purpose.
-      if (!turnEmitted && allLines.length === 0) {
+      // When the model is not narrating in prose or plan milestones yet, extract natural-language question/purpose intent.
+      if (!turnEmitted && !hasModelThoughts) {
         for (const tool of activeTools) {
           const intent = acceptIntentQuestion(tool.name, tool.args);
           if (intent !== null) {

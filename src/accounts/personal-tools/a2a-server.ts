@@ -22,10 +22,12 @@ import type { AgentGrantRef } from "../store.ts";
 import type { A2aInboundRecord, A2aInboundStore } from "./a2a-inbound-store.ts";
 import type { PersonalAgentView, PersonalTaskView } from "./http-contract.ts";
 import type { LoggedEvent } from "./run-events/model.ts";
-import { STAGE_TEXT } from "./run-events/model.ts";
 import type { PersonalToolsService } from "./service.ts";
 import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import { checkOutboundUrl } from "./net-policy.ts";
+import { replyPathPolicy } from "../../presentation/public-path-policy.ts";
+import { acceptMonologue, MONOLOGUE_FALLBACK_ZH, monologueFromTrace } from "../../presentation/run-narration.ts";
+import type { TraceStep } from "../../trace/run-trace.ts";
 
 export interface A2aClientIdentity { tokenId: string; userId: string; agents: AgentGrantRef[] }
 export interface A2aPublishedAgent { ownerAccountId: string; view: PersonalAgentView }
@@ -983,6 +985,25 @@ class Projector implements AgentExecutor {
     let failures = 0;
     let grace = 0;
     const committed = c.committed ?? new Set<string>();
+    const traceState = {
+      after: 0,
+      steps: [] as TraceStep[],
+      emitted: new Set<string>(),
+      emittedReal: false,
+    };
+    if (c.adopted === true) {
+      const existing = store.get(c.taskId);
+      if (existing !== null) {
+        for (const item of taskOf(existing).history ?? []) {
+          if (item.role !== Role.ROLE_AGENT) continue;
+          const said = textOf(item).trim();
+          if (said !== "") {
+            traceState.emitted.add(said);
+            if (said !== MONOLOGUE_FALLBACK_ZH) traceState.emittedReal = true;
+          }
+        }
+      }
+    }
     try {
       while (!stopped && !this.server.closed) {
         let wait = this.server.pollMs;
@@ -991,9 +1012,14 @@ class Projector implements AgentExecutor {
           while (more) {
             const page = this.server.service.taskEventsPage(c.userId, c.requestId, after, 200);
             for (const logged of page.events) {
+              // Surface human intention and concrete plan milestones from trace before any answer artifact, question, or terminal.
+              if (logged.event.kind === "question" || logged.event.kind === "terminal"
+                || (logged.event.kind === "body.commit" && logged.event.purpose !== "progress")) {
+                await this.#syncTraceMonologue(c, traceState);
+              }
               // Anything the task published before it asked or ended is announced before that status.
               if (logged.event.kind === "question" || logged.event.kind === "terminal") this.#revisions(c);
-              const outcome = this.#project(c, logged, committed);
+              const outcome = this.#project(c, logged, committed, traceState);
               after = logged.readSeq;
               if (outcome !== null) {
                 await c.sink.flush(); store.setProjection(c.taskId, after, outcome === "terminal");
@@ -1005,6 +1031,7 @@ class Projector implements AgentExecutor {
             }
             more = page.next !== null;
           }
+          await this.#syncTraceMonologue(c, traceState);
           this.#revisions(c);
           const view = await this.server.service.task(c.userId, c.requestId);
           failures = 0;
@@ -1029,8 +1056,51 @@ class Projector implements AgentExecutor {
     } finally { off(); }
   }
 
-  /** One logged event onto the wire. Candidate bodies (start/delta/reset) are deliberately dropped. */
-  #project(c: FollowContext, logged: LoggedEvent, committed: Set<string>): Outcome {
+  /** Streams sanitized human-intent and plan-procedure thoughts from PersonalTraceStore onto A2A WORKING updates. */
+  async #syncTraceMonologue(
+    c: FollowContext,
+    state: { after: number; steps: TraceStep[]; emitted: Set<string>; emittedReal: boolean },
+  ): Promise<void> {
+    if (typeof this.server.service.trace !== "function") return;
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        const page = await this.server.service.trace(c.userId, c.requestId, { after: state.after, limit: 200 });
+        if (page.steps.length > 0) {
+          state.steps.push(...page.steps);
+          if (state.steps.length > 400) state.steps.splice(0, state.steps.length - 400);
+          state.after = Math.max(state.after, page.nextAfter);
+        }
+        if (!page.hasMore || page.steps.length === 0) break;
+      }
+    } catch { return; }
+    if (state.steps.length === 0) return;
+    const view = monologueFromTrace(state.steps, { limit: 32 });
+    if (!view.active || view.lines.length === 0) return;
+    const sanitize = (text: string) => replyPathPolicy().sanitize(text).trim();
+    for (const rawLine of view.lines) {
+      if (rawLine === MONOLOGUE_FALLBACK_ZH && state.emittedReal) continue;
+      const clean = sanitize(rawLine);
+      if (clean === "" || state.emitted.has(clean)) continue;
+      state.emitted.add(clean);
+      if (rawLine !== MONOLOGUE_FALLBACK_ZH) state.emittedReal = true;
+      c.lastState = TaskState.TASK_STATE_WORKING;
+      this.#status(
+        c.sink,
+        c.taskId,
+        c.contextId,
+        TaskState.TASK_STATE_WORKING,
+        agentMessage(c.taskId, c.contextId, [textPart(clean), dataPart({ kind: "progress" })]),
+      );
+    }
+  }
+
+  /** One logged event onto the wire. Candidate bodies (start/delta/reset) and raw tool-stage chatter are dropped. */
+  #project(
+    c: FollowContext,
+    logged: LoggedEvent,
+    committed: Set<string>,
+    traceState: { emitted: Set<string>; emittedReal: boolean },
+  ): Outcome {
     const event = logged.event;
     switch (event.kind) {
       case "status":
@@ -1038,13 +1108,26 @@ class Projector implements AgentExecutor {
         else if (event.code === "waiting_approval" || event.code === "waiting_account") this.#approval(c);
         return null;
       case "stage":
-        c.lastState = TaskState.TASK_STATE_WORKING;
-        this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_WORKING, agentMessage(c.taskId, c.contextId, [textPart(STAGE_TEXT[event.code]), dataPart({ stage: event.code })]));
+        // Do not spam external A2A clients with raw tool_batch/tool_batch_done stage chatter;
+        // human intention and concrete procedure flow via #syncTraceMonologue instead.
+        this.#state(c, TaskState.TASK_STATE_WORKING);
         return null;
       case "body.commit":
         if (event.purpose === "progress") {
-          c.lastState = TaskState.TASK_STATE_WORKING;
-          this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_WORKING, agentMessage(c.taskId, c.contextId, [textPart(event.text)]));
+          if (event.outputId.startsWith("host-progress:")) return null;
+          const accepted = acceptMonologue(replyPathPolicy().sanitize(event.text));
+          if (accepted !== null && !traceState.emitted.has(accepted)) {
+            traceState.emitted.add(accepted);
+            traceState.emittedReal = true;
+            c.lastState = TaskState.TASK_STATE_WORKING;
+            this.#status(
+              c.sink,
+              c.taskId,
+              c.contextId,
+              TaskState.TASK_STATE_WORKING,
+              agentMessage(c.taskId, c.contextId, [textPart(accepted), dataPart({ kind: "progress" })]),
+            );
+          }
         } else this.#artifact(c, event.outputId, event.text, committed);
         return null;
       case "question":

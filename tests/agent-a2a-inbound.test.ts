@@ -261,11 +261,10 @@ test("3 streaming: SUBMITTED, WORKING, one committed artifact, COMPLETED; no par
   const progress = events.filter(ev => ev.payload?.$case === "statusUpdate")
     .map(ev => textOf(ev.payload?.$case === "statusUpdate" ? ev.payload.value.status?.message : undefined));
   expect(progress).not.toContain("已开始处理本次请求。");
-  // Irrevocable delivery withholds provisional model prose; execution stages
-  // still reach A2A subscribers before the one checked final artifact.
-  expect(progress).toContain("正在执行步骤");
-  expect(progress).toContain("步骤已返回");
-  expect(progress).not.toContain(PROGRESS);
+  // External A2A subscribers receive human-intent monologue from trace, never raw tool-stage chatter.
+  expect(progress).toContain(PROGRESS);
+  expect(progress).not.toContain("正在执行步骤");
+  expect(progress).not.toContain("步骤已返回");
   const artifacts = kinds.filter(k => k.startsWith("artifact:"));
   expect(artifacts).toEqual([`artifact:${FINAL}`]);
   expect(kinds.indexOf(`artifact:${FINAL}`)).toBeLessThan(kinds.indexOf("status:TASK_STATE_COMPLETED"));
