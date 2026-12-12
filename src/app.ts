@@ -26,7 +26,8 @@ import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
 import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
-import { personalMemoryDir, type VoxLoomPaths } from "./config/paths.ts";
+import { personalMemoryDir, resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
+import { resolveLongReplyThreshold } from "./channels/delivery-limits.ts";
 import type { SharedKnowledgeProvision } from "./config/provisions.ts";
 import { artifactUrl, reportSigningKey, reportUrl } from "./admin/report-link.ts";
 import { readPublishedConsoleOrigin } from "./admin/console-origin.ts";
@@ -206,6 +207,25 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
     taskId: streamId => {
       const record = options.ledger.streamRecord(streamId);
       return record === null ? null : options.ledger.getIntake(record.intakeId)?.requestId ?? null;
+    },
+    traceSteps: (streamId) => {
+      const record = options.ledger.streamRecord(streamId);
+      const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
+      if (!intake?.userId || !intake.requestId) return null;
+      try {
+        const page = traces.read(intake.userId, intake.requestId, { after: 0, limit: 400 });
+        return page.steps.length > 0 ? page.steps : null;
+      } catch {
+        return null;
+      }
+    },
+    longReplyThresholdChars: (conversationKind) => {
+      try {
+        const longReply = readSettings(resolvePaths(options.dataRoot)).longReply;
+        return resolveLongReplyThreshold(conversationKind, longReply);
+      } catch {
+        return resolveLongReplyThreshold(conversationKind);
+      }
     },
     taskUrl: (streamId) => {
       const record = options.ledger.streamRecord(streamId);

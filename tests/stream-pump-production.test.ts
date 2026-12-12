@@ -9,6 +9,7 @@ import type { UserRunEvent } from "../src/accounts/personal-tools/run-events/mod
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { projectOutputEvent } from "../src/accounts/personal-tools/run-events/projection.ts";
 import { StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
+import type { TraceStep } from "../src/trace/run-trace.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
@@ -87,7 +88,7 @@ test("slow finalized fallback has only one in-flight send", async () => {
 test("previous ledger migration preserves stream identity and durable finalized receipt", () => {
   const f = fixture(); f.ledger.close();
   const raw = new Database(join(f.root, "control", "channel-tasks.sqlite"));
-  raw.exec(`ALTER TABLE stream_record DROP COLUMN fallback_state; PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION - 1}`); raw.close();
+  raw.exec(`DROP INDEX IF EXISTS stream_record_pending; ALTER TABLE stream_record DROP COLUMN fallback_state; PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION - 1}`); raw.close();
   const migrated = ChannelTaskLedger.open(f.root); cleanup.push(() => migrated.close());
   expect(migrated.streamRecord(f.id)?.fallbackState).toBe("none");
   migrated.publishStreamVersion(f.id, 1, "final-digest"); migrated.markStreamTerminal(f.id, 1); migrated.requireStreamFallback(f.id);
@@ -432,13 +433,18 @@ test.each(["direct", "group"] as const)("%s card rewrites one derived sentence w
   f.ledger.publishStreamVersion(f.id, 2, "step-4"); await f.tick();
   expect(f.calls.at(-1)!.content).toContain("正在处理第 4 步");
   expect(f.calls.at(-1)!.content).not.toContain("正在处理第 3 步");
+  // Bare reply_started (emitted on every intermediate model.requested) must not falsely ping-pong to "正在整理答案".
   append({ kind: "stage", code: "reply_started" });
-  f.ledger.publishStreamVersion(f.id, 3, "reply"); await f.tick();
+  f.ledger.publishStreamVersion(f.id, 3, "reply-thinking"); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("正在处理第 4 步");
+  expect(f.calls.at(-1)!.content).not.toContain("正在整理答案");
+  // Once an answer actually starts streaming (body.start), the trace transitions to "正在整理答案".
+  append({ kind: "body.start", outputId: "answer" });
+  f.ledger.publishStreamVersion(f.id, 4, "reply-start"); await f.tick();
   expect(f.calls.at(-1)!.content).toContain("正在整理答案");
   expect(f.calls.at(-1)!.content).not.toContain("正在处理第");
-  append({ kind: "body.start", outputId: "answer" });
   append({ kind: "body.commit", outputId: "answer", text: "结论正文" });
-  f.ledger.publishStreamVersion(f.id, 4, "answer"); await f.tick();
+  f.ledger.publishStreamVersion(f.id, 5, "answer"); await f.tick();
   expect(f.calls.at(-1)!.content).toContain("结论正文");
   expect(f.calls.at(-1)!.content).not.toContain("正在整理答案");
 });
@@ -732,4 +738,109 @@ test("default create timeout (15s) survives a slow card creation while update ti
   await tick(6_000);
   expect(traces.some(step => step.kind === "channel.stream_timeout")).toBe(true);
   expect(ledger.streamRecord(id)?.fallbackState).toBe("required");
+});
+
+test("live trace from traceSteps shows real tool actions, drops bookkeeping, caps at 3 lines, suppresses body 思考中, and collapses on terminal", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-trace-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
+  const log = new RunEventLog(root), user = randomUUID();
+  const { intakeId: id } = ledger.submitIntake({
+    provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst",
+    conversationId: "cv", conversationKind: "group", messageId: "m-trace",
+    sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" },
+    agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "帮我查一下异常"
+  });
+  ledger.ensureStreamRecord({
+    streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+    connectionId: "conn", conversationId: "cv", conversationKind: "group", recipient: null, mode: "streaming"
+  });
+  let time = 0, seq = 0, version = 0;
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+  const calls: Array<{ content: string; progress?: readonly string[]; final?: boolean }> = [];
+  let traceSteps: TraceStep[] = [];
+  const step = (kind: string, detail?: Record<string, unknown>): TraceStep => ({
+    seq: ++seq, at: time, origin: "runtime", kind, level: "info", title: kind,
+    ...(detail === undefined ? {} : { detail: detail as TraceStep["detail"] }),
+  });
+  const send: StreamSendPort = {
+    capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false, structuredProgress: true }),
+    startStream: async p => { calls.push({ content: p.content, ...(p.progress === undefined ? {} : { progress: p.progress }) }); return { providerMessageId: "c1", mode: "proactive" }; },
+    updateStream: async p => { calls.push({ content: p.content, ...(p.progress === undefined ? {} : { progress: p.progress }), final: p.final }); return { providerMessageId: "c1", mode: "proactive" }; },
+    sendFinalized: async () => ({ providerMessageId: "f1", mode: "proactive" }),
+  };
+  const pump = new StreamDeliveryPump({
+    ledger, log, send, now, throttleMs: 1000,
+    traceSteps: () => traceSteps,
+    visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: false }),
+  });
+  cleanup.push(() => pump.stop());
+  pump.start();
+  const push = async (event: UserRunEvent, terminal = false) => {
+    log.appendBatch(id, user, terminal, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event }]);
+    ledger.publishStreamVersion(id, ++version, `v${version}`);
+    if (terminal) ledger.markStreamTerminal(id, version);
+    time += 1000; for (const fn of listeners) fn(); await Bun.sleep(0);
+  };
+
+  traceSteps = [
+    step("task.admitted"),
+    step("run.prepared"),
+    step("run.started"),
+    step("model.requested"),
+    step("model.tool.request.completed", { name: "grep", arguments: { pattern: "ECONNREFUSED" } }),
+  ];
+  await push({ kind: "status", code: "running" });
+  expect(calls.at(-1)!.progress).toEqual(["正在搜索：ECONNREFUSED"]);
+  expect(calls.at(-1)!.content).not.toContain("思考中");
+
+  traceSteps = [
+    ...traceSteps,
+    step("model.requested"),
+    step("model.tool.request.completed", { name: "read_file", arguments: { path: "src/server.ts" } }),
+    step("model.requested"),
+    step("model.tool.request.completed", { name: "dws.doc.get", arguments: { nodeId: "n1" } }),
+  ];
+  await push({ kind: "stage", code: "tool_batch" });
+  expect(calls.at(-1)!.progress).toEqual([
+    "搜索了 1 次",
+    "查看了 1 个文件",
+    "正在使用工具：钉钉文档",
+  ]);
+
+  traceSteps = [
+    ...traceSteps,
+    step("model.requested"),
+    step("model.tool.request.completed", { name: "bash", arguments: { command: "bun test" } }),
+  ];
+  await push({ kind: "stage", code: "tool_batch" });
+  const live = calls.at(-1)!;
+  expect(live.progress).toEqual([
+    "查看了 1 个文件",
+    "使用了 1 次工具",
+    "正在执行命令",
+  ]);
+  expect(live.progress!.length).toBeLessThanOrEqual(3);
+  expect(live.progress!.join("\n")).not.toMatch(/准备就绪|开始处理|正在处理第/);
+  // Body must not duplicate "思考中" while live trace rows are showing.
+  expect(live.content).not.toContain("思考中");
+
+  // Entering the real answer turn transitions the headline to "正在整理答案".
+  await push({ kind: "stage", code: "reply_started" });
+  await push({ kind: "body.start", outputId: "answer" });
+  const replying = calls.at(-1)!;
+  expect(replying.progress).toEqual([
+    "使用了 1 次工具",
+    "执行了 1 条命令",
+    "正在整理答案",
+  ]);
+
+  // Terminal answer collapses progress completely.
+  log.appendBatch(id, user, false, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "body.commit", outputId: "answer", text: "根因已确认，服务恢复。" } }]);
+  await push({ kind: "terminal", code: "completed", resultOutputId: "answer" }, true);
+  const done = calls.at(-1)!;
+  expect(done.final).toBe(true);
+  expect(done.progress).toEqual([]);
+  expect(done.content).toContain("根因已确认，服务恢复。");
 });

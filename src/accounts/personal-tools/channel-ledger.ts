@@ -845,7 +845,13 @@ export class ChannelTaskLedger {
             migrateLegacySchema(database);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
-          database.exec("CREATE TABLE IF NOT EXISTS loop_stream_state (stream_id TEXT PRIMARY KEY, loop_id TEXT NOT NULL UNIQUE, status TEXT NOT NULL, summary TEXT NOT NULL, next_wake_at INTEGER)");
+          database.exec(`
+            CREATE TABLE IF NOT EXISTS loop_stream_state (stream_id TEXT PRIMARY KEY, loop_id TEXT NOT NULL UNIQUE, status TEXT NOT NULL, summary TEXT NOT NULL, next_wake_at INTEGER);
+            CREATE INDEX IF NOT EXISTS stream_record_pending ON stream_record(updated_at, stream_id)
+              WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL OR (fallback_state='required' AND terminal_version IS NOT NULL));
+            CREATE INDEX IF NOT EXISTS stream_tail_pending ON stream_tail(stream_id)
+              WHERE state IN ('pending','sending');
+          `);
         }).immediate();
         if (migrating) database.exec("PRAGMA foreign_keys=ON;");
         for (const suffix of ["", "-wal", "-shm"]) privateFile(path + suffix);
@@ -1372,9 +1378,21 @@ export class ChannelTaskLedger {
 
   /** Streaming rows that still owe a send, or hold a claim. The delivery pump discovers work from this list. */
   pendingStreamIds(): string[] {
-    return this.#read(() => this.#db.query<{ stream_id: string }, []>(
-      "SELECT stream_id FROM stream_record WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL OR (fallback_state='required' AND terminal_version IS NOT NULL) OR EXISTS (SELECT 1 FROM stream_tail t WHERE t.stream_id=stream_record.stream_id AND t.state IN ('pending','sending'))) ORDER BY updated_at, stream_id",
-    ).all().map((row) => row.stream_id));
+    return this.#read(() => {
+      const records = this.#db.query<{ stream_id: string; updated_at: number }, []>(
+        "SELECT stream_id, updated_at FROM stream_record WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL OR (fallback_state='required' AND terminal_version IS NOT NULL)) ORDER BY updated_at, stream_id",
+      ).all();
+      const tails = this.#db.query<{ stream_id: string; updated_at: number }, []>(
+        "SELECT DISTINCT r.stream_id, r.updated_at FROM stream_tail t CROSS JOIN stream_record r ON r.stream_id=t.stream_id WHERE t.state IN ('pending','sending') AND r.mode='streaming'",
+      ).all();
+      if (tails.length === 0) return records.map((row) => row.stream_id);
+      const merged = new Map<string, number>();
+      for (const row of records) merged.set(row.stream_id, row.updated_at);
+      for (const row of tails) if (!merged.has(row.stream_id)) merged.set(row.stream_id, row.updated_at);
+      return [...merged.entries()]
+        .sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        .map(([streamId]) => streamId);
+    });
   }
 
   /** Drop claims left by a pump that died mid-send. The next tick claims the same version again. */

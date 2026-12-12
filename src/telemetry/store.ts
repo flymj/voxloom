@@ -106,6 +106,7 @@ export class TelemetryStore {
         UNIQUE(runtime_identity, public_run_id)
       );
       CREATE INDEX IF NOT EXISTS telemetry_runs_agent_time ON telemetry_runs(agent_id, started_at);
+      CREATE INDEX IF NOT EXISTS telemetry_runs_started ON telemetry_runs(started_at DESC, trace_id);
       CREATE TABLE IF NOT EXISTS telemetry_events (
         runtime_identity TEXT NOT NULL, raw_run_id TEXT NOT NULL, sequence INTEGER NOT NULL,
         fingerprint TEXT NOT NULL, event_json TEXT NOT NULL, occurred_at INTEGER NOT NULL,
@@ -277,7 +278,9 @@ export class TelemetryStore {
       // reporting our own pruning as a source sequence gap.
       const gap = isPrunedGapReason(run.gap) ? run.gap : missingSequence ? "sequence_gap" : run.gap;
       const facts = this.db.query(`SELECT COUNT(*) AS count, MAX(e.unsupported_contract) AS unsupported
-        FROM telemetry_events e WHERE EXISTS (SELECT 1 FROM telemetry_stream_links l WHERE l.trace_id=? AND l.runtime_identity=e.runtime_identity AND l.raw_run_id=e.raw_run_id)`).get(traceId) as { count: number; unsupported: number | null };
+        FROM telemetry_stream_links l
+        JOIN telemetry_events e ON e.runtime_identity=l.runtime_identity AND e.raw_run_id=l.raw_run_id
+        WHERE l.trace_id=?`).get(traceId) as { count: number; unsupported: number | null };
       const coverage = gap || facts.unsupported ? (facts.count ? "partial" : "unavailable") : facts.count ? "retained" : terminal.has(page.status) ? "unavailable" : "pending";
       const status = next < run.sequence || (next === run.sequence && terminal.has(run.status) && !terminal.has(page.status)) ? run.status : page.status;
       const latestSequence = Math.max(run.latestSequence, latest);
@@ -288,8 +291,9 @@ export class TelemetryStore {
     }).immediate();
   }
   events(traceId: string): TelemetryEvent[] {
-    return (this.db.query(`SELECT e.event_json FROM telemetry_events e WHERE EXISTS
-      (SELECT 1 FROM telemetry_stream_links l WHERE l.trace_id=? AND l.runtime_identity=e.runtime_identity AND l.raw_run_id=e.raw_run_id)
+    return (this.db.query(`SELECT e.event_json FROM telemetry_stream_links l
+      JOIN telemetry_events e ON e.runtime_identity=l.runtime_identity AND e.raw_run_id=l.raw_run_id
+      WHERE l.trace_id=?
       ORDER BY e.occurred_at,e.raw_run_id,e.sequence`).all(traceId) as { event_json: string }[]).map(value => JSON.parse(value.event_json) as TelemetryEvent);
   }
   factCount(): number { return (this.db.query("SELECT COUNT(*) AS count FROM telemetry_events").get() as { count: number }).count; }

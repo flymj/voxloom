@@ -2511,11 +2511,31 @@ export class RuntimeHost implements CodingRuntimePort {
     const retained = readContext(this.#handle.context, runtimeRunId, {allowCompleted:completed});
     if (completed && retained.status !== "completed") throw new Error("followup_target_changed");
     if (typeof retained.stamp !== "string" || !Array.isArray(retained.messages)) throw new Error("followup_context_invalid");
+    if (retained.modelId.startsWith("private:")) {
+      // Ephemeral per-run private model grants are revoked once the run parks or settles.
+      // Fail closed without invoking complete_prompt (or falling back to a shared model) so no
+      // private transcript leaves the owner's chosen provider and no non-retryable loop spins.
+      const catalog = await this.#dispatchResult("runtime.config.coding_models", {});
+      const models = Array.isArray(catalog.models) ? catalog.models : [];
+      const configured = models.some((value) =>
+        typeof value === "object" && value !== null && !Array.isArray(value)
+        && (value as Record<string, unknown>).model_id === retained.modelId,
+      );
+      if (!configured) throw new Error("followup_model_unavailable");
+    }
     const bridge = this.#conversationFollowupBridge();
-    const route = await (completed ? bridge.classifyRetained.bind(bridge) : bridge.classifyPaused.bind(bridge))(runtimeRunId, followup, {
-      modelId: retained.modelId, instructions: [], objective: "The paused task in the retained Agent transcript",
-      history: retained.messages,
-    });
+    let route: FollowupRoute;
+    try {
+      route = await (completed ? bridge.classifyRetained.bind(bridge) : bridge.classifyPaused.bind(bridge))(runtimeRunId, followup, {
+        modelId: retained.modelId, instructions: [], objective: "The paused task in the retained Agent transcript",
+        history: retained.messages,
+      });
+    } catch (error) {
+      if (error instanceof RuntimeHostError && error.code === "model_not_configured") {
+        throw new Error("followup_model_unavailable");
+      }
+      throw error;
+    }
     if (readContext(this.#handle.context, runtimeRunId, {allowCompleted:completed}).stamp !== retained.stamp) throw new Error("followup_target_changed");
     return route;
   }

@@ -1059,6 +1059,19 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       ...(agentId && participant ? { record: { ...scope(), openTask: (taskId: string) => { if (valid()) void navigate("#tasks/" + encodeURIComponent(taskId) + "/collab"); } } } : {}),
       ...(agentId && participant ? { attention: scope() } : {}),
       ...(agentId && participant ? { exportToOperator: () => { if (valid()) openAgentExport(agentId); } } : {}),
+      ...(agentId && participant ? { shareA2a: () => {
+        const target = savedRecord();
+        if (!valid() || !target || !target.enabled || target.kind !== "local" || a2aShareUI) return;
+        a2aShareUI = openA2aShare(target, async () => {
+          try {
+            return await request("/api/auth/v1/a2a-invites", { method: "POST", body: {
+              agentId: target.agentId, expectedRevision: target.revision,
+            } });
+          } finally {
+            if (current(epoch)) void reloadList();
+          }
+        }, () => { a2aShareUI = null; });
+      } } : {}),
       ...(historyNode ? { history: historyNode } : {}),
       ...(agentId ? { enabled: () => savedRecord()?.enabled ?? null, toggle: () => {
         const target = savedRecord();

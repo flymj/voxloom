@@ -1,4 +1,5 @@
 import { SUPERVISED_HEARTBEAT_INTERVAL_MS } from "../executor/link-channel.ts";
+import { startEventLoopMonitor } from "../observability/event-loop-monitor.ts";
 import { WorkbenchLoopTransport } from '../loops/workbench-transport.ts';
 import { startWorkbenchLoopConsumer } from '../loops/workbench-gateway.ts';
 import { WorkbenchGroupSharing } from '../channels/workbench/group-sharing.ts';
@@ -1130,6 +1131,7 @@ export async function startAdminConsole(options: {
   const poolUserIds = executorPool.executors.map((entry) => entry.userId);
   const dedicatedVerifiers = new Map(poolUserIds.map((userId) => [userId, createDedicatedBoundaryVerifier({ adminRoot: options.paths.root, userId, userIds: () => poolUserIds })]));
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
+  const stopEventLoopMonitor = options.accountWorker === true ? () => {} : startEventLoopMonitor({ component: "console" });
   let stopServer: (() => Promise<void>) | null = null;
   let stopA2aIngress: (() => Promise<void>) | null = null;
   /** The group-link handler (G2), answered on the SSH A2A listener once the group service exists. */
@@ -1574,9 +1576,10 @@ export async function startAdminConsole(options: {
       if (callbacks !== null) {
         const modelSync = options.executor?.modelSync;
         modelSync?.readServed(() => executorLink?.modelConfigServed() ?? null);
+        const localExecutorMode = (options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated")) === "local";
         executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root,
-          // `voxloom up` supervises this child on the same machine: a dead child is seen by the OS (socket close) and the supervisor, so silence never closes the link.
-          supervised: options.executor?.mode === "local",
+          // Same-machine local executor (`voxloom up` or standalone systemd local mode): a dead child is seen by the OS (socket close), so transient silence never closes the link.
+          supervised: localExecutorMode,
           // The executor just read the configuration: `GET /models` now answers `executorCurrent` and the account stream says `models.changed`.
           onModelConfigServed: () => { modelSync?.served(); nudgeAgentEvents(); } });
         for (const entry of executorPool.executors) {
@@ -3027,6 +3030,7 @@ export async function startAdminConsole(options: {
         closed = true;
         return stopPromise = (async () => {
         for (const stopEvents of stopAgentEvents.splice(0)) { try { stopEvents(); } catch { /* shutdown continues */ } }
+        stopEventLoopMonitor();
         accountContext.agentApi?.close();
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
         if (pumpTimer !== null) clearInterval(pumpTimer);
@@ -3070,6 +3074,7 @@ export async function startAdminConsole(options: {
   } catch (error) {
     closed = true;
     for (const stopEvents of stopAgentEvents.splice(0)) { try { stopEvents(); } catch { /* shutdown continues */ } }
+    stopEventLoopMonitor();
     accountContext.agentApi?.close();
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);

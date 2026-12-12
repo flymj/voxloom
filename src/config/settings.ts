@@ -403,6 +403,13 @@ export type DingTalkAutoProvisionSetting = z.output<typeof dingtalkAutoProvision
 
 export type AgentCallLimitsSetting = z.output<typeof agentCallLimitsSchema>;
 
+const longReplySchema = z
+  .object({
+    groupChars: z.number().int().min(500).max(10_000).optional(),
+    directChars: z.number().int().min(500).max(10_000).optional(),
+  })
+  .strict();
+
 const settingsSchema = z
   .object({
     schemaVersion: z.literal(1).default(1),
@@ -474,6 +481,8 @@ const settingsSchema = z
     /** Account ids that may use the platform-scope operator tools (`voxloom_operator`) in chat and over MCP. Platform root only; replaced as a whole. */
     operatorAccounts: z.array(z.string().min(1).max(128)).max(64).default([])
       .refine((items) => new Set(items).size === items.length, "operator accounts must be unique"),
+    /** Long-reply card folding thresholds (chars) before collapsing into an unslop summary + full report link. */
+    longReply: longReplySchema.optional(),
   })
   .strict();
 
@@ -605,6 +614,8 @@ export function writeSettings(
     dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
     /** Replaces the whole list. */
     operatorAccounts?: string[] | undefined;
+    /** Partial: only the named long-reply threshold changes. */
+    longReply?: { groupChars?: number | undefined; directChars?: number | undefined } | undefined;
   },
   options: SkillRootValidationOptions = {},
 ): VoxLoomSettings {
@@ -692,6 +703,12 @@ export function writeSettings(
     next.repoCache = repoCacheSchema.parse({
       ...current.repoCache,
       ...Object.fromEntries(Object.entries(patch.repoCache).filter(([, value]) => value !== undefined)),
+    });
+  }
+  if (patch.longReply !== undefined) {
+    next.longReply = longReplySchema.parse({
+      ...current.longReply,
+      ...Object.fromEntries(Object.entries(patch.longReply).filter(([, value]) => value !== undefined)),
     });
   }
   next.knowledgeSources = knowledgeSourcesOf(next.mcpServers);

@@ -301,6 +301,8 @@ export class ChannelTaskCoordinator {
   #installationTrace: Pick<PersonalTraceStore, "appendTo"> | null = null;
   /** Settled detached calls whose follow-up is not yet delivered (call id -> first noted at); rebuilt from the collaboration store after a restart. */
   readonly #followupPending = new Map<string, number>();
+  /** Per-followup dispatch backoff keyed by followup id; resets immediately whenever the target task changes state. */
+  readonly #followupBackoff = new Map<string, { stateKey: string; attempts: number; nextAt: number }>();
 
   /** Channel answers and the owner's Workbench decisions go through the delivery port's answer funnel; the service keeps every check. */
   readonly #answers: AnswerCollector<PersonalTaskView>;
@@ -702,6 +704,24 @@ export class ChannelTaskCoordinator {
     if (routed.disposition === "steer") this.#settleFollowupReply(routed, this.#p.ledger.getIntake(intake.intakeId) ?? intake, authority);
   }
 
+  #noteFollowupBackoff(followupId: string, stateKey: string, now: number, kind: "error" | "hold" | "retry", error?: unknown): void {
+    const prev = this.#followupBackoff.get(followupId);
+    const attempts = (prev?.stateKey === stateKey ? prev.attempts : 0) + 1;
+    const delayMs = kind === "retry"
+      ? (attempts <= 2 ? 0 : Math.min(30_000, 1_000 * 2 ** Math.min(attempts - 3, 5)))
+      : kind === "error"
+        ? Math.min(60_000, 1_000 * 2 ** Math.min(attempts - 1, 6))
+        : Math.min(60_000, 5_000 * 2 ** Math.min(attempts - 1, 4));
+    this.#followupBackoff.set(followupId, { stateKey, attempts, nextAt: now + delayMs });
+    if (this.#followupBackoff.size > 512) this.#followupBackoff.delete(this.#followupBackoff.keys().next().value!);
+    if (kind === "error" && rateLimited(`followup-dispatch-failed:${followupId}`, 60_000)) {
+      log("warn", "channel-coordinator", "followup_dispatch_failed", {
+        followup_id: followupId, attempts, backoff_ms: delayMs,
+        error: error instanceof Error ? error.message.slice(0, 120) : "error",
+      });
+    }
+  }
+
   async #dispatchFollowup(row: ConversationFollowupRow, intake: IntakeView, authority: WorkbenchAuthority): Promise<void> {
     const target = row.targetRequestId ?? row.originalTargetRequestId;
     if (!target) return;
@@ -710,69 +730,103 @@ export class ChannelTaskCoordinator {
     const outcome = await this.#p.tasks.channelTaskOutcome(userId, target);
     const terminal = TERMINAL.has(outcome.status);
     const retained = store.retainedRoute(row.id);
-    if (retained) { this.#settleRetainedFollowup(row, intake, authority, target, retained); return; }
+    if (retained) { this.#followupBackoff.delete(row.id); this.#settleRetainedFollowup(row, intake, authority, target, retained); return; }
     const sleeping = terminal && row.deliveryState !== "sent" ? await this.#sleepingLoop(intake, authority) : null;
-    if (sleeping?.requestId === target && this.#p.tasks.classifyRetainedChannelFollowup && !row.payload.files?.length) {
-      const followup: ConversationFollowup = { id: row.id, text: row.payload.text, ...(row.payload.images?.length ? { images: [...row.payload.images] } : {}) };
-      const receipt = await this.#p.tasks.classifyRetainedChannelFollowup(userId, target, followup);
-      if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
-      if (receipt.status !== "accepted" || !receipt.route || receipt.route.kind === "clarify") return;
-      const route = receipt.route;
-      if (route.followup_id !== row.id) throw new Error("followup_route_scope_conflict");
-      if (row.payload.images?.length && (route.kind === "steer" || route.kind === "mixed")) {
-        this.#step(userId, target, "channel.followup_images_pending", "持续任务的图片补充尚待支持，原消息和图片已完整保留", { followup_id: row.id });
-        this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "followup:images_pending", kind: "notice", audience: "conversation", targetKind: "conversation",
-          text: "持续任务暂不支持接收这条图片补充。原消息和图片已完整保留，尚未执行，也未将它替换成纯文字。" });
+    const now = (this.#p.now ?? Date.now)();
+    const stateKey = `${outcome.status}:${row.deliveryState}:${sleeping?.loop.revision ?? ""}`;
+    const backoff = this.#followupBackoff.get(row.id);
+    if (backoff !== undefined) {
+      if (backoff.stateKey !== stateKey) this.#followupBackoff.delete(row.id);
+      else if (now < backoff.nextAt) return;
+    }
+    try {
+      if (sleeping?.requestId === target && this.#p.tasks.classifyRetainedChannelFollowup && !row.payload.files?.length) {
+        const followup: ConversationFollowup = { id: row.id, text: row.payload.text, ...(row.payload.images?.length ? { images: [...row.payload.images] } : {}) };
+        const receipt = await this.#p.tasks.classifyRetainedChannelFollowup(userId, target, followup);
+        if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
+        if (receipt.status !== "accepted" || !receipt.route || receipt.route.kind === "clarify") {
+          this.#noteFollowupBackoff(row.id, stateKey, now, "hold");
+          return;
+        }
+        const route = receipt.route;
+        if (route.followup_id !== row.id) throw new Error("followup_route_scope_conflict");
+        if (row.payload.images?.length && (route.kind === "steer" || route.kind === "mixed")) {
+          this.#step(userId, target, "channel.followup_images_pending", "持续任务的图片补充尚待支持，原消息和图片已完整保留", { followup_id: row.id });
+          this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "followup:images_pending", kind: "notice", audience: "conversation", targetKind: "conversation",
+            text: "持续任务暂不支持接收这条图片补充。原消息和图片已完整保留，尚未执行，也未将它替换成纯文字。" });
+          this.#noteFollowupBackoff(row.id, stateKey, now, "hold");
+          return;
+        }
+        const currentLoop = this.#p.tasks.loops!().get(sleeping.loop.loopId);
+        if (!currentLoop || currentLoop.generation !== sleeping.loop.generation || currentLoop.revision !== sleeping.loop.revision || currentLoop.status !== "waiting") return;
+        const decision = route.kind === "steer" ? { kind: "steer" as const, steerText: route.steer_text ?? row.payload.text }
+          : route.kind === "todo" ? { kind: "todo" as const, todoText: route.todo_text ?? row.payload.text }
+          : { kind: "mixed" as const, steerText: route.steer_text ?? row.payload.text, todoText: route.todo_text ?? row.payload.text };
+        // Pin the first classification BEFORE the independent Loop write. Recovery never reruns the model and loses a mixed todo.
+        const intent = store.prepareRetainedRoute(row.id, target, { loopId: sleeping.loop.loopId, generation: sleeping.loop.generation,
+          revision: sleeping.loop.revision, route: decision });
+        this.#followupBackoff.delete(row.id);
+        this.#settleRetainedFollowup(row, intake, authority, target, intent);
         return;
       }
-      const currentLoop = this.#p.tasks.loops!().get(sleeping.loop.loopId);
-      if (!currentLoop || currentLoop.generation !== sleeping.loop.generation || currentLoop.revision !== sleeping.loop.revision || currentLoop.status !== "waiting") return;
-      const decision = route.kind === "steer" ? { kind: "steer" as const, steerText: route.steer_text ?? row.payload.text }
-        : route.kind === "todo" ? { kind: "todo" as const, todoText: route.todo_text ?? row.payload.text }
-        : { kind: "mixed" as const, steerText: route.steer_text ?? row.payload.text, todoText: route.todo_text ?? row.payload.text };
-      // Pin the first classification BEFORE the independent Loop write. Recovery never reruns the model and loses a mixed todo.
-      const intent = store.prepareRetainedRoute(row.id, target, { loopId: sleeping.loop.loopId, generation: sleeping.loop.generation,
-        revision: sleeping.loop.revision, route: decision });
-      this.#settleRetainedFollowup(row, intake, authority, target, intent);
-      return;
-    }
-    if (!row.targetRequestId) return;
-    if (terminal) store.releaseTarget(row.targetRequestId);
-    if (terminal && row.deliveryState !== "sent") return;
-    if (row.payload.files?.length) {
-      // Runtime's current follow-up contract carries images, not file access. Preserve files for ordinary authorized admission.
-      this.#step(userId, row.targetRequestId, "channel.followup_files_pending", "附件已保留，等待当前任务结束后按原权限处理", { followup_id: row.id });
-      return;
-    }
-    const paused = ["waiting_for_input", "waiting_for_approval", "waiting_for_account"].includes(outcome.status);
-    const recovering = row.deliveryState === "sent";
-    const method = recovering ? this.#p.tasks.recoverChannelFollowup : paused ? this.#p.tasks.classifyPausedChannelFollowup : this.#p.tasks.steerChannelTask;
-    if (!method) {
-      this.#step(userId, row.targetRequestId, "channel.followup_pending", "新消息已保留，等待执行器支持或读取回执", { followup_id: row.id });
-      return;
-    }
-    const followup: ConversationFollowup = { id: row.id, text: row.payload.text, ...(row.payload.images?.length ? { images: [...row.payload.images] } : {}) };
-    const onRouted = async (route: FollowupRoute) => await this.#applyFollowupRoute(row, intake, authority, route, outcome.status, paused && !recovering);
-    if (!paused && !recovering) store.markSent(row.id, row.targetRequestId);
-    const receipt = await method.call(this.#p.tasks, userId, row.targetRequestId, followup, onRouted);
-    if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
-    if (receipt.status !== "accepted") {
-      // This explicit same-source Runtime receipt proves no consumption, including after cancellation/recovery.
-      if (receipt.status === "unconsumed" && (!paused || recovering)) store.requeueUnconsumed(row.id, row.targetRequestId);
-      // Unsupported/deferred recovery is not evidence about the original dispatch. Keep those sources bound.
-      else if (!paused && !recovering) {
-        if (receipt.status === "retry") store.retryUnconsumed(row.id, row.targetRequestId);
-        else store.requeueUnconsumed(row.id, row.targetRequestId);
+      if (!row.targetRequestId) return;
+      if (terminal) store.releaseTarget(row.targetRequestId);
+      if (terminal && row.deliveryState !== "sent") { this.#followupBackoff.delete(row.id); return; }
+      if (row.payload.files?.length) {
+        // Runtime's current follow-up contract carries images, not file access. Preserve files for ordinary authorized admission.
+        this.#step(userId, row.targetRequestId, "channel.followup_files_pending", "附件已保留，等待当前任务结束后按原权限处理", { followup_id: row.id });
+        this.#noteFollowupBackoff(row.id, stateKey, now, "hold");
+        return;
       }
-      else this.#step(userId, row.targetRequestId, "channel.followup_pending", "新消息已保留，读取回执尚待确认", { followup_id: row.id });
-      return;
-    }
-    if (receipt.route) await onRouted(receipt.route);
-    else if (recovering && outcome.status === "waiting_for_input" && this.#p.tasks.classifyPausedChannelFollowup) {
-      // A crash may occur after source acceptance but before native resume. Reconcile the source first, then answer once.
-      const classified = await this.#p.tasks.classifyPausedChannelFollowup(userId, row.targetRequestId, followup);
-      if (classified.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
-      if (classified.status === "accepted" && classified.route) await this.#applyFollowupRoute(row, intake, authority, classified.route, outcome.status, true);
+      const paused = ["waiting_for_input", "waiting_for_approval", "waiting_for_account"].includes(outcome.status);
+      const recovering = row.deliveryState === "sent";
+      const method = recovering ? this.#p.tasks.recoverChannelFollowup : paused ? this.#p.tasks.classifyPausedChannelFollowup : this.#p.tasks.steerChannelTask;
+      if (!method) {
+        this.#step(userId, row.targetRequestId, "channel.followup_pending", "新消息已保留，等待执行器支持或读取回执", { followup_id: row.id });
+        this.#noteFollowupBackoff(row.id, stateKey, now, "hold");
+        return;
+      }
+      const followup: ConversationFollowup = { id: row.id, text: row.payload.text, ...(row.payload.images?.length ? { images: [...row.payload.images] } : {}) };
+      const onRouted = async (route: FollowupRoute) => await this.#applyFollowupRoute(row, intake, authority, route, outcome.status, paused && !recovering);
+      if (!paused && !recovering) store.markSent(row.id, row.targetRequestId);
+      const receipt = await method.call(this.#p.tasks, userId, row.targetRequestId, followup, onRouted);
+      if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
+      if (receipt.status !== "accepted") {
+        // This explicit same-source Runtime receipt proves no consumption, including after cancellation/recovery.
+        if (receipt.status === "unconsumed" && (!paused || recovering)) { store.requeueUnconsumed(row.id, row.targetRequestId); this.#followupBackoff.delete(row.id); }
+        // Unsupported/deferred recovery is not evidence about the original dispatch. Keep those sources bound.
+        else if (!paused && !recovering) {
+          if (receipt.status === "retry") { store.retryUnconsumed(row.id, row.targetRequestId); this.#noteFollowupBackoff(row.id, stateKey, now, "retry"); }
+          else { store.requeueUnconsumed(row.id, row.targetRequestId); this.#followupBackoff.delete(row.id); }
+        } else {
+          this.#step(userId, row.targetRequestId, "channel.followup_pending", "新消息已保留，读取回执尚待确认", { followup_id: row.id });
+          this.#noteFollowupBackoff(row.id, stateKey, now, "hold");
+        }
+        return;
+      }
+      if (receipt.route) {
+        await onRouted(receipt.route);
+        if (paused && !recovering && (outcome.status !== "waiting_for_input" || receipt.route.kind === "clarify")) {
+          this.#noteFollowupBackoff(row.id, stateKey, now, "hold");
+        } else {
+          this.#followupBackoff.delete(row.id);
+        }
+      } else if (recovering && outcome.status === "waiting_for_input" && this.#p.tasks.classifyPausedChannelFollowup) {
+        // A crash may occur after source acceptance but before native resume. Reconcile the source first, then answer once.
+        const classified = await this.#p.tasks.classifyPausedChannelFollowup(userId, row.targetRequestId, followup);
+        if (classified.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
+        if (classified.status === "accepted" && classified.route) {
+          await this.#applyFollowupRoute(row, intake, authority, classified.route, outcome.status, true);
+          this.#followupBackoff.delete(row.id);
+        } else {
+          this.#noteFollowupBackoff(row.id, stateKey, now, "hold");
+        }
+      } else {
+        this.#followupBackoff.delete(row.id);
+      }
+    } catch (error) {
+      this.#noteFollowupBackoff(row.id, stateKey, now, "error", error);
+      throw error;
     }
   }
 

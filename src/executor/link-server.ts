@@ -1383,7 +1383,11 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       clearTimeout(timer);
       if (session.ended || channel.isClosed) return;
       session.live = true;
-      channel.startHeartbeat(heartbeat.intervalMs, heartbeat.missLimit);
+      channel.startHeartbeat(heartbeat.intervalMs, heartbeat.missLimit, {
+        onMissed: (missed, silenceMs) => {
+          log("warn", "executor-link", "heartbeat_slow", { missed, silenceMs, activeRunCount: session.runs.size });
+        },
+      });
       try { options.onSessionChange?.(true); } catch { /* observer failure never blocks the session */ }
       void probeEventSupport(session);
       void probeParkSupport(session);

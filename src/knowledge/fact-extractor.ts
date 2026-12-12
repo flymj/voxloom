@@ -265,6 +265,13 @@ export interface RecordFactsContext {
 export interface RecordFactsResult { facts: number; created: number; renewed: number; suppressed: number; person: number; droppedEvidence: number }
 
 const KIND_OF = KIND_OF_FACT_TYPE;
+/**
+ * Ceiling on active near-duplicate unconfirmed observations of the same fact type before further paraphrases renew an existing
+ * row instead of multiplying indefinitely. Kept above Dream's 3-fact clustering / skill-draft threshold so consolidation still
+ * receives multi-phrasing clusters, while bounding runaway extraction stores.
+ */
+export const MAX_ACTIVE_NEAR_DUPLICATE_OBSERVATIONS = 5;
+const NEAR_DUPLICATE_OVERLAP = 0.85;
 
 function compactCore(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
@@ -308,9 +315,18 @@ export function renewIfKnown(memory: MemoryLifecycleService, statement: string, 
 /** Content gate then write. Group stores refuse origin `extractor` in the lifecycle, so this is personal-store only by construction. */
 export function recordExtractedFacts(memory: MemoryLifecycleService, facts: readonly ExtractedFact[] | ExtractedFacts, context: RecordFactsContext): RecordFactsResult {
   const result: RecordFactsResult = { facts: facts.length, created: 0, renewed: 0, suppressed: 0, person: 0, droppedEvidence: (facts as ExtractedFacts).droppedEvidence ?? 0 };
+  const activeByStore = new Map<MemoryLifecycleService, MemoryEntry[]>();
+  const activeEntries = (store: MemoryLifecycleService): MemoryEntry[] => {
+    let list = activeByStore.get(store);
+    if (list === undefined) {
+      list = store.list({ status: "active" });
+      activeByStore.set(store, list);
+    }
+    return list;
+  };
   const sameRunNotes = context.sameRunNotePrefix === undefined
     ? []
-    : memory.list({ status: "active" }).filter(entry => entry.sourceRuntimeRunId.startsWith(context.sameRunNotePrefix!));
+    : activeEntries(memory).filter(entry => entry.sourceRuntimeRunId.startsWith(context.sameRunNotePrefix!));
   facts.forEach((fact, index) => {
     // Permission/rule statements and credentials are dropped here (the lifecycle scans again as the last line).
     const gate = classifyAutoSediment(fact.statement, { installationKind: "direct", governance: "personal" });
@@ -357,6 +373,24 @@ export function recordExtractedFacts(memory: MemoryLifecycleService, facts: read
       stored(known.candidateId);
       return;
     }
+    // Bound near-duplicate observation sprawl: once a cluster already holds MAX_ACTIVE_NEAR_DUPLICATE_OBSERVATIONS active
+    // observations of the same fact type, renew the closest live observation instead of creating another paraphrase row.
+    const nearDuplicates: Array<{ entry: MemoryEntry; overlap: number }> = [];
+    for (const entry of activeEntries(target)) {
+      if (entry.tier !== "observation" || entry.factType !== fact.type) continue;
+      if (entry.validUntil !== null && entry.validUntil <= context.now) continue;
+      const overlap = bigramOverlap(entry.content, fact.statement);
+      if (overlap >= NEAR_DUPLICATE_OVERLAP) nearDuplicates.push({ entry, overlap });
+    }
+    if (nearDuplicates.length >= MAX_ACTIVE_NEAR_DUPLICATE_OBSERVATIONS) {
+      if (fact.evidence === undefined) { result.droppedEvidence += 1; stored(null); return; }
+      nearDuplicates.sort((a, b) => b.overlap - a.overlap || b.entry.updatedAt - a.entry.updatedAt);
+      const best = nearDuplicates[0]!.entry;
+      target.renewObservations([best.candidateId], context.now);
+      result.renewed += 1;
+      stored(best.candidateId);
+      return;
+    }
     const created = target.create({
       origin: EXTRACTOR_ORIGIN,
       sourceRuntimeRunId: `${context.sourceRuntimeRunId}#fact${index}`,
@@ -375,7 +409,12 @@ export function recordExtractedFacts(memory: MemoryLifecycleService, facts: read
       activate: { tier: "observation" },
       createdAt: context.now,
     });
-    if (created.outcome === "created") { result.created += 1; if (routed) result.person += 1; stored(created.entry.candidateId); } else { result.suppressed += 1; stored(null); }
+    if (created.outcome === "created") {
+      result.created += 1;
+      if (routed) result.person += 1;
+      activeEntries(target).push(created.entry);
+      stored(created.entry.candidateId);
+    } else { result.suppressed += 1; stored(null); }
   });
   return result;
 }

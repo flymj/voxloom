@@ -51,6 +51,8 @@ export interface AgentEditorActions {
   openAssistant?(): void;
   /** 导出给 operator (participants only): opens the export drawer for the saved Agent. */
   exportToOperator?(): void;
+  /** 分享 A2A (participants only): opens the A2A invite drawer (QR + copy connection + JSON download). */
+  shareA2a?(): void;
   /** 历史 dropdown node owned by the host. */
   history?: HTMLElement;
   /** Enabled state of the saved Agent and the toggle; the confirmation lives in the host. */
@@ -77,9 +79,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const tools = el("div", "buttons va-tools"); const saveState = status();
   const tryButton = button("试一试", () => actions.tryIt?.());
   const assistantButton = button("配置助手", () => actions.openAssistant?.());
+  const shareA2aButton = button("分享 A2A", () => actions.shareA2a?.());
   const exportButton = button("导出给 operator", () => actions.exportToOperator?.());
   const cancel = button("取消修改", actions.reload); const save = button("保存配置", requestSave, "button primary");
-  tools.append(saveState, ...(actions.history ? [actions.history] : []), tryButton, assistantButton, exportButton, cancel, save); header.append(identity, tools);
+  tools.append(saveState, ...(actions.history ? [actions.history] : []), tryButton, assistantButton, shareA2aButton, exportButton, cancel, save); header.append(identity, tools);
   const layout = el("div", "as-main"), form = el("form", "editor-form as-form");
   form.id = "agent-form";
   // Controller validation spans every section; native validation cannot focus a required control that is scrolled away.
@@ -671,6 +674,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     toggleButton.hidden = !actions.toggle || !saved || enabled === null; toggleButton.textContent = enabled ? "停用 Agent" : "启用 Agent";
     backButton.hidden = false;
     assistantButton.hidden = !actions.openAssistant || !saved;
+    const canShareA2a = Boolean(actions.shareA2a && saved && draft.kind === "local");
+    shareA2aButton.hidden = !canShareA2a;
+    shareA2aButton.disabled = enabled === false;
+    shareA2aButton.title = enabled === false ? "Agent 已停用，启用后可分享 A2A" : "生成 A2A 邀请二维码、复制连接或下载 JSON 文件";
     exportButton.hidden = !actions.exportToOperator || !saved;
     exportButton.title = "把当前保存的配置做成快照交给平台 operator（不含凭证）";
     const blocked = !actions.tryIt ? "此入口暂不支持试一试" : !saved ? "先保存配置后再试一试" : enabled === false ? "Agent 已停用，启用后可试一试" : "";

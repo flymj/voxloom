@@ -26,7 +26,7 @@ export interface NarrationView {
 }
 
 /** Prompt rule (zh) added to the runtime awareness block. */
-export const NARRATION_RULE = "进展旁白：凡是这一轮你要调用工具，这一轮的正文只写一句话给用户看，第一人称、口语化、不超过 40 个字，像同事随口同步进展，说清你接下来要做什么，或刚确认了什么；不要出现工具名、文件路径、参数、编号列表或答案草稿，也不要重复上一句；给出最终答案的那一轮不写这类旁白，直接给答案。";
+export const NARRATION_RULE = "进展旁白：调用工具前如需同步进展，只写一句不超过 40 字的干货，直接说正在查什么或刚确认的关键结论；不要客套寒暄、不要出现工具名、文件路径、参数、编号列表或答案草稿，没有新发现就不必硬写；最终回复直接给答案。";
 
 const MAX_SUBJECT = 40;
 const MAX_NOTE_CHARS = 80;
@@ -174,6 +174,22 @@ export function acceptNote(text: string): string | null {
 const READ_TOOLS = new Set(["read", "readfile", "view", "openfile"]);
 const WRITE_TOOLS = new Set(["write", "writefile", "edit", "editfile", "applypatch"]);
 const SHELL_TOOLS = new Set(["bash", "shell", "exec", "runcommand"]);
+const CODE_SEARCH_TOOLS = new Set(["grep", "glob", "ripgrep", "searchfiles", "findfiles", "listdir"]);
+const KB_SEARCH_TOOLS = new Set(["knowloom", "knowledge", "kbsearch", "kbquery", "kblist", "knowloomsearch", "knowloomquery", "knowledgesearch"]);
+const MEMORY_SEARCH_TOOLS = new Set(["memorysearch", "memoryget"]);
+const DELEGATE_TOOLS = new Set(["agentcall", "a2acall", "delegate"]);
+
+function dwsSubject(fullName: string): string {
+  const lower = fullName.toLowerCase();
+  if (lower.includes("doc")) return "钉钉文档";
+  if (lower.includes("aitable") || lower.includes("sheet")) return "钉钉表格";
+  if (lower.includes("minute")) return "钉钉听记";
+  if (lower.includes("calendar")) return "钉钉日程";
+  if (lower.includes("mail")) return "钉钉邮件";
+  if (lower.includes("todo")) return "钉钉待办";
+  if (lower.includes("chat") || lower.includes("message") || lower.includes("im")) return "钉钉消息";
+  return "钉钉资料";
+}
 
 function clean(value: unknown, max = MAX_SUBJECT): string {
   if (typeof value !== "string") return "";
@@ -206,6 +222,14 @@ export function classifyTool(name: string, args?: Record<string, unknown> | null
   if (SHELL_TOOLS.has(key)) return { category: "command", subject: "" };
   if (READ_TOOLS.has(key)) return { category: "read_file", subject: baseName(args?.path ?? args?.file_path) };
   if (WRITE_TOOLS.has(key)) return { category: "edit_file", subject: baseName(args?.path ?? args?.file_path) };
+  if (CODE_SEARCH_TOOLS.has(key)) return { category: "search", subject: clean(args?.pattern ?? args?.query ?? args?.glob) || "代码" };
+  if (KB_SEARCH_TOOLS.has(key)) return { category: "search", subject: clean(args?.query ?? args?.question) || "知识库" };
+  if (MEMORY_SEARCH_TOOLS.has(key)) return { category: "search", subject: clean(args?.query) || "记忆" };
+  if (DELEGATE_TOOLS.has(key)) return { category: "tool", subject: clean(args?.agent ?? args?.target) || "子 Agent" };
+  const lower = name.toLowerCase();
+  if (lower.startsWith("dws.") || lower.startsWith("dws_") || key.startsWith("dws") || key.startsWith("dingtalk")) {
+    return { category: "tool", subject: dwsSubject(name) };
+  }
   return { category: "tool", subject: toolLabel(name) };
 }
 
@@ -309,10 +333,12 @@ export function narrationFromTrace(steps: readonly TraceStep[]): NarrationInput[
   const out: NarrationInput[] = [];
   let notes: NarrationInput[] = [];
   let tools: NarrationInput[] = [];
+  let fallbackTools: NarrationInput[] = [];
   const flush = () => {
+    const activeTools = tools.length > 0 ? tools : fallbackTools;
     // A tool turn without a note emits an empty note: it is rejected by narrate() and ends the previous note's coverage.
-    if (tools.length > 0) out.push(...(notes.length > 0 ? notes : [{ kind: "note", text: "" } as const]), ...tools);
-    notes = []; tools = [];
+    if (activeTools.length > 0) out.push(...(notes.length > 0 ? notes : [{ kind: "note", text: "" } as const]), ...activeTools);
+    notes = []; tools = []; fallbackTools = [];
   };
   for (const step of steps) {
     const kind = step.kind;
@@ -327,6 +353,11 @@ export function narrationFromTrace(steps: readonly TraceStep[]): NarrationInput[
       const name = typeof detail?.projected_tool_name === "string" && detail.projected_tool_name !== "" ? detail.projected_tool_name
         : typeof detail?.name === "string" && detail.name !== "" ? detail.name : undefined;
       tools.push({ kind: "tool", ...(name === undefined ? {} : { name }), args: plainObject(detail?.arguments) });
+    } else if (kind === "tool.requested") {
+      const name = typeof detail?.projected_tool_name === "string" && detail.projected_tool_name !== "" ? detail.projected_tool_name
+        : typeof detail?.tool_id === "string" && detail.tool_id !== "" ? detail.tool_id
+        : typeof detail?.name === "string" && detail.name !== "" ? detail.name : undefined;
+      fallbackTools.push({ kind: "tool", ...(name === undefined ? {} : { name }), args: plainObject(detail?.arguments) });
     }
   }
   flush();
@@ -338,7 +369,20 @@ export function narrationFromTrace(steps: readonly TraceStep[]): NarrationInput[
  * (the Runtime settles the turn's prose, then requests tools), and stage events of one burst can merge; the adapter
  * still groups per turn (boundaries: tool_batch_done, reply_started, run_started, terminal) and emits notes first.
  */
-export function narrationFromRunEvents(events: readonly LoggedEvent[]): NarrationInput[] {
+export interface NarrationFromRunEventsOptions {
+  /**
+   * When true, only emit `{ kind: "lifecycle", code: "replying" }` once an actual answer output
+   * (body.start/delta/non-progress commit that has not been reset or settled as progress) or terminal follows.
+   * This prevents intermediate `model.requested` turns from falsely flashing "正在整理答案" between tool calls
+   * on live streaming cards, while coarse append-only cards (digital twin) keep default behavior.
+   */
+  requireAnswerForReplying?: boolean;
+}
+
+export function narrationFromRunEvents(
+  events: readonly LoggedEvent[],
+  options: NarrationFromRunEventsOptions = {},
+): NarrationInput[] {
   const out: NarrationInput[] = [];
   const noteById = new Map<string, { kind: "note"; text: string }>();
   let notes: NarrationInput[] = [];
@@ -368,7 +412,26 @@ export function narrationFromRunEvents(events: readonly LoggedEvent[]): Narratio
       else if (event.code === "tool_batch_done" || event.code === "run_started") flush();
       else if (event.code === "reply_started") {
         flush();
-        if (i === lastStage && toolSteps > 0) out.push({ kind: "lifecycle", code: "replying" });
+        if (i === lastStage && toolSteps > 0) {
+          if (options.requireAnswerForReplying !== true) {
+            out.push({ kind: "lifecycle", code: "replying" });
+          } else {
+            const activeAnswerOutputs = new Set<string>();
+            let answerStarted = false;
+            for (const later of events.slice(i + 1)) {
+              const ev = later.event;
+              if (ev.kind === "terminal") { answerStarted = true; break; }
+              if (ev.kind === "body.start" || ev.kind === "body.delta") activeAnswerOutputs.add(ev.outputId);
+              else if (ev.kind === "body.reset") activeAnswerOutputs.delete(ev.outputId);
+              else if (ev.kind === "body.commit") {
+                if (ev.purpose === "progress") activeAnswerOutputs.delete(ev.outputId);
+                else { answerStarted = true; break; }
+              }
+            }
+            if (activeAnswerOutputs.size > 0) answerStarted = true;
+            if (answerStarted) out.push({ kind: "lifecycle", code: "replying" });
+          }
+        }
       }
     } else if (event.kind === "terminal") flush();
   });

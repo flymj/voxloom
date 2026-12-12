@@ -441,7 +441,11 @@ export class LinkChannel {
    * `missLimit = Number.POSITIVE_INFINITY` is the supported "never close" contract (the supervised same-machine link, where a dead
    * peer is detected by the OS closing the socket): pings keep being sent, a late pong still settles the probe, only the close is off.
    */
-  startHeartbeat(intervalMs: number, missLimit = Math.ceil(DEFAULT_HEARTBEAT_TIMEOUT_MS / intervalMs)): () => void {
+  startHeartbeat(
+    intervalMs: number,
+    missLimit = Math.ceil(DEFAULT_HEARTBEAT_TIMEOUT_MS / intervalMs),
+    options?: { onMissed?: (missed: number, silenceMs: number) => void },
+  ): () => void {
     if (this.isClosedFlag) throw new LinkError("link_closed");
     if (!this.isReady) throw new LinkError("link_not_ready");
     this.stopHeartbeatFn?.();
@@ -460,6 +464,11 @@ export class LinkChannel {
         if (missed >= missLimit) {
           this.shutdown("link_heartbeat_lost", true);
           return;
+        }
+        try {
+          options?.onMissed?.(missed, Math.max(0, Date.now() - this.lastReceivedAtMs));
+        } catch {
+          // Observer failures never interrupt heartbeats.
         }
       } else {
         n += 1;

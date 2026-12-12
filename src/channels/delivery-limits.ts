@@ -4,8 +4,48 @@
  * Keep headroom so the card always ends at a readable point.
  */
 export const GROUP_CARD_BODY_MAX_CHARS = 10_000;
-/** Key answer shown in the card when a detailed report is linked (about one screen). */
+/** Floor used when a standalone report artifact (e.g. .md) is already attached alongside the answer. */
 export const GROUP_CARD_KEY_ANSWER_CHARS = 1_000;
+/** Default long-reply folding threshold for group cards (configurable via settings.json or env). */
+export const DEFAULT_GROUP_LONG_REPLY_CHARS = 2_500;
+/** Default long-reply folding threshold for direct-chat cards (configurable via settings.json or env). */
+export const DEFAULT_DIRECT_LONG_REPLY_CHARS = 4_000;
+export const MIN_LONG_REPLY_CHARS = 500;
+
+function parseBoundedChars(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/u.test(trimmed)) return undefined;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value)) return undefined;
+  return Math.min(GROUP_CARD_BODY_MAX_CHARS, Math.max(MIN_LONG_REPLY_CHARS, value));
+}
+
+/**
+ * Resolves the character threshold above which a conversation card collapses into an unslop digest +
+ * signed report link. Precedence: conversation-specific env > shared env > settings > default.
+ */
+export function resolveLongReplyThreshold(
+  conversationKind: "direct" | "group",
+  options: {
+    groupChars?: number | undefined;
+    directChars?: number | undefined;
+    env?: Readonly<Record<string, string | undefined>>;
+  } = {},
+): number {
+  const env = options.env ?? process.env;
+  const envSpecific = parseBoundedChars(
+    conversationKind === "group" ? env.VOXLOOM_LONG_REPLY_GROUP_CHARS : env.VOXLOOM_LONG_REPLY_DIRECT_CHARS,
+  );
+  if (envSpecific !== undefined) return envSpecific;
+  const envShared = parseBoundedChars(env.VOXLOOM_LONG_REPLY_CHARS);
+  if (envShared !== undefined) return envShared;
+  const configured = conversationKind === "group" ? options.groupChars : options.directChars;
+  if (configured !== undefined && Number.isSafeInteger(configured)) {
+    return Math.min(GROUP_CARD_BODY_MAX_CHARS, Math.max(MIN_LONG_REPLY_CHARS, configured));
+  }
+  return conversationKind === "group" ? DEFAULT_GROUP_LONG_REPLY_CHARS : DEFAULT_DIRECT_LONG_REPLY_CHARS;
+}
 /**
  * Robot markdown messages are bounded (msgParam ≤ 15000 bytes, markdown often
  * recommended ≤ 5000 chars). Stay well below and split on line boundaries.
