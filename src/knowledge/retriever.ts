@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
 
-import type {
-  StaticCandidateRecord,
-  WorkspaceStore,
-} from "../workspaces/workspace-store.ts";
+import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import type { StaticCandidateRecord } from "./dynamic-retrieval-query.ts";
 import { featureEnabled } from "../config/features.ts";
 import type { UsageCounts } from "./memory-lifecycle.ts";
 import { usefulness } from "./memory-usage.ts";
@@ -100,6 +98,97 @@ function positiveInteger(value: number, label: string): number {
   return value;
 }
 
+export interface ScoreCandidateRowsOptions {
+  documentCount: number;
+  personal: boolean;
+  sources: "all" | "static" | "dynamic";
+  includeUnconfirmed: boolean;
+  small: boolean;
+  maxResults: number;
+  maxPerDocument: number;
+  evidenceCharacters: number;
+  now: number;
+}
+
+export function scoreAndSelectCandidateHits(
+  rows: readonly StaticCandidateRecord[],
+  terms: readonly string[],
+  options: ScoreCandidateRowsOptions,
+): KnowledgeHit[] {
+  const documentCount = Math.max(1, options.documentCount);
+  const grouped = new Map<string, ScoredCandidate>();
+  const dynamicFrequency = new Map<string, number>();
+  const idf = (documentFrequency: number): number => Math.log((documentCount + 1) / (documentFrequency + 1)) + 1;
+  for (const row of rows) {
+    const dynamic = row.segmentSet === "dynamic";
+    if ((options.sources === "static" && dynamic) || (options.sources === "dynamic" && !dynamic)) continue;
+    const unconfirmed = dynamic && (row.memoryTier === "observation" || row.memoryTier === "legacy_auto");
+    if (unconfirmed && !options.includeUnconfirmed) continue;
+    // Episodes (what happened in one run) are too noisy for the small every-turn budget.
+    if (options.small && dynamic && row.factType === "episode") continue;
+    const key = `${row.bundleId}\0${row.segmentId}`;
+    const current = grouped.get(key) ?? { candidate: row, score: 0, matched: new Map<string, number>() };
+    const weight = unconfirmed ? UNCONFIRMED_MEMORY_WEIGHT : 1;
+    current.score += idf(row.documentFrequency) * weight;
+    if (dynamic) { current.matched.set(row.term, row.documentFrequency); dynamicFrequency.set(row.term, row.documentFrequency); }
+    grouped.set(key, current);
+  }
+  // TODO(vector): KnowLoom vector recall as a second retrieval path (not wired, design §4)
+  // Merge point: a vector path would add its scored candidates to `grouped` here, before ranking.
+  if (options.personal) {
+    // D4: relevance floor, on the lexical match alone (before the recency/use/confidence bonus can lift a weak row).
+    // A query term absent from the store counts at the maximum idf, except an overlapping Han bigram that is not a lexicon word
+    // ("我喜", "欢什", "把昨"): those are tokenizer artefacts of the sentence frame, not content the question asks for.
+    const countable = terms.filter(term => dynamicFrequency.has(term) || !HAN_ONLY.test(term) || ZH_LEXICON.has(term));
+    const total = countable.reduce((sum, term) => sum + idf(dynamicFrequency.get(term) ?? 0), 0);
+    for (const [key, item] of grouped) {
+      if (item.candidate.segmentSet !== "dynamic") continue;
+      const rareIdentifier = [...item.matched].some(([term, frequency]) =>
+        [...term].length >= RARE_IDENTIFIER_MIN_LENGTH && frequency <= RARE_IDENTIFIER_MAX_DOCUMENT_FREQUENCY);
+      const coverage = total === 0 ? 1 : [...item.matched.keys()].reduce((sum, term) => sum + idf(dynamicFrequency.get(term) ?? 0), 0) / total;
+      if (coverage < PERSONAL_RELEVANCE_FLOOR && !rareIdentifier) grouped.delete(key);
+    }
+    for (const item of grouped.values()) {
+      if (item.candidate.segmentSet === "dynamic") item.score += personalRankBonus(item.candidate, options.now);
+    }
+  }
+  const ranked = [...grouped.values()].sort(
+    (left, right) =>
+      right.score - left.score ||
+      left.candidate.docId.localeCompare(right.candidate.docId) ||
+      left.candidate.segmentId.localeCompare(right.candidate.segmentId) ||
+      left.candidate.bundleId.localeCompare(right.candidate.bundleId),
+  );
+  const perDocument = new Map<string, number>();
+  let remaining = options.evidenceCharacters;
+  const hits: KnowledgeHit[] = [];
+  for (const item of ranked) {
+    if (hits.length >= options.maxResults || remaining < 1) break;
+    const documentKey = `${item.candidate.bundleId}\0${item.candidate.docId}`;
+    const used = perDocument.get(documentKey) ?? 0;
+    if (used >= options.maxPerDocument) continue;
+    const text = item.candidate.text.slice(0, remaining);
+    if (text === "") break;
+    remaining -= text.length;
+    perDocument.set(documentKey, used + 1);
+    hits.push({
+      citation: `[K${hits.length + 1}]`,
+      sourceKind: item.candidate.segmentSet === "dynamic" ? "dynamic" : "static",
+      bundleId: item.candidate.bundleId,
+      bundleLabel: item.candidate.bundleLabel,
+      buildId: item.candidate.buildId,
+      bundleRevision: item.candidate.bundleRevision,
+      segmentId: item.candidate.segmentId,
+      docId: item.candidate.docId,
+      sectionId: item.candidate.sectionId,
+      sourceLocator: JSON.parse(item.candidate.sourceLocatorJson),
+      text,
+      score: Number(item.score.toFixed(6)),
+    });
+  }
+  return hits;
+}
+
 export class KnowledgeRetriever {
   readonly #store: WorkspaceStore;
   readonly #maxResults: number;
@@ -147,76 +236,18 @@ export class KnowledgeRetriever {
     const documentCount = Math.max(1, this.#store.activeStaticDocumentCount(now));
     const includeUnconfirmed = (this.#unconfirmed
       ?? (this.#store.memoryScopeKind() === "personal" || featureEnabled("memory-observation-retrieval") ? "include" : "exclude")) === "include";
-    const grouped = new Map<string, ScoredCandidate>();
-    const dynamicFrequency = new Map<string, number>();
-    const idf = (documentFrequency: number): number => Math.log((documentCount + 1) / (documentFrequency + 1)) + 1;
-    for (const row of this.#store.queryStaticCandidates(terms, now, { includeExpired: this.#expired === "include" })) {
-      const dynamic = row.segmentSet === "dynamic";
-      if ((this.#sources === "static" && dynamic) || (this.#sources === "dynamic" && !dynamic)) continue;
-      const unconfirmed = dynamic && (row.memoryTier === "observation" || row.memoryTier === "legacy_auto");
-      if (unconfirmed && !includeUnconfirmed) continue;
-      // Episodes (what happened in one run) are too noisy for the small every-turn budget.
-      if (small && dynamic && row.factType === "episode") continue;
-      const key = `${row.bundleId}\0${row.segmentId}`;
-      const current = grouped.get(key) ?? { candidate: row, score: 0, matched: new Map<string, number>() };
-      const weight = unconfirmed ? UNCONFIRMED_MEMORY_WEIGHT : 1;
-      current.score += idf(row.documentFrequency) * weight;
-      if (dynamic) { current.matched.set(row.term, row.documentFrequency); dynamicFrequency.set(row.term, row.documentFrequency); }
-      grouped.set(key, current);
-    }
-    // TODO(vector): KnowLoom vector recall as a second retrieval path (not wired, design §4)
-    // Merge point: a vector path would add its scored candidates to `grouped` here, before ranking.
-    if (personal) {
-      // D4: relevance floor, on the lexical match alone (before the recency/use/confidence bonus can lift a weak row).
-      // A query term absent from the store counts at the maximum idf, except an overlapping Han bigram that is not a lexicon word
-      // ("我喜", "欢什", "把昨"): those are tokenizer artefacts of the sentence frame, not content the question asks for.
-      const countable = terms.filter(term => dynamicFrequency.has(term) || !HAN_ONLY.test(term) || ZH_LEXICON.has(term));
-      const total = countable.reduce((sum, term) => sum + idf(dynamicFrequency.get(term) ?? 0), 0);
-      for (const [key, item] of grouped) {
-        if (item.candidate.segmentSet !== "dynamic") continue;
-        const rareIdentifier = [...item.matched].some(([term, frequency]) =>
-          [...term].length >= RARE_IDENTIFIER_MIN_LENGTH && frequency <= RARE_IDENTIFIER_MAX_DOCUMENT_FREQUENCY);
-        const coverage = total === 0 ? 1 : [...item.matched.keys()].reduce((sum, term) => sum + idf(dynamicFrequency.get(term) ?? 0), 0) / total;
-        if (coverage < PERSONAL_RELEVANCE_FLOOR && !rareIdentifier) grouped.delete(key);
-      }
-      for (const item of grouped.values()) {
-        if (item.candidate.segmentSet === "dynamic") item.score += personalRankBonus(item.candidate, now);
-      }
-    }
-    const ranked = [...grouped.values()].sort(
-      (left, right) =>
-        right.score - left.score ||
-        left.candidate.docId.localeCompare(right.candidate.docId) ||
-        left.candidate.segmentId.localeCompare(right.candidate.segmentId) ||
-        left.candidate.bundleId.localeCompare(right.candidate.bundleId),
-    );
-    const perDocument = new Map<string, number>();
-    let remaining = evidenceCharacters;
-    const hits: KnowledgeHit[] = [];
-    for (const item of ranked) {
-      if (hits.length >= maxResults || remaining < 1) break;
-      const documentKey = `${item.candidate.bundleId}\0${item.candidate.docId}`;
-      const used = perDocument.get(documentKey) ?? 0;
-      if (used >= this.#maxPerDocument) continue;
-      const text = item.candidate.text.slice(0, remaining);
-      if (text === "") break;
-      remaining -= text.length;
-      perDocument.set(documentKey, used + 1);
-      hits.push({
-        citation: `[K${hits.length + 1}]`,
-        sourceKind: item.candidate.segmentSet === "dynamic" ? "dynamic" : "static",
-        bundleId: item.candidate.bundleId,
-        bundleLabel: item.candidate.bundleLabel,
-        buildId: item.candidate.buildId,
-        bundleRevision: item.candidate.bundleRevision,
-        segmentId: item.candidate.segmentId,
-        docId: item.candidate.docId,
-        sectionId: item.candidate.sectionId,
-        sourceLocator: JSON.parse(item.candidate.sourceLocatorJson),
-        text,
-        score: Number(item.score.toFixed(6)),
-      });
-    }
+    const rows = this.#store.queryStaticCandidates(terms, now, { includeExpired: this.#expired === "include", sources: this.#sources });
+    const hits = scoreAndSelectCandidateHits(rows, terms, {
+      documentCount,
+      personal,
+      sources: this.#sources,
+      includeUnconfirmed,
+      small,
+      maxResults,
+      maxPerDocument: this.#maxPerDocument,
+      evidenceCharacters,
+      now,
+    });
     const queryId = crypto.randomUUID();
     if (context.trace === false) return { queryId, hits };
     this.#store.recordKnowledgeQuery({

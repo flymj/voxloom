@@ -3,6 +3,8 @@ import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as app from "../src/app.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { resolvePaths } from "../src/config/paths.ts";
 import { publishConsoleOrigin, trustedConsoleOrigin } from "../src/admin/console-origin.ts";
 import { reportSigningKey, verifyReportSignature } from "../src/admin/report-link.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
@@ -215,4 +217,70 @@ test("production pump discovers a console origin published after it already star
   if (key === undefined) throw new Error("missing signed report link after lazy origin discovery");
   expect(verifyReportSignature(reportSigningKey(dir), TASK, key)).toBe(true);
   expect(card).toContain("全文 4011 字");
+});
+
+test("production pump reads PersonalTraceStore for live tool trace and honors settings.json longReply thresholds", async () => {
+  const dir = root();
+  writeSettings(resolvePaths(dir), { longReply: { groupChars: 1500, directChars: 3500 } });
+  const ledger = ChannelTaskLedger.open(dir);
+  cleanups.push(() => ledger.close());
+  const intakeId = ledger.submitIntake({
+    provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", installationId: "inst",
+    conversationId: "cv", conversationKind: "group", messageId: "trace-and-threshold",
+    sender: { clientId: "synthetic-client", corpId: "synthetic-corp", subjectKind: "staff", subjectId: "staff", displayName: "Fixture" },
+    agentOwnerId: USER, agentId: "agent", agentRevision: 1, text: "帮我查一下日志",
+  }).intakeId;
+  ledger.claimIntake("console", { limit: 1, staleAfterMs: 0 });
+  ledger.settleIntake("console", intakeId, { outcome: "task", userId: USER, requestId: TASK });
+  ledger.ensureStreamRecord({
+    streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+    connectionId: "verified", conversationId: "cv", conversationKind: "group",
+    recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming",
+  });
+  const traceStore = new PersonalTraceStore(dir);
+  traceStore.append(USER, TASK, [
+    { at: 1000, origin: "runtime", kind: "task.admitted", level: "info", title: "task.admitted" },
+    { at: 1001, origin: "runtime", kind: "run.started", level: "info", title: "run.started" },
+    { at: 1002, origin: "runtime", kind: "model.requested", level: "info", title: "model.requested" },
+    {
+      at: 1003, origin: "runtime", kind: "model.tool.request.completed", level: "info", title: "tool",
+      detail: { name: "grep", arguments: { pattern: "HolmesError" } },
+    },
+  ]);
+  const log = new RunEventLog(dir);
+  const listeners = new Set<() => void>();
+  let clock = 1000;
+  const now = Object.assign(() => clock, { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; } });
+  const updates: Array<{ content: string; progress?: readonly string[] }> = [];
+  const pump = app.createAppStreamDeliveryPump({
+    dataRoot: dir, ledger, now, consoleUrl: "https://console.example/",
+    log: { readPage: (_id, after, limit) => log.readPage(TASK, after, limit), finalBody: () => log.finalBody(TASK) },
+    send: {
+      capabilities: () => ({ ...caps, isolatesStaleUpdates: true, structuredProgress: true }),
+      startStream: async input => { updates.push({ content: input.content, ...(input.progress === undefined ? {} : { progress: input.progress }) }); },
+      updateStream: async input => { updates.push({ content: input.content, ...(input.progress === undefined ? {} : { progress: input.progress }) }); },
+      sendFinalized: async () => ({ providerMessageId: "unused", mode: "proactive" }),
+    },
+    visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }),
+  });
+  cleanups.push(() => pump.stop());
+  log.appendBatch(TASK, USER, false, [{ source: { taskId: TASK, runRound: 1, sourceSeq: 1 }, event: { kind: "status", code: "running" } }]);
+  ledger.publishStreamVersion(intakeId, 1, "running");
+  pump.start();
+  clock += 1000; for (const listener of listeners) listener(); await Bun.sleep(10);
+  expect(updates.at(-1)?.progress).toEqual(["正在搜索：HolmesError"]);
+  expect(updates.at(-1)?.content).not.toContain("思考中");
+
+  // 1800 chars > configured groupChars=1500 => folds to digest + signed report link (whereas default 2500 would inline).
+  log.appendBatch(TASK, USER, true, [
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "ans", text: "A".repeat(1800) + "TAIL" } },
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "ans" } },
+  ]);
+  ledger.publishStreamVersion(intakeId, 2, "final");
+  ledger.markStreamTerminal(intakeId, 2);
+  clock += 2000; for (const listener of listeners) listener(); await Bun.sleep(15);
+  const terminal = updates.at(-1)!;
+  expect(terminal.progress).toEqual([]);
+  expect(terminal.content).toContain("全文 1804 字");
+  expect(terminal.content).toContain(`https://console.example/reports/${TASK}?key=`);
 });

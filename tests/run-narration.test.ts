@@ -281,7 +281,47 @@ test("run-event adapter: a progress commit logged after the tool stage is still 
   expect(inputs).toEqual([{ kind: "note", text: "新的。" }, { kind: "tool" }]);
   expect(narrationFromRunEvents([stage("reply_started")])).toEqual([]);
   expect(narrationFromRunEvents([stage("tool_batch"), stage("reply_started"), stage("tool_batch")]).filter(i => i.kind === "lifecycle")).toEqual([]);
+  // With requireAnswerForReplying, intermediate reply_started without an active answer (or with only progress/reset) must not emit "replying".
+  expect(narrationFromRunEvents([stage("tool_batch"), stage("tool_batch_done"), stage("reply_started")], { requireAnswerForReplying: true }).filter(i => i.kind === "lifecycle")).toEqual([]);
+  expect(narrationFromRunEvents([
+    stage("tool_batch"), stage("tool_batch_done"), stage("reply_started"),
+    ev({ kind: "body.start", outputId: "o1" }),
+    ev({ kind: "body.commit", outputId: "o1", text: "继续排查", purpose: "progress" }),
+  ], { requireAnswerForReplying: true }).filter(i => i.kind === "lifecycle")).toEqual([]);
+  expect(narrationFromRunEvents([
+    stage("tool_batch"), stage("tool_batch_done"), stage("reply_started"),
+    ev({ kind: "body.start", outputId: "o2" }),
+    ev({ kind: "body.reset", outputId: "o2", reasonCode: "tool_turn" }),
+  ], { requireAnswerForReplying: true }).filter(i => i.kind === "lifecycle")).toEqual([]);
+  // Active answer streaming after reply_started does emit "replying".
+  expect(narrationFromRunEvents([
+    stage("tool_batch"), stage("tool_batch_done"), stage("reply_started"),
+    ev({ kind: "body.start", outputId: "ans" }),
+  ], { requireAnswerForReplying: true }).at(-1)).toEqual({ kind: "lifecycle", code: "replying" });
   const view = narrate(inputs);
   expect(view.headline).toBe("新的。");
   expect(view.toolSteps).toBe(1);
+});
+
+test("classifyTool covers grep/glob, knowledge/memory, A2A, and dws domains; trace falls back to tool.requested", () => {
+  expect(classifyTool("grep", { pattern: "timeout" })).toEqual({ category: "search", subject: "timeout" });
+  expect(classifyTool("glob", { pattern: "**/*.ts" })).toEqual({ category: "search", subject: "**/*.ts" });
+  expect(classifyTool("knowloom_search", { query: "Holmes" })).toEqual({ category: "search", subject: "Holmes" });
+  expect(classifyTool("memory_search", { query: "发布规范" })).toEqual({ category: "search", subject: "发布规范" });
+  expect(classifyTool("a2a_call", { target: "holmes-bot" })).toEqual({ category: "tool", subject: "holmes-bot" });
+  expect(classifyTool("a2a_call", {})).toEqual({ category: "tool", subject: "子 Agent" });
+  expect(classifyTool("dws.doc.read", {})).toEqual({ category: "tool", subject: "钉钉文档" });
+  expect(classifyTool("dws.calendar.list", {})).toEqual({ category: "tool", subject: "钉钉日程" });
+  expect(classifyTool("dws.aitable.query", {})).toEqual({ category: "tool", subject: "钉钉表格" });
+  const t = (kind: string, detail?: Record<string, unknown>): TraceStep => ({
+    seq: 1, at: 1, origin: "runtime", kind, level: "info", title: kind,
+    ...(detail ? { detail: detail as TraceStep["detail"] } : {}),
+  });
+  expect(narrationFromTrace([
+    t("model.requested"),
+    t("tool.requested", { tool_id: "grep", arguments: { pattern: "EPIPE" } }),
+  ])).toEqual([
+    { kind: "note", text: "" },
+    { kind: "tool", name: "grep", args: { pattern: "EPIPE" } },
+  ]);
 });

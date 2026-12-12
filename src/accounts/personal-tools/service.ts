@@ -48,7 +48,14 @@ import { readSettings } from "../../config/settings.ts";
 import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT, sharedMcpEntryStatus } from "../../mcp/shared-mcp.ts";
 import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../../knowledge/fact-extractor.ts";
+import type { MemoryEntry } from "../../knowledge/memory-lifecycle.ts";
 import { correctionRecorder, recordRunMemoryUsage, type InjectedMemory } from "../../knowledge/memory-usage.ts";
+import {
+  MemoryRetrievalTimeoutError,
+  MemoryRetrievalWorkerPool,
+  type MemoryRetrievalClient,
+} from "../../knowledge/retrieval-worker-client.ts";
+import { DEFAULT_MEMORY_RETRIEVAL_TIMEOUT_MS } from "../../knowledge/retrieval-worker-contract.ts";
 import { buildProcedureOutline } from "../../knowledge/procedure-outline.ts";
 import { narrationFromTrace } from "../../presentation/run-narration.ts";
 import { renderSkillDraftOffer, SKILL_DRAFT_OFFER_MAX } from "../../memory/skill-candidates.ts";
@@ -541,9 +548,11 @@ interface Tracked {
   /** Host-observed tool/resource outcomes of this run (outcome memory). */
   outcomes: RunOutcomeCollector;
   /** Personal memory of this private task (owner x agent store), when the feature is on and the store opened. */
-  personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number;
+  personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; automated?: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number;
     /** C1: skill drafts listed in this run's offer block; marked offered when the run is bound. */
-    offeredDrafts?: string[] };
+    offeredDrafts?: string[];
+    /** Deferred off-main-thread retrieval + injection run once right before round-1 dispatch. */
+    pendingInjection?: { userId: string; request: PersonalAdmittedRequest; ids: TraceIds; now: number } };
   /**
    * Group chat G3: a group run (`source.groupChat`) holds the L1 notebook of (this Agent, this group) instead of the Agent's personal
    * memory. It is the only memory store such a run writes; `personal` stays unset, so nothing is injected from or learned into L2/L3.
@@ -788,6 +797,10 @@ export interface PersonalToolsServiceOptions {
   installationKnowledgeRefs?: (installationId: string, hostAccountId: string) => readonly string[];
   /** Personal memory (feature "personal-memory"): opens the owner x agent store. Absent: private tasks neither learn nor inject. */
   personalMemory?: MemoryStores;
+  /** Off-main-thread personal memory retrieval client (tests); defaults to a lazy bounded worker pool. */
+  memoryRetrievalWorker?: MemoryRetrievalClient;
+  /** Hard wall-clock timeout (ms) for off-main-thread personal memory retrieval before graceful skip. */
+  memoryRetrievalTimeoutMs?: number;
   /** B4: starts a manual Dream of one personal store; only a host that can run model calls provides it (the Console host). */
   memoryDream?: PersonalMemoryServiceOptions["dream"];
   /** P1-1: cheap-model completion used to extract atomic facts after a completed personal run. Absent = episode fallback only. */
@@ -1048,6 +1061,9 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #factExtractor: FactExtractorPort | null;
   readonly #memoryModelFor: PersonalToolsServiceOptions["memoryModelFor"];
   #memoryService: PersonalMemoryService | undefined;
+  #memoryRetrievalWorker: MemoryRetrievalClient | null = null;
+  readonly #ownsMemoryRetrievalWorker: boolean;
+  readonly #memoryRetrievalTimeoutMs: number;
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
   readonly #hostEnvironment: PersonalToolsServiceOptions["hostEnvironment"];
@@ -1264,6 +1280,11 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#installationTextGuards = options.installationTextGuards;
     this.#installationKnowledgeRefs = options.installationKnowledgeRefs;
     this.#personalMemory = options.personalMemory;
+    this.#memoryRetrievalWorker = options.memoryRetrievalWorker ?? null;
+    this.#ownsMemoryRetrievalWorker = options.memoryRetrievalWorker === undefined;
+    this.#memoryRetrievalTimeoutMs = options.memoryRetrievalTimeoutMs !== undefined && Number.isFinite(options.memoryRetrievalTimeoutMs) && options.memoryRetrievalTimeoutMs >= 50
+      ? options.memoryRetrievalTimeoutMs
+      : DEFAULT_MEMORY_RETRIEVAL_TIMEOUT_MS;
     this.#memoryDream = options.memoryDream;
     this.#factExtractor = options.factExtractor ?? null;
     this.#memoryModelFor = options.memoryModelFor;
@@ -2074,6 +2095,10 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   close(): void {
+    if (this.#ownsMemoryRetrievalWorker) {
+      this.#memoryRetrievalWorker?.close();
+      this.#memoryRetrievalWorker = null;
+    }
     this.#a2a?.close();
     this.#a2aDirectRunner?.close();
     try { this.#a2aDirect?.close(); } catch { /* ignore */ }
@@ -4784,29 +4809,91 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const store = this.#personalMemory.open({ accountId: userId, agentId: request.agent.agentId });
       const now = Date.now();
+      const automated = request.source.provider === "routine" || request.source.schedule !== undefined || request.source.watch !== undefined;
       // Strip app-injected context blocks (`[note] ...`, `[file] ...`, `[selection] ...`) so conversation retention,
       // retrieval queries and post-run fact extraction operate strictly on what the user actually wrote.
       const userMessage = stripRenderedContext(message).trim() || message;
       // The epoch the task is admitted under; completion compares against it and never re-labels the result with a newer one (M2).
       const sourceForgetEpoch = store.memory().forgetEpoch();
-      try {
-        store.retainInboundMessage({ inboxId: request.requestId, messageType: "text", actorId: userId, actorDisplayName: userId, text: userMessage,
-          occurredAt: now, recordedAt: now, actorKind: "human" });
-      } catch { /* a replayed start already retained it */ }
+      if (!automated) {
+        try {
+          store.retainInboundMessage({ inboxId: request.requestId, messageType: "text", actorId: userId, actorDisplayName: userId, text: userMessage,
+            occurredAt: now, recordedAt: now, actorKind: "human" });
+        } catch { /* a replayed start already retained it */ }
+      }
+      // Defer SQLite lexical retrieval + injection to async #execute() so no user's store can ever stall the main event loop.
+      tracked.personal = {
+        store, accountId: userId, agentOwnerId: request.agent.ownerAccountId, agentId: request.agent.agentId,
+        question: userMessage, seq: 0, candidateIds: [], learned: false, ...(automated ? { automated: true } : {}),
+        sourceForgetEpoch, pendingInjection: { userId, request, ids, now },
+      };
+      // C3: the same eligibility decides whether the run holds propose_skill_revision; the awareness rule is rendered from this flag only.
+      if (this.#holdsAdminTools(tracked, request)) input = { ...input, skillRevisionTool: true };
+      return input;
+    } catch (error) {
+      this.#noteFailure(ids, "memory.personal.error", "个人记忆不可用，本次运行不使用", error, "warn");
+      return input;
+    }
+  }
+
+  #getMemoryRetrievalWorker(): MemoryRetrievalClient {
+    this.#memoryRetrievalWorker ??= new MemoryRetrievalWorkerPool({ timeoutMs: this.#memoryRetrievalTimeoutMs });
+    return this.#memoryRetrievalWorker;
+  }
+
+  /**
+   * Runs personal memory lexical retrieval off the main event loop with a hard timeout, then plans, freezes and attaches suffix blocks.
+   * Best effort: a timeout or worker error degrades gracefully (empty retrieval or unchanged input) and never blocks other users.
+   */
+  async #preparePersonalMemoryInjection(tracked: Tracked, input: GenericRunInput): Promise<GenericRunInput> {
+    const personal = tracked.personal;
+    const pending = personal?.pendingInjection;
+    if (personal === undefined || pending === undefined) return input;
+    delete personal.pendingInjection;
+    const { userId, request, ids, now } = pending;
+    const store = personal.store;
+    try {
+      const mode = isKnowledgeQuestion(personal.question) ? "large" : "small";
+      let retrieval: MemoryEntry[] = [];
+      if (store.hasVisibleDynamicCandidates(now)) {
+        try {
+          const segmentIds = await this.#getMemoryRetrievalWorker().search({
+            dbPath: store.paths.database,
+            query: personal.question,
+            mode,
+            now,
+            personal: true,
+          }, this.#memoryRetrievalTimeoutMs);
+          const memory = store.memory();
+          retrieval = segmentIds
+            .map(id => memory.get(id))
+            .filter((entry): entry is MemoryEntry => entry !== null);
+        } catch (error) {
+          if (error instanceof MemoryRetrievalTimeoutError) {
+            this.#note(ids, "memory.personal.timeout", "个人记忆检索超时，本次跳过检索记忆继续执行", { timeout_ms: error.timeoutMs, mode }, "warn");
+          } else {
+            this.#noteFailure(ids, "memory.personal.retrieval_error", "个人记忆检索不可用，本次跳过检索记忆", error, "warn");
+          }
+          retrieval = [];
+        }
+      }
+      if (this.#revoked(tracked)) return input;
       // P1-3: a personal run always retrieves; a knowledge question widens the budget from the small every-turn one.
       // P2-1/P2-3: the plan comes from the MemoryService: the Agent layer first, the account's cross-Agent person layer appended
       // (never sensitive, and only here: group-sourced runs returned above). The owner's own private run may see sensitive Agent entries.
       const memoryService = this.personalMemoryService()!.memory;
       const planned = memoryService.plan({
         scopes: [{ kind: "personal", accountId: userId, agentId: request.agent.agentId }, { kind: "person", accountId: userId }],
-        query: userMessage, mode: isKnowledgeQuestion(userMessage) ? "large" : "small", allowSensitive: true, senderId: userId, now,
+        query: personal.question, mode, allowSensitive: true, senderId: userId, now,
+        retrieval,
         inboxId: request.requestId, outcomes: featureEnabled("outcome-memory"),
       });
       const plan = planned.plan;
       const port = planned.port();
-      const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch });
+      const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch: personal.sourceForgetEpoch });
       const rechecked = port.recheck(request.requestId, seq);
-      tracked.personal = { store, accountId: userId, agentOwnerId: request.agent.ownerAccountId, agentId: request.agent.agentId, question: userMessage, seq, candidateIds: rechecked.candidateIds, learned: false, sourceForgetEpoch };
+      personal.seq = seq;
+      personal.candidateIds = rechecked.candidateIds;
       this.#note(ids, "memory.personal.injected", "个人记忆已注入", {
         profile: plan.selection.filter(item => item.channel === "profile").length,
         retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
@@ -4816,10 +4903,8 @@ export class PersonalToolsService implements PersonalHttpService {
       });
       // C1: drafts nobody was told about, offered only to a run that really holds both skill-draft tools (the voxloom_admin eligibility).
       const offer = this.#skillDraftOffer(tracked, request, store);
-      if (offer !== null) tracked.personal.offeredDrafts = offer.ids;
+      if (offer !== null) personal.offeredDrafts = offer.ids;
       const sections = offer === null ? rechecked.sections : [...rechecked.sections, offer.section];
-      // C3: the same eligibility decides whether the run holds propose_skill_revision; the awareness rule is rendered from this flag only.
-      if (this.#holdsAdminTools(tracked, request)) input = { ...input, skillRevisionTool: true };
       if (sections.length === 0) return input;
       // Memory is per-task content: suffix blocks keep the stable prefix cache-friendly and fill the manifest's memory counts.
       const instructionBlocks = orderInstructionBlocks([
@@ -5074,6 +5159,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const personal = tracked.personal;
     if (personal === undefined || personal.learned || tracked.runtimeRunId === null) return;
     personal.learned = true;
+    if (personal.automated === true) {
+      this.#note(tracked, "memory.personal.learn_skipped", "定时或监听任务不自动学习个人记忆", { reason: "automated_run" });
+      return;
+    }
     try {
       const store = personal.store;
       const now = Date.now();
@@ -5215,6 +5304,11 @@ export class PersonalToolsService implements PersonalHttpService {
     let reason = "unexpected_error";
     try {
       if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; return; }
+      if (tracked.personal?.pendingInjection !== undefined) {
+        input = await this.#preparePersonalMemoryInjection(tracked, input);
+        tracked.input = input;
+        if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; return; }
+      }
       tracked.runRound += 1;
       this.#openRunRound(tracked);
       const result = this.#inProcess !== null ? await this.#runInProcess(tracked, input) : await this.#runViaExecutor(tracked, input);
@@ -8360,7 +8454,12 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#inProcess) {
       const runtime = tracked?.ownerRuntime ?? await this.#inProcess.runtime();
       if (!runtime.classifyRetainedFollowup) return {status:"unsupported",followupId:followup.id};
-      receipt = {status:"accepted",followupId:followup.id,route:await runtime.classifyRetainedFollowup(runId,followup)};
+      try {
+        receipt = {status:"accepted",followupId:followup.id,route:await runtime.classifyRetainedFollowup(runId,followup)};
+      } catch (error) {
+        if (error instanceof Error && error.message === "followup_model_unavailable") return {status:"unsupported",followupId:followup.id};
+        throw error;
+      }
     } else {
       const target = tracked?.target ?? this.#target(userId);
       const link = tracked?.ownerLink ?? (target && target !== "required" ? target.link() : null);
@@ -8421,7 +8520,12 @@ export class PersonalToolsService implements PersonalHttpService {
       if (tracked.ownerRuntime) {
         if (paused) {
           if (!tracked.ownerRuntime.classifyPausedFollowup) return unsupported();
-          receipt = { status: "accepted", followupId: followup.id, route: await tracked.ownerRuntime.classifyPausedFollowup(tracked.runtimeRunId, followup) };
+          try {
+            receipt = { status: "accepted", followupId: followup.id, route: await tracked.ownerRuntime.classifyPausedFollowup(tracked.runtimeRunId, followup) };
+          } catch (error) {
+            if (error instanceof Error && error.message === "followup_model_unavailable") return unsupported();
+            throw error;
+          }
         } else {
           if (!tracked.ownerRuntime.steerRun) return unsupported();
           binding.dispatched = true;

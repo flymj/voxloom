@@ -4,10 +4,15 @@ export {};
 // alone grants no isolation or credential readiness; the parent still gates use.
 import { NATIVE_CLI_FORWARDER_FLAG } from "./executor/native-cli-contract.ts";
 declare const VOXLOOM_BINARY_MODE: string;
+const MEMORY_RETRIEVAL_WORKER_FLAG = "--memory-retrieval-worker-v1";
 const role = Bun.argv[2] ?? "";
 if (role === NATIVE_CLI_FORWARDER_FLAG) {
   await import("./executor/native-cli-forwarder.ts");
   // The forwarder owns its asynchronous socket until exit.
+} else if (role === MEMORY_RETRIEVAL_WORKER_FLAG) {
+  const { runMemoryRetrievalWorker } = await import("./knowledge/retrieval-worker.ts");
+  await runMemoryRetrievalWorker();
+  process.exit(0);
 } else if (role.startsWith("--runtime-process-")) {
   const mode = typeof VOXLOOM_BINARY_MODE === "string" ? VOXLOOM_BINARY_MODE : "source";
   if (mode !== "source" && mode !== "compiled") process.exit(78);
@@ -32,7 +37,7 @@ if (role === NATIVE_CLI_FORWARDER_FLAG) {
   process.exit(78);
 }
 
-if (role !== NATIVE_CLI_FORWARDER_FLAG) {
+if (role !== NATIVE_CLI_FORWARDER_FLAG && role !== MEMORY_RETRIEVAL_WORKER_FLAG) {
   const { runCli } = await import("./cli.ts");
   const result = await runCli(Bun.argv.slice(2));
   if (result.stdout) process.stdout.write(`${result.stdout}\n`);

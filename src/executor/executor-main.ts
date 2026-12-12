@@ -80,6 +80,7 @@ import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 import { mcpMountInstruction, mcpMountServerName, type McpRunGrant } from "./mcp-mount.ts";
 import { LinkChannel, SUPERVISED_HEARTBEAT_INTERVAL_MS, bunLinkSocketHandlers } from "./link-channel.ts";
+import { log } from "../observability/logger.ts";
 import { personalToolsDeadline } from "../runtime/run-deadline.ts";
 import { z } from "zod";
 import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
@@ -412,11 +413,20 @@ const FINAL_RUN_GRACE_MS = 30_000;
 export const EXECUTOR_LIFELINE_ENV = "VOXLOOM_EXECUTOR_LIFELINE";
 
 /**
- * Heartbeat of the executor's side of the link. A supervised child (lifeline env) never closes for missed pongs: a stalled but alive
- * parent must not cost the link, and a dead one closes the socket. Any other executor closes after the default 30 s window.
+ * Heartbeat of the executor's side of the link. Any same-machine local executor (supervised via lifeline env or started with
+ * `VOXLOOM_EXECUTOR_MODE=local`, e.g. under systemd) never closes the Unix socket for missed pongs: a transient parent pause
+ * must not tombstone unrelated in-flight runs, and a dead parent closes the OS socket immediately. Slow pongs are still logged.
+ * Isolated / cross-boundary executors keep the default 30 s silence window.
  */
 export function startLinkHeartbeat(channel: LinkChannel, environment: Readonly<Record<string, string | undefined>> = process.env): () => void {
-  return environment[EXECUTOR_LIFELINE_ENV] === "stdin" ? channel.startHeartbeat(SUPERVISED_HEARTBEAT_INTERVAL_MS, Number.POSITIVE_INFINITY) : channel.startHeartbeat(2_000);
+  const sameMachine = environment[EXECUTOR_LIFELINE_ENV] === "stdin" || environment.VOXLOOM_EXECUTOR_MODE === "local";
+  return sameMachine
+    ? channel.startHeartbeat(SUPERVISED_HEARTBEAT_INTERVAL_MS, Number.POSITIVE_INFINITY, {
+        onMissed: (missed, silenceMs) => {
+          log("warn", "agent-executor", "heartbeat_slow", { missed, silenceMs });
+        },
+      })
+    : channel.startHeartbeat(2_000);
 }
 
 /**
@@ -1202,8 +1212,15 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         async handler(p) {
           const runtime = await runtimeFor();
           if (!runtime.conversationFollowupsSupported) return { status: "unsupported" as const, followupId: p.followup.id };
-          return { status: "accepted" as const, followupId: p.followup.id,
-            route: await runtime.classifyRetainedFollowup(p.runtimeRunId, p.followup) };
+          try {
+            return { status: "accepted" as const, followupId: p.followup.id,
+              route: await runtime.classifyRetainedFollowup(p.runtimeRunId, p.followup) };
+          } catch (error) {
+            if (error instanceof Error && error.message === "followup_model_unavailable") {
+              return { status: "unsupported" as const, followupId: p.followup.id };
+            }
+            throw error;
+          }
         },
       });
       created.register(EXECUTOR_METHODS.steerDirect, {
@@ -1234,6 +1251,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           try { return { status: "accepted" as const, followupId: p.followup.id, route: await runtime.classifyPausedFollowup(record.runtimeRunId, p.followup) }; }
           catch (error) {
             if (error instanceof Error && error.message === "followup_target_changed") return { status: "deferred" as const, followupId: p.followup.id };
+            if (error instanceof Error && error.message === "followup_model_unavailable") return { status: "unsupported" as const, followupId: p.followup.id };
             throw new Error("run_failed");
           }
         },
@@ -1400,6 +1418,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           try { return { status: "accepted" as const, followupId: p.followup.id, route: await runtime.classifyPausedFollowup(p.runtimeRunId, p.followup) }; }
           catch (error) {
             if (error instanceof Error && error.message === "followup_target_changed") return { status: "deferred" as const, followupId: p.followup.id };
+            if (error instanceof Error && error.message === "followup_model_unavailable") return { status: "unsupported" as const, followupId: p.followup.id };
             throw new Error("run_failed");
           }
         },

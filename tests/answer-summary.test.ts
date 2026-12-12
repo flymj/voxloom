@@ -56,12 +56,13 @@ const ledger = {
   getIntake: () => ({ userId: OWNER, agentId: "agent-1" }),
 };
 
-test("clampSummary strips markdown, emoji and boilerplate down to plain spoken points", () => {
+test("clampSummary strips markdown, emoji and boilerplate while keeping inline code", () => {
   expect(clampSummary("**服务**已恢复。")).toBe("服务已恢复。");
   expect(clampSummary("结论：服务正常。")).toBe("服务正常。");
   expect(clampSummary("# 标题\n正文要点")).toBe("标题 正文要点");
   expect(clampSummary("前\n```\ncode\n```\n后")).toBe("前 后");
-  expect(clampSummary("用 `bun test` 跑")).toBe("用 bun test 跑");
+  expect(clampSummary("用 `bun test` 跑")).toBe("用 `bun test` 跑");
+  expect(clampSummary("遇到 `ECONNREFUSED` 错误（未闭合`")).toBe("遇到 `ECONNREFUSED` 错误（未闭合");
   expect(clampSummary("见[文档](https://x.example)")).toBe("见文档");
   expect(clampSummary("![图](https://x.example/a.png)要点")).toBe("要点");
   expect(clampSummary("- 第一点\n- 第二点")).toBe("第一点 第二点");
@@ -70,18 +71,26 @@ test("clampSummary strips markdown, emoji and boilerplate down to plain spoken p
   expect(clampSummary("好的，服务正常。")).toBe("服务正常。");
   expect(clampSummary("以下是总结：服务正常。")).toBe("服务正常。");
   expect(clampSummary("好的，以下是总结：服务正常。")).toBe("服务正常。");
+  expect(clampSummary("经过排查，根因是 `timeout`。")).toBe("根因是 `timeout`。");
+  expect(clampSummary("根据分析：3 个节点超时。")).toBe("3 个节点超时。");
+  expect(clampSummary("总体来看，已修复。")).toBe("已修复。");
 });
 
-test("clampSummary clamps to 200 code points, backing off to a sentence boundary within the last 40", () => {
-  expect(Array.from(clampSummary("字".repeat(250))!).length).toBe(SUMMARY_MAX_CHARS);
-  // A sentence end at index 180 sits inside the last-40 window, so the cut keeps the whole sentence.
-  const nearBoundary = clampSummary("字".repeat(180) + "。" + "尾".repeat(30))!;
-  expect(nearBoundary).toBe("字".repeat(180) + "。");
-  expect(Array.from(nearBoundary).length).toBe(181);
-  // A boundary at index 150 is outside the window: hard clamp at exactly 200.
-  const farBoundary = clampSummary("字".repeat(150) + "。" + "尾".repeat(60))!;
+test("clampSummary clamps to SUMMARY_MAX_CHARS code points, backing off to a sentence boundary within the last 40", () => {
+  expect(Array.from(clampSummary("字".repeat(SUMMARY_MAX_CHARS + 50))!).length).toBe(SUMMARY_MAX_CHARS);
+  // A sentence end 20 chars before the cap sits inside the last-40 window, so the cut keeps the whole sentence.
+  const near = SUMMARY_MAX_CHARS - 20;
+  const nearBoundary = clampSummary("字".repeat(near) + "。" + "尾".repeat(30))!;
+  expect(nearBoundary).toBe("字".repeat(near) + "。");
+  expect(Array.from(nearBoundary).length).toBe(near + 1);
+  // A boundary 50 chars before the cap is outside the window: hard clamp at SUMMARY_MAX_CHARS.
+  const far = SUMMARY_MAX_CHARS - 50;
+  const farBoundary = clampSummary("字".repeat(far) + "。" + "尾".repeat(60))!;
   expect(Array.from(farBoundary).length).toBe(SUMMARY_MAX_CHARS);
   expect(farBoundary.endsWith("。")).toBe(false);
+  // Hard clamp in the middle of an inline code span drops the dangling backtick cleanly.
+  const cutCode = clampSummary("字".repeat(SUMMARY_MAX_CHARS - 5) + "`code-span-too-long`")!;
+  expect(cutCode.match(/`/gu)?.length ?? 0).toBe(0);
 });
 
 test("clampSummary returns null for empty, whitespace, emoji-only and boilerplate-only input", () => {

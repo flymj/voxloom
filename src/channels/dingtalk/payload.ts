@@ -63,6 +63,13 @@ function optionalString(value: unknown, maximum = 500): string {
   return [...value.trim()].slice(0, maximum).join("");
 }
 
+/** Strip disallowed C0/C1 control characters (e.g. BEL \u0007 from DingTalk mentions/paste) while keeping tabs and newlines. */
+function sanitizeInboundMessageText(value: unknown, maximum = 64_000): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "").trim();
+  return [...cleaned].slice(0, maximum).join("");
+}
+
 // Same rule as the adapter's binding observation: a present-but-invalid corp
 // makes the identity unusable (undefined), it is never coerced to "". The kind
 // describes the id that became `senderId`, and that id must itself be a valid
@@ -125,7 +132,7 @@ function normalizedMessage(payload: Record<string, unknown>, diagnostics?: Image
     const text = object(payload.text, "text");
     return {
       messageType: "text",
-      text: optionalString(text.content, 64_000),
+      text: sanitizeInboundMessageText(text.content, 64_000),
       attachments: [],
     };
   }
@@ -135,8 +142,8 @@ function normalizedMessage(payload: Record<string, unknown>, diagnostics?: Image
     const text = items
       .flatMap((item) => {
         if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
-        const value = (item as Record<string, unknown>).text;
-        return typeof value === "string" && value.trim() !== "" ? [value.trim()] : [];
+        const cleaned = sanitizeInboundMessageText((item as Record<string, unknown>).text, 64_000);
+        return cleaned !== "" ? [cleaned] : [];
       })
       .join("\n");
     const attachments = items
@@ -145,7 +152,7 @@ function normalizedMessage(payload: Record<string, unknown>, diagnostics?: Image
       .slice(0, 8);
     return {
       messageType: attachments.length > 0 && text === "" ? "image" : "rich_text",
-      text: optionalString(text, 64_000),
+      text: sanitizeInboundMessageText(text, 64_000),
       attachments,
     };
   }

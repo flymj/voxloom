@@ -29,3 +29,12 @@
 .export-panel textarea { width: 100%; box-sizing: border-box; }
 .export-list { margin: 6px 0; padding-left: 18px; }
 .export-list li { margin: 4px 0; overflow-wrap: anywhere; }
+
+/* A2A share drawer (QR + copyable link + connection JSON) */
+.a2a-share-qr { display: flex; justify-content: center; margin: 4px 0 12px; }
+.a2a-share-qr img { display: block; border: 1px solid var(--border, #e5e7eb); border-radius: 8px; background: #fff; }
+.a2a-share-field { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+.a2a-share-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.a2a-share-link-row { display: flex; gap: 8px; align-items: center; }
+.a2a-share-url { flex: 1; min-width: 0; font: 12px/1.4 var(--mono, ui-monospace, monospace); }
+.a2a-share-json { width: 100%; box-sizing: border-box; font: 12px/1.45 var(--mono, ui-monospace, monospace); word-break: break-all; resize: vertical; }

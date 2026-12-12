@@ -692,7 +692,7 @@ describe("independent release-line migrations", () => {
       if (!hasIngress) db.exec("ALTER TABLE intake DROP COLUMN ingress_isolated;");
       if (!hasImages) db.exec("ALTER TABLE intake DROP COLUMN images_json;");
       if (!hasStreams) db.exec("DROP TABLE stream_record;");
-      else if (!hasFallback) db.exec("ALTER TABLE stream_record DROP COLUMN fallback_state;");
+      else if (!hasFallback) db.exec("DROP INDEX IF EXISTS stream_record_pending; ALTER TABLE stream_record DROP COLUMN fallback_state;");
       else db.exec("UPDATE stream_record SET fallback_state='required';");
       db.exec(`PRAGMA user_version=${version}`);
       db.close();

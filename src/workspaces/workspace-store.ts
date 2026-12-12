@@ -10,6 +10,21 @@ import { entryFromRow, MemoryLifecycleService, type MemoryEntry } from "../knowl
 import { enqueueMemoryCommand, MemoryOutboxWorker, type OutboxHandler, type OutboxRegistryPort, type OutboxSettler } from "../knowledge/memory-outbox.ts";
 import { MemoryDigestStore, memoryDigestSettler } from "../knowledge/memory-digest-store.ts";
 import { MemoryActionService } from "../knowledge/memory-actions.ts";
+import {
+  VISIBLE_DYNAMIC,
+  countActiveStaticDocuments,
+  countVisibleDynamicDocuments,
+  queryDynamicCandidatesFromDatabase,
+  type StaticCandidateRecord,
+  type StaticSegmentRecord,
+} from "../knowledge/dynamic-retrieval-query.ts";
+export {
+  countActiveStaticDocuments,
+  countVisibleDynamicDocuments,
+  queryDynamicCandidatesFromDatabase,
+  type StaticCandidateRecord,
+  type StaticSegmentRecord,
+};
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -89,12 +104,7 @@ function ensureDynamicCandidateShortCodes(database: Database, generate: () => st
 }
 
 export const WORKSPACE_SCHEMA_VERSION = 32;
-/**
- * M2-c/M2-d read filter for group memory: only active group rows that have
- * not expired. Expiry is checked at read time, not by the hourly cleanup.
- */
-const VISIBLE_DYNAMIC = (alias: string, nowParameter = "?") =>
-  `${alias}.status='active' AND ${alias}.scope='group' AND (${alias}.expires_at IS NULL OR ${alias}.expires_at>${nowParameter})`;
+
 export const MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const COUNTABLE_TABLES = new Set([
   "workspace_meta",
@@ -629,39 +639,9 @@ export interface CodingDeliveryScheduleIntentRecord {
   updatedAt: number;
 }
 
-export interface StaticSegmentRecord {
-  segmentId: string;
-  docId: string;
-  sectionId: string;
-  segmentSet: string;
-  text: string;
-  sourceLocatorJson: string;
-  contentDigest: string;
-}
-
 export interface StaticTermRecord {
   term: string;
   segmentId: string;
-  documentFrequency: number;
-}
-
-export interface StaticCandidateRecord extends StaticSegmentRecord {
-  /** Dynamic rows only (M4): observation and legacy_auto are ranked lower. */
-  memoryTier?: string | null;
-  /** Dynamic rows only (P1-3): ranking inputs of the personal score. */
-  createdAt?: number | null;
-  activatedAt?: number | null;
-  lastUsedAt?: number | null;
-  useCount?: number;
-  /** B2: usage-signal counts of the entry (zeros when unjudged); the personal rank bonus reads these, not useCount. */
-  usage?: { cited: number; ignored: number; corrected: number; confirmed: number };
-  confidence?: number | null;
-  factType?: string | null;
-  bundleId: string;
-  bundleLabel: string;
-  buildId: string;
-  bundleRevision: number;
-  term: string;
   documentFrequency: number;
 }
 
@@ -2588,21 +2568,14 @@ export class WorkspaceStore {
 
   activeStaticDocumentCount(now = this.#now()): number {
     this.#assertOpen();
-    const row = this.#database
-      .query(
-        `SELECT COUNT(*) AS count FROM (
-           SELECT s.bundle_id,s.doc_id
-           FROM static_segments s
-           JOIN static_bundles b ON b.bundle_id=s.bundle_id
-           WHERE b.active=1 AND b.status='active'
-           GROUP BY s.bundle_id,s.doc_id
-         )`,
-      )
-      .get() as { count: number };
-    const dynamic = this.#database
-      .query(`SELECT COUNT(*) AS count FROM dynamic_candidates WHERE ${VISIBLE_DYNAMIC("dynamic_candidates")}`)
-      .get(now) as { count: number };
-    return Number(row.count) + Number(dynamic.count);
+    return countActiveStaticDocuments(this.#database, now);
+  }
+
+  hasVisibleDynamicCandidates(now = this.#now()): boolean {
+    this.#assertOpen();
+    return this.#database
+      .query(`SELECT 1 AS hit FROM dynamic_candidates WHERE ${VISIBLE_DYNAMIC("dynamic_candidates")} LIMIT 1`)
+      .get(now) !== null;
   }
 
   activeStaticBundleRevisions(now = this.#now()): Array<{
@@ -2650,102 +2623,69 @@ export class WorkspaceStore {
    * B1 (D5): dynamic rows past `valid_until` are not candidates (nor counted in a term's document frequency) unless
    * `includeExpired` (the owner's recall tool, which marks them instead).
    */
-  queryStaticCandidates(terms: readonly string[], now = this.#now(), options: { includeExpired?: boolean } = {}): StaticCandidateRecord[] {
+  queryStaticCandidates(
+    terms: readonly string[],
+    now = this.#now(),
+    options: { includeExpired?: boolean; sources?: "all" | "static" | "dynamic" } = {},
+  ): StaticCandidateRecord[] {
     this.#assertOpen();
     if (terms.length === 0) return [];
-    const placeholders = terms.map(() => "?").join(",");
+    const uniqueTerms = [...new Set(terms)];
+    const termsJson = JSON.stringify(uniqueTerms);
+    const sources = options.sources ?? "all";
     const currentOnly = (alias: string): string => options.includeExpired === true ? "" : ` AND (${alias}.valid_until IS NULL OR ${alias}.valid_until>?1)`;
-    const rows = this.#database
-      .query(
-        `SELECT
-           b.bundle_id,b.label,b.build_id,b.revision,
-           s.segment_id,s.doc_id,s.section_id,s.segment_set,s.text,
-           s.source_locator_json,s.content_digest,
-           t.term,t.document_frequency
-         FROM static_terms t
-         JOIN static_bundles b ON b.bundle_id=t.bundle_id
-         JOIN static_segments s
-           ON s.bundle_id=t.bundle_id AND s.segment_id=t.segment_id
-         WHERE b.active=1 AND b.status='active' AND t.term IN (${placeholders})
-         ORDER BY b.bundle_id,s.doc_id,s.segment_id,t.term`,
-      )
-      .all(...terms) as Array<{
-      bundle_id: string;
-      label: string;
-      build_id: string;
-      revision: number;
-      segment_id: string;
-      doc_id: string;
-      section_id: string;
-      segment_set: string;
-      text: string;
-      source_locator_json: string;
-      content_digest: string;
-      term: string;
-      document_frequency: number;
-    }>;
-    const staticRows = rows.map((row) => ({
-      bundleId: row.bundle_id,
-      bundleLabel: row.label,
-      buildId: row.build_id,
-      bundleRevision: row.revision,
-      segmentId: row.segment_id,
-      docId: row.doc_id,
-      sectionId: row.section_id,
-      segmentSet: row.segment_set,
-      text: row.text,
-      sourceLocatorJson: row.source_locator_json,
-      contentDigest: row.content_digest,
-      term: row.term,
-      documentFrequency: row.document_frequency,
-    }));
-    const dynamicRows = this.#database
-      .query(
-        `SELECT c.*,t.term,
-           (SELECT COUNT(*) FROM dynamic_terms t2
-            JOIN dynamic_candidates c2 ON c2.candidate_id=t2.candidate_id
-            WHERE t2.term=t.term AND ${VISIBLE_DYNAMIC("c2", "?1")}${currentOnly("c2")}) AS document_frequency,
-           COALESCE(u.cited,0) AS sig_cited,COALESCE(u.ignored,0) AS sig_ignored,COALESCE(u.corrected,0) AS sig_corrected,COALESCE(u.confirmed,0) AS sig_confirmed
-         FROM dynamic_terms t
-         JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id
-         LEFT JOIN (SELECT candidate_id,SUM(signal='cited') AS cited,SUM(signal='ignored') AS ignored,
-                           SUM(signal='corrected') AS corrected,SUM(signal='confirmed') AS confirmed
-                    FROM memory_usage_signals GROUP BY candidate_id) u ON u.candidate_id=c.candidate_id
-         WHERE ${VISIBLE_DYNAMIC("c", "?1")}${currentOnly("c")} AND t.term IN (${terms.map((_, index) => `?${index + 2}`).join(",")})
-         ORDER BY c.candidate_id,t.term`,
-      )
-      .all(now, ...terms) as Array<DynamicCandidateRow & {
-      term: string;
-      document_frequency: number;
-      tier?: string | null;
-      sig_cited: number; sig_ignored: number; sig_corrected: number; sig_confirmed: number;
-    }>;
-    return [
-      ...staticRows,
-      ...dynamicRows.map((row) => ({
-        bundleId: `dynamic:${row.candidate_id}`,
-        bundleLabel: "会话积累",
-        buildId: "dynamic:v1",
-        bundleRevision: row.revision,
-        segmentId: row.candidate_id,
-        docId: row.candidate_id,
-        sectionId: "",
-        segmentSet: "dynamic",
-        text: row.content,
-        sourceLocatorJson: JSON.stringify({ kind: "conversation-accumulation" }),
-        contentDigest: row.content_digest,
-        term: row.term,
-        documentFrequency: row.document_frequency,
-        memoryTier: row.tier ?? null,
-        createdAt: (row as { created_at?: number }).created_at ?? null,
-        activatedAt: (row as { activated_at?: number | null }).activated_at ?? null,
-        lastUsedAt: (row as { last_used_at?: number | null }).last_used_at ?? null,
-        useCount: (row as { use_count?: number }).use_count ?? 0,
-        usage: { cited: row.sig_cited, ignored: row.sig_ignored, corrected: row.sig_corrected, confirmed: row.sig_confirmed },
-        confidence: (row as { confidence?: number | null }).confidence ?? null,
-        factType: (row as { fact_type?: string | null }).fact_type ?? null,
-      })),
-    ];
+    const staticRows = sources === "dynamic"
+      ? []
+      : (this.#database
+          .query(
+            `SELECT
+               b.bundle_id,b.label,b.build_id,b.revision,
+               s.segment_id,s.doc_id,s.section_id,s.segment_set,s.text,
+               s.source_locator_json,s.content_digest,
+               t.term,t.document_frequency
+             FROM json_each(?1) q
+             JOIN static_terms t INDEXED BY idx_workspace_static_term ON t.term=q.value
+             JOIN static_bundles b ON b.bundle_id=t.bundle_id
+             JOIN static_segments s
+               ON s.bundle_id=t.bundle_id AND s.segment_id=t.segment_id
+             WHERE b.active=1 AND b.status='active'
+             ORDER BY b.bundle_id,s.doc_id,s.segment_id,t.term`,
+          )
+          .all(termsJson) as Array<{
+          bundle_id: string;
+          label: string;
+          build_id: string;
+          revision: number;
+          segment_id: string;
+          doc_id: string;
+          section_id: string;
+          segment_set: string;
+          text: string;
+          source_locator_json: string;
+          content_digest: string;
+          term: string;
+          document_frequency: number;
+        }>).map((row) => ({
+          bundleId: row.bundle_id,
+          bundleLabel: row.label,
+          buildId: row.build_id,
+          bundleRevision: row.revision,
+          segmentId: row.segment_id,
+          docId: row.doc_id,
+          sectionId: row.section_id,
+          segmentSet: row.segment_set,
+          text: row.text,
+          sourceLocatorJson: row.source_locator_json,
+          contentDigest: row.content_digest,
+          term: row.term,
+          documentFrequency: row.document_frequency,
+        }));
+    const dynamicRows = sources === "static"
+      ? []
+      : queryDynamicCandidatesFromDatabase(this.#database, uniqueTerms, now, {
+          ...(options.includeExpired === undefined ? {} : { includeExpired: options.includeExpired }),
+        });
+    return [...staticRows, ...dynamicRows];
   }
 
   recordKnowledgeQuery(input: {
