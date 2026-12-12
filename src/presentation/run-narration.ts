@@ -26,10 +26,15 @@ export interface NarrationView {
 }
 
 /** Prompt rule (zh) added to the runtime awareness block. */
-export const NARRATION_RULE = "进展旁白：调用工具前如需同步进展，只写一句不超过 40 字的干货，直接说正在查什么或刚确认的关键结论；不要客套寒暄、不要出现工具名、文件路径、参数、编号列表或答案草稿，没有新发现就不必硬写；最终回复直接给答案。";
+export const NARRATION_RULE = "进展旁白：处理需要多步查证的任务时，像靠谱同事边干活边自言自语一样同步进展——开局用一两句自然中文说明打算先确认什么目标，有关键阶段发现、排除某条可能或换方向排查时再补一句（刚确认了什么、接下来打算看什么）；只谈目标与发现，绝不提工具名、技能名、脚本命令、参数、文件路径或答案草稿，不寒暄不列清单；最终回复直接给结论。";
 
 const MAX_SUBJECT = 40;
 const MAX_NOTE_CHARS = 80;
+const MAX_MONOLOGUE_CHARS = 140;
+const MAX_MONOLOGUE_INPUT_CHARS = 240;
+export const MONOLOGUE_WINDOW_LINES = 4;
+export const MONOLOGUE_FALLBACK_ZH = "先理一下这个问题，看看相关上下文…";
+export const MONOLOGUE_REPLYING_ZH = "思路理清了，正在整理最终答复…";
 const MIN_RECAP_MS = 10_000;
 const CATEGORY_ORDER: readonly ToolCategory[] = ["search", "web", "read_file", "edit_file", "command", "tool_result", "tool"];
 
@@ -437,4 +442,294 @@ export function narrationFromRunEvents(
   });
   flush();
   return out;
+}
+
+// ------------------------------------------------------------------ human intent monologue
+
+const MONOLOGUE_ABSOLUTE_PATH = [
+  /(?:^|[\s(（"'`：:])\/(?:Users|home|private|var|tmp|etc|opt|usr|Library|root)\/[\w.~@-]+(?:\/[\w.~@-]*)*/u,
+  /(?:^|[\s(（"'`：:])~\/[\w.~@-]+/u,
+  /[A-Za-z]:\\[\w.~@-]+/u,
+];
+const INTERNAL_PLUMBING_TOKEN = /\b(?:mcp_[a-z0-9_-]{8,}|skill\.(?:search|activate|list_resources|read_resource)|control\.(?:submit_plan|update_plan_item)|agent_artifacts\.[a-z_]+)\b/iu;
+const CLI_LIKE_PURPOSE = /(?:--[a-z0-9-]+|\b(?:bash|python3?|curl|grep|cat|ls|mkdir|jq|awk|sed)\b)/iu;
+
+function stripMonologuePrefix(line: string): string {
+  return line
+    .replace(/^(?:[\s\-•·*▶►→]|\p{Extended_Pictographic}|️|‍)+/u, "")
+    .replace(/[：:]\s*$/u, "")
+    .trim();
+}
+
+function clipMonologue(text: string, max = MAX_MONOLOGUE_CHARS): string {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  // Back off to a natural sentence boundary within the last 36 code points when possible.
+  for (let i = max - 1; i >= Math.max(20, max - 36); i -= 1) {
+    const ch = chars[i];
+    if (ch !== undefined && "。！？；".includes(ch)) return chars.slice(0, i + 1).join("").trim();
+  }
+  return `${chars.slice(0, max - 1).join("").trim()}…`;
+}
+
+function joinMonologueSentences(sentences: readonly string[]): string {
+  let out = "";
+  for (const sentence of sentences) {
+    if (out === "") {
+      out = sentence;
+    } else if (/[。！？；，：]$/u.test(out)) {
+      out += sentence;
+    } else {
+      out += ` ${sentence}`;
+    }
+  }
+  return out;
+}
+
+/**
+ * Validates and cleans a natural-language human monologue thought (1–3 sentences, <= 140 chars).
+ * Keeps BOTH the finding and the next-step intent (unlike `acceptNote`, which dropped earlier sentences),
+ * while still rejecting code blocks, headings, tables, URLs, host filesystem paths, multi-bullet drafts,
+ * raw tool/skill identifiers, and secrets.
+ */
+export function acceptMonologue(text: string): string | null {
+  if (typeof text !== "string" || text.trim() === "") return null;
+  if (FENCE.test(text) || HEADING.test(text) || TABLE_ROW.test(text) || URL_LIKE.test(text)) return null;
+  if (MONOLOGUE_ABSOLUTE_PATH.some(pattern => pattern.test(text))) return null;
+  if ((text.match(LIST_ITEM) ?? []).length >= 2) return null;
+  if (INTERNAL_PLUMBING_TOKEN.test(text)) return null;
+  const redacted = redactSensitiveText(text, []);
+  const sentences = splitSentences(redacted)
+    .map(s => stripMonologuePrefix(s.replace(/\s+/gu, " ").trim()))
+    .filter(s => s !== "");
+  if (sentences.length === 0 || sentences.length > 3) return null;
+  const combined = joinMonologueSentences(sentences);
+  const totalLen = Array.from(combined).length;
+  if (totalLen === 0 || totalLen > MAX_MONOLOGUE_INPUT_CHARS) return null;
+  return clipMonologue(combined, MAX_MONOLOGUE_CHARS);
+}
+
+/** Extracts a concise human thought from a plan title or plan-update note (never exposing control tool names). */
+function acceptPlanThought(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const cleaned = raw.replace(/\s+/gu, " ").trim();
+  if (cleaned === "" || FENCE.test(cleaned) || URL_LIKE.test(cleaned) || MONOLOGUE_ABSOLUTE_PATH.some(p => p.test(cleaned))) return null;
+  if (INTERNAL_PLUMBING_TOKEN.test(cleaned)) return null;
+  const redacted = redactSensitiveText(cleaned, []).trim();
+  if (redacted === "") return null;
+  return clipMonologue(stripMonologuePrefix(redacted), MAX_MONOLOGUE_CHARS);
+}
+
+/** Extracts a pure natural-language question from knowledge/search tool arguments when the model stayed silent. */
+function acceptIntentQuestion(name: string, args: Record<string, unknown> | null): string | null {
+  if (args === null) return null;
+  const lower = name.toLowerCase();
+  // Never surface internal skill plumbing or shell mechanics.
+  if (lower.startsWith("skill.") || lower.startsWith("control.") || lower.startsWith("agent_artifacts.")) return null;
+  const question = typeof args.question === "string" ? args.question.trim() : "";
+  if (question.length >= 6 && !CLI_LIKE_PURPOSE.test(question)) {
+    const cleanQ = acceptPlanThought(question);
+    if (cleanQ !== null) return clipMonologue(`先查一下：${cleanQ}`, MAX_MONOLOGUE_CHARS);
+  }
+  const purpose = typeof args.purpose === "string" ? args.purpose.trim() : "";
+  if (purpose.length >= 4 && !CLI_LIKE_PURPOSE.test(purpose) && !/\b(?:help|usage|--)\b/iu.test(purpose)) {
+    const cleanP = acceptPlanThought(purpose);
+    if (cleanP !== null) return cleanP;
+  }
+  return null;
+}
+
+export interface MonologueView {
+  /** Chronological rolling window (oldest -> newest, at most MONOLOGUE_WINDOW_LINES) of human thoughts. */
+  lines: string[];
+  /** True once the run has active human thoughts or real tool/work activity worth showing. */
+  active: boolean;
+  /** Whether at least one line came directly from the model's own words or plan milestones. */
+  hasModelThoughts: boolean;
+}
+
+function pushMonologueLine(lines: string[], raw: string | null): void {
+  if (raw === null || raw === "") return;
+  const last = lines.at(-1);
+  if (last === raw) return;
+  if (lines.includes(raw)) return;
+  lines.push(raw);
+}
+
+/**
+ * Turns a run's host trace into a natural, human-style inner monologue ("人的自言自语"):
+ * - Primary: the model's own natural-language thoughts (`model.text` in turns that invoke tools).
+ * - Secondary: human goal titles and phase findings from `control.submit_plan` / `control.update_plan_item`.
+ * - Sticky intent: silent tool turns (`skill.*`, `bash`, `read_file`, etc.) NEVER overwrite or erase the current thought.
+ * - Never outputs tool names, skill names, file paths, command counts, or "正在处理第 N 步".
+ */
+export function monologueFromTrace(
+  steps: readonly TraceStep[],
+  options: { replying?: boolean; limit?: number } = {},
+): MonologueView {
+  const limit = Math.max(1, options.limit ?? MONOLOGUE_WINDOW_LINES);
+  const allLines: string[] = [];
+  const planTitles = new Map<string, string>();
+  let hasWork = false;
+  let hasModelThoughts = false;
+  let turnNotes: string[] = [];
+  let turnTools: Array<{ name: string; args: Record<string, unknown> | null }> = [];
+  let turnFallbackTools: Array<{ name: string; args: Record<string, unknown> | null }> = [];
+
+  const flushTurn = () => {
+    const activeTools = turnTools.length > 0 ? turnTools : turnFallbackTools;
+    if (activeTools.length > 0) {
+      hasWork = true;
+      let turnEmitted = false;
+      for (const note of turnNotes) {
+        const accepted = acceptMonologue(note);
+        if (accepted !== null) {
+          pushMonologueLine(allLines, accepted);
+          hasModelThoughts = true;
+          turnEmitted = true;
+        }
+      }
+      // Extract human goal titles & phase notes from plan control steps (never surface control tool names).
+      for (const tool of activeTools) {
+        const lower = tool.name.toLowerCase();
+        if (lower === "control.submit_plan" && tool.args !== null && Array.isArray(tool.args.items)) {
+          let activeTitle: string | null = null;
+          for (const rawItem of tool.args.items) {
+            const item = plainObject(rawItem);
+            if (item === null) continue;
+            const id = typeof item.id === "string" ? item.id : "";
+            const title = acceptPlanThought(item.title);
+            if (id !== "" && title !== null) planTitles.set(id, title);
+            if (activeTitle === null && title !== null && (item.status === "in_progress" || item.status === "pending")) {
+              activeTitle = title;
+            }
+          }
+          if (!turnEmitted && activeTitle !== null) {
+            pushMonologueLine(allLines, clipMonologue(`先着手：${activeTitle}`, MAX_MONOLOGUE_CHARS));
+            hasModelThoughts = true;
+            turnEmitted = true;
+          }
+        } else if (lower === "control.update_plan_item" && tool.args !== null) {
+          const rawChanges = Array.isArray(tool.args.changes)
+            ? tool.args.changes
+            : Array.isArray(tool.args.items)
+              ? tool.args.items
+              : [tool.args];
+          for (const rawChange of rawChanges) {
+            const change = plainObject(rawChange);
+            if (change === null) continue;
+            const note = acceptPlanThought(change.note);
+            if (note !== null && !turnEmitted) {
+              pushMonologueLine(allLines, note);
+              hasModelThoughts = true;
+              turnEmitted = true;
+            } else if (!turnEmitted && change.status === "in_progress") {
+              const id = typeof change.id === "string" ? change.id : "";
+              const title = acceptPlanThought(change.title) ?? (id !== "" ? planTitles.get(id) ?? null : null);
+              if (title !== null) {
+                pushMonologueLine(allLines, clipMonologue(`接着核查：${title}`, MAX_MONOLOGUE_CHARS));
+                hasModelThoughts = true;
+                turnEmitted = true;
+              }
+            }
+          }
+        }
+      }
+      // Only when no model monologue or plan milestone has ever been spoken yet, try a natural-language question/purpose.
+      if (!turnEmitted && allLines.length === 0) {
+        for (const tool of activeTools) {
+          const intent = acceptIntentQuestion(tool.name, tool.args);
+          if (intent !== null) {
+            pushMonologueLine(allLines, intent);
+            break;
+          }
+        }
+      }
+    }
+    turnNotes = [];
+    turnTools = [];
+    turnFallbackTools = [];
+  };
+
+  for (const step of steps) {
+    const kind = step.kind;
+    if (kind === "model.requested" || TRACE_LIFECYCLE[kind] !== undefined) {
+      flushTurn();
+      continue;
+    }
+    const detail = plainObject(step.detail);
+    if (kind === "model.text") {
+      const text = detail?.text;
+      if (typeof text === "string" && text.trim() !== "") turnNotes.push(text);
+    } else if (kind === "model.tool.request.completed") {
+      const name = typeof detail?.projected_tool_name === "string" && detail.projected_tool_name !== ""
+        ? detail.projected_tool_name
+        : typeof detail?.name === "string" && detail.name !== "" ? detail.name : "";
+      turnTools.push({ name, args: plainObject(detail?.arguments) });
+    } else if (kind === "tool.requested") {
+      const name = typeof detail?.projected_tool_name === "string" && detail.projected_tool_name !== ""
+        ? detail.projected_tool_name
+        : typeof detail?.tool_id === "string" && detail.tool_id !== ""
+          ? detail.tool_id
+          : typeof detail?.name === "string" && detail.name !== "" ? detail.name : "";
+      turnFallbackTools.push({ name, args: plainObject(detail?.arguments) });
+    }
+  }
+  flushTurn();
+
+  if (options.replying === true && hasWork) {
+    pushMonologueLine(allLines, MONOLOGUE_REPLYING_ZH);
+  } else if (allLines.length === 0 && hasWork) {
+    allLines.push(MONOLOGUE_FALLBACK_ZH);
+  }
+
+  return {
+    lines: allLines.slice(-limit),
+    active: allLines.length > 0,
+    hasModelThoughts,
+  };
+}
+
+/** Run-event fallback for human monologue when host trace steps are unavailable. */
+export function monologueFromRunEvents(
+  events: readonly LoggedEvent[],
+  options: { replying?: boolean; limit?: number } = {},
+): MonologueView {
+  const limit = Math.max(1, options.limit ?? MONOLOGUE_WINDOW_LINES);
+  const byOutputId = new Map<string, string>();
+  const order: string[] = [];
+  let hasToolStage = false;
+  for (const logged of events) {
+    const ev = logged.event;
+    if (ev.kind === "stage" && ev.code === "tool_batch") {
+      hasToolStage = true;
+    } else if (ev.kind === "body.commit" && ev.purpose === "progress" && !ev.outputId.startsWith("host-progress:")) {
+      const accepted = acceptMonologue(ev.text);
+      if (accepted === null) continue;
+      if (!byOutputId.has(ev.outputId)) order.push(ev.outputId);
+      byOutputId.set(ev.outputId, accepted);
+    }
+  }
+  const allLines: string[] = [];
+  for (const id of order) {
+    pushMonologueLine(allLines, byOutputId.get(id) ?? null);
+  }
+  const hasModelThoughts = allLines.length > 0;
+  if (options.replying === true && (hasToolStage || hasModelThoughts)) {
+    pushMonologueLine(allLines, MONOLOGUE_REPLYING_ZH);
+  } else if (allLines.length === 0 && hasToolStage) {
+    allLines.push(MONOLOGUE_FALLBACK_ZH);
+  }
+  return {
+    lines: allLines.slice(-limit),
+    active: allLines.length > 0,
+    hasModelThoughts,
+  };
+}
+
+/** Renders the rolling monologue thoughts as a clean, append-friendly Markdown blockquote. */
+export function formatMonologueMarkdown(lines: readonly string[], heading = "思考与排查中"): string {
+  const cleanLines = lines.map(line => line.trim()).filter(line => line !== "");
+  if (cleanLines.length === 0) return "";
+  return `> **${heading}**\n>\n${cleanLines.map(line => `> ${line}`).join("\n>\n")}`;
 }
