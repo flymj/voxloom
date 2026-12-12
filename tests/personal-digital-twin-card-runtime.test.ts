@@ -244,7 +244,7 @@ const finalSteps = [
   { seq: 3, at: 3, kind: 'model.tool.request.completed', title: 't', detail: { projected_tool_name: 'web_search', arguments: { query: 'b' } } },
 ] as never;
 
-test('final delivery appends the card-only recap, computed from the card creation time', async () => {
+test('final delivery stays purely conversational without appending tool-count or elapsed-time recap', async () => {
   const { root, cards } = freshStore(); const port = new Port(); let now = 1_000; const copies: string[] = [];
   const text = { send: async (_i: unknown, input: { text: string }): Promise<TwinSendReceipt> => { copies.push(input.text); return { status: 'sent' }; } };
   try {
@@ -253,11 +253,11 @@ test('final delivery appends the card-only recap, computed from the card creatio
     const sender = cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), now: () => now, taskTracePage: () => ({ steps: finalSteps }) });
     await sender.send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'd1' }, new AbortController().signal);
     expect(port.updates).toHaveLength(1);
-    expect(port.updates[0]).toMatchObject({ flowStatus: 3, content: '最终答案\n\n（搜索 2 次，用时 1 分 5 秒）' });
+    expect(port.updates[0]).toMatchObject({ flowStatus: 3, content: '最终答案' });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a short run or an empty trace gets no recap; the event log is the fallback source', async () => {
+test('short and event-backed runs alike deliver clean final text with no recap footer', async () => {
   const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
   const text = { send: async (): Promise<TwinSendReceipt> => ({ status: 'sent' }) };
   try {
@@ -270,7 +270,7 @@ test('a short run or an empty trace gets no recap; the event log is the fallback
     const events = [event(1, { kind: 'stage', code: 'tool_batch' }), event(2, { kind: 'stage', code: 'tool_batch_done' })];
     await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-2' }), now: () => 31_000, taskTracePage: () => ({ steps: [] }), taskEventsPage: () => ({ events }) })
       .send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '答案二', idempotencyKey: 'd2' }, new AbortController().signal);
-    expect(port.updates[1]!.content).toBe('答案二\n\n（使用 1 次工具，用时 30 秒）');
+    expect(port.updates[1]!.content).toBe('答案二');
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -377,7 +377,7 @@ test("human intent monologue keeps both finding and next-step intent, hides skil
   ]);
   expect(view.hasModelThoughts).toBe(true);
   expect(formatMonologueMarkdown(view.lines)).toBe(
-    "> **思考与排查中**\n>\n> 先看下这笔 MR 的流水线状态。\n>\n> 确认只有 onnx 精度分片失败。",
+    "> 先看下这笔 MR 的流水线状态。\n>\n> 确认只有 onnx 精度分片失败。",
   );
 
   // Silent-only tool runs without any model note or plan fall back to calm human opening, never tool names.
