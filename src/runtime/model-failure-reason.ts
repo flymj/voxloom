@@ -90,6 +90,19 @@ const EXECUTOR_FAILURE_LABELS: Readonly<Record<string, string>> = {
 
 const KNOWN_ERROR_CODE_RE = /\b(SQLITE_[A-Z0-9_]{2,32}|EACCES|EPERM|ENOENT|ENOSPC|EROFS|EINVAL|EOPNOTSUPP|ENOTSUP|EMFILE|ENFILE|EIO|EAGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTDIR|EISDIR|ENAMETOOLONG|EXDEV|ESTALE|ENOTFOUND|EAI_AGAIN|workspace_binding_invalid|workspace_binding_conflict|dws_gate_refused|plugin_command_refused|model_token_unavailable|personal_model_unavailable|session_conflict|link_closed|runtime_unavailable)\b/u;
 
+export function executorErrorCode(error: unknown): string | undefined {
+  const { code, message } = rec(error);
+  for (const value of [code, message, error]) {
+    if (typeof value !== "string") continue;
+    if (value === "model_config" || value === "model_not_authorized" || value === "model_not_configured") return value;
+    if (value.includes("model_id is not authorized for coding")) return "model_not_authorized";
+    if (/\bworkspace_busy\b/u.test(value)) return "workspace_busy";
+    const match = KNOWN_ERROR_CODE_RE.exec(value);
+    if (match) return match[1];
+  }
+  return undefined;
+}
+
 /**
  * Extracts a short, content-free failure summary from persisted `executor.*` trace steps when a run failed
  * inside the executor before producing model failure events. Never emits raw paths, URLs, credentials or messages.
@@ -97,8 +110,11 @@ const KNOWN_ERROR_CODE_RE = /\b(SQLITE_[A-Z0-9_]{2,32}|EACCES|EPERM|ENOENT|ENOSP
 export function executorFailureReasonLine(
   steps: ReadonlyArray<{ kind: string; detail?: unknown }>,
 ): string | null {
+  let failed = false;
   for (let index = steps.length - 1; index >= 0; index -= 1) {
     const step = steps[index]!;
+    if (step.kind === "run.error" && rec(step.detail).code === "executor_run_failed") failed = true;
+    if (failed && step.kind === "executor.run.accepted") return "执行服务已接收任务，未返回具体失败原因";
     const rawError = rec(step.detail).error;
     if (step.kind === "executor.workspace_busy" ||
         (step.kind === "executor.input_rejected" && typeof rawError === "string" && /\bworkspace_busy\b/u.test(rawError))) {
@@ -106,7 +122,8 @@ export function executorFailureReasonLine(
     }
     const label = EXECUTOR_FAILURE_LABELS[step.kind];
     if (label === undefined) continue;
-    const matched = typeof rawError === "string" ? KNOWN_ERROR_CODE_RE.exec(rawError)?.[1] : undefined;
+    const matched = executorErrorCode(rawError);
+    if (matched === "model_not_authorized") return "执行器不允许当前模型用于编程会话，请检查 Agent 选择的模型及执行器可用模型列表（model_not_authorized）";
     return matched === undefined ? label : `${label}（${matched}）`;
   }
   return null;

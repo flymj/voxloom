@@ -102,3 +102,16 @@ test("executorFailureReasonLine extracts safe static label and allowlisted error
   ])).toBe("Runtime 未能在时限内开始运行");
   expect(executorFailureReasonLine([{ kind: "executor.run.accepted" }])).toBeNull();
 });
+
+test("failed dispatch retains the last confirmed phase only when failure is confirmed", () => {
+  expect(executorFailureReasonLine([{ kind: "executor.run.accepted" }, { kind: "run.error", detail: { code: "executor_run_failed" } }])).toBe("执行服务已接收任务，未返回具体失败原因");
+});
+
+test("runtime startup retains only known error codes from structured errors", () => {
+  for (const error of ["model_not_authorized", "RuntimeHostError: runtime.coding.create_session failed (invalid_request): model_id is not authorized for coding"]) {
+    expect(executorFailureReasonLine([{ kind: "executor.run.rejected", detail: { error } }])).toBe("执行器不允许当前模型用于编程会话，请检查 Agent 选择的模型及执行器可用模型列表（model_not_authorized）");
+  }
+  const error = Object.assign(new Error("open /secret/path"), { code: "EACCES" });
+  expect(executorFailureReasonLine([{ kind: "executor.runtime_unavailable", detail: { error } }])).toBe("执行服务内的 Runtime 未能启动（EACCES）");
+  expect(executorFailureReasonLine([{ kind: "executor.runtime_unavailable", detail: { error: "model_config" } }])).toBe("执行服务内的 Runtime 未能启动（model_config）");
+});

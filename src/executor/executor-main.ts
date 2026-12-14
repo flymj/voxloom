@@ -14,6 +14,7 @@ import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPreparePara
 import { pluginDispatchParamsSchema } from "./link-server.ts";
 import { MAX_FRAME_BYTES } from "./link-protocol.ts";
 import type { FollowupRoute } from "../runtime/conversation-followups.ts";
+import { executorErrorCode } from "../runtime/model-failure-reason.ts";
 import { createSkillCache, SkillFetchError, type SkillCache, type SkillScopeWire } from "./skill-fetch.ts";
 import { materializeDwsGateBin, materializePluginCliBin, setupExecutorDwsGate } from "./native-cli-process.ts";
 import { isAcpModelId } from "../personal/acp-models.ts";
@@ -172,7 +173,7 @@ const WORKSPACE_WAIT_MS = 120_000;
 async function bounded<T>(pending: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([pending, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("run_failed")), ms); })]);
+    return await Promise.race([pending, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("ETIMEDOUT")), ms); })]);
   } finally { if (timer !== undefined) clearTimeout(timer); }
 }
 
@@ -555,7 +556,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     });
     /** Records why a run could not start or continue, and gets it to the parent before the fixed `run_failed` does. */
     const traceFailure = async (record: RunRecord, kind: string, title: string, error?: unknown): Promise<void> => {
-      record.tracer.note(kind, title, error === undefined ? undefined : { error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }, "error");
+      const code = executorErrorCode(error);
+      record.tracer.note(kind, title, code === undefined ? undefined : { error: code }, "error");
       await record.tracer.flush();
     };
 
@@ -927,8 +929,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         record.isAcp = isAcp;
         let runtime: RuntimeHost | null = null;
         if (!isAcp) {
-          try { runtime = await runtimeFor(); }
-          catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
+          try { runtime = await bounded(hostReady.promise, RUNTIME_START_WAIT_MS); }
+          catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw new Error("run_failed"); }
         }
         try { await resolveSkills(record); }
         catch (error) {

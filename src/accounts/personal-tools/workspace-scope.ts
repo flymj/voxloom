@@ -33,8 +33,8 @@ export function personalWorkspaceScope(input: {
     : installation !== null || channel
     ? ['channel', installation?.conversationKind ?? 'unknown', source.connectionScope, source.conversationId,
       installation?.hostAccountId ?? null, installation?.installationId ?? null, input.partition ?? null]
-    : source.provider === 'routine'
-      ? ['routine', source.connectionScope, source.conversationId]
+    : source.provider === 'routine' || source.provider === 'a2a'
+      ? [source.provider, source.connectionScope, source.conversationId]
       : source.provider === 'agent'
         ? source.ingressContext === undefined
           ? ['agent', source.connectionScope, source.conversationId]
