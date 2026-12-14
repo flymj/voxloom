@@ -235,3 +235,26 @@ test("executor lifeline: closing stdin ends a supervised executor promptly; with
   plain.kill("SIGTERM");
   await plain.exited;
 }, 30_000);
+
+test("up --exit-with-parent exits immediately on startup failure even while parent stdin stays open", async () => {
+  const root = tmp();
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  try {
+    await registry.accounts().register({ username: "owner-one", password: "Owner-one-password-123" });
+    await registry.accounts().register({ username: "owner-two", password: "Owner-two-password-123" });
+  } finally {
+    registry.close();
+  }
+  const child = Bun.spawn(
+    [process.execPath, join(import.meta.dir, "../src/main.ts"), "--data-dir", root, "up", "--exit-with-parent", "--json", "--port", "0"],
+    { env: { PATH: process.env.PATH ?? "", HOME: root, TMPDIR: process.env.TMPDIR ?? "/tmp" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+  );
+  cleanups.push(() => { try { child.kill("SIGKILL"); } catch {} });
+  const started = Date.now();
+  const code = await Promise.race([child.exited, Bun.sleep(8_000).then(() => "timeout" as const)]);
+  expect(code).toBe(2);
+  expect(Date.now() - started).toBeLessThan(8_000);
+  const stderr = await new Response(child.stderr).text();
+  expect(stderr).toContain("2 enabled accounts");
+}, 20_000);

@@ -67,10 +67,12 @@ export interface UpOptions {
 }
 export interface UpResult { code: number }
 
-function stdinEof(): Promise<void> {
-  return (async () => {
-    try { const reader = Bun.stdin.stream().getReader(); for (;;) if ((await reader.read()).done) return; } catch { /* closed */ }
+function watchStdinEof(): { promise: Promise<void>; cancel(): Promise<void> } {
+  const reader = Bun.stdin.stream().getReader();
+  const promise = (async () => {
+    try { for (;;) if ((await reader.read()).done) return; } catch { /* closed */ }
   })();
+  return { promise, cancel: async () => { try { await reader.cancel(); } catch { /* closed */ } } };
 }
 
 const MODEL_WATCH_MS = 2_000;
@@ -179,7 +181,8 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
   let host: AdminConsoleHost | null = null;
   let supervisor: ExecutorSupervisor | null = null;
   let watcher: ReturnType<typeof setInterval> | null = null;
-  const shutdown = options.exitWithParent === true ? Promise.race([options.shutdown(), stdinEof()]) : options.shutdown();
+  const stdinLifeline = options.exitWithParent === true ? watchStdinEof() : null;
+  const shutdown = stdinLifeline !== null ? Promise.race([options.shutdown(), stdinLifeline.promise]) : options.shutdown();
   try {
     // 5. The executor: an installed one (link configured by options/env) wins; otherwise ours, never beside dedicated isolation.
     const external = resolveExecutorConfig(undefined, env) !== null;
@@ -297,5 +300,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     try { await supervisor?.stop(); } catch { /* best effort */ }
     try { await host?.stop(); } catch (error) { err(`voxloom up: console stop reported ${error instanceof Error ? error.message : String(error)}\n`); }
     lock.release();
+    // Release the stdin reader so startup errors exit immediately instead of waiting for parent stdin EOF.
+    await stdinLifeline?.cancel();
   }
 }
