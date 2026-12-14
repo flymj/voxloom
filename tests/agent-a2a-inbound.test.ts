@@ -358,28 +358,18 @@ test("7 replaying the same messageId returns the same task and starts no second 
   expect(other.id).not.toBe(first.id);
 }, 60_000);
 
-test("8 approval: AUTH_REQUIRED while the owner has not confirmed, COMPLETED after approve", async () => {
+test("8 inbound permission denial ends the underlying task without executing the write", async () => {
   const f = await fixture();
   const client = await f.clientFor("vlu_token-a");
-  const seen: string[] = [];
-  let approved = false;
   let id = "";
   for await (const ev of client.sendMessageStream(f.request(f.message("MARK-8 write something")))) {
-    seen.push(kindOf(ev));
     if (ev.payload?.$case === "task") id = ev.payload.value.id;
-    if (!approved && kindOf(ev) === "status:TASK_STATE_AUTH_REQUIRED") {
-      approved = true;
-      expect(ev.payload?.$case === "statusUpdate" ? textOf(ev.payload.value.status?.message) : "").toBe("等待所有者在 Console 中确认");
-      const requestId = f.inbound.get(id)!.requestId!;
-      const waiting = await f.until(requestId, v => v.status === "waiting_for_approval" && v.approvals.length === 1);
-      expect(f.driverCalls).toHaveLength(0);
-      await f.service.decideApproval(USER, requestId, waiting.approvals[0]!.approvalId, waiting.approvals[0]!.revision, "approve");
-    }
+    expect(kindOf(ev)).not.toBe("status:TASK_STATE_AUTH_REQUIRED");
   }
-  expect(approved).toBe(true);
-  expect(seen.at(-1)).toBe("status:TASK_STATE_COMPLETED");
-  expect(seen.indexOf("status:TASK_STATE_AUTH_REQUIRED")).toBeLessThan(seen.indexOf("status:TASK_STATE_COMPLETED"));
-  expect(f.driverCalls).toHaveLength(1);
+  const requestId = f.inbound.get(id)!.requestId!;
+  const view = await f.until(requestId, v => v.status === "cancelled" || v.status === "failed");
+  expect(view.approvals.some(a => a.state === "pending")).toBe(false);
+  expect(f.driverCalls).toHaveLength(0);
 }, 60_000);
 
 test("9 SubscribeToTask on a running task: the snapshot first, then the later events", async () => {
@@ -743,33 +733,17 @@ test("27 the same first messageId sent concurrently: one task, one personal task
   expect((await f.service.tasks(USER, 50)).length).toBe(1);
 }, 60_000);
 
-test("28 an approval parked task announces what is pending: owner notice + approval data on the AUTH_REQUIRED status", async () => {
+test("28 inbound permission denial reports a safe reason to the caller without notifying the owner", async () => {
   const f = await fixture();
   const client = await f.clientFor("vlu_token-a");
-  let approved = false;
-  let authStatus: StreamResponse | undefined;
-  let id = "";
+  let last: StreamResponse | undefined;
   for await (const ev of client.sendMessageStream(f.request(f.message("MARK-8 write something")))) {
-    if (ev.payload?.$case === "task") id = ev.payload.value.id;
-    if (!approved && kindOf(ev) === "status:TASK_STATE_AUTH_REQUIRED") {
-      approved = true;
-      authStatus = ev;
-      const requestId = f.inbound.get(id)!.requestId!;
-      const waiting = await f.until(requestId, v => v.status === "waiting_for_approval" && v.approvals.some(a => a.state === "pending"));
-      const decision = waiting.approvals.find(a => a.state === "pending")!;
-      await f.service.decideApproval(USER, requestId, decision.approvalId, decision.revision, "approve");
-    }
+    last = ev;
+    expect(f.approvalNotices).toHaveLength(0);
   }
-  expect(approved).toBe(true);
-  expect(f.approvalNotices.length).toBe(1);
-  expect(f.approvalNotices[0]).toMatchObject({ ownerAccountId: USER, taskId: id });
-  expect(f.approvalNotices[0]!.approvals.length).toBeGreaterThanOrEqual(1);
-  const status = authStatus?.payload?.$case === "statusUpdate" ? authStatus.payload.value.status : undefined;
-  const data = (status?.message?.parts ?? []).find(p => p.content?.$case === "data")?.content;
-  expect(data?.$case).toBe("data");
-  const payload = data?.$case === "data" ? data.value as { kind?: string; approvals?: unknown[] } : {};
-  expect(payload.kind).toBe("approval_required");
-  expect(Array.isArray(payload.approvals)).toBe(true);
-  expect((payload.approvals as unknown[]).length).toBeGreaterThanOrEqual(1);
-  expect(JSON.stringify(payload)).not.toContain("code");
+  const status = last?.payload?.$case === "statusUpdate" ? last.payload.value.status : undefined;
+  expect(status?.state).toBe(TaskState.TASK_STATE_FAILED);
+  expect(textOf(status?.message)).toContain("权限不足");
+  const data = status?.message?.parts.find(p => p.content?.$case === "data")?.content;
+  expect(data?.$case === "data" && data.value).toEqual({ reason: "permission_denied" });
 }, 60_000);
