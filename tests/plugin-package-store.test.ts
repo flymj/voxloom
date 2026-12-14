@@ -4,7 +4,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, 
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { stagePluginPackage, verifyPluginPackage, verifyPluginPackageSync } from "../src/plugins/package-store.ts";
+import { stageEmbeddedPluginPackageSync, stagePluginPackage, verifyPluginPackage, verifyPluginPackageSync } from "../src/plugins/package-store.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
 
 const roots: string[] = [];
@@ -165,4 +165,42 @@ test("reserves private inventory and refuses corrupt existing versions", async (
   chmodSync(stored.root, 0o755); rmSync(join(stored.root, ".voxloom-package.json")); chmodSync(stored.root, 0o555);
   await expect(stagePluginPackage(source, join(root, "packages"))).rejects.toThrow();
   expect(existsSync(join(stored.root, ".voxloom-package.json"))).toBe(false);
+});
+
+test("publishes version containers as read-only 0o555 after rename for both async and embedded staging", async () => {
+  const root = temporary();
+  const asyncPackages = join(root, "async-packages");
+  const stored = await stagePluginPackage(writePluginPackage(root, { id: "example" }), asyncPackages);
+  const asyncVersionDir = join(realpathSync(asyncPackages), "example", "1.0.0");
+  expect(statSync(asyncVersionDir).mode & 0o777).toBe(0o555);
+  expect(statSync(stored.root).mode & 0o777).toBe(0o555);
+
+  const syncPackages = join(root, "sync-packages");
+  const asset = {
+    files: {
+      "plugin.json": {
+        text: JSON.stringify({
+          id: "embedded-example",
+          version: "0.2.2",
+          hostApiVersion: 1,
+          display: { name: "Embedded", description: "Embedded fixture", icon: "package" },
+          configFields: [],
+          auth: null,
+          capabilities: [],
+          skills: [{ name: "guide", description: "Guide", entry: "skills/guide/SKILL.md", resources: [] }],
+          scripts: [],
+          commands: [],
+          dependencies: [],
+          credentialFormat: "v1",
+        }),
+        executable: false,
+      },
+      "skills/guide/SKILL.md": { text: "---\nname: guide\ndescription: Guide\n---\nGuide\n", executable: false },
+    },
+  };
+  const embedded = stageEmbeddedPluginPackageSync(asset, syncPackages);
+  const syncVersionDir = join(realpathSync(syncPackages), "embedded-example", "0.2.2");
+  expect(statSync(syncVersionDir).mode & 0o777).toBe(0o555);
+  expect(statSync(embedded.root).mode & 0o777).toBe(0o555);
+  expect(stageEmbeddedPluginPackageSync(asset, syncPackages)).toEqual(embedded);
 });

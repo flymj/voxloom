@@ -122,10 +122,20 @@ export async function preparePluginResources(input: {root:string;preparationId:s
       for(const [path,bytes] of files) { const full=join(staging,path);mkdirSync(dirname(full),{recursive:true,mode:0o700});writeFileSync(full,bytes,{flag:"wx",mode:0o444});chmodSync(full,0o444); }
       // Empty selections still expose one usable discovery container.
       for(const path of emptyDirectories) mkdirSync(join(staging,path),{recursive:true,mode:0o700});
-      const freeze=(dir:string):void=>{for(const e of readdirSync(dir,{withFileTypes:true})) if(e.isDirectory()) freeze(join(dir,e.name));chmodSync(dir,0o555);};freeze(staging);
+      const freeze=(dir:string):void=>{for(const e of readdirSync(dir,{withFileTypes:true})) if(e.isDirectory()) freeze(join(dir,e.name));chmodSync(dir,0o555);};
+      for(const e of readdirSync(staging,{withFileTypes:true})) if(e.isDirectory()) freeze(join(staging,e.name));
       preflightPluginSkillScope(join(staging,"skills"),input.selectedRoots??[],projection.skillIds);
-      renameSync(staging,destination);
-    } catch(error) { const thaw=(dir:string):void=>{chmodSync(dir,0o700);for(const e of readdirSync(dir,{withFileTypes:true})) if(e.isDirectory()&&!e.isSymbolicLink()) thaw(join(dir,e.name));};thaw(staging);rmSync(staging,{recursive:true,force:true});throw error; }
+      // Freeze the top-level directory only after rename: macOS <= 26.3 rejects renaming a 0o555 directory with EACCES.
+      let published=false;
+      try { renameSync(staging,destination); published=true; }
+      catch(error) { if(!existsSync(destination)) throw error; }
+      if(published) chmodSync(destination,0o555);
+    } finally {
+      if(existsSync(staging)) {
+        const thaw=(dir:string):void=>{chmodSync(dir,0o700);for(const e of readdirSync(dir,{withFileTypes:true})) if(e.isDirectory()&&!e.isSymbolicLink()) thaw(join(dir,e.name));};
+        thaw(staging);rmSync(staging,{recursive:true,force:true});
+      }
+    }
   }
   verifyTree(destination,files,emptyDirectories);
   const projectionRoot=join(destination,"skills");

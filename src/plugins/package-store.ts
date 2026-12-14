@@ -185,7 +185,6 @@ export async function stagePluginPackage(sourceDir: string, packagesRoot: string
   try { await lstat(destination); destinationExists = true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if (destinationExists) return existing();
-  // Same-parent rename also works for read-only directories on macOS.
   const temporary = await mkdtemp(join(parent, ".stage-"));
   const temporaryRoot = join(temporary, digest);
   try {
@@ -200,8 +199,12 @@ export async function stagePluginPackage(sourceDir: string, packagesRoot: string
     for (const entry of [...content.entries].reverse()) if (entry.kind === "directory") await chmod(join(temporaryRoot, entry.path), 0o555);
     await loadPackage(temporaryRoot, digest);
     // Publish the entire version container so distinct digests cannot race into one version.
-    await chmod(temporary, 0o555);
-    try { await rename(temporary, destination); }
+    // Freeze the version container only after rename: macOS <= 26.3 rejects renaming a 0o555 directory with EACCES.
+    let published = false;
+    try {
+      await rename(temporary, destination);
+      published = true;
+    }
     catch (error) {
       // macOS reports EACCES when the concurrent winner's directory is read-only.
       if (!["EEXIST", "ENOTEMPTY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -209,6 +212,7 @@ export async function stagePluginPackage(sourceDir: string, packagesRoot: string
       catch { throw error; }
       return await existing();
     }
+    if (published) await chmod(destination, 0o555);
     return await existing();
   } finally {
     // Read-only staged directories need their owner write bit restored before cleanup.
@@ -269,14 +273,18 @@ export function stageEmbeddedPluginPackageSync(asset: EmbeddedPluginPackage, pac
         for (const path of [...directories].sort().reverse())
             chmodSync(join(root, path), 0o555);
         verifyPluginPackageSync({ ...pkg, root });
-        chmodSync(temporary, 0o555);
+        // Freeze the version container only after rename: macOS <= 26.3 rejects renaming a 0o555 directory with EACCES.
+        let published = false;
         try {
             renameSync(temporary, destination);
+            published = true;
         }
         catch (e) {
             if (!existsSync(destination))
                 throw e;
         }
+        if (published)
+            chmodSync(destination, 0o555);
         return existing();
     }
     finally {
