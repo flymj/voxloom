@@ -28,6 +28,16 @@ test('personal default is persistent but never overlaps a group or unknown chann
   expect(scope({installation:null})).not.toEqual(personal);
 });
 
+test('A2A workspaces persist per connection and conversation, separate from the owner', () => {
+  const shared = { provider: 'a2a' as const, connectionScope: 'a2a:one', conversationId: 'ctx', messageId: 'm1' };
+  const original = scope({ source: shared, installation: null });
+  expect(scope({ source: { ...shared, messageId: 'm2' }, installation: null })).toEqual(original);
+  for (const other of [{ ...shared, connectionScope: 'a2a:two' }, { ...shared, conversationId: 'other' },
+    { ...shared, provider: 'web' as const, connectionScope: 'web:account' }]) {
+    expect(scope({ source: other, installation: null })).not.toEqual(original);
+  }
+});
+
 test('Agent peer runs keep their own writable workspace apart from the foreground conversation', () => {
   const foreground = { provider: 'mcp' as const, connectionScope: 'mcp:desktop', conversationId: 'api:agent', messageId: 'person' };
   const peer = { provider: 'agent' as const, connectionScope: 'agent:lead', conversationId: 'lead', messageId: 'call-1' };

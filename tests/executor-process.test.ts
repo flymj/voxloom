@@ -840,7 +840,7 @@ test("foreground chat can dispatch while an Agent exchange is still running", as
   } finally { slow.hold = false; }
 }, 120_000);
 
-test("the same Agent runs concurrently across direct chat, multiple Flybots groups, and separate threads without workspace_busy", async () => {
+test("the same Agent runs concurrently across direct chat, Flybots groups, threads and A2A callers without workspace_busy", async () => {
   const { personalWorkspaceScope } = await import("../src/accounts/personal-tools/workspace-scope.ts");
   const slow = { hold: true };
   const f = await fixture({ script: [], slow });
@@ -856,10 +856,15 @@ test("the same Agent runs concurrently across direct chat, multiple Flybots grou
     const groupA = await dispatch({ provider: "mcp", connectionScope: "mcp:owner", conversationId: "api:group.GROUP_A.0123abcd", messageId: "m2", groupChat: { groupId: "GROUP_A", grantSeq: 1 } }, "2".repeat(64));
     const groupB = await dispatch({ provider: "mcp", connectionScope: "mcp:owner", conversationId: "api:group.GROUP_B.0123abcd", messageId: "m3", groupChat: { groupId: "GROUP_B", grantSeq: 1 } }, "3".repeat(64));
     const thread2 = await dispatch({ provider: "mcp", connectionScope: "mcp:owner", conversationId: "api:thread-2", messageId: "m4" }, "4".repeat(64));
-    await until(() => f.llm.log.requests >= 4);
+    const shared = { provider: "a2a" as const, connectionScope: "a2a:one", conversationId: "ctx", messageId: "m5" };
+    const callerA = await dispatch(shared, "5".repeat(64));
+    const callerB = await dispatch({ ...shared, connectionScope: "a2a:two" }, "6".repeat(64));
+    const otherChat = await dispatch({ ...shared, conversationId: "other" }, "7".repeat(64));
+    const runs = [direct, groupA, groupB, thread2, callerA, callerB, otherChat];
+    await until(() => f.llm.log.requests >= runs.length);
     slow.hold = false;
-    const finals = await Promise.all([direct, groupA, groupB, thread2].map(run => finalOf(f, run.runRef)));
-    expect(finals.map(item => item.status)).toEqual(["completed", "completed", "completed", "completed"]);
+    const finals = await Promise.all(runs.map(run => finalOf(f, run.runRef)));
+    expect(finals.map(item => item.status)).toEqual(runs.map(() => "completed"));
   } finally { slow.hold = false; }
 }, 120_000);
 
@@ -948,7 +953,7 @@ test("a run the executor rejects (model not in its catalog) is closed by run.awa
   const failure = await f.server.dispatchRun({ input: f.input({ modelId: "fixture:added-later", requestedCapabilities: ["read", "write"] }), personal: f.personal(), workspace, trace: batch => steps.push(...batch) })
     .then(() => null, error => error);
   expect(failure).toMatchObject({ code: "executor_run_failed" });
-  expect(steps.some(step => step.kind === "executor.run.rejected")).toBe(true);
+  expect(steps.find(step => step.kind === "executor.run.rejected")?.detail).toEqual({ error: "model_not_authorized" });
   const handle = dispatchCleanupOf(failure);
   expect(handle).not.toBeNull();
   // The link still counts the rejected run: it is held for its owner to prove closure and release it.
