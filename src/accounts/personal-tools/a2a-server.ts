@@ -7,7 +7,7 @@
  *  - a TaskStore over the control-store table a2a_inbound_tasks, keyed by the key id, so one client can never read,
  *    list, subscribe to or cancel another client's task;
  *  - an AgentExecutor that admits a personal task and projects its run-event log onto the SDK event bus. Only committed
- *    bodies leave (body.start/delta/reset never do), questions become INPUT_REQUIRED, approvals become AUTH_REQUIRED.
+ *    bodies leave (body.start/delta/reset never do), questions become INPUT_REQUIRED, missing permissions end the task.
  * Wire errors are the SDK's fixed ones; tokens, request ids and user ids never appear in a message.
  */
 import { createAnswerCollector } from "./delivery-port.ts";
@@ -88,7 +88,7 @@ const PROJECTION_RETENTION_MS = 31 * 86_400_000;
 const HISTORY_CAP = 100;
 const TERMINAL = new Set<TaskState>([TaskState.TASK_STATE_COMPLETED, TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED, TaskState.TASK_STATE_REJECTED]);
 const TEXT = {
-  approval: "等待所有者在 Console 中确认",
+  permissionDenied: "权限不足，共享 Agent 无法执行此操作。请改用已授权的操作。",
   notAccepting: "任务当前不接受新输入",
   textOnly: "仅支持文本与结构化数据（JSON）输入",
   invalidInput: "输入无效或过长",
@@ -295,7 +295,6 @@ interface FollowContext {
   /** A resumed loop: a request that is "unknown" to the service after a restart will not come back, so it ends the task. */
   adopted?: boolean;
   /** This process already told the owner what this parked task is waiting for. */
-  approvalNotified?: boolean;
 }
 interface Follower { done: Promise<void>; kick: () => void }
 type Outcome = "terminal" | "parked" | null;
@@ -674,7 +673,6 @@ export class A2aInboundServer {
 
   get service(): PersonalToolsService { return this.#options.service; }
   get store(): A2aInboundStore { return this.#options.store; }
-  notifyApprovalNeeded(notice: A2aApprovalNotice): void { try { this.#options.onApprovalNeeded?.(notice); } catch { /* an observer must not break the wire */ } }
   notifyTaskSettled(taskId: string): void {
     try {
       if (this.#settledNotified.has(taskId)) return;
@@ -1034,8 +1032,8 @@ class Projector implements AgentExecutor {
           await this.#syncTraceMonologue(c, traceState);
           this.#revisions(c);
           const view = await this.server.service.task(c.userId, c.requestId);
+          const outcome = await this.#fromView(c, view, committed, grace);
           failures = 0;
-          const outcome = this.#fromView(c, view, committed, grace);
           if (outcome === "terminal") { await c.sink.flush(); store.setProjection(c.taskId, after, true); this.server.notifyTaskSettled(c.taskId); return; }
           if (outcome === "grace") { grace += 1; wait = 100; }
         } catch {
@@ -1105,7 +1103,7 @@ class Projector implements AgentExecutor {
     switch (event.kind) {
       case "status":
         if (event.code === "running") this.#state(c, TaskState.TASK_STATE_WORKING);
-        else if (event.code === "waiting_approval" || event.code === "waiting_account") this.#approval(c);
+        // Only the live view can confirm a permission hold is still pending during replay.
         return null;
       case "stage":
         // Do not spam external A2A clients with raw tool_batch/tool_batch_done stage chatter;
@@ -1143,12 +1141,14 @@ class Projector implements AgentExecutor {
   }
 
   /** The live task view is the backstop for states the log may not carry (approvals) and for a terminal whose event is late. */
-  #fromView(c: FollowContext, view: PersonalTaskView, committed: Set<string>, grace: number): Outcome | "grace" {
+  async #fromView(c: FollowContext, view: PersonalTaskView, committed: Set<string>, grace: number): Promise<Outcome | "grace"> {
     switch (view.status) {
       case "waiting_for_approval":
       case "waiting_for_account":
-        this.#approval(c, view);
-        return null;
+        await this.server.service.cancelTask(c.userId, c.requestId);
+        this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED,
+          agentMessage(c.taskId, c.contextId, [textPart(TEXT.permissionDenied), dataPart({ reason: "permission_denied" })]));
+        return "terminal";
       case "running":
         if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED || c.lastState === TaskState.TASK_STATE_INPUT_REQUIRED) this.#state(c, TaskState.TASK_STATE_WORKING); // answered in the Console: no A2A request saw the reply
         return null;
@@ -1172,38 +1172,6 @@ class Projector implements AgentExecutor {
     // SUBMITTED never follows WORKING; INPUT_REQUIRED is reported only by the question event.
     c.lastState = state;
     this.#status(c.sink, c.taskId, c.contextId, state, text === undefined ? undefined : agentMessage(c.taskId, c.contextId, [textPart(text)]));
-  }
-
-  /**
-   * AUTH_REQUIRED with the pending decisions attached (never the owner's confirmation codes), and the owner told
-   * once per parked task. Without the payload the peer cannot show what it is waiting for and the task looks stuck.
-   */
-  #approval(c: FollowContext, known?: PersonalTaskView): void {
-    let view = known;
-    if (view === undefined) {
-      void this.server.service.task(c.userId, c.requestId)
-        .then(v => { this.#approval(c, v); })
-        .catch(() => { this.#approval(c, { approvals: [] } as unknown as PersonalTaskView); });
-      return;
-    }
-    const pending: A2aApprovalNotice["approvals"] = [
-      ...(view.approvals ?? []).filter(a => a.state === "pending").map(a => ({
-        kind: "personal_action" as const, tool: a.actionId, serverId: a.provider, level: "write" as const,
-        argsSummary: `${a.targetSummary} ${a.effectSummary}`.trim(),
-      })),
-      ...(view.mcpApprovals ?? []).filter(a => a.state === "pending").map(a => ({
-        kind: "mcp_tool" as const, tool: a.tool, serverId: a.serverId, level: a.level, argsSummary: a.argsSummary,
-        ...(a.reason === undefined ? {} : { reason: a.reason }),
-      })),
-    ];
-    if (c.approvalNotified !== true && pending.length > 0) {
-      c.approvalNotified = true;
-      this.server.notifyApprovalNeeded({ taskId: c.taskId, ownerAccountId: c.userId, approvals: pending });
-    }
-    if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED) return;
-    c.lastState = TaskState.TASK_STATE_AUTH_REQUIRED;
-    this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_AUTH_REQUIRED,
-      agentMessage(c.taskId, c.contextId, [textPart(TEXT.approval), dataPart({ kind: "approval_required", approvals: pending })]));
   }
 
   #artifact(c: FollowContext, outputId: string, text: string, committed: Set<string>): void {
