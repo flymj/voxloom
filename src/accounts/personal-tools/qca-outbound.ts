@@ -25,13 +25,16 @@ export interface QcaOutboundOptions {
 type DeliveryOperation = "start" | "reply" | "cancel";
 type AvailableTarget = QcaBridgeTarget & { name: string; description: string; online: boolean };
 export interface QcaPendingReview {
+  callerAgentId: string;
   deliveryId: string; callId: string; target: QcaBridgeTarget; operation: "start" | "reply"; message: string; digest: string;
 }
 export interface QcaDelivery {
+  callerAgentId?: string;
   deliveryId: string; leaseId: string; leaseExpiresAt: number; callId: string; target: QcaBridgeTarget; operation: DeliveryOperation;
   message: string | null; sessionId: string | null; lastEventId: string | null; questionEventId: string | null;
 }
 export interface QcaDeliveryReport {
+  uploadId?: string;
   deliveryId: string; leaseId: string; eventId: string; sessionId?: string;
   state: "session_opened" | "running" | "input_required" | "completed" | "failed" | "cancelled" | "unknown";
   text?: string;
@@ -303,7 +306,7 @@ export class QcaOutboundAdapter implements RemoteAgentCalls {
         const leaseExpiresAt = Math.min(row.expires_at || Infinity, now + LEASE_MS);
         this.#db.query("UPDATE qca_outbound_deliveries SET lease_id=?,lease_expires_at=? WHERE delivery_id=?")
           .run(leaseId, leaseExpiresAt, row.delivery_id);
-        return { deliveryId: row.delivery_id, leaseId, leaseExpiresAt, callId: call.callId, target: publicTarget(target), operation: row.operation,
+        return { deliveryId: row.delivery_id, leaseId, leaseExpiresAt, callId: call.callId, callerAgentId: call.callerAgentId, target: publicTarget(target), operation: row.operation,
           message: row.acknowledged === 1 ? null : row.message, sessionId: binding.session_id, lastEventId: binding.last_event_id, questionEventId: binding.question_event_id };
       }
       return null;
@@ -336,7 +339,7 @@ export class QcaOutboundAdapter implements RemoteAgentCalls {
   }
 
   /** Commit the receipt and collaboration projection atomically. Exact duplicate events are successful replays. */
-  report(principal: QcaBridgePrincipal, input: QcaDeliveryReport): void {
+  report(principal: QcaBridgePrincipal, input: QcaDeliveryReport, publish?: (call: AgentCallRecord, uploadId: string) => string): void {
     this.#validateReport(input);
     const changed = this.#db.transaction(() => {
       const now = this.#now();
@@ -347,7 +350,7 @@ export class QcaOutboundAdapter implements RemoteAgentCalls {
       if (!this.#active(binding, target) || binding.owner_account_id !== principal.accountId || binding.key_id !== principal.keyId) {
         throw new QcaOutboundError("not_found");
       }
-      const digest = sha256([input.sessionId ?? null, input.state, input.text ?? null]);
+      const digest = sha256([input.sessionId ?? null, input.state, input.text ?? null, ...(input.uploadId ? [input.uploadId] : [])]);
       const existing = this.#db.query<{ delivery_id: string; digest: string }, [string, string]>(
         "SELECT delivery_id,digest FROM qca_outbound_receipts WHERE call_id=? AND event_id=?").get(row.call_id, input.eventId);
       if (existing !== null) {
@@ -362,7 +365,13 @@ export class QcaOutboundAdapter implements RemoteAgentCalls {
         if (input.state === "session_opened" && (row.operation !== "start" || row.acknowledged === 1)) throw new QcaOutboundError("conflict");
         if (isTerminalCallState(call.state) || (call.deadlineAt !== null && call.deadlineAt <= now)
           || this.#deliveryApproval(call, target, row) !== "allow") throw new QcaOutboundError("not_found");
-        this.#applyReport(call, binding, input, now);
+        const management = target.agent_id === `qca_workspace_${target.region}`;
+        if (!management && input.state === "completed" && !input.sessionId) throw new QcaOutboundError("invalid_input");
+        if (input.uploadId !== undefined) {
+          if (!management || !publish || input.state !== "completed") throw new QcaOutboundError("invalid_input");
+          const revisionId = publish(call, input.uploadId);
+          this.#applyReport(call, binding, { ...input, text: JSON.stringify({ revision_id: revisionId, read: "agent_artifacts.read" }) }, now);
+        } else this.#applyReport(call, binding, input, now);
       }
       if (input.state === "running" || input.state === "session_opened") {
         this.#db.query("UPDATE qca_outbound_deliveries SET acknowledged=?,lease_expires_at=? WHERE delivery_id=?")
@@ -406,7 +415,7 @@ export class QcaOutboundAdapter implements RemoteAgentCalls {
       || (call.deadlineAt !== null && call.deadlineAt <= this.#now())) return null;
     const target = this.#target(binding.owner_account_id, binding.agent_id);
     if (!this.#active(binding, target) || this.#check(call, target, operation, message) !== "pending") return null;
-    return { deliveryId: row.delivery_id, callId: row.call_id, target: publicTarget(target), operation, message, digest: this.#digest(row, target) };
+    return { deliveryId: row.delivery_id, callId: row.call_id, callerAgentId: call.callerAgentId, target: publicTarget(target), operation, message, digest: this.#digest(row, target) };
   }
 
   #digest(row: DeliveryRow, target: TargetRow): string {
@@ -462,7 +471,7 @@ export class QcaOutboundAdapter implements RemoteAgentCalls {
 
   #validateReport(input: QcaDeliveryReport): void {
     const { state, text, sessionId } = input;
-    const needsSession = state === "session_opened" || state === "running" || state === "input_required" || state === "completed";
+    const needsSession = state === "session_opened" || state === "running" || state === "input_required";
     if (!token(input.deliveryId) || !token(input.leaseId) || !token(input.eventId)
       || !["session_opened", "running", "input_required", "completed", "failed", "cancelled", "unknown"].includes(state)
       || (sessionId !== undefined && (typeof sessionId !== "string" || !SESSION.test(sessionId))) || (needsSession && sessionId === undefined)

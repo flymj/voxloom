@@ -29,7 +29,7 @@ test("card -> meta() and agents(); the neutral meta says A2A and checkCompatible
   const { f, backend } = await real();
   const meta = await backend.meta();
   expect(meta).toMatchObject({ backend: "a2a", product: "Assistant", api: { a2a: { protocolVersion: "1.0" } },
-    capabilities: { tokenStreaming: false, approvals: false, context: false, files: false, conversations: false, bundles: false, events: "sse" } });
+    capabilities: { tokenStreaming: false, approvals: false, context: false, files: true, runArtifacts: true, conversations: false, bundles: false, events: "sse" } });
   expect(meta.api.agent).toBeUndefined();
   expect(checkCompatible(meta)).toMatchObject({ ok: false });
   expect(supportsConversations(meta)).toBe(false);
@@ -100,12 +100,12 @@ test("cancel ends a running task as cancelled", async () => {
   f.hold.clear();
 });
 
-test("approve, conversations(), files and bundles are `unsupported` (client-side code, status 0)", async () => {
+test("approve, conversations(), unresolved handles and bundles are `unsupported` (client-side code, status 0)", async () => {
   const { backend, ref } = await real();
   expect(CLIENT_ERROR_CODES).toContain("unsupported");
   expect(await rejects(backend.approve("t", "a", { expectedRevision: 1, decision: "approve" }))).toMatchObject({ code: "unsupported", status: 0 });
   expect(await rejects(backend.conversations())).toMatchObject({ code: "unsupported" });
-  expect(await rejects(backend.startRun({ agent: ref, input: "MARK-1 x", files: [{ name: "a.txt", mediaType: "text/plain", contentBase64: "YQ==" }] }))).toMatchObject({ code: "unsupported" });
+  expect(await rejects(backend.startRun({ agent: ref, input: "MARK-1 x", fileRefs: [{ uploadId: "unknown" }] }))).toMatchObject({ code: "unsupported" });
   expect(backend.exportBundle).toBeUndefined();
   expect(backend.previewBundle).toBeUndefined();
   expect(backend.importBundle).toBeUndefined();
@@ -131,8 +131,8 @@ test("context items are rendered into the task input exactly as the server rende
   await handle.text();
   const expected = serverRender("MARK-9 summarise", context);
   expect(renderRunInput("MARK-9 summarise", context)).toBe(expected);
-  // the scripted model saw it (its latest request embeds the objective inside JSON, escaped twice, trimmed by the server)
-  expect(f.seenInput["MARK-9"]).toContain(JSON.stringify(JSON.stringify(expected.trim()).slice(1, -1)).slice(1, -1));
+  // The fixture serializes request.messages once.
+  expect(f.seenInput["MARK-9"]).toContain(JSON.stringify(expected.trim()).slice(1, -1));
   expect(handle.run.input).toBe("MARK-9 summarise");
 });
 

@@ -1264,7 +1264,7 @@ export class AgentApiHttp {
       : action === "claim" || action === "review" ? []
       : action === "approve" || action === "deny" ? ["deliveryId", "digest"]
       : action === "renew" ? ["deliveryId", "leaseId"]
-      : action === "report" ? ["deliveryId", "leaseId", "eventId", "sessionId", "state", "text"]
+      : action === "report" ? ["deliveryId", "leaseId", "eventId", "sessionId", "state", "text", "uploadId"]
       : null;
     if (allowed === null) throw new AgentApiError("not_found", "Unknown Qoder delivery operation.");
     const body = await this.body(request, allowed);
@@ -1301,6 +1301,14 @@ export class AgentApiHttp {
             state, deliveryId: field("deliveryId"), leaseId: field("leaseId"), eventId: field("eventId"),
             ...(body.sessionId === undefined ? {} : { sessionId: field("sessionId") }),
             ...(body.text === undefined ? {} : { text: field("text", 80_000) }),
+            ...(body.uploadId === undefined ? {} : { uploadId: field("uploadId", 128) }),
+          }, (call, uploadId) => {
+            const artifacts = this.options.service.artifactStore();
+            const file = this.options.uploads?.read(accountId, uploadId);
+            if (!artifacts || !file || call.userId !== accountId) throw new QcaOutboundError("not_found");
+            return artifacts.publish({ userId: accountId, producerRequestId: call.parentRequestId, callId: call.callId,
+              kind: "file", name: file.meta.name, mediaType: file.meta.mediaType,
+              content: { bytes: file.bytes, sha256: createHash("sha256").update(file.bytes).digest("hex") }, now: Date.now() }).revisionId;
           });
           return json({});
         }

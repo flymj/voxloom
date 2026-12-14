@@ -51,6 +51,34 @@ const toolCall = (name: string, args: Record<string, unknown>, id: string, progr
   ];
 };
 
+test("SDK exchanges attachments and recovers cached history without downloading again", async () => {
+  const { createA2aBackend } = await import("../sdk/agent-client/src/a2a.ts");
+  const f = await fixture();
+  const store = new Map<string, Uint8Array>();
+  const options = { agentUrl: f.rpcUrl, token: Object.keys(f.tokens)[0]!, artifactCache: {
+    async get(run: string, id: string) { return store.get(`${run}:${id}`) ?? null; },
+    async put(run: string, id: string, data: Uint8Array) { store.set(`${run}:${id}`, data); },
+  } };
+  const backend = createA2aBackend(options);
+  const conversation = crypto.randomUUID();
+  const run = await backend.startRun({ agent: { ownerAccountId: USER, agentId: f.agent.agentId }, conversation, input: "MARK-9 publish things", files: [
+    { name: "image.png", mediaType: "image/png", contentBase64: "iVBORw0KGgo=" },
+    { name: "memo.txt", mediaType: "text/plain", contentBase64: "YQ==" },
+  ] });
+  for await (const _ of backend.events(run.taskId)) { /* consume to completion */ }
+  const result = await backend.getRun(run.taskId);
+  expect(result.artifacts?.map(a => a.name)).toEqual(["image.png", "memo.txt", "evidence.bin"]);
+  let downloads = 0;
+  const reopened = createA2aBackend({ ...options, fetch: (async (url, init) => {
+    if (String(url).includes('/a2a/artifacts/')) { downloads++; return new Response(null, {status:410}); }
+    return fetch(url, init);
+  }) as typeof fetch });
+  const history = await reopened.conversationRuns(conversation);
+  const file = history.runs[0]!.run.artifacts!.at(-1)!;
+  expect(Buffer.from((await reopened.getRunArtifactContent!(run.taskId, file.revisionId)).bytes)).toEqual(FILE_BYTES);
+  expect(downloads).toBe(0);
+});
+
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-a2a-inbound-")));
   cleanups.push(() => removeAccountTestRoot(root));
