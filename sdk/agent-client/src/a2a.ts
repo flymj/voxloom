@@ -1,13 +1,14 @@
 import { renderRunInput } from "./context-render.ts";
 import { AgentApiError } from "./errors.ts";
 import { approvalsOfParts, createProjector, errorFromRpc, errorFromStatus, isRecord, runStatusOf, stateName, textOfParts } from "./a2a-wire.ts";
-import type { A2aTask } from "./a2a-wire.ts";
+import { a2aFiles, fileParts, type A2aArtifactCache } from "./a2a-files.ts";
+import type { A2aPart, A2aTask } from "./a2a-wire.ts";
 import { readSse } from "./sse.ts";
 import type { AgentBackend, AgentInfo, ConversationHistory, EventsOptions, LoggedRunEvent, Meta, PublicAgentProfile, RunEvent, RunView, StartRunInput } from "./types.ts";
 import { abortError, sleep } from "./util.ts";
 
 // An A2A peer (JSON-RPC over HTTP + SSE, protocol 1.0) as an AgentBackend, at A2A's capability level: committed bodies
-// only (no token deltas), questions through INPUT_REQUIRED, approvals shown but decided by the peer's owner (never here), no files or bundles. The entry is `@voxloom/agent-client/a2a`.
+// only (no token deltas), questions through INPUT_REQUIRED, approvals shown but decided by the peer's owner (never here), inline file inputs and cached file artifacts, no bundles. The entry is `@voxloom/agent-client/a2a`.
 
 export { renderRunInput } from "./context-render.ts";
 
@@ -17,6 +18,7 @@ export interface A2aBackendOptions {
   /** Sent as `Authorization: Bearer` to `agentUrl`'s origin only, never anywhere else. */
   token?: string;
   fetch?: typeof fetch;
+  artifactCache?: A2aArtifactCache;
   /** An already fetched Agent Card (skips the card request). */
   card?: unknown;
   /** Refreshes discovery metadata for an already connected peer without resetting conversation state. */
@@ -58,6 +60,7 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
   const pollMs = options.pollIntervalMs ?? 1_000;
   const delayFor = options.retryDelayMs ?? defaultDelay;
   const origin = new URL(agentUrl).origin;
+  const files = a2aFiles(origin, doFetch, options.artifactCache);
   const bearer: Record<string, string> = options.token === undefined ? {} : { authorization: `Bearer ${options.token}` };
 
   let cardPromise: Promise<Record<string, unknown>> | null = options.card === undefined ? null : Promise.resolve(isRecord(options.card) ? options.card : {});
@@ -198,6 +201,7 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
         }))
       : [];
     return {
+      ...await files.collect(task),
       taskId: task.id, status: runStatusOf(state), revision: note.revision,
       title: note.input.slice(0, 80), input: note.input,
       agent: { ref: info.ref, ownerAccountId: info.ownerAccountId, agentId: info.agentId, revision: info.revision },
@@ -227,11 +231,15 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
   async function send(message: Record<string, unknown>, input: string, conversation: string | null): Promise<RunView> {
     const result = await once("SendMessage", { message, configuration: { returnImmediately: true } });
     const task = taskIn(result);
-    if (task !== null) return await view(task, { input, conversation, createdAt: Date.now() });
+    if (task !== null) {
+      if ((message.parts as A2aPart[]).length > 1) await files.collect({ id: task.id }, message.parts as A2aPart[]);
+      return await view(task, { input, conversation, createdAt: Date.now() });
+    }
     if (isRecord(result) && isRecord(result.message)) {
       // The peer answered without creating a task: keep the reply so getRun/events work for it.
       const reply = directReply(String(message.messageId), textOfParts((result.message as { parts?: never }).parts), await agentInfo());
       reply.view.input = input; reply.view.title = input.slice(0, 80);
+      Object.assign(reply.view, await files.collect({ id: reply.view.taskId, artifacts: [result.message] }, message.parts as A2aPart[]));
       direct.set(reply.view.taskId, reply);
       return reply.view;
     }
@@ -258,6 +266,9 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
         if (streaming) {
           try {
             for await (const result of call("SubscribeToTask", { id }, signal, true)) {
+              if (isRecord(result) && isRecord(result.artifactUpdate) && isRecord(result.artifactUpdate.artifact)) {
+                await files.collect({ id, artifacts: [result.artifactUpdate.artifact] });
+              }
               const list = projector.frame(result);
               if (list.length > 0) progressed = true;
               yield* out(list);
@@ -268,7 +279,9 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
             if (!(error instanceof AgentApiError && error.code === "unsupported")) throw error;
           }
         }
-        const list = projector.task(needTask(await once("GetTask", { id }, signal)));
+        const snapshot = needTask(await once("GetTask", { id }, signal));
+        await files.collect(snapshot);
+        const list = projector.task(snapshot);
         if (list.length > 0) progressed = true;
         yield* out(list);
         if (projector.done) return;
@@ -294,7 +307,7 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
         backend: "a2a", product: typeof card.name === "string" ? card.name : "a2a-agent", version: typeof card.version === "string" ? card.version : "",
         api: { a2a: { protocolVersion: version } },
         capabilities: {
-          runs: true, events: streamingOf(card) ? "sse" : "poll", tokenStreaming: false, context: false, files: false, approvals: false,
+          runs: true, events: streamingOf(card) ? "sse" : "poll", tokenStreaming: false, context: false, files: true, runArtifacts: true, approvals: false,
           // No shared Agent session: a conversation id only groups tasks (A2A contextId); see conversationRuns.
           conversations: false, taskGrouping: true, bundles: false,
         },
@@ -302,15 +315,16 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
     },
     agents: async () => [await agentInfo()],
     async startRun(input: StartRunInput): Promise<RunView> {
-      if (input.files !== undefined && input.files.length > 0) throw unsupported("Sending files");
+      if (input.fileRefs?.length) throw unsupported("Unresolved file handles");
       await loadCard();
       const text = renderRunInput(input.input, input.context ?? []);
       const message = {
-        messageId: input.idempotencyKey ?? crypto.randomUUID(), role: "ROLE_USER", parts: [{ text }],
+        messageId: input.idempotencyKey ?? crypto.randomUUID(), role: "ROLE_USER", parts: [{ text }, ...fileParts(input.files)],
         ...(input.conversation === undefined ? {} : { contextId: input.conversation }),
       };
       return await send(message, input.input, input.conversation ?? null);
     },
+    getRunArtifactContent: files.content,
     async getRun(id: string): Promise<RunView> {
       const reply = direct.get(id);
       if (reply !== undefined) return reply.view;

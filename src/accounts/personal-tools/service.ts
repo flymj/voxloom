@@ -2705,6 +2705,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The QCA Agent (a Qoder Cloud Agent the account's desktop connected) `ref`, when `userId` owns it and it is registered here; `online` is the desktop's heartbeat. */
   qcaGroupTarget(userId: string, ref: { ownerAccountId: string; agentId: string }): { name: string; online: boolean } | null {
     if (ref.ownerAccountId !== userId) return null;
+    if (ref.agentId.startsWith("qca_workspace_")) return null;
     const target = this.#qcaOutbound?.availableTargets(userId).find(item => item.agentId === ref.agentId);
     return target === undefined ? null : { name: target.name, online: target.online };
   }
@@ -2719,7 +2720,7 @@ export class PersonalToolsService implements PersonalHttpService {
     // After a restart the turn's call is already there: it is read, never re-sent, and an offline desktop does not matter for an answer already in.
     const prior = collaboration.listByParent(userId, `${GROUP_TURN_PARENT_PREFIX}${input.groupId}`).find(call => call.parentToolCallId === String(input.grantSeq));
     if (prior !== undefined && (prior.state !== "submitted" || bridge?.owns(prior.callId) === true)) return { callId: prior.callId };
-    const target = bridge?.availableTargets(userId).find(item => item.agentId === input.agent.agentId && input.agent.ownerAccountId === userId);
+    const target = bridge?.availableTargets(userId).find(item => !item.agentId.startsWith("qca_workspace_") && item.agentId === input.agent.agentId && input.agent.ownerAccountId === userId);
     if (bridge === null || target === undefined) fail("NOT_FOUND");
     if (!target.online) fail("UNAVAILABLE");
     const now = Date.now();
@@ -2748,7 +2749,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   #authorizeQcaDelivery(call: Parameters<QcaOutboundOptions["authorize"]>[0]["call"]): "pending" | "deny" {
     // A group chat turn of the owner's own QCA Agent: the owner's one authorization of QCA collaboration covers it (the desktop reviews it like any delivery).
-    if (call.parentRequestId.startsWith(GROUP_TURN_PARENT_PREFIX)) return call.callerOwnerAccountId === call.userId && call.targetOwnerAccountId === call.userId ? "pending" : "deny";
+    if (call.parentRequestId.startsWith(GROUP_TURN_PARENT_PREFIX)) return !call.targetAgentId.startsWith("qca_workspace_") && call.callerOwnerAccountId === call.userId && call.targetOwnerAccountId === call.userId ? "pending" : "deny";
     const parent = this.#tracked.get(call.parentRequestId);
     if (!parent || parent.final !== null || parent.retired || this.#revoked(parent)) return "deny";
     try {

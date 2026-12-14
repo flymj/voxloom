@@ -45,6 +45,14 @@ async function qcaGroup(f: Setup, withLocal = false) {
   return { qca, group: created.body.group as GroupView, id: created.body.group.groupId as string };
 }
 
+test("a registered workspace cannot become a group member", async () => {
+  const f = await setup();
+  const agentId = "qca_workspace_global";
+  expect((await register(f, agentId)).status).toBe(200);
+  const result = await f.api(f.token, "POST", "/groups", { name: "test", agents: [{ ownerAccountId: f.alice.user.userId, agentId }] });
+  expect(result.body).toMatchObject({ details: { toolCode: "agent_not_found" } });
+});
+
 test("the owner adds the QCA Agent their desktop connected: it joins like a local Agent, marked agentKind qca, with its owner following it", async () => {
   const f = await setup();
   const { qca, group } = await qcaGroup(f);

@@ -11,7 +11,8 @@ const principal = { accountId: "alice", keyId: "desktop-key" };
 const target = { ownerAccountId: "alice", agentId: "qca-1", region: "global", templateId: "tmpl_one", identityId: "idn_alice",
   cardUrl: "https://api.qoder.com/api/v1/forward/templates/tmpl_one/a2a/agent-card.json?identity_id=idn_alice" } as const;
 
-function fixture(db: Database) {
+function fixture(db: Database, destination: Omit<typeof target, "agentId"> & { agentId: string } = target) {
+  const target = destination;
   db.exec(PERSONAL_COLLABORATION_SCHEMA + A2A_OUTBOUND_V14_SCHEMA + MESSAGE_PARTS_V15_SCHEMA);
   const store = new PersonalCollaborationStore(db);
   let now = 1000;
@@ -28,6 +29,25 @@ function fixture(db: Database) {
 }
 
 describe("Qoder desktop outbound transport", () => {
+  test("workspace review and lease bind the caller, and replay publishes a file only once", async () => {
+    using db = new Database(":memory:");
+    const f = fixture(db, { ...target, agentId: "qca_workspace_global" });
+    f.policy(() => "pending");
+    await f.start('{"op":"download"}');
+    const review = f.adapter.pendingReview("alice")[0]!;
+    expect(review.callerAgentId).toBe("lead");
+    f.adapter.approve("alice", review.deliveryId, review.digest);
+    const lease = f.adapter.claim(principal)!;
+    expect(lease.callerAgentId).toBe("lead");
+    const report = { deliveryId: lease.deliveryId, leaseId: lease.leaseId, eventId: "event1", state: "completed" as const, uploadId: "upload1" };
+    let count = 0;
+    const publish = () => { count++; return "revision1"; };
+    f.adapter.report(principal, report, publish);
+    f.adapter.report(principal, report, publish);
+    expect(count).toBe(1);
+    expect(f.store.getById(f.callId)?.state).toBe("completed");
+  });
+
   test("holds a proposed message until precisely that call and text are approved", async () => {
     using db = new Database(":memory:");
     const f = fixture(db);

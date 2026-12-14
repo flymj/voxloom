@@ -872,6 +872,7 @@ export interface QcaOutboundTarget {
   description?: string;
 }
 export interface QcaOutboundReview {
+  callerAgentId?: string;
   deliveryId: string;
   callId: string;
   target: QcaOutboundTarget;
@@ -880,6 +881,7 @@ export interface QcaOutboundReview {
   digest: string;
 }
 export interface QcaOutboundDelivery {
+  callerAgentId?: string;
   deliveryId: string;
   leaseId: string;
   leaseExpiresAt: number;
@@ -892,6 +894,7 @@ export interface QcaOutboundDelivery {
   questionEventId: string | null;
 }
 export interface QcaOutboundReport {
+  uploadId?: string;
   deliveryId: string;
   leaseId: string;
   eventId: string;
