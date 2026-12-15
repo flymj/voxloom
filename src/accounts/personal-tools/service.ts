@@ -1252,6 +1252,21 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     this.#execution = options.execution ?? null;
     this.#admissionFactsOf = options.admissionFacts;
+    if (!this.#rehearsal && (featureEnabled("a2a") || (options.agentCalls !== undefined && this.#execution !== null))) {
+      const root = join(options.agentArtifacts?.platformRoot ?? options.platformRoot, "artifacts");
+      // Live = the task is still tracked and not final, parked, or an open direct A2A run; anything else may be retired by retention.
+      this.#artifacts = this.#store.artifacts({
+        root,
+        isRequestLive: id => {
+          const t = this.#tracked.get(id);
+          if (t !== undefined) return t.final === null && !t.retired;
+          if (this.#parkOf(id) !== null) return true;
+          const direct = this.#a2aDirect?.get(id);
+          return direct !== undefined && direct !== null
+            && (direct.state === "queued" || direct.state === "running" || direct.state === "waiting_for_input" || direct.state === "waiting_for_approval");
+        },
+      });
+    }
     if (featureEnabled("a2a")) {
       const a2aCfg = options.agentCalls?.a2a;
       try {
@@ -1259,6 +1274,7 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#a2aDirectRunner = new A2aDirectRunner({
           store: this.#a2aDirect,
           log: this.#runEventLog,
+          artifacts: this.#artifacts,
           token: a2aCfg?.token ?? ((owner, agentId) => {
             if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(owner)) {
               const file = join(options.platformRoot, "users", owner, "credentials.json");
@@ -1393,11 +1409,9 @@ export class PersonalToolsService implements PersonalHttpService {
       };
       const a2a = featureEnabled("a2a") ? options.agentCalls.a2a : undefined;
       {
-        const root = join(options.agentArtifacts?.platformRoot ?? options.platformRoot, "artifacts");
-        // Live = the task is still tracked and not final; anything else (finished, forgotten after a restart) may be retired by retention.
-        this.#artifacts = this.#store.artifacts({ root, isRequestLive: id => { const t = this.#tracked.get(id); return t !== undefined ? t.final === null && !t.retired : this.#parkOf(id) !== null; } });
-        this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
-        this.#imagegenService = new HostImagegenService({ provisionsRoot: options.platformRoot, artifacts: this.#artifacts });
+        const artifacts = this.#artifacts!;
+        this.#artifactService = new AgentArtifactService({ store: artifacts });
+        this.#imagegenService = new HostImagegenService({ provisionsRoot: options.platformRoot, artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
         skipReconcile: callId => this.#qcaOutbound?.owns(callId) === true,

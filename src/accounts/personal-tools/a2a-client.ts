@@ -84,8 +84,13 @@ const CLIENT_TTL_MS = 10 * 60_000;
 const QUESTION_MAX = 6_000;
 /** One remote download: the whole import path is bounded by this. */
 export const A2A_IMPORT_TIMEOUT_MS = 30_000;
-const PARTS_PER_ARTIFACT_MAX = 16;
+export const A2A_PARTS_PER_ARTIFACT_MAX = 16;
+const PARTS_PER_ARTIFACT_MAX = A2A_PARTS_PER_ARTIFACT_MAX;
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
+export type A2aUrlFetchResult =
+  | { kind: "ok"; bytes: Uint8Array; mediaType: string }
+  | { kind: "too_large"; size: number }
+  | { kind: "refused" | "failed" };
 /** Decisions per scheme+host are reused this long, so one call does not resolve the same name for every request. */
 const POLICY_TTL_MS = 60_000;
 
@@ -553,36 +558,19 @@ export class A2aCallAdapter {
    * Downloads a url part under the same policy as the card: http or https, no credentials in the URL,
    * the card's own origin only, no redirects, bounded by size and time. The bearer goes along only because the origin is the target's.
    */
-  async #fetchUrl(entry: Entry, raw: string): Promise<{ kind: "ok"; bytes: Uint8Array; mediaType: string } | { kind: "too_large"; size: number } | { kind: "refused" | "failed" }> {
-    const allowPrivate = entry.target.allowPrivate === true;
-    const url = validateCardUrl(raw, { allowPrivate });
-    const card = validateCardUrl(entry.target.cardUrl, { allowPrivate });
-    if (url === null || card === null || url.origin !== card.origin) return { kind: "refused" };
-    // Same address policy as the RPC path: a card on a public name that later resolves privately must not be reachable via an import.
-    const resolved = await this.#policy(url, allowPrivate);
-    if (resolved.decision !== "ok") return { kind: "refused" };
-    const rawPin = entry.target.certPin ?? "";
-    const pin = rawPin === "" ? null : normalizeCertPin(rawPin);
-    if (pin !== null && url.protocol !== "https:") return { kind: "refused" };
-    try {
-      const headers = new Headers();
-      if (entry.target.auth === "bearer") {
-        const token = this.#token(entry.target.ownerAccountId, entry.target.agentId);
-        if (!token) return { kind: "refused" };
-        headers.set("Authorization", `Bearer ${token}`);
-      }
-      const doFetch = pin !== null
-        ? createPinnedTlsFetch({ certPin: pin, ...(resolved.addresses[0] === undefined ? {} : { resolvedAddress: resolved.addresses[0] }), expectedOrigin: card.origin, now: this.#now })
-        : this.#fetch;
-      const response = await doFetch(url.href, { headers, redirect: "error", signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(A2A_IMPORT_TIMEOUT_MS)]) });
-      if (response.status >= 300 && response.status < 400) { await response.body?.cancel().catch(() => undefined); return { kind: "refused" }; }
-      if (!response.ok) return { kind: "failed" };
-      const declared = Number(response.headers.get("content-length"));
-      if (Number.isFinite(declared) && declared > AGENT_ARTIFACT_LIMITS.fileMaxBytes) { await response.body?.cancel().catch(() => undefined); return { kind: "too_large", size: declared }; }
-      const bytes = await readCapped(response, AGENT_ARTIFACT_LIMITS.fileMaxBytes);
-      if (bytes === null) return { kind: "too_large", size: 0 };
-      return { kind: "ok", bytes, mediaType: (response.headers.get("content-type") ?? "").split(";")[0]!.trim() };
-    } catch { return { kind: "failed" }; }
+  async #fetchUrl(entry: Entry, raw: string): Promise<A2aUrlFetchResult> {
+    return await fetchGuardedA2aUrl({
+      rawUrl: raw,
+      cardUrl: entry.target.cardUrl,
+      auth: entry.target.auth,
+      token: () => this.#token(entry.target.ownerAccountId, entry.target.agentId),
+      ...(entry.target.certPin === undefined ? {} : { certPin: entry.target.certPin }),
+      allowPrivate: entry.target.allowPrivate === true,
+      policy: (url, priv) => this.#policy(url, priv),
+      fetch: this.#fetch,
+      signal: entry.abort.signal,
+      now: this.#now,
+    });
   }
 
   /** An artifact the caller can see exists but that was not saved. The store key is a deterministic dedupe key only; it never reaches the caller. */
@@ -951,24 +939,79 @@ function buildRequest(text: string, taskId: string, contextId: string, attachmen
   return { tenant: "", message, configuration: undefined, metadata: undefined };
 }
 
-const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+/**
+ * Downloads one A2A artifact URL under the exact same security policy as the Agent Card: http or https,
+ * no credentials in the URL, same origin as `cardUrl`, outbound DNS/IP policy, optional leaf certificate pin,
+ * no redirects, and bounded size + timeout.
+ */
+export async function fetchGuardedA2aUrl(options: {
+  rawUrl: string;
+  cardUrl: string;
+  auth: "none" | "bearer";
+  token: () => string | null;
+  certPin?: string;
+  allowPrivate?: boolean;
+  policy?: (url: URL, allowPrivate: boolean) => Promise<PolicyResolution>;
+  netResolve?: (hostname: string) => Promise<string[]>;
+  fetch?: typeof fetch;
+  signal?: AbortSignal;
+  now?: () => number;
+  maxBytes?: number;
+}): Promise<A2aUrlFetchResult> {
+  const allowPrivate = options.allowPrivate === true;
+  const maxBytes = options.maxBytes ?? AGENT_ARTIFACT_LIMITS.fileMaxBytes;
+  const url = validateCardUrl(options.rawUrl, { allowPrivate });
+  const card = validateCardUrl(options.cardUrl, { allowPrivate });
+  if (url === null || card === null || url.origin !== card.origin) return { kind: "refused" };
+  const resolvePolicy = options.policy ?? ((target: URL, priv: boolean) =>
+    resolveAndCheckOutboundUrl(target, { allowPrivate: priv, ...(options.netResolve === undefined ? {} : { resolve: options.netResolve }) }));
+  const resolved = await resolvePolicy(url, allowPrivate);
+  if (resolved.decision !== "ok") return { kind: "refused" };
+  const rawPin = options.certPin ?? "";
+  const pin = rawPin === "" ? null : normalizeCertPin(rawPin);
+  if (rawPin !== "" && pin === null) return { kind: "refused" };
+  if (pin !== null && url.protocol !== "https:") return { kind: "refused" };
+  try {
+    const headers = new Headers();
+    if (options.auth === "bearer") {
+      const token = options.token();
+      if (!token) return { kind: "refused" };
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+    const doFetch = pin !== null
+      ? createPinnedTlsFetch({ certPin: pin, ...(resolved.addresses[0] === undefined ? {} : { resolvedAddress: resolved.addresses[0] }), expectedOrigin: card.origin, now: options.now ?? Date.now })
+      : (options.fetch ?? fetch);
+    const timeout = AbortSignal.timeout(A2A_IMPORT_TIMEOUT_MS);
+    const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
+    const response = await doFetch(url.href, { headers, redirect: "error", signal });
+    if (response.status >= 300 && response.status < 400) { await response.body?.cancel().catch(() => undefined); return { kind: "refused" }; }
+    if (!response.ok) return { kind: "failed" };
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) { await response.body?.cancel().catch(() => undefined); return { kind: "too_large", size: declared }; }
+    const bytes = await readCapped(response, maxBytes);
+    if (bytes === null) return { kind: "too_large", size: 0 };
+    return { kind: "ok", bytes, mediaType: (response.headers.get("content-type") ?? "").split(";")[0]!.trim() };
+  } catch { return { kind: "failed" }; }
+}
+
+export const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 /** A uuid-shaped, deterministic id (same call, artifact and part always give the same one). */
 const uuidFrom = (seed: string): string => {
   const h = createHash("sha256").update(seed).digest("hex");
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 };
-const validMedia = (value: string | undefined): string | null => {
+export const validMedia = (value: string | undefined): string | null => {
   const base = (value ?? "").split(";")[0]!.trim().toLowerCase();
   return base.length >= 3 && base.length <= 120 && MEDIA_TYPE.test(base) ? base : null;
 };
 /** Artifact names obey the local naming rule (no separators or control characters). */
-const safeName = (value: string | undefined, fallback: string): string => {
+export const safeName = (value: string | undefined, fallback: string): string => {
   const cleaned = (value ?? "").replace(/[\/\\\u0000-\u001f\u007f-\u009f]/gu, "_").trim();
   const name = cleaned.isWellFormed() ? cleaned.slice(0, AGENT_ARTIFACT_LIMITS.nameMaxChars) : "";
   return name === "" ? fallback : name;
 };
 /** The card address without credentials, query or fragment: provenance, not a way back in. */
-const cardIdentity = (raw: string): string => { try { const u = new URL(raw); return `${u.origin}${u.pathname}`; } catch { return ""; } };
+export const cardIdentity = (raw: string): string => { try { const u = new URL(raw); return `${u.origin}${u.pathname}`; } catch { return ""; } };
 /** A url worth showing to the caller: https, no credentials, bounded; the fragment is dropped. */
 const referenceUrl = (raw: string): string | undefined => {
   try {

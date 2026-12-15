@@ -7,9 +7,23 @@ import { randomUUID } from "node:crypto";
 import { Role, TaskState } from "@a2a-js/sdk";
 import type { Artifact, Message, Part, StreamResponse, Task } from "@a2a-js/sdk";
 import type { Client } from "@a2a-js/sdk/client";
-import { A2A_CARD_TIMEOUT_MS, POLL_MAX_CONSECUTIVE_FAILURES, resolveGuardedA2aClient, type A2aAttachment } from "./a2a-client.ts";
+import {
+  A2A_CARD_TIMEOUT_MS,
+  A2A_PARTS_PER_ARTIFACT_MAX,
+  POLL_MAX_CONSECUTIVE_FAILURES,
+  cardIdentity,
+  fetchGuardedA2aUrl,
+  resolveGuardedA2aClient,
+  safeName,
+  sha256Hex,
+  validMedia,
+  validateCardUrl,
+  type A2aAttachment,
+} from "./a2a-client.ts";
 import { A2aDirectStore, type A2aDirectRunRecord, type A2aDirectState } from "./a2a-direct-store.ts";
 import { A2aTlsError } from "./a2a-tls.ts";
+import { AGENT_ARTIFACT_LIMITS, type AgentArtifactKind } from "./agent-artifact-protocol.ts";
+import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
 import { STAGE_CODES, type StageCode } from "./run-events/model.ts";
 import { ParentEventSink } from "./run-events/parent-sink.ts";
@@ -34,12 +48,20 @@ export interface A2aDirectStartInput {
 export interface A2aDirectRunnerOptions {
   store: A2aDirectStore;
   log: RunEventLog;
+  /** Where file/json artifacts returned by the remote peer are saved so callers (e.g. Flybots) can render and download them. */
+  artifacts?: { publish(input: ArtifactPublishInput): ArtifactRecord; listByProducer?(producerRequestId: string): ArtifactRecord[] } | null;
   token: (ownerAccountId: string, agentId: string) => string | null;
   targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null;
   fetch?: typeof fetch;
   netResolve?: (hostname: string) => Promise<string[]>;
   pollMs?: number;
   now?: () => number;
+}
+
+interface PendingImport {
+  name: string;
+  description: string;
+  groups: Part[][];
 }
 
 interface DirectEntry {
@@ -54,6 +76,9 @@ interface DirectEntry {
   taskId: string | null;
   contextId: string | null;
   artifacts: Map<string, { name: string; text: string }>;
+  pendingImports: Map<string, PendingImport>;
+  queuedImports: Set<string>;
+  importChain: Promise<void>;
   outputId: string;
   startedBody: boolean;
   emittedLength: number;
@@ -63,6 +88,7 @@ interface DirectEntry {
   nextSeq: number;
   abort: AbortController;
   cancelRequested: boolean;
+  finishing: boolean;
   done: boolean;
   waiting: boolean;
   staleGuard: boolean;
@@ -107,6 +133,7 @@ function buildUserMessage(text: string, taskId: string, contextId: string, attac
 export class A2aDirectRunner {
   readonly #store: A2aDirectStore;
   readonly #log: RunEventLog;
+  readonly #artifacts: NonNullable<A2aDirectRunnerOptions["artifacts"]> | null;
   readonly #token: A2aDirectRunnerOptions["token"];
   readonly #targetPolicy: A2aDirectRunnerOptions["targetPolicy"];
   readonly #fetch: typeof fetch | undefined;
@@ -119,6 +146,7 @@ export class A2aDirectRunner {
   constructor(options: A2aDirectRunnerOptions) {
     this.#store = options.store;
     this.#log = options.log;
+    this.#artifacts = options.artifacts ?? null;
     this.#token = options.token;
     this.#targetPolicy = options.targetPolicy;
     this.#fetch = options.fetch;
@@ -188,6 +216,9 @@ export class A2aDirectRunner {
       taskId: null,
       contextId: input.existingContext,
       artifacts: new Map(),
+      pendingImports: new Map(),
+      queuedImports: new Set(),
+      importChain: Promise.resolve(),
       outputId: `a2a-${randomUUID().slice(0, 8)}`,
       startedBody: false,
       emittedLength: 0,
@@ -197,6 +228,7 @@ export class A2aDirectRunner {
       nextSeq: 2,
       abort: new AbortController(),
       cancelRequested: false,
+      finishing: false,
       done: false,
       waiting: false,
       staleGuard: false,
@@ -307,6 +339,13 @@ export class A2aDirectRunner {
       log: this.#log, taskId: record.requestId, userId: record.userId,
       isTerminal: () => isTerminalState(this.#store.get(record.requestId)?.state ?? "queued"),
     });
+    const queuedImports = new Set<string>();
+    try {
+      for (const existingRecord of this.#artifacts?.listByProducer?.(record.requestId) ?? []) {
+        const remote = existingRecord.source?.remote as { artifact_id?: unknown } | undefined;
+        if (typeof remote?.artifact_id === "string" && remote.artifact_id !== "") queuedImports.add(remote.artifact_id);
+      }
+    } catch { /* best effort dedupe across restart */ }
     const entry: DirectEntry = {
       requestId: record.requestId,
       userId: record.userId,
@@ -319,6 +358,9 @@ export class A2aDirectRunner {
       taskId: record.remoteTaskId,
       contextId: record.remoteContextId,
       artifacts: new Map(),
+      pendingImports: new Map(),
+      queuedImports,
+      importChain: Promise.resolve(),
       outputId: `a2a-${randomUUID().slice(0, 8)}`,
       startedBody: false,
       emittedLength: 0,
@@ -328,6 +370,7 @@ export class A2aDirectRunner {
       nextSeq: 1,
       abort: new AbortController(),
       cancelRequested: false,
+      finishing: false,
       done: false,
       waiting: record.state === "waiting_for_input",
       staleGuard: false,
@@ -412,33 +455,48 @@ export class A2aDirectRunner {
       case "artifactUpdate": {
         this.#bindRemote(entry, payload.value.taskId, payload.value.contextId);
         const artifact = payload.value.artifact;
-        if (artifact !== undefined) await this.#applyArtifact(entry, artifact, payload.value.append);
+        if (artifact !== undefined) await this.#applyArtifact(entry, artifact, payload.value.append, payload.value.lastChunk === true);
       }
     }
   }
 
   async #applyTask(entry: DirectEntry, task: Task): Promise<void> {
     this.#bindRemote(entry, task.id, task.contextId);
-    for (const artifact of task.artifacts) {
-      await this.#applyArtifact(entry, artifact, false);
-    }
     const status = task.status;
+    const state = status?.state;
+    const interrupted = state === TaskState.TASK_STATE_INPUT_REQUIRED || state === TaskState.TASK_STATE_AUTH_REQUIRED;
+    const settled = state === TaskState.TASK_STATE_COMPLETED
+      || state === TaskState.TASK_STATE_FAILED
+      || state === TaskState.TASK_STATE_CANCELED
+      || state === TaskState.TASK_STATE_REJECTED
+      || (interrupted && !entry.staleGuard);
+    for (const artifact of task.artifacts) {
+      await this.#applyArtifact(entry, artifact, false, settled);
+    }
     if (status === undefined) return;
-    const interrupted = status.state === TaskState.TASK_STATE_INPUT_REQUIRED || status.state === TaskState.TASK_STATE_AUTH_REQUIRED;
     if (entry.staleGuard && interrupted) return;
     await this.#applyState(entry, status.state, status.message);
   }
 
   async #applyMessage(entry: DirectEntry, message: Message): Promise<void> {
     if (message.contextId) this.#bindContext(entry, message.contextId);
+    const nonText = (message.parts ?? []).filter(part => part.content !== undefined && part.content.$case !== "text");
+    if (nonText.length > 0) {
+      const id = message.messageId || "message";
+      if (!entry.queuedImports.has(id)) {
+        entry.pendingImports.set(id, { name: "attachment", description: "", groups: [nonText] });
+        this.#enqueueImport(entry, id);
+      }
+    }
     await this.#finish(entry, "completed", textOf(message.parts), null);
   }
 
-  async #applyArtifact(entry: DirectEntry, artifact: Artifact, append: boolean): Promise<void> {
+  async #applyArtifact(entry: DirectEntry, artifact: Artifact, append: boolean, lastChunk: boolean): Promise<void> {
     const chunk = textOf(artifact.parts);
     const prev = entry.artifacts.get(artifact.artifactId);
     const nextText = append && prev !== undefined ? `${prev.text}${chunk}` : chunk;
     entry.artifacts.set(artifact.artifactId, { name: artifact.name, text: nextText });
+    this.#collectImport(entry, artifact, append, lastChunk);
     const joined = this.#joinedArtifacts(entry);
     if (joined.length > entry.emittedLength) {
       if (!entry.startedBody) {
@@ -449,6 +507,105 @@ export class A2aDirectRunner {
       if (delta !== "") {
         entry.emittedLength = joined.length;
         await this.#emit(entry, { kind: "body.delta", outputId: entry.outputId, delta });
+      }
+    }
+  }
+
+  #collectImport(entry: DirectEntry, artifact: Artifact, append: boolean, lastChunk: boolean): void {
+    if (this.#artifacts === null || entry.queuedImports.has(artifact.artifactId)) return;
+    const current = entry.pendingImports.get(artifact.artifactId);
+    if (append && current !== undefined) current.groups.push([...artifact.parts]);
+    else entry.pendingImports.set(artifact.artifactId, { name: artifact.name, description: artifact.description, groups: [[...artifact.parts]] });
+    if (lastChunk) this.#enqueueImport(entry, artifact.artifactId);
+  }
+
+  #enqueueImport(entry: DirectEntry, artifactId: string): void {
+    const pending = entry.pendingImports.get(artifactId);
+    if (pending === undefined || entry.queuedImports.has(artifactId)) return;
+    entry.pendingImports.delete(artifactId);
+    const hasPayload = pending.groups.some(group => group.some(part => part.content !== undefined && part.content.$case !== "text"));
+    if (!hasPayload) return;
+    entry.queuedImports.add(artifactId);
+    entry.importChain = entry.importChain
+      .then(() => this.#importArtifact(entry, artifactId, pending))
+      .catch(() => undefined);
+  }
+
+  #flushPendingImports(entry: DirectEntry): void {
+    for (const id of [...entry.pendingImports.keys()]) this.#enqueueImport(entry, id);
+  }
+
+  async #importArtifact(entry: DirectEntry, artifactId: string, pending: PendingImport): Promise<void> {
+    if (this.#artifacts === null || entry.done || entry.cancelRequested || this.#life.signal.aborted) return;
+    const base = safeName(pending.name, "artifact");
+    const description = pending.description.length > AGENT_ARTIFACT_LIMITS.descriptionMaxChars
+      ? pending.description.slice(0, AGENT_ARTIFACT_LIMITS.descriptionMaxChars)
+      : pending.description;
+    const parts = pending.groups
+      .flat()
+      .filter(part => part.content !== undefined && part.content.$case !== "text")
+      .slice(0, A2A_PARTS_PER_ARTIFACT_MAX);
+    const cardUrl = cardIdentity(entry.target.cardUrl);
+    const remoteTaskId = entry.taskId ?? entry.requestId;
+    const remoteContextId = entry.contextId ?? remoteTaskId;
+    const save = (kind: AgentArtifactKind, name: string, mediaType: string, content: ArtifactPublishInput["content"], url?: string): void => {
+      try {
+        this.#artifacts!.publish({
+          userId: entry.userId,
+          producerRequestId: entry.requestId,
+          callId: null,
+          kind,
+          name,
+          description,
+          mediaType,
+          content,
+          now: this.#now(),
+          external: {
+            remoteTaskId,
+            remoteArtifactId: artifactId,
+            remoteContextId,
+            cardUrl,
+            ...(url === undefined ? {} : { url }),
+          },
+        });
+      } catch { /* quota or storage failure on one artifact never fails the run */ }
+    };
+    const signal = AbortSignal.any([entry.abort.signal, this.#life.signal]);
+    for (const part of parts) {
+      if (entry.done || entry.cancelRequested || this.#life.signal.aborted) return;
+      const mediaType = validMedia(part.mediaType);
+      const name = safeName(part.filename, base);
+      const content = part.content!;
+      if (content.$case === "data") {
+        const value: unknown = content.value;
+        const data = typeof value === "object" && value !== null && !Array.isArray(value)
+          ? value as Record<string, unknown>
+          : { value };
+        save("json", name, "application/json", { data });
+      } else if (content.$case === "raw") {
+        const bytes = new Uint8Array(content.value);
+        if (bytes.byteLength <= AGENT_ARTIFACT_LIMITS.fileMaxBytes) {
+          save("file", name, mediaType ?? "application/octet-stream", { bytes, sha256: sha256Hex(bytes) });
+        }
+      } else if (content.$case === "url") {
+        const allowPrivate = entry.target.allowPrivate === true;
+        const parsed = validateCardUrl(content.value, { allowPrivate });
+        const recorded = parsed === null ? undefined : (parsed.hash = "", parsed.href);
+        const fetched = await fetchGuardedA2aUrl({
+          rawUrl: content.value,
+          cardUrl: entry.target.cardUrl,
+          auth: entry.target.auth,
+          token: () => this.#token(entry.ownerAccountId, entry.agentId),
+          ...(entry.target.certPin === undefined ? {} : { certPin: entry.target.certPin }),
+          allowPrivate,
+          ...(this.#netResolve === undefined ? {} : { netResolve: this.#netResolve }),
+          ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
+          signal,
+          now: this.#now,
+        });
+        if (fetched.kind === "ok") {
+          save("file", name, mediaType ?? validMedia(fetched.mediaType) ?? "application/octet-stream", { bytes: fetched.bytes, sha256: sha256Hex(fetched.bytes) }, recorded);
+        }
       }
     }
   }
@@ -499,6 +656,9 @@ export class A2aDirectRunner {
         return;
       }
       case TaskState.TASK_STATE_INPUT_REQUIRED: {
+        this.#flushPendingImports(entry);
+        await entry.importChain.catch(() => undefined);
+        if (entry.done || entry.cancelRequested) return;
         const question = (said.trim() || "对方需要补充信息。").slice(0, 6_000);
         entry.waiting = true;
         this.#store.setState(entry.requestId, "waiting_for_input", { question, now: this.#now() });
@@ -544,6 +704,12 @@ export class A2aDirectRunner {
   }
 
   async #finish(entry: DirectEntry, state: "completed" | "failed" | "cancelled", text: string | null, reasonCode: string | null): Promise<void> {
+    if (entry.done || entry.finishing) return;
+    entry.finishing = true;
+    if (state !== "cancelled" && !entry.cancelRequested) {
+      this.#flushPendingImports(entry);
+      await entry.importChain.catch(() => undefined);
+    }
     if (entry.done) return;
     entry.done = true;
     const code = state === "completed" ? "completed" : state === "cancelled" ? "cancelled" : reasonCode === "remote_rejected" ? "not_started" : "failed";
