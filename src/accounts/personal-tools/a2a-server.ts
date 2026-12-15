@@ -291,6 +291,8 @@ class SnapshotSink implements Sink {
 }
 interface FollowContext {
   taskId: string; contextId: string; requestId: string; userId: string; sink: Sink; lastState: TaskState;
+  /** Origin used for emitted artifact download links (matches the ingress origin the caller used, e.g. privateCardOrigin over SSH). */
+  origin?: string;
   /** Artifact keys already on the wire before this loop started (resume); defaults to none. */
   committed?: Set<string>;
   /** A resumed loop: a request that is "unknown" to the service after a restart will not come back, so it ends the task. */
@@ -697,6 +699,7 @@ export class A2aInboundServer {
   }
   get now(): number { return this.#now(); }
   get origin(): string { return this.#options.origin; }
+  get privateCardOrigin(): string | undefined { return this.#options.privateCardOrigin; }
   get pollMs(): number { return this.#options.pollMs ?? 300; }
   resolve(userId: string, ref: AgentGrantRef): PersonalAgentView | null { return this.#options.resolveAgent(userId, ref); }
   follower(taskId: string): Follower | undefined { return this.#followers.get(taskId); }
@@ -870,7 +873,8 @@ class Projector implements AgentExecutor {
     try { this.#grant(admitted.request.requestId, imported.revisionIds); } catch { /* the task still runs; it just cannot read the attachments */ }
     // A cancel that arrived while the task was being admitted had no request to cancel yet: honour it now.
     if (this.tasks.cancelling.has(task.id)) { await this.server.service.cancelTask(client.userId, admitted.request.requestId).catch(() => undefined); return; }
-    await this.#follow({ taskId: task.id, contextId: task.contextId, requestId: admitted.request.requestId, userId: client.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_SUBMITTED });
+    const artifactOrigin = client.ssh && this.server.privateCardOrigin ? this.server.privateCardOrigin : this.server.origin;
+    await this.#follow({ taskId: task.id, contextId: task.contextId, requestId: admitted.request.requestId, userId: client.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_SUBMITTED, origin: artifactOrigin });
   }
 
   /** A retried submit: the original task is the answer; the retry never starts a second personal task. */
@@ -926,7 +930,8 @@ class Projector implements AgentExecutor {
       // The Console watcher may have started a loop for this task between the reply and here; its events reach this request's bus too.
       const live = this.server.follower(ctx.taskId);
       if (live !== undefined) { await live.done; return; }
-      await this.#follow({ taskId: ctx.taskId, contextId: ctx.contextId, requestId: record.requestId, userId: record.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_WORKING });
+      const artifactOrigin = client.ssh && this.server.privateCardOrigin ? this.server.privateCardOrigin : this.server.origin;
+      await this.#follow({ taskId: ctx.taskId, contextId: ctx.contextId, requestId: record.requestId, userId: record.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_WORKING, origin: artifactOrigin });
       return;
     }
     // No state change. Returning while another request still projects on this bus would close it under that request, so wait it out.
@@ -1207,7 +1212,7 @@ class Projector implements AgentExecutor {
           const client = store.get(c.taskId)?.tokenId;
           if (client === undefined) continue;
           const { token } = links.issue({ revisionId: found.revisionId, clientTokenId: client, taskId: c.taskId, ttlMs: LINK_TTL_MS, now: this.server.now });
-          part = { content: { $case: "url", value: `${this.server.origin}/a2a/artifacts/${token}` }, metadata: undefined, filename: found.name, mediaType: found.mediaType };
+          part = { content: { $case: "url", value: `${c.origin ?? this.server.origin}/a2a/artifacts/${token}` }, metadata: undefined, filename: found.name, mediaType: found.mediaType };
         } else {
           const read = service.artifactForLink(found.revisionId);
           if (read === null) continue;

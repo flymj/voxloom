@@ -3,7 +3,7 @@ import { Role, TaskState, type AgentCard } from "@a2a-js/sdk";
 import { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, JsonRpcTransportHandler, defaultServerCallContextBuilder, validateVersion, type AgentExecutionEvent, type AgentExecutor, type ExecutionEventBus, type RequestContext } from "@a2a-js/sdk/server";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentClient, conversation, run, supportsA2aImport, supportsA2aInvites } from "../sdk/agent-client/src/index.ts";
@@ -767,5 +767,383 @@ test("direct kind: a2a chat preserves context, resumes after remote approval or 
   } finally {
     for (const resolve of holding.values()) resolve();
     await peer.stop(true);
+  }
+}, 90_000);
+
+test.skipIf(!featureEnabled("a2a"))("direct chat to an imported VoxLoom A2A agent imports remote file/image artifacts (PNG + SVG) over pinned HTTPS", async () => {
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+  ]);
+  const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#0af"/></svg>', "utf8");
+
+  let providerPin = "";
+  let providerOrigin = "";
+  let providerRoot = "";
+  const providerFixture = await fixture({
+    a2aIngress: (root, ownerId) => {
+      providerRoot = root;
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = probe.port!;
+      probe.stop(true);
+      const tlsDir = join(root, "a2a-tls-artifacts");
+      mkdirSync(tlsDir, { recursive: true });
+      const generated = makeSelfSignedCert(tlsDir);
+      providerPin = generated.pin;
+      providerOrigin = `https://127.0.0.1:${port}`;
+      return { origin: providerOrigin, hostname: "127.0.0.1", port, tls: { cert: generated.cert, key: generated.key }, ownerId };
+    },
+    modelStream: async function* (request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      const wsBase = join(providerRoot, "platform", "resource-workspaces", "personal");
+      try {
+        for (const dir of readdirSync(wsBase)) {
+          const outDir = join(wsBase, dir, "runtime-root", "out");
+          mkdirSync(outDir, { recursive: true });
+          writeFileSync(join(outDir, "b300-architecture.png"), pngBytes);
+          writeFileSync(join(outDir, "b300-architecture.svg"), svgBytes);
+        }
+      } catch { /* workspace not allocated yet */ }
+      const toolResults = request.messages.filter(m => m.role === "tool");
+      const publishSchema = request.tool_schemas.find(value => {
+        const tool = value as { function?: { name?: string }; name?: string };
+        return (tool.function?.name ?? tool.name)?.replace(/[._-]/g, "") === "agentartifactspublish";
+      }) as { function?: { name?: string }; name?: string } | undefined;
+      if (publishSchema !== undefined && toolResults.length < 2) {
+        const toolName = (publishSchema.function?.name ?? publishSchema.name)!;
+        const args = toolResults.length === 0
+          ? { kind: "file", name: "b300-architecture.png", media_type: "image/png", path: "out/b300-architecture.png" }
+          : { kind: "file", name: "b300-architecture.svg", media_type: "image/svg+xml", path: "out/b300-architecture.svg" };
+        const id = randomUUID();
+        const json = JSON.stringify(args);
+        yield { kind: "model.tool.request.started", payload: { index: 0, call_id: id, name: toolName } };
+        yield { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: id, delta: json } };
+        yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name: toolName, arguments: json } };
+        yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+        return;
+      }
+      yield { kind: "model.content.delta", payload: { delta: "Here is the chart:\n\n![B300](artifact:b300-architecture.png)" } };
+      yield { kind: "model.stop", payload: { reason: "stop" } };
+    },
+  });
+
+  const providerToken = await providerFixture.mcpToken(providerFixture.alice);
+  const created = await providerFixture.call(providerToken, "create_agent", {
+    idempotencyKey: randomUUID(),
+    name: "Remote Perf Agent",
+  });
+  expect(created.isError).toBe(false);
+  const providerRef = { ownerAccountId: providerFixture.alice.user.userId, agentId: created.payload.agentId as string };
+  const providerClient = createAgentClient({ origin: providerFixture.parent.origin, token: providerToken });
+  const invite = await providerClient.createA2aInvite!(providerRef, 1);
+
+  const consumer = await fixture();
+  const consumerToken = await consumer.mcpToken(consumer.alice);
+  const consumerClient = createAgentClient({ origin: consumer.parent.origin, token: consumerToken });
+  const change = await consumerClient.createChange!({
+    tool: "import_a2a_agent_with_key",
+    args: { name: "Imported Perf Agent", cardUrl: invite.address, certPin: providerPin },
+  });
+  const approved = await consumerClient.decideChange!(change.change.changeId, {
+    decision: "approve",
+    digest: change.change.digest,
+    fields: { bearerToken: invite.key },
+  });
+  expect(approved.state).toBe("applied");
+  const imported = (await consumerClient.agents()).find(a => a.name === "Imported Perf Agent")!;
+  const importedRef = { ownerAccountId: imported.ownerAccountId, agentId: imported.agentId };
+
+  const conv = conversation(consumerClient, importedRef);
+  const turn = await conv.send("Give me the B300 diagram");
+  expect(await turn.text()).toContain("artifact:b300-architecture.png");
+
+  // Artifacts must already be imported and available the instant the run completes.
+  const finished = await consumerClient.getRun(turn.run.taskId);
+  expect(finished.status).toBe("completed");
+  const artifacts = finished.artifacts ?? [];
+  expect(artifacts.map(a => a.name).sort()).toEqual(["b300-architecture.png", "b300-architecture.svg"]);
+  const pngMeta = artifacts.find(a => a.name === "b300-architecture.png")!;
+  const svgMeta = artifacts.find(a => a.name === "b300-architecture.svg")!;
+  expect(pngMeta.mediaType).toBe("image/png");
+  expect(svgMeta.mediaType).toBe("image/svg+xml");
+
+  const gotPng = await consumerClient.getRunArtifactContent!(turn.run.taskId, pngMeta.revisionId);
+  const gotSvg = await consumerClient.getRunArtifactContent!(turn.run.taskId, svgMeta.revisionId);
+  expect(Buffer.from(gotPng.bytes)).toEqual(pngBytes);
+  expect(Buffer.from(gotSvg.bytes)).toEqual(svgBytes);
+
+  // Conversation history reload keeps the imported artifacts too.
+  const history = await consumerClient.conversationRuns(conv.id);
+  expect(history.runs[0]?.run.artifacts?.map(a => a.name).sort()).toEqual(["b300-architecture.png", "b300-architecture.svg"]);
+}, 90_000);
+
+test.skipIf(!featureEnabled("a2a"))("direct A2A runner imports raw and url parts across streaming and polling peers while refusing cross-origin and redirect URLs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-a2a-direct-files-"));
+  tempDirs.push(dir);
+  const { cert, key, pin } = makeSelfSignedCert(dir);
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
+  const rawNoteBytes = Buffer.from("inline attachment payload", "utf8");
+  const polledBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xca, 0xfe, 0xba, 0xbe]);
+  let crossOriginHits = 0;
+
+  const evilPeer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      crossOriginHits += 1;
+      return new Response("secret", { headers: { "Content-Type": "text/plain" } });
+    },
+  });
+
+  let streamPeerPort = 0;
+  let pollPeerPort = 0;
+
+  class ArtifactPeerExecutor implements AgentExecutor {
+    constructor(private readonly mode: "stream" | "poll") {}
+    async execute(ctx: RequestContext, bus: ExecutionEventBus): Promise<void> {
+      bus.publish(AgentEvent.task(ctx.task ?? {
+        id: ctx.taskId,
+        contextId: ctx.contextId,
+        status: { state: TaskState.TASK_STATE_SUBMITTED, message: undefined, timestamp: new Date().toISOString() },
+        artifacts: [],
+        history: [ctx.userMessage],
+        metadata: undefined,
+      }));
+      const doneStatus = AgentEvent.statusUpdate({
+        taskId: ctx.taskId,
+        contextId: ctx.contextId,
+        status: { state: TaskState.TASK_STATE_COMPLETED, message: undefined, timestamp: new Date().toISOString() },
+        metadata: undefined,
+      } as never);
+      if (this.mode === "stream") {
+        bus.publish(AgentEvent.artifactUpdate({
+          taskId: ctx.taskId,
+          contextId: ctx.contextId,
+          artifact: {
+            artifactId: "art-same-origin",
+            name: "same-origin.png",
+            description: "same-origin url artifact",
+            parts: [{ content: { $case: "url", value: `https://127.0.0.1:${streamPeerPort}/a2a/artifacts/good` }, filename: "same-origin.png", mediaType: "image/png", metadata: undefined }],
+            metadata: undefined,
+            extensions: [],
+          },
+          append: false,
+          lastChunk: true,
+          metadata: undefined,
+        } as never));
+        bus.publish(AgentEvent.artifactUpdate({
+          taskId: ctx.taskId,
+          contextId: ctx.contextId,
+          artifact: {
+            artifactId: "art-raw",
+            name: "inline-note.txt",
+            description: "inline raw artifact",
+            parts: [{ content: { $case: "raw", value: rawNoteBytes }, filename: "inline-note.txt", mediaType: "text/plain", metadata: undefined }],
+            metadata: undefined,
+            extensions: [],
+          },
+          append: false,
+          lastChunk: true,
+          metadata: undefined,
+        } as never));
+        bus.publish(AgentEvent.artifactUpdate({
+          taskId: ctx.taskId,
+          contextId: ctx.contextId,
+          artifact: {
+            artifactId: "art-cross-origin",
+            name: "evil.txt",
+            description: "must be refused",
+            parts: [{ content: { $case: "url", value: `http://127.0.0.1:${evilPeer.port}/steal` }, filename: "evil.txt", mediaType: "text/plain", metadata: undefined }],
+            metadata: undefined,
+            extensions: [],
+          },
+          append: false,
+          lastChunk: true,
+          metadata: undefined,
+        } as never));
+        bus.publish(AgentEvent.artifactUpdate({
+          taskId: ctx.taskId,
+          contextId: ctx.contextId,
+          artifact: {
+            artifactId: "art-redirect",
+            name: "redirected.png",
+            description: "must be refused",
+            parts: [{ content: { $case: "url", value: `https://127.0.0.1:${streamPeerPort}/a2a/artifacts/redir` }, filename: "redirected.png", mediaType: "image/png", metadata: undefined }],
+            metadata: undefined,
+            extensions: [],
+          },
+          append: false,
+          lastChunk: true,
+          metadata: undefined,
+        } as never));
+        bus.publish(AgentEvent.artifactUpdate({
+          taskId: ctx.taskId,
+          contextId: ctx.contextId,
+          artifact: {
+            artifactId: "ans-1",
+            name: "result",
+            description: "",
+            parts: [{ content: { $case: "text", value: "Streamed files ready." }, filename: "", mediaType: "text/plain", metadata: undefined }],
+            metadata: undefined,
+            extensions: [],
+          },
+          append: false,
+          lastChunk: true,
+          metadata: undefined,
+        } as never));
+        bus.publish(doneStatus);
+        bus.finished();
+        return;
+      }
+
+      bus.publish(AgentEvent.statusUpdate({
+        taskId: ctx.taskId,
+        contextId: ctx.contextId,
+        status: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: new Date().toISOString() },
+        metadata: undefined,
+      } as never));
+      await Bun.sleep(60);
+      bus.publish(AgentEvent.artifactUpdate({
+        taskId: ctx.taskId,
+        contextId: ctx.contextId,
+        artifact: {
+          artifactId: "art-polled",
+          name: "polled.png",
+          description: "non-streaming artifact",
+          parts: [{ content: { $case: "url", value: `https://127.0.0.1:${pollPeerPort}/a2a/artifacts/polled` }, filename: "polled.png", mediaType: "image/png", metadata: undefined }],
+          metadata: undefined,
+          extensions: [],
+        },
+        append: false,
+        lastChunk: true,
+        metadata: undefined,
+      } as never));
+      bus.publish(AgentEvent.artifactUpdate({
+        taskId: ctx.taskId,
+        contextId: ctx.contextId,
+        artifact: {
+          artifactId: "ans-poll",
+          name: "result",
+          description: "",
+          parts: [{ content: { $case: "text", value: "Polled file ready." }, filename: "", mediaType: "text/plain", metadata: undefined }],
+          metadata: undefined,
+          extensions: [],
+        },
+        append: false,
+        lastChunk: true,
+        metadata: undefined,
+      } as never));
+      bus.publish(doneStatus);
+      bus.finished();
+    }
+    async cancelTask(): Promise<void> {}
+  }
+
+  const makePeerServer = (mode: "stream" | "poll") => {
+    let portRef = 0;
+    const card = (): AgentCard => ({
+      name: mode === "stream" ? "Streaming File Peer" : "Polling File Peer",
+      description: "Returns file artifacts",
+      version: "1.0.0",
+      provider: undefined,
+      documentationUrl: undefined,
+      supportedInterfaces: [{ url: `https://127.0.0.1:${portRef}/a2a`, protocolBinding: "JSONRPC", protocolVersion: "1.0", tenant: "" }],
+      capabilities: { streaming: mode === "stream", pushNotifications: false, extensions: [], extendedAgentCard: false },
+      securitySchemes: {},
+      securityRequirements: [],
+      defaultInputModes: ["text/plain"],
+      defaultOutputModes: ["text/plain"],
+      skills: [{ id: "files", name: "Files", description: "Files", tags: [], examples: [], inputModes: [], outputModes: [], securityRequirements: [] }],
+      signatures: [],
+    } as unknown as AgentCard);
+    const handler = new DefaultRequestHandler(card(), new InMemoryTaskStore(), new ArtifactPeerExecutor(mode));
+    const rpc = new JsonRpcTransportHandler(handler);
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert, key },
+      async fetch(req): Promise<Response> {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.pathname === "/.well-known/agent-card.json") return Response.json(card());
+        if (req.method === "GET" && url.pathname === "/a2a/artifacts/good") return new Response(pngBytes, { headers: { "Content-Type": "image/png" } });
+        if (req.method === "GET" && url.pathname === "/a2a/artifacts/polled") return new Response(polledBytes, { headers: { "Content-Type": "image/png" } });
+        if (req.method === "GET" && url.pathname === "/a2a/artifacts/redir") return new Response(null, { status: 302, headers: { Location: `https://127.0.0.1:${portRef}/a2a/artifacts/good` } });
+        if (req.method === "POST" && url.pathname === "/a2a") {
+          const body = await req.text();
+          const context = defaultServerCallContextBuilder({
+            headers: Object.fromEntries(req.headers.entries()),
+            ...(req.headers.get("A2A-Version") ? { requestedVersion: req.headers.get("A2A-Version")! } : {}),
+          } as never);
+          validateVersion(context.requestedVersion, await handler.getAgentCard(), "JSONRPC");
+          const out = await rpc.handle(body, context);
+          if (typeof (out as AsyncGenerator)?.[Symbol.asyncIterator] === "function") {
+            const stream = out as AsyncGenerator<unknown>;
+            return new Response(new ReadableStream({
+              async start(c) {
+                try { for await (const e of stream) c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(e)}\n\n`)); }
+                finally { c.close(); }
+              },
+            }), { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
+          }
+          return Response.json(out);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    portRef = srv.port!;
+    return srv;
+  };
+
+  const streamPeer = makePeerServer("stream");
+  const pollPeer = makePeerServer("poll");
+  streamPeerPort = streamPeer.port!;
+  pollPeerPort = pollPeer.port!;
+
+  try {
+    const f = await fixture();
+    const token = await f.mcpToken(f.alice);
+    const client = createAgentClient({ origin: f.parent.origin, token });
+
+    const importOne = async (name: string, port: number) => {
+      const ch = await client.createChange!({
+        tool: "import_a2a_agent",
+        args: { name, cardUrl: `https://127.0.0.1:${port}/.well-known/agent-card.json`, certPin: pin },
+      });
+      const res = await client.decideChange!(ch.change.changeId, { decision: "approve", digest: ch.change.digest });
+      expect(res.state).toBe("applied");
+      const found = (await client.agents()).find(a => a.name === name)!;
+      return { ownerAccountId: found.ownerAccountId, agentId: found.agentId };
+    };
+
+    const streamRef = await importOne("Stream File Peer", streamPeerPort);
+    const streamRun = await run(client, { agent: streamRef, input: "send files" });
+    expect(await streamRun.text()).toBe("Streamed files ready.");
+    const streamView = await client.getRun(streamRun.run.taskId);
+    expect(streamView.status).toBe("completed");
+    expect((streamView.artifacts ?? []).map(a => a.name).sort()).toEqual(["inline-note.txt", "same-origin.png"]);
+    expect(crossOriginHits).toBe(0);
+    const sameOriginRev = streamView.artifacts!.find(a => a.name === "same-origin.png")!;
+    const rawRev = streamView.artifacts!.find(a => a.name === "inline-note.txt")!;
+    expect(Buffer.from((await client.getRunArtifactContent!(streamRun.run.taskId, sameOriginRev.revisionId)).bytes)).toEqual(pngBytes);
+    expect(Buffer.from((await client.getRunArtifactContent!(streamRun.run.taskId, rawRev.revisionId)).bytes)).toEqual(rawNoteBytes);
+
+    const pollRef = await importOne("Poll File Peer", pollPeerPort);
+    const pollRun = await run(client, { agent: pollRef, input: "send polled file" });
+    expect(await pollRun.text()).toBe("Polled file ready.");
+    const pollView = await client.getRun(pollRun.run.taskId);
+    expect(pollView.status).toBe("completed");
+    expect((pollView.artifacts ?? []).map(a => a.name)).toEqual(["polled.png"]);
+    expect(Buffer.from((await client.getRunArtifactContent!(pollRun.run.taskId, pollView.artifacts![0]!.revisionId)).bytes)).toEqual(polledBytes);
+  } finally {
+    await streamPeer.stop(true);
+    await pollPeer.stop(true);
+    await evilPeer.stop(true);
   }
 }, 90_000);
