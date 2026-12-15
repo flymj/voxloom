@@ -63,7 +63,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     name: { type: "string", minLength: 1, maxLength: 120 }, model: { type: "string", minLength: 1, maxLength: 200 },
     instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
-    placement: { type: "string", minLength: 1, maxLength: 80, description: "placement: only a machine name the application listed for you; omit to create on this engine. Used by the owner's conversation proposal only." },
+    placement: { type: "string", minLength: 1, maxLength: 80, description: "placement: only when explicitly deploying the Agent to reside on another Flybots-hosted engine listed by the application; omit to create on this engine (including Agents that access remote machines over SSH). Used by the owner's conversation proposal only." },
     dryRun: { type: "boolean", description: "Check every field without creating anything: the answer lists each field that would be refused, why, and what to do instead." },
     ...agentConfigurationProperties,
   }, required: ["name", "idempotencyKey"], additionalProperties: false } },

@@ -6,6 +6,7 @@ import {
 
 export const MACHINE_PROVIDER_ID = "voxloom.machines";
 export const MACHINE_INSTRUCTION = "For configured remote machines use machines.list then machines.exec; these reuse your saved passwordless connection. Each machine's timeoutMs is its saved per-command limit; a requested exec timeout can only narrow that limit and any task deadline. For longer work, use short commands and bounded polling, preserve partial output, and continue collecting and verifying results after a recoverable timeout. timedOut=true means this command reached a time limit; it does not establish SSH authentication or network failure. Do not use bare local ssh or ask for sudo/additional keys.";
+export const HOST_ENV_MACHINE_INSTRUCTION = "In host-env mode, you may directly run local ssh / scp / rsync via run_command to access and work on any reachable remote machine (reusing the user's ~/.ssh/config, SSH_AUTH_SOCK, and passwordless keys) — remote machines do NOT need to be pre-configured in VoxLoom or Flybots; if SSH can reach it, you can use it. For machines that are also saved as managed targets, machines.list then machines.exec is additionally available (each target's timeoutMs caps per-command time; timedOut=true means a time limit, not SSH auth or network failure). Never ask for passwords or private keys in chat.";
 
 const messages: Record<MachineErrorCode, string> = {
   machine_invalid_input: "The machine operation has invalid arguments.",

@@ -114,6 +114,7 @@ export function hostEnvCliGuidance(detectedTools: ReadonlyArray<{ id: string; cl
     : `已在本机 PATH 中检测到：${detectedTools.map((tool) => `${tool.cli}（用法技能 ${tool.id}:usage）`).join("、")}。`;
   return [
     "本轮运行在用户本机宿主环境（--host-env）：除 dws 外，run_command 直接继承用户的 PATH、HOME、代理变量、SSH Agent 与本地 CLI 凭证。",
+    "远程机器访问（SSH）：需要登录或操作远程机器时，直接通过 run_command 使用本机 ssh / scp / rsync（自动复用 ~/.ssh/config、SSH Agent 与免密密钥）。任何能通过 SSH 连通的远程机器都可以直接使用，无需预先在 Flybots「远程机器」或 VoxLoom Console 中显式配置，也无需在目标机部署 Flybots/VoxLoom；不要在对话里索要密码或私钥。",
     "安全门禁（dws）：所有 dws 命令都会经过 VoxLoom 本地物理门禁，复用用户本机已登录的原生 dws 身份（无需在 VoxLoom Console 额外登录）。只读查询会直接执行；向钉钉群/人发消息、发邮件、发 DING、发起语音外呼、调用原始 OpenAPI（dws api）或修改群/认证配置时，会自动暂停并在 Flybots 弹出待确认卡片，等主人亲自批准后才会真正发出。调用 dws 时务必直接写 dws（不要写 ~/.local/bin/dws 或 ~/.qoderwork/bin/dws 绝对路径，也不要用 bash -lc / zsh -l 登录 shell 重置 PATH，以免触发门禁拦截）。严禁试图绕过 dws 门禁。",
     detectedLine,
     "如需了解 CLI 参数或子命令，可先用 skill.load 加载对应的 `<id>:usage` 技能（例如 dws:usage、github:usage、a1:usage），或直接运行 `<cli> --help`；随后直接在 run_command 中执行本机 CLI。",

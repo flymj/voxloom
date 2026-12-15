@@ -223,9 +223,11 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 技能：${skills.length === 0 ? "无" : skills.join("、")}。`,
     ...(input.plugins===undefined?[]:[`- 本轮插件：${JSON.stringify(input.plugins)}。插件资料独立提供，不占 Agent 自选技能。`]),
     ...(input.hostEnvironment?.mode !== "host" ? [] : [
-      `- 本机环境（host-env）：当前直接共享用户本机 OS 环境，shell（run_command）直接继承用户的 PATH、HOME、代理与本地登录状态。${input.hostEnvironment.detectedTools.length === 0 ? "未在 PATH 中检测到常用内置 CLI，可按需通过 shell 检查其它已安装工具" : `已检测到可用本机 CLI：${input.hostEnvironment.detectedTools.map(tool => `${tool.cli}（用法技能 ${tool.id}:usage）`).join("、")}`}。请直接在 shell 中运行本机 CLI，不要要求用户运行 connect_account 或打开 VoxLoom Console 绑定账号；若某个 CLI 提示未登录，再向用户提供该 CLI 的原生登录命令。`,
+      `- 本机环境（host-env）：当前直接共享用户本机 OS 环境，shell（run_command）直接继承用户的 PATH、HOME、代理、SSH Agent（~/.ssh/config）与本地登录状态。${input.hostEnvironment.detectedTools.length === 0 ? "未在 PATH 中检测到常用内置 CLI，可按需通过 shell 检查其它已安装工具" : `已检测到可用本机 CLI：${input.hostEnvironment.detectedTools.map(tool => `${tool.cli}（用法技能 ${tool.id}:usage）`).join("、")}`}。需要操作远程机器时可直接通过 shell 使用本机 ssh，只要能连通就能用，无需预先配置远程机器；使用本机 CLI 时也不要要求用户运行 connect_account 或打开 VoxLoom Console 绑定账号，若某个 CLI 提示未登录，再向用户提供该 CLI 的原生登录命令。`,
     ]),
-    `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
+    input.hostEnvironment?.mode === "host"
+      ? `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程访问：可直接通过 shell（run_command）使用本机 ssh 访问任意可连通的远程机器（复用 ~/.ssh/config 与 SSH Agent，无需预先配置${input.machinesAvailable ? "；已保存的托管目标也可用 machines.list / machines.exec" : ""}）。`
+      : `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     ...(input.mcpServerIds === undefined ? [] : [`- MCP 服务：已挂载 ${input.mcpServerIds.length} 个${available.includes("mcp_list") ? "；agent_self.mcp_list 列出所有者范围内可挂载的服务，mcp_tools 查看某服务工具的分级（只读 / 写操作需确认 / 已禁用）。新增挂载只能通过 update_config 提议并由所有者批准" : ""}。`]),
     `- 任务来源：${input.ownerApp === true ? OWNER_APP_LABEL : SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${(input.ownerApp === true ? OWNER_APP_RETURN : SOURCE_RETURN[input.sourceProvider]) + (input.operations.some(op => op.op === "send_owner_message" && op.available) ? " 可用 agent_self.send_owner_message 给你的 owner 发消息；宿主绑定已认证收件人，只需 text 和固定 idempotency_key，不接受收件人；unknown 不换键重发。何时发送由 identity、prompt 或定时任务决定，不自动创建计划。" : "")}`,
     ...(input.scheduleThreadAvailable === true
