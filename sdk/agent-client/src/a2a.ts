@@ -358,5 +358,23 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
       }
       return { conversation: { id, agent: { ownerAccountId: info.ownerAccountId, agentId: info.agentId } }, runs };
     },
+    /** `ListTasks` without a `contextId` filter: recent tasks across conversations for this caller, oldest first. */
+    async listRecentRuns(opts?: { limit?: number }): Promise<Array<{ conversationId: string; run: RunView }>> {
+      const limit = opts?.limit ?? 50;
+      const result = await once("ListTasks", { pageSize: limit, includeArtifacts: true });
+      const tasks = isRecord(result) && Array.isArray(result.tasks) ? result.tasks.filter(isRecord) as unknown as A2aTask[] : [];
+      tasks.sort((a, b) => stamp(a.status?.timestamp, 0) - stamp(b.status?.timestamp, 0));
+      const runs: Array<{ conversationId: string; run: RunView }> = [];
+      for (const task of tasks.slice(-limit)) {
+        const conversationId = typeof task.contextId === "string" && task.contextId !== "" && task.contextId !== "flybots-key-check"
+          ? task.contextId
+          : null;
+        if (conversationId === null) continue;
+        const run = await view(task, { conversation: conversationId });
+        run.conversation = conversationId;
+        runs.push({ conversationId, run });
+      }
+      return runs;
+    },
   };
 }

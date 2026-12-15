@@ -986,6 +986,8 @@ export interface AgentBackend {
   conversations(options?: { limit?: number }): Promise<ConversationInfo[]>;
   /** The newest `limit` runs of one conversation, oldest first; an unknown conversation is `not_found`. */
   conversationRuns(id: string, options?: { limit?: number }): Promise<ConversationHistory>;
+  /** Optional A2A helper: lists recent runs across conversations via `ListTasks` without a `contextId` filter, oldest first. */
+  listRecentRuns?(options?: { limit?: number }): Promise<Array<{ conversationId: string; run: RunView }>>;
   /** Portable Agent bundles (revision 3, `capabilities.bundles`; see supportsBundles). Need a management-preset key. Optional: another backend may not have them. */
   exportBundle?(agent: AgentRef, options?: { memory?: BundleMemoryMode; knowledge?: BundleKnowledgeMode }): Promise<BundleExport>;
   previewBundle?(bytes: Uint8Array, options?: BundleImportOptions): Promise<BundlePlan>;
