@@ -291,7 +291,7 @@ describe("L0 Activity elsewhere: Agent API + SDK routes and scoping", () => {
     expect(supportsA2aInbox(meta)).toBe(true);
     expect(supportsA2aInboundPolicy(meta)).toBe(true);
 
-    expect(await ada.getA2aInboundPolicy!()).toEqual({ defaultMode: "context", overrides: {} });
+    expect(await ada.getA2aInboundPolicy!()).toEqual({ defaultMode: "inbox_only", overrides: {} });
     expect(await ada.setA2aInboundPolicy!({ defaultMode: "thread" })).toEqual({ defaultMode: "thread", overrides: {} });
     expect(await ada.setA2aInboundPolicy!({ agentId: "sla", mode: "inbox_only" })).toEqual({ defaultMode: "thread", overrides: { sla: "inbox_only" } });
     expect(await ada.setA2aInboundPolicy!({ agentId: "sla", mode: null })).toEqual({ defaultMode: "thread", overrides: {} });
@@ -421,6 +421,13 @@ describe("L0 Activity elsewhere: end-to-end A2aInboundServer -> PersonalToolsSer
     expect(exchange?.callerLabel).toBe("QwenWork");
     expect(exchange?.requestText).toBe(fullReport);
     expect(exchange?.answerText).toContain("表格版结论已整理完毕");
+
+    // Default mode is inbox_only (never auto-mixes external A2A into the main thread).
+    expect(service.a2aInboundPolicyGet(userId)).toEqual({ defaultMode: "inbox_only", overrides: {} });
+    expect(service.effectiveA2aInboundMode(userId, row.agentId)).toBe("inbox_only");
+    // Opt into context mode explicitly for briefing + a2a_inbox tool testing below.
+    service.a2aInboundPolicySet(userId, { defaultMode: "context" });
+    expect(service.effectiveA2aInboundMode(userId, row.agentId)).toBe("context");
 
     // 2. Owner's first direct chat turn receives <untrusted_a2a_inbox> briefing + a2a_inbox grant
     const conv = `agent.${row.agentId}`;

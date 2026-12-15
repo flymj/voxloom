@@ -7,6 +7,8 @@ import { createPersonalMemoryService, type PersonalMemoryService, type PersonalM
 import { PersonalMemoryError, type MemoryStores } from "../../memory/memory-service.ts";
 import type { GroupDirectoryPort } from "../../memory/group-admin.ts";
 import { groupMemoryGet, groupMemoryNote, groupMemoryPin, groupMemorySearch, type GroupMemoryPort, type GroupRunMemory } from "../../memory/group-notebook.ts";
+import { a2aMemoryGet, a2aMemoryNote, a2aMemorySearch, type A2aRunMemory } from "../../memory/a2a-memory.ts";
+import { ForegroundMemoryInjection, planForegroundMemory } from "../../knowledge/memory-profile.ts";
 import { AGENT_MEMORY_BUDGET, agentMemoryGet, agentMemoryNote, agentMemorySearch, type AgentMemoryNoteResult } from "../../memory/agent-memory.ts";
 import type { TaskConnectorCreatePort, TaskConnectorToolPort } from "../../task-connector/tool-protocol.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
@@ -558,6 +560,11 @@ interface Tracked {
    * memory. It is the only memory store such a run writes; `personal` stays unset, so nothing is injected from or learned into L2/L3.
    */
   groupMemory?: GroupRunMemory;
+  /**
+   * Layered A2A L1: an inbound A2A run (`source.provider === "a2a"`) holds the continuous growing L1 memory store of
+   * `(ownerAccountId, agentId, callerScope)` instead of the owner's L2/L3. General knowledge flows up to L2 only through Dream.
+   */
+  a2aMemory?: A2aRunMemory;
   /** Agent-called memory operations of this run: per-run call counts, receipts by idempotency key, and noted statements for extractor dedup. */
   agentMemory?: { search: number; get: number; note: number; notes: Map<string, AgentMemoryNoteResult>; notedTexts: string[] };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
@@ -1564,7 +1571,12 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** The `关于你自己` section; a consulted run's also says what it is and that it is read-only. */
   #selfSection(tracked: Tracked): string {
-    return selfContextSection(tracked.groupMemory === undefined ? tracked.self! : { ...tracked.self!, groupMemory: true }) + (this.#consulted(tracked) ? `\n${CONSULT_SENTENCE}` : "");
+    const base = tracked.groupMemory !== undefined
+      ? { ...tracked.self!, groupMemory: true }
+      : tracked.a2aMemory !== undefined
+        ? { ...tracked.self!, a2aMemory: true }
+        : tracked.self!;
+    return selfContextSection(base) + (this.#consulted(tracked) ? `\n${CONSULT_SENTENCE}` : "");
   }
   /** Deny by default: a consulted run carries only the dispatch keys its policy lists, whatever the ordinary run would have been given. */
   #restrictDispatch<T extends object>(delegation: TaskDelegation | null, input: T): T {
@@ -1617,7 +1629,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
     if (this.#admin !== null) for (const tool of [...chatControlTools(), ...chatOperatorTools()]) ops.add(chatOperationName(tool.name));
     // The run's own personal memory store was bound at start (feature on, not group-sourced, not delegated, not a dry run).
-    if ((tracked?.personal !== undefined || tracked?.groupMemory !== undefined) && tracked.sharedPlugins == null && !this.#rehearsal && this.personalMemoryService() !== null && !this.#mcpEntries.isGuest(principalAccountId(tracked.authority))) {
+    if ((tracked?.personal !== undefined || tracked?.groupMemory !== undefined || tracked?.a2aMemory !== undefined) && tracked.sharedPlugins == null && !this.#rehearsal && this.personalMemoryService() !== null && !this.#mcpEntries.isGuest(principalAccountId(tracked.authority))) {
       for (const op of MEMORY_OPERATIONS) ops.add(op);
       if (tracked.groupMemory !== undefined && this.#groupShare !== null) ops.add("group_share");
     }
@@ -4668,7 +4680,7 @@ export class PersonalToolsService implements PersonalHttpService {
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
       } tracked.input = input; this.#adoptBuilt(tracked, request, built, delegation);
       // The run holds a memory store now (bound by #withPersonalMemory above): restate 「关于你自己」 with the memory operations it really has.
-      if (tracked.personal !== undefined || tracked.groupMemory !== undefined) { input = this.#withMemorySelfOperations(tracked, request, input); tracked.input = input; }
+      if (tracked.personal !== undefined || tracked.groupMemory !== undefined || tracked.a2aMemory !== undefined) { input = this.#withMemorySelfOperations(tracked, request, input); tracked.input = input; }
       if (delegation !== null && tracked.self !== null) {
         input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section) };
         tracked.input = input;
@@ -4834,11 +4846,10 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(ids, "memory.personal.skipped", "群内任务不注入个人记忆", { reason: "group_conversation" });
       return input;
     }
-    // Isolation decision (2026-11-21): an inbound A2A task runs under the account that issued the invite, but its requester is the remote
-    // peer holding the key and its answer goes back to that peer. For the same reason as a group task it never receives the owner's
-    // PERSONAL memory (which may hold sensitive entries), and what the peer writes is never learned into the owner's store.
+    // Layered A2A L1: an inbound A2A run gets its own continuous per-caller L1 memory store, isolated from the owner's
+    // L2/L3 and other callers. General knowledge flows up to the main Agent's L2 only through Dream.
     if (request.source.provider === "a2a") {
-      this.#note(ids, "memory.personal.skipped", "A2A 对端发起的任务不注入个人记忆", { reason: "remote_a2a_caller" });
+      this.#bindA2aMemory(tracked, ids, userId, request, message);
       return input;
     }
     try {
@@ -4956,6 +4967,111 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /**
+   * Binds the continuous per-caller L1-a2a store (`_a2a/<agent>/<callerKey>/`) for an inbound A2A run.
+   * Never reads owner's private L2 or L3 `_person`, and never writes L2/L3 during live execution.
+   */
+  #bindA2aMemory(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest, message: string): void {
+    const manager = this.#personalMemory;
+    const callerScope = request.source.connectionScope;
+    if (manager?.openA2a === undefined || typeof callerScope !== "string" || callerScope.trim() === "") {
+      this.#note(ids, "memory.personal.skipped", "A2A 对端发起的任务不注入个人记忆", { reason: "remote_a2a_caller" });
+      return;
+    }
+    try {
+      const key = { accountId: userId, agentId: request.agent.agentId };
+      const l1 = manager.openA2a({ ...key, callerScope });
+      const l2 = manager.hasAgent?.(key) === true ? manager.open(key) : null;
+      const now = Date.now();
+      const userMessage = stripRenderedContext(message).trim() || message;
+      const sourceForgetEpoch = l1.memory().forgetEpoch();
+      try {
+        l1.retainInboundMessage({
+          inboxId: request.requestId, messageType: "text", actorId: callerScope, actorDisplayName: callerScope, text: userMessage,
+          occurredAt: now, recordedAt: now, actorKind: "human",
+        });
+      } catch { /* a replayed start already retained it */ }
+      tracked.a2aMemory = {
+        accountId: userId, agentOwnerId: request.agent.ownerAccountId, agentId: request.agent.agentId, callerScope,
+        l1, l2, question: userMessage, seq: 0, candidateIds: [], learned: false, sourceForgetEpoch,
+        pendingInjection: { userId, now },
+      };
+      this.#note(ids, "memory.a2a.bound", "A2A 独立记忆库已绑定", { caller_scope: callerScope, shareable_l2: l2 !== null });
+    } catch (error) {
+      this.#noteFailure(ids, "memory.a2a.error", "A2A 独立记忆不可用，本次运行不使用", error, "warn");
+    }
+  }
+
+  /** Off-main-thread lexical retrieval + foreground injection strictly from this caller's L1-a2a store (never L2 private or L3). */
+  async #prepareA2aMemoryInjection(tracked: Tracked, input: GenericRunInput): Promise<GenericRunInput> {
+    const a2a = tracked.a2aMemory;
+    const pending = a2a?.pendingInjection;
+    if (a2a === undefined || pending === undefined) return input;
+    delete a2a.pendingInjection;
+    const { now } = pending;
+    const store = a2a.l1;
+    try {
+      const mode = isKnowledgeQuestion(a2a.question) ? "large" : "small";
+      let retrieval: MemoryEntry[] = [];
+      if (store.hasVisibleDynamicCandidates(now)) {
+        try {
+          const segmentIds = await this.#getMemoryRetrievalWorker().search({
+            dbPath: store.paths.database,
+            query: a2a.question,
+            mode,
+            now,
+            personal: true,
+          }, this.#memoryRetrievalTimeoutMs);
+          const memory = store.memory();
+          retrieval = segmentIds
+            .map(id => memory.get(id))
+            .filter((entry): entry is MemoryEntry => entry !== null && !entry.sensitive);
+        } catch (error) {
+          if (error instanceof MemoryRetrievalTimeoutError) {
+            this.#note(tracked, "memory.a2a.timeout", "A2A 独立记忆检索超时，本次跳过检索记忆继续执行", { timeout_ms: error.timeoutMs, mode }, "warn");
+          } else {
+            this.#noteFailure(tracked, "memory.a2a.retrieval_error", "A2A 独立记忆检索不可用，本次跳过检索记忆", error, "warn");
+          }
+          retrieval = [];
+        }
+      }
+      if (this.#revoked(tracked)) return input;
+      const plan = planForegroundMemory({
+        entries: store.memory().listVisible(now, ["active"]),
+        retrieval,
+        outcomes: featureEnabled("outcome-memory") ? new OutcomeMemory(store).activeFailures(now) : [],
+        senderId: a2a.callerScope,
+        now,
+        allowSensitive: false,
+        retrievalMode: mode,
+        dedupRetrieval: true,
+      });
+      const port = new ForegroundMemoryInjection(store.memoryInjections(), plan, null, () => Date.now());
+      const seq = port.freeze({ inboxId: tracked.requestId, runtimeSessionId: `a2a:${tracked.requestId}`, sourceForgetEpoch: a2a.sourceForgetEpoch });
+      const rechecked = port.recheck(tracked.requestId, seq);
+      a2a.seq = seq;
+      a2a.candidateIds = rechecked.candidateIds;
+      this.#note(tracked, "memory.a2a.injected", "A2A 独立记忆已注入", {
+        profile: plan.selection.filter(item => item.channel === "profile").length,
+        retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
+        outcomes: plan.selection.filter(item => item.channel === "outcome").length,
+        truncated: plan.profileTruncated,
+        injected: rechecked.candidateIds.length,
+      });
+      if (rechecked.sections.length === 0) return input;
+      const instructionBlocks = orderInstructionBlocks([
+        ...(input.instructionBlocks !== undefined && input.instructionBlocks.length > 0
+          ? input.instructionBlocks
+          : input.instructions.map((text, index) => ({ name: `instruction_${index}`, text, stability: "prefix" as const }))),
+        ...rechecked.sections.map(section => ({ name: memoryBlockName(section), text: section, stability: "suffix" as const })),
+      ]);
+      return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
+    } catch (error) {
+      this.#noteFailure(tracked, "memory.a2a.error", "A2A 独立记忆不可用，本次运行不使用", error, "warn");
+      return input;
+    }
+  }
+
+  /**
    * Opens the L1 notebook of this run's (Agent, group). Only the Agent's own owner's run gets one (the notebook is private to the owner);
    * a run of anyone else, or one whose store cannot be opened, simply has no memory operations. Never touches L2/L3 for writing.
    */
@@ -5044,6 +5160,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async #agentMemory(tracked: Tracked, request: PersonalAdmittedRequest, operation: MemoryOperation, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const unavailable = (): never => { throw new SelfExecutionError("self_memory_unavailable"); };
     if (tracked.groupMemory !== undefined) return await this.#groupAgentMemory(tracked, request, operation, args);
+    if (tracked.a2aMemory !== undefined) return await this.#a2aAgentMemory(tracked, request, operation, args);
     const personal = tracked.personal;
     const service = this.personalMemoryService();
     let accountId: string;
@@ -5135,7 +5252,57 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch (error) { return fail(error); }
   }
 
+  /** memory_search / memory_get / memory_note of an inbound A2A run: strictly this caller's L1-a2a store + read-only A2A-shareable L2. Never writes L2/L3. */
+  async #a2aAgentMemory(tracked: Tracked, request: PersonalAdmittedRequest, operation: MemoryOperation, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const unavailable = (): never => { throw new SelfExecutionError("self_memory_unavailable"); };
+    const ctx = tracked.a2aMemory!;
+    let accountId: string;
+    try { accountId = principalAccountId(tracked.authority); } catch { return unavailable(); }
+    if (this.#rehearsal || tracked.dryRun === true || ctx.accountId !== accountId || ctx.agentId !== request.agent.agentId
+      || request.source.provider !== "a2a" || request.source.connectionScope !== ctx.callerScope
+      || this.#mcpEntries.isGuest(accountId) || !(await this.#selfUsable(tracked))) return unavailable();
+    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map(), notedTexts: [] };
+    const fail = (error: unknown): never => { throw error instanceof SelfExecutionError ? error : new SelfExecutionError(error instanceof PersonalMemoryError && error.code === "invalid_arguments" ? "self_invalid_input" : "self_failed"); };
+    const now = Date.now();
+    try {
+      if (operation === "memory_search") {
+        const parsed = memorySearchArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.search >= AGENT_MEMORY_BUDGET.search) throw new SelfExecutionError("self_memory_budget");
+        budget.search += 1;
+        const found = a2aMemorySearch(ctx, parsed.data, now);
+        this.#note(tracked, "memory.a2a.search", "Agent 检索了 A2A 独立记忆", { results: found.results.length, truncated: found.truncated === true });
+        return found as unknown as Record<string, unknown>;
+      }
+      if (operation === "memory_get") {
+        const parsed = memoryGetArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.get >= AGENT_MEMORY_BUDGET.get) throw new SelfExecutionError("self_memory_budget");
+        budget.get += 1;
+        const found = a2aMemoryGet(ctx, parsed.data.id, now);
+        this.#note(tracked, "memory.a2a.get", "Agent 读取了一条 A2A 独立记忆", { found: found !== null });
+        if (found === null) throw new SelfExecutionError("self_memory_not_found");
+        return found as unknown as Record<string, unknown>;
+      }
+      const parsed = memoryNoteArgsSchema.safeParse(args);
+      if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+      const replay = budget.notes.get(parsed.data.idempotency_key);
+      if (replay !== undefined) return replay as unknown as Record<string, unknown>;
+      if (budget.note >= AGENT_MEMORY_BUDGET.note) throw new SelfExecutionError("self_memory_budget");
+      budget.note += 1;
+      const result = a2aMemoryNote(ctx, { text: parsed.data.text, ...(parsed.data.kind === undefined ? {} : { kind: parsed.data.kind }), runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key }, now);
+      budget.notes.set(parsed.data.idempotency_key, result);
+      if (result.status === "noted" || result.status === "duplicate") budget.notedTexts.push(parsed.data.text);
+      this.#note(tracked, "memory.a2a.note", "Agent 记录了一条 A2A 独立记忆", { status: result.status, ...("reason" in result ? { reason: result.reason } : {}) }, result.status === "rejected" ? "warn" : "info");
+      return result as unknown as Record<string, unknown>;
+    } catch (error) { return fail(error); }
+  }
+
   #bindPersonalMemory(tracked: Tracked): void {
+    const a2a = tracked.a2aMemory;
+    if (a2a !== undefined && tracked.runtimeRunId !== null && a2a.candidateIds.length > 0) {
+      try { a2a.l1.memoryInjections().bind(tracked.requestId, a2a.seq, a2a.candidateIds, tracked.runtimeRunId); } catch { /* best effort */ }
+    }
     const personal = tracked.personal;
     if (personal === undefined || tracked.runtimeRunId === null) return;
     if (personal.candidateIds.length > 0) {
@@ -5175,6 +5342,20 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Every terminal status records: a failed run's tool outcomes are still facts. Counts only in the trace. */
   #recordPersonalOutcomes(tracked: Tracked): void {
+    const a2a = tracked.a2aMemory;
+    if (a2a !== undefined && a2a.recordedOutcomes !== true && featureEnabled("outcome-memory")) {
+      a2a.recordedOutcomes = true;
+      try {
+        const recorded = new OutcomeMemory(a2a.l1).record(tracked.outcomes.drain(), {
+          sourceRuntimeRunId: tracked.runtimeRunId ?? tracked.requestId, sourceForgetEpoch: a2a.sourceForgetEpoch,
+          createdByAgentId: a2a.agentId, now: Date.now(),
+        });
+        this.#note(tracked, "memory.a2a.outcomes.recorded", "A2A 结果记忆", recorded);
+      } catch (error) {
+        this.#noteFailure(tracked, "memory.a2a.outcomes.failed", "A2A 结果记忆写入失败", error, "warn");
+      }
+      return;
+    }
     const personal = tracked.personal;
     if (personal === undefined || personal.recordedOutcomes === true || !featureEnabled("outcome-memory")) return;
     personal.recordedOutcomes = true;
@@ -5191,6 +5372,10 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Completed results only (a partial one is never learned). The assistant text is retained, then offered to the content gate. */
   #learnPersonalMemory(tracked: Tracked, text: string): void {
+    if (tracked.a2aMemory !== undefined) {
+      this.#learnA2aMemory(tracked, text);
+      return;
+    }
     const personal = tracked.personal;
     if (personal === undefined || personal.learned || tracked.runtimeRunId === null) return;
     personal.learned = true;
@@ -5282,6 +5467,73 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
+  /** Retains and extracts facts from a completed inbound A2A turn strictly into this caller's L1-a2a store (never L2 or L3 `_person`). */
+  #learnA2aMemory(tracked: Tracked, text: string): void {
+    const a2a = tracked.a2aMemory;
+    if (a2a === undefined || a2a.learned || tracked.runtimeRunId === null) return;
+    a2a.learned = true;
+    try {
+      const store = a2a.l1;
+      const now = Date.now();
+      const epoch = a2a.sourceForgetEpoch;
+      let injected: InjectedMemory[] = [];
+      try { injected = recordRunMemoryUsage(store.memory(), { runtimeRunId: tracked.runtimeRunId, answer: text, now }); } catch { /* best effort */ }
+      if (store.memory().forgetEpoch() !== epoch) {
+        store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: a2a.agentId, actorDisplayName: "assistant", text, recordedAt: now });
+        this.#note(tracked, "memory.a2a.learn_skipped", "A2A 独立记忆在运行期间被重置，本轮不学习", { reason: "forget_epoch_changed", source_epoch: epoch });
+        return;
+      }
+      store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: a2a.agentId, actorDisplayName: "assistant", text, recordedAt: now, sourceForgetEpoch: epoch });
+      if (this.#factExtractor !== null) {
+        void this.#extractA2aFacts(tracked, a2a, text, epoch, injected);
+        return;
+      }
+      this.#learnA2aEpisode(tracked, a2a, text, epoch, now);
+    } catch (error) { this.#noteFailure(tracked, "memory.a2a.learn_failed", "A2A 独立记忆学习失败", error, "warn"); }
+  }
+
+  #learnA2aEpisode(tracked: Tracked, a2a: A2aRunMemory, text: string, epoch: number, now: number): void {
+    const store = a2a.l1;
+    const signalKind = knowledgeSignalKind(a2a.question);
+    const questionMessageId = store.inboundMessageId(tracked.requestId);
+    const candidate = new DynamicKnowledgeService(store).observeCompletedTurn({
+      sourceRuntimeRunId: tracked.runtimeRunId ?? tracked.requestId, question: a2a.question, answer: text,
+      ...(signalKind === null ? {} : { kind: signalKind }),
+      sourceMessageIds: store.listRecentConversationMessages(12).map(message => message.messageId),
+      sourceForgetEpoch: epoch,
+      ...(questionMessageId === null ? {} : { questionMessageId }),
+      proposerActorId: a2a.callerScope, createdByAgentId: a2a.agentId, createdAt: now,
+      factType: "episode",
+    });
+    this.#note(tracked, "memory.a2a.learned", "A2A 独立记忆已处理本轮", { candidates: candidate === null ? 0 : 1 });
+  }
+
+  async #extractA2aFacts(tracked: Tracked, a2a: A2aRunMemory, text: string, epoch: number, injected: readonly InjectedMemory[] = []): Promise<void> {
+    const runId = tracked.runtimeRunId ?? tracked.requestId;
+    try {
+      const modelId = this.#memoryModelFor?.(a2a.agentOwnerId, a2a.agentId) ?? null;
+      const outline = this.#procedureOutline(tracked);
+      const alreadyNoted = tracked.agentMemory?.notedTexts ?? [];
+      const facts = await extractFacts({
+        question: a2a.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: a2a.agentOwnerId, injected,
+        ...(outline === null ? {} : { outline }),
+        ...(alreadyNoted.length === 0 ? {} : { alreadyNoted }),
+      });
+      const now = Date.now();
+      // Deliberately NO `openPerson`: inbound A2A facts stay inside this caller's L1-a2a store and NEVER touch L3 `_person` or main L2.
+      const recorded = recordExtractedFacts(a2a.l1.memory(), facts, {
+        sourceRuntimeRunId: runId, sourceForgetEpoch: epoch, createdByAgentId: a2a.agentId, now,
+        sameRunNotePrefix: `${tracked.requestId}#note:`,
+        onFactStored: correctionRecorder(a2a.l1.memory(), { runtimeRunId: runId, injected, now }),
+      });
+      this.#note(tracked, "memory.a2a.extract.recorded", "A2A 独立记忆已提取事实", { ...recorded });
+    } catch (error) {
+      this.#noteFailure(tracked, "memory.a2a.extract.failed", "A2A 事实提取失败，改记为本轮摘录", error, "warn");
+      try { this.#learnA2aEpisode(tracked, a2a, text, epoch, Date.now()); }
+      catch (fallback) { this.#noteFailure(tracked, "memory.a2a.learn_failed", "A2A 独立记忆学习失败", fallback, "warn"); }
+    }
+  }
+
   /**
    * Freezes the run's account-library and group-granted skills at start and appends the 「SKILL 位置」 section. The Agent owner's
    * library is always visible; grants only for a task from a platform group installation. The same scope is frozen for executor
@@ -5341,6 +5593,11 @@ export class PersonalToolsService implements PersonalHttpService {
       if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; return; }
       if (tracked.personal?.pendingInjection !== undefined) {
         input = await this.#preparePersonalMemoryInjection(tracked, input);
+        tracked.input = input;
+        if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; return; }
+      }
+      if (tracked.a2aMemory?.pendingInjection !== undefined) {
+        input = await this.#prepareA2aMemoryInjection(tracked, input);
         tracked.input = input;
         if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; return; }
       }

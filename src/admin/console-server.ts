@@ -1344,6 +1344,7 @@ export async function startAdminConsole(options: {
               complete: dreamComplete,
               resolveModelId: (dreamAgent, modelId) => resolveAgentRuntimeModel(options.paths, dreamAgent, modelId),
               ...(groupDreamPorts === null || personalMemoryManager === null ? {} : { groupMemory: { manager: personalMemoryManager, ports: { ...groupDreamPorts, requestFacts: (accountId, id) => personalService?.requestFacts(accountId, id) ?? null }, complete: dreamComplete } }),
+              ...(personalMemoryManager === null ? {} : { a2aMemory: { manager: personalMemoryManager, complete: dreamComplete } }),
             });
             return manualDream.startManualPersonal(store, agent);
           },

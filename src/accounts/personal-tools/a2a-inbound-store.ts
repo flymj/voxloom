@@ -51,7 +51,7 @@ const record = (row: Row): A2aInboundRecord => ({
 
 export const A2A_INBOUND_MODES = ["inbox_only", "context", "thread"] as const;
 export type A2aInboundMode = typeof A2A_INBOUND_MODES[number];
-export const A2A_INBOUND_DEFAULT_MODE: A2aInboundMode = "context";
+export const A2A_INBOUND_DEFAULT_MODE: A2aInboundMode = "inbox_only";
 const DEFAULT_AGENT_POLICY_KEY = "*";
 
 export interface A2aInboundPolicySnapshot {

@@ -27,8 +27,8 @@ export const MEMORY_OPERATIONS = ["memory_search", "memory_get", "memory_note"] 
 /** G4: an Agent shares a file of its own into the room of the group turn it is running (group runs only; the owner approves each one). */
 export const GROUP_FILE_OPERATIONS = ["group_share"] as const;
 export type MemoryOperation = (typeof MEMORY_OPERATIONS)[number];
-/** A remote or delegated caller (another Agent, an A2A peer, a digital-twin group run) may read memory but must not plant it on purpose. */
-export const MEMORY_NOTE_REFUSED_PROVIDERS: readonly string[] = ["agent", "a2a", "digital_twin"];
+/** A delegated caller without an isolated L1 notebook (another Agent, a digital-twin group run) may not plant memory into L2. */
+export const MEMORY_NOTE_REFUSED_PROVIDERS: readonly string[] = ["agent", "digital_twin"];
 export type SelfOperation = "describe" | "send_owner_message" | typeof TWIN_CONTEXT_OPERATION | MemoryOperation | typeof GROUP_FILE_OPERATIONS[number] | "update_config" | "propose_create_agent" | "propose_delete_agent" | ScheduleOperation | WatchOperation | McpOperation | DingTalkMessageOperation;
 export interface SelfExecutionPort {
   invoke(operation: SelfOperation, args: Record<string, unknown>, context: {

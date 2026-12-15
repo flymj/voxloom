@@ -265,8 +265,10 @@ test("memory operations: available per the deployment's answer, note refused for
   for (const provider of ["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp", "connector"] as const) {
     for (const op of MEMORY_OPERATIONS) expect(row(provider, op, without)).toEqual({ op, available: false, code: op === "memory_note" && MEMORY_NOTE_REFUSED_PROVIDERS.includes(provider) ? "self_delegated_run" : "self_memory_unavailable" });
   }
-  // Bound store: owner or not, scheduled or not, the reads are available everywhere; the note is refused for delegated sources.
-  for (const provider of ["web", "dingtalk", "workbench", "routine", "mcp", "connector"] as const) for (const op of MEMORY_OPERATIONS) expect(row(provider, op)).toEqual({ op, available: true, code: null });
+  // Bound store: owner or not, scheduled or not, the reads are available everywhere; the note is refused for delegated sources without L1.
+  for (const provider of ["web", "dingtalk", "workbench", "routine", "a2a", "mcp", "connector"] as const) for (const op of MEMORY_OPERATIONS) expect(row(provider, op)).toEqual({ op, available: true, code: null });
+  const a2aSection = selfContextSection({ ...base, sourceProvider: "a2a", a2aMemory: true });
+  expect(a2aSection).toContain("- 独立记忆（外部调用方）");
   for (const provider of MEMORY_NOTE_REFUSED_PROVIDERS as readonly SelfContextInput["sourceProvider"][]) {
     expect(row(provider, "memory_search").available).toBe(true);
     expect(row(provider, "memory_get").available).toBe(true);

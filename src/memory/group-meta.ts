@@ -31,7 +31,7 @@ export interface GroupProvenance {
   ownerConfirmed?: boolean;
 }
 
-export type Shareable = null | "groups" | `group:${string}`;
+export type Shareable = null | "groups" | "a2a" | "all" | `group:${string}`;
 /** The L2 partition a "person at work" entry lives in: never injected as an instruction. */
 export type L2Partition = "people";
 
@@ -76,16 +76,20 @@ function parseProvenance(raw: string): GroupProvenance | null {
 interface Row { candidate_id: string; group_id: string | null; provenance_json: string; shareable: string | null; partition: string | null; kind: string | null }
 const rowOf = (row: Row): GroupMetaRow => ({
   candidateId: row.candidate_id, groupId: row.group_id, provenance: parseProvenance(row.provenance_json),
-  shareable: row.shareable === "groups" || (row.shareable !== null && /^group:.+$/u.test(row.shareable)) ? row.shareable as Shareable : null,
+  shareable: row.shareable === "groups" || row.shareable === "a2a" || row.shareable === "all" || (row.shareable !== null && /^group:.+$/u.test(row.shareable)) ? row.shareable as Shareable : null,
   partition: row.partition === "people" ? "people" : null, kind: row.kind,
 });
 
 /** Whether `shareable` lets a run of this group read the entry. */
 export function shareableCovers(shareable: Shareable, groupId: string): boolean {
-  return shareable === "groups" || shareable === `group:${groupId}`;
+  return shareable === "all" || shareable === "groups" || shareable === `group:${groupId}`;
+}
+/** Whether `shareable` lets an inbound A2A caller run read the entry. */
+export function shareableCoversA2a(shareable: Shareable): boolean {
+  return shareable === "all" || shareable === "a2a";
 }
 export function validShareable(value: unknown): value is Shareable {
-  return value === null || value === "groups" || (typeof value === "string" && /^group:[A-Za-z0-9_-]{26}$/u.test(value));
+  return value === null || value === "groups" || value === "a2a" || value === "all" || (typeof value === "string" && /^group:[A-Za-z0-9_-]{26}$/u.test(value));
 }
 
 export class GroupMemoryMeta {
@@ -133,6 +137,11 @@ export class GroupMemoryMeta {
   shareableIds(groupId: string): string[] {
     return (this.#db.query("SELECT candidate_id,shareable FROM memory_group_meta WHERE shareable IS NOT NULL").all() as Array<{ candidate_id: string; shareable: string }>)
       .filter(row => shareableCovers(row.shareable as Shareable, groupId)).map(row => row.candidate_id);
+  }
+  /** Entry ids explicitly marked readable by inbound A2A caller runs. */
+  shareableA2aIds(): string[] {
+    return (this.#db.query("SELECT candidate_id,shareable FROM memory_group_meta WHERE shareable IS NOT NULL").all() as Array<{ candidate_id: string; shareable: string }>)
+      .filter(row => shareableCoversA2a(row.shareable as Shareable)).map(row => row.candidate_id);
   }
   /** Entry ids whose provenance names exactly this group (exact, by the structured column; never a text match). */
   idsOfGroup(groupId: string): string[] {
