@@ -1110,7 +1110,7 @@ export class MemoryLifecycleService {
       // An automatic observation must carry human inbound provenance unless it
       // is a Dream entry (validated against host handles) or an operator write.
       const wantsActivation = input.activate;
-      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && input.origin !== EXTRACTOR_ORIGIN && !(isGroupOrigin(input.origin) && this.#personal()) && humanActors.length === 0
+      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && input.origin !== EXTRACTOR_ORIGIN && !(isGroupOrigin(input.origin) && this.#personal()) && !(input.origin === "a2a_dream" && this.#personal()) && humanActors.length === 0
         ? undefined : wantsActivation;
       const claimedBy = humanActors[0] ?? null;
       const verified = humanActors.length >= 2 ? "multi_source" : null;

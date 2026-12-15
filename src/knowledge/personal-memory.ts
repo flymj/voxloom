@@ -48,10 +48,31 @@ export function personMemoryIdentity(accountId: string): PersonalMemoryIdentity 
 /** Directory (under the account) of the L1 group notebooks, and of the archived ones. Neither is a valid Agent id segment. */
 export const GROUP_STORE_DIR = "_groups";
 export const GROUP_ARCHIVE_DIR = "_groups_archive";
+/** Directory (under the account) of the L1 per-caller A2A stores. Not a valid Agent id segment. */
+export const A2A_STORE_DIR = "_a2a";
 /** How long an archived notebook is kept before the sweeper removes it. */
 export const GROUP_ARCHIVE_MS = 30 * 24 * 3_600_000;
 
 export interface GroupMemoryKey extends PersonalMemoryKey { groupId: string }
+export interface A2aMemoryKey extends PersonalMemoryKey { callerScope: string }
+
+/** Deterministic safe directory segment for an A2A caller's `connectionScope` (e.g. `a2a:<tokenId>`, `contact:<id>`). */
+export function a2aCallerDirKey(callerScope: string): string {
+  const trimmed = callerScope.trim();
+  if (trimmed === "" || trimmed.length > 256) throw new Error("a2a caller scope is invalid");
+  return `c_${createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 32)}`;
+}
+
+/** Deterministic store identity of the continuous L1 memory store of one (owner account, Agent, A2A caller). */
+export function a2aMemoryIdentity(key: A2aMemoryKey): PersonalMemoryIdentity {
+  requireSegment(key.accountId, "account id");
+  requireSegment(key.agentId, "agent id");
+  const callerKey = a2aCallerDirKey(key.callerScope);
+  return {
+    workspaceId: uuidV5(`a2a-memory:${key.accountId}:${key.agentId}:${callerKey}`, PERSONAL_MEMORY_NAMESPACE),
+    installationId: uuidV5(`a2a-memory-installation:${key.accountId}:${key.agentId}:${callerKey}`, PERSONAL_MEMORY_NAMESPACE),
+  };
+}
 
 /** Deterministic store identity of the L1 notebook of one (account, Agent, group). */
 export function groupMemoryIdentity(key: GroupMemoryKey): PersonalMemoryIdentity {
@@ -266,6 +287,98 @@ export class PersonalMemoryManager {
     return found;
   }
 
+  /**
+   * Layered A2A L1: the continuous growing memory store of one exported Agent for one authenticated remote caller,
+   * `<root>/<account>/_a2a/<agent>/<callerKey>/`. Strictly isolated from the Agent's main L2 store, L3 `_person`,
+   * and other callers; continuous across topics/contextIds so the imported agent grows as one individual.
+   */
+  openA2a(key: A2aMemoryKey): WorkspaceStore {
+    const callerKey = a2aCallerDirKey(key.callerScope);
+    const id = a2aMemoryIdentity(key);
+    const cacheKey = `${key.accountId}\u0000${A2A_STORE_DIR}\u0000${key.agentId}\u0000${callerKey}`;
+    const existing = this.#stores.get(cacheKey);
+    if (existing !== undefined) return existing;
+    const store = WorkspaceStore.open({
+      workspacesDir: join(this.#root, key.accountId, A2A_STORE_DIR, key.agentId, callerKey),
+      workspaceId: id.workspaceId, installationId: id.installationId, now: this.#now,
+    });
+    try {
+      if (store.identity().installationId !== id.installationId) throw new WorkspaceIdentityMismatchError("a2a memory store belongs to another installation");
+      const marker = readPersonalMarker(store.paths.root);
+      if (marker === null) writePersonalMarker(store.paths.root, { accountId: key.accountId, agentId: key.agentId, createdAt: this.#now(), scope: "a2a", callerScope: key.callerScope });
+      else if (marker.scope !== "a2a" || marker.accountId !== key.accountId || marker.agentId !== key.agentId || marker.callerScope !== key.callerScope) {
+        throw new WorkspaceIdentityMismatchError("a2a memory store belongs to another Agent or caller");
+      }
+    } catch (error) { store.close(); throw error; }
+    this.#stores.set(cacheKey, store);
+    return store;
+  }
+
+  /** Whether the Agent has an L1 A2A memory store for this caller on disk (asking creates nothing). */
+  hasA2a(key: A2aMemoryKey): boolean {
+    try {
+      const callerKey = a2aCallerDirKey(key.callerScope);
+      return existsSync(join(this.#root, key.accountId, A2A_STORE_DIR, key.agentId, callerKey, a2aMemoryIdentity(key).workspaceId));
+    } catch { return false; }
+  }
+
+  /** Every authenticated caller scope that currently has an L1 A2A memory store under `(accountId, agentId)`. */
+  a2aCallersOf(accountId: string, agentId: string): Array<{ callerKey: string; callerScope: string }> {
+    try { requireSegment(accountId, "account id"); requireSegment(agentId, "agent id"); } catch { return []; }
+    const dir = join(this.#root, accountId, A2A_STORE_DIR, agentId);
+    if (!existsSync(dir)) return [];
+    const found: Array<{ callerKey: string; callerScope: string }> = [];
+    for (const callerKey of readdirSync(dir)) {
+      if (!/^c_[0-9a-f]{32}$/u.test(callerKey)) continue;
+      const callerDir = join(dir, callerKey);
+      let children: string[];
+      try { children = readdirSync(callerDir); } catch { continue; }
+      for (const child of children) {
+        try {
+          const marker = readPersonalMarker(join(callerDir, child));
+          if (marker !== null && marker.scope === "a2a" && marker.accountId === accountId && marker.agentId === agentId
+            && typeof marker.callerScope === "string" && a2aCallerDirKey(marker.callerScope) === callerKey) {
+            found.push({ callerKey, callerScope: marker.callerScope });
+            break;
+          }
+        } catch { /* ignore malformed entry */ }
+      }
+    }
+    return found;
+  }
+
+  /** Agents that have A2A caller L1 stores but no personal L2 store yet: Dream still distills their A2A memories into L2. */
+  a2aOnlyStores(): Array<PersonalMemoryKey & { installationIds: string[] }> {
+    const found: Array<PersonalMemoryKey & { installationIds: string[] }> = [];
+    if (!existsSync(this.#root)) return found;
+    for (const account of readdirSync(this.#root)) {
+      const base = join(this.#root, account, A2A_STORE_DIR);
+      if (!existsSync(base)) continue;
+      let agents: string[];
+      try { agents = readdirSync(base); } catch { continue; }
+      for (const agentId of agents) {
+        try {
+          if (!this.hasAgent({ accountId: account, agentId }) && this.a2aCallersOf(account, agentId).length > 0) {
+            found.push({ accountId: account, agentId, installationIds: [] });
+          }
+        } catch { /* not an a2a layout */ }
+      }
+    }
+    return found;
+  }
+
+  /** Removes one caller's L1 A2A memory store cleanly. True when one existed. */
+  purgeA2a(key: A2aMemoryKey): boolean {
+    const callerKey = a2aCallerDirKey(key.callerScope);
+    const cacheKey = `${key.accountId}\u0000${A2A_STORE_DIR}\u0000${key.agentId}\u0000${callerKey}`;
+    const open = this.#stores.get(cacheKey);
+    if (open !== undefined) { try { open.close(); } catch { /* already closed */ } this.#stores.delete(cacheKey); }
+    const dir = join(this.#root, key.accountId, A2A_STORE_DIR, key.agentId, callerKey);
+    const existed = existsSync(dir);
+    rmSync(dir, { recursive: true, force: true });
+    return existed;
+  }
+
   /** Moves the notebook out of reach for 30 days (`onLeave: archive_30d`); {@link sweepGroupArchives} deletes it then. True when one existed. */
   archiveGroup(key: GroupMemoryKey, now: number = this.#now()): boolean {
     this.#evictGroup(key);
@@ -367,7 +480,7 @@ function assertOwnedBy(store: WorkspaceStore, key: PersonalMemoryKey, id: Person
     writePersonalMarker(store.paths.root, { accountId: key.accountId, agentId: key.agentId, createdAt: now });
     return;
   }
-  if (marker.accountId !== key.accountId || marker.agentId !== key.agentId) {
+  if (marker.scope !== undefined || marker.accountId !== key.accountId || marker.agentId !== key.agentId) {
     throw new WorkspaceIdentityMismatchError("personal memory store belongs to another person or agent");
   }
 }

@@ -15,7 +15,20 @@ import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 /** Hourly, like the workspace maintenance of `serve`. */
 export const PERSONAL_MAINTENANCE_MS = 60 * 60 * 1_000;
 
-type HygieneStores = Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson">>;
+type HygieneStores = Pick<PersonalMemoryManager, "stores" | "open">
+  & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson" | "a2aCallersOf" | "openA2a" | "a2aOnlyStores">>;
+
+function dedupPersonalKeys(items: Array<PersonalMemoryKey & { installationIds: string[] }>): Array<PersonalMemoryKey & { installationIds: string[] }> {
+  const seen = new Set<string>();
+  const out: Array<PersonalMemoryKey & { installationIds: string[] }> = [];
+  for (const item of items) {
+    const key = `${item.accountId}\u0000${item.agentId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
 
 /**
  * M3 (P0-4): hygiene of every personal store, by store (not by DM installation): expired messages, expired unconfirmed entries,
@@ -24,12 +37,25 @@ type HygieneStores = Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pi
 export function maintainPersonalStores(registry: Registry, personalMemory: HygieneStores, now: number): void {
   let stores: ReturnType<PersonalMemoryManager["stores"]> = [];
   try { stores = personalMemory.stores(); } catch { return; }
+  let a2aOnly: ReturnType<PersonalMemoryManager["a2aOnlyStores"]> = [];
+  try { a2aOnly = personalMemory.a2aOnlyStores?.() ?? []; } catch { a2aOnly = []; }
   // P2-3: the account's person store gets the same hygiene as its Agent stores.
   let persons: ReturnType<PersonalMemoryManager["personStores"]> = [];
   try { persons = personalMemory.personStores?.() ?? []; } catch { persons = []; }
+  const a2aTargets: Array<() => ReturnType<PersonalMemoryManager["open"]>> = [];
+  if (personalMemory.a2aCallersOf !== undefined && personalMemory.openA2a !== undefined) {
+    for (const agent of dedupPersonalKeys([...stores, ...a2aOnly])) {
+      try {
+        for (const caller of personalMemory.a2aCallersOf(agent.accountId, agent.agentId)) {
+          a2aTargets.push(() => personalMemory.openA2a!({ accountId: agent.accountId, agentId: agent.agentId, callerScope: caller.callerScope }));
+        }
+      } catch { /* ignore one damaged agent dir */ }
+    }
+  }
   const targets: Array<() => ReturnType<PersonalMemoryManager["open"]>> = [
     ...stores.map(entry => () => personalMemory.open(entry)),
     ...persons.map(entry => () => personalMemory.openPerson!(entry.accountId)),
+    ...a2aTargets,
   ];
   for (const openStore of targets) {
     try {
@@ -105,12 +131,17 @@ export class PersonalMemoryUpkeep {
       service: new DreamService({
         registry: options.registry, workspaces: options.workspaces, runtime: options.runtime, ...(options.complete === undefined ? {} : { complete: options.complete }), ...(now === undefined ? {} : { now }),
         ...(options.groupMemory === undefined ? {} : { groupMemory: { manager: personalMemory, ports: options.groupMemory.ports, ...(options.groupMemory.complete === undefined ? {} : { complete: options.groupMemory.complete }) } }),
+        a2aMemory: { manager: personalMemory, ...(options.complete === undefined ? {} : { complete: options.complete }) },
         resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(options.paths, agent, modelId),
       }),
       // Personal mode has no DM installations: every store is its own subject under the live owner check, whatever an earlier `serve` recorded.
       personalMemory: {
-        // An Agent that only ever chatted in groups has a notebook but no store of its own yet: its Dream still has a report to write.
-        stores: () => [...personalMemory.stores(), ...(options.groupMemory === undefined ? [] : personalMemory.groupOnlyStores())].map(entry => ({ ...entry, installationIds: [] })),
+        // Agents that only chatted in groups or over A2A still have L1 stores whose memories Dream should distill into L2.
+        stores: () => dedupPersonalKeys([
+          ...personalMemory.stores(),
+          ...(options.groupMemory === undefined ? [] : personalMemory.groupOnlyStores()),
+          ...personalMemory.a2aOnlyStores(),
+        ]).map(entry => ({ ...entry, installationIds: [] })),
         open: key => personalMemory.open(key),
         personStores: () => personalMemory.personStores(),
         openPerson: accountId => personalMemory.openPerson(accountId),

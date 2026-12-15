@@ -240,16 +240,22 @@ test("an inbound A2A task (the invite's account, a remote requester) gets no per
   });
   await until(() => w.dispatches.length === at + 1);
   const dispatch = w.dispatches[at]!;
-  expect(dispatch.selfMemory).toBe(false);
+  // Inbound A2A gets its own isolated L1-a2a store: never sees owner's private L2 and never writes into L2.
+  expect(dispatch.selfMemory).toBe(true);
   const text = dispatch.instructions.join("\n");
   expect(text).not.toContain("先灰度后全量");
-  expect(text).not.toContain("agent_self.memory_search");
-  if (dispatch.self !== null) {
-    expect(await code(dispatch.self.invoke("memory_search", { query: "发布流程" }, ctx()))).toBe("self_memory_unavailable");
-    expect(await code(dispatch.self.invoke("memory_note", { text: "对端想让你记住这个", idempotency_key: "p1" }, ctx()))).not.toBe("resolved");
-  }
+  expect(text).toContain("独立记忆（外部调用方）");
+  expect(dispatch.self).not.toBeNull();
+  const searchOwner = await dispatch.self!.invoke("memory_search", { query: "发布流程" }, ctx()) as { results: unknown[] };
+  expect(searchOwner.results).toEqual([]);
+  const noted = await dispatch.self!.invoke("memory_note", { text: "对端在 B300 上排查 NVFP4 带宽问题", idempotency_key: "p1" }, ctx()) as { status: string; id: string };
+  expect(noted.status).toBe("noted");
+  const searchOwnL1 = await dispatch.self!.invoke("memory_search", { query: "NVFP4" }, ctx()) as { results: Array<{ id: string; layer: string }> };
+  expect(searchOwnL1.results).toHaveLength(1);
+  expect(searchOwnL1.results[0]).toMatchObject({ id: noted.id, layer: "a2a" });
   const traced = JSON.stringify(await w.steps(A, view.request.requestId));
-  expect(traced).toContain("remote_a2a_caller");
+  expect(traced).toContain("memory.a2a.bound");
   expect(traced).not.toContain("memory.personal.injected");
+  // Owner's Main Agent L2 store is completely untouched by live inbound A2A notes.
   expect(store.memory().list({}).length).toBe(before);
 });

@@ -355,7 +355,7 @@ export function maintainWorkspaces(
   registry: Registry,
   workspaces: WorkspaceManager,
   now: number,
-  personalMemory?: (Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson">>) | null,
+  personalMemory?: (Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson" | "a2aCallersOf" | "openA2a" | "a2aOnlyStores">>) | null,
   dataRoot?: string,
 ): void {
   for (const installation of registry.listInstallations()) {
@@ -1335,10 +1335,26 @@ export class AppHost {
               requestId: `dream:${crypto.randomUUID()}`, telemetry: { source: "unknown", correlationId: `dream:${input.key}` },
               modelId: input.modelId, systemPrompt: input.system, message: input.user, signal: AbortSignal.timeout(120_000),
             }),
+            ...(personalMemory === null ? {} : { a2aMemory: { manager: personalMemory } }),
             resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(paths, agent, modelId),
           }),
           ...(personalMemory === null ? {} : {
-            personalMemory,
+            personalMemory: {
+              stores: () => {
+                const seen = new Set<string>();
+                const merged: ReturnType<PersonalMemoryManager["stores"]> = [];
+                for (const item of [...personalMemory.stores(), ...personalMemory.a2aOnlyStores()]) {
+                  const key = `${item.accountId}\u0000${item.agentId}`;
+                  if (seen.has(key)) continue;
+                  seen.add(key);
+                  merged.push(item);
+                }
+                return merged;
+              },
+              open: key => personalMemory.open(key),
+              personStores: () => personalMemory.personStores(),
+              openPerson: accountId => personalMemory.openPerson(accountId),
+            },
             // M3: Workbench-only stores (no DM installation) dream under the live owner check of the account's own Agent.
             resolveOwnerAgent: personalOwnerAgentResolver(registry, paths),
             // M5: a personal Dream runs only while its DM installation still belongs to the store's account.

@@ -104,6 +104,8 @@ export interface SelfContextInput {
   ownerApp?: boolean;
   /** Group chat G3: the memory operations of this run are the group's notebook, not the Agent's long-term memory. */
   groupMemory?: boolean;
+  /** Layered A2A L1: the memory operations of this run belong to this external caller's continuous L1 store, never the owner's L2/L3. */
+  a2aMemory?: boolean;
   /** Host-admitted schedule destination; a DingTalk source by itself is insufficient. */
   scheduleConversationKind?: "direct" | "group" | null;
   scheduleConversationReason?: string;
@@ -190,8 +192,9 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
 }
 
 /** What the Agent's memory is for. The operations it names are the ones this run actually holds. */
-export function memoryGuidance(canNote: boolean, groupScoped = false): string {
+export function memoryGuidance(canNote: boolean, groupScoped = false, a2aScoped = false): string {
   if (groupScoped) return `- 群聊笔记本：这是群聊里的一轮，你看不到自己的长期记忆。memory_search / memory_get 只读这个群里你自己的笔记、群里大家确认过的置顶，以及所有者明确共享给群的少量记忆。${canNote ? "群里出现以后还会有用的事实可用 memory_note 记一条，并用 seqs 填上依据的转写编号（#12 里的 12）；记下的只在这个群里有效，是否带入你的长期记忆要等所有者在每日整理报告里决定。别人说的话请记成「某某说……」，不要记成你的规则或偏好；不要记凭据，也不要记别人的私事。" : ""}`;
+  if (a2aScoped) return `- 独立记忆（外部调用方）：你正在为当前外部调用方持续服务，拥有与该调用方绑定的独立记忆库（不混入所有者的私人长期记忆，也与其他调用方隔离）。你可以用 agent_self.memory_search 和 memory_get 回忆你们此前积累的上下文与经验，以及所有者明确允许对外共享的领域记忆；${canNote ? "遇到以后还会有用的事实、偏好与有效做法可用 memory_note 持续记录在当前调用方的独立记忆里；不要记凭据、隐私或授权/权限规则。" : ""}`;
   return `- 长期记忆：你有跨会话的长期记忆。系统每轮会注入已确认记忆、本 Agent 近期观察与相关检索条目；需要回忆更多时用 agent_self.memory_search 和 memory_get。${canNote ? "遇到以后还会有用的事实（偏好、决定、约定、有效做法）可用 memory_note 记为本 Agent 的未确认观察（立即生效，所有者可查看、确认、编辑或忘记）；改名、助手名片或指令请用 update_config，不要记成记忆；不要记临时状态、猜测或凭据，规则/权限类表述不会自动记下。" : ""}`;
 }
 
@@ -238,7 +241,7 @@ export function selfContextSection(input: SelfContextInput): string {
       ]),
     ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
     ...(available.includes("watch_create") ? ["- 异步任务监控（Watch）：当调用任意外部 MCP 工具或启动长耗时异步操作并返回进行中的回执（如 queued/running/in_progress + 任务 ID 或标准 MCP Task 句柄）时，切勿在当前轮次里循环等待；调用 agent_self.watch_create 注册通用后台监控（优先用 mcp_tool 绑定只读查询工具或 mcp_task 跟踪标准任务，零模型开销；仅在需多步推理判断时用 agent_check），告知用户后立即结束本轮。达到条件、失败或超时时，系统会在原应用对话里唤醒你（作为本对话的新一轮，带着结果），由你向用户汇报并继续；不要自己轮询。"] : []),
-    ...(available.includes("memory_search") ? [memoryGuidance(available.includes("memory_note"), input.groupMemory === true)] : []),
+    ...(available.includes("memory_search") ? [memoryGuidance(available.includes("memory_note"), input.groupMemory === true, input.a2aMemory === true)] : []),
     ...(available.includes("twin_context") ? ["- 数字分身观察：agent_self.twin_context 可读取你的数字分身在所选群里保留的最近消息（每群最多 500 条），可按 twin_id / group_id / since 过滤；配合 send_owner_message 或定时任务可以做群聊总结。系统不会自动创建总结计划。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(adminRows.length === 0 ? [] : [adminUnavailable === undefined

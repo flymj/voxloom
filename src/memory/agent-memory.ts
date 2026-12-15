@@ -23,7 +23,7 @@ import { MEMORY_GET_MAX_CHARS, MEMORY_NOTE_MAX_CHARS, MEMORY_SEARCH_MAX_LIMIT, t
 export const AGENT_MEMORY_BUDGET = { search: 8, get: 8, note: 5 } as const;
 
 export interface AgentMemoryScope { accountId: string; agentId: string }
-export type MemoryLayerName = "agent" | "person" | "group" | "pins";
+export type MemoryLayerName = "agent" | "person" | "group" | "pins" | "a2a";
 
 export interface AgentMemorySearchHit { id: string; short_code: string; kind: string; excerpt: string; layer: MemoryLayerName; updated_at: string }
 export interface AgentMemorySearchResult { results: AgentMemorySearchHit[]; truncated?: boolean }

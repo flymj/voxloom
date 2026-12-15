@@ -13,10 +13,12 @@ export interface PersonalMemoryMarker {
   accountId: string;
   agentId: string;
   createdAt: number;
-  /** P2-3: `person` marks the one cross-Agent store of an account (`agentId` is then the fixed `_person`); absent = person x agent. */
-  scope?: "person" | "group";
+  /** P2-3: `person` marks the one cross-Agent store of an account (`agentId` is then the fixed `_person`); `group` is a group L1 notebook; `a2a` is an imported/inbound A2A caller's continuous L1 store; absent = person x agent. */
+  scope?: "person" | "group" | "a2a";
   /** Group chat G3: with `scope: "group"` the store is the L1 notebook of (`agentId`, this group). */
   groupId?: string;
+  /** A2A layered memory: with `scope: "a2a"` the store is the continuous L1 memory of (`agentId`, this authenticated caller). */
+  callerScope?: string;
   migratedFrom?: string[];
   /** M4: state of each seal-first migration: `sealed` once the source rows are sealed, `imported` once the person's store has them. */
   migrations?: PersonalMigrationState[];
@@ -47,6 +49,7 @@ export function readPersonalMarker(workspaceRoot: string): PersonalMemoryMarker 
     createdAt: parsed.createdAt,
     ...(parsed.scope === "person" ? { scope: "person" as const } : {}),
     ...(parsed.scope === "group" && typeof parsed.groupId === "string" ? { scope: "group" as const, groupId: parsed.groupId } : {}),
+    ...(parsed.scope === "a2a" && typeof parsed.callerScope === "string" ? { scope: "a2a" as const, callerScope: parsed.callerScope } : {}),
     ...(Array.isArray(parsed.migratedFrom) ? { migratedFrom: parsed.migratedFrom.filter((v): v is string => typeof v === "string") } : {}),
     ...(Array.isArray(parsed.migrations)
       ? { migrations: parsed.migrations.filter((m): m is PersonalMigrationState => m !== null && typeof m === "object" && typeof m.id === "string"

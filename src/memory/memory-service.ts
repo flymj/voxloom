@@ -95,6 +95,10 @@ export interface MemoryStores {
   hasPerson?(accountId: string): boolean;
   /** Group chat G3: the L1 notebook of (account, Agent, group), created on first use, and whether the Agent's own store exists. */
   openGroup?(key: { accountId: string; agentId: string; groupId: string }): WorkspaceStore;
+  /** Layered A2A L1: the continuous growing memory store of (owner account, Agent, remote callerScope). */
+  openA2a?(key: { accountId: string; agentId: string; callerScope: string }): WorkspaceStore;
+  a2aCallersOf?(accountId: string, agentId: string): Array<{ callerKey: string; callerScope: string }>;
+  purgeA2a?(key: { accountId: string; agentId: string; callerScope: string }): boolean;
   hasAgent?(key: { accountId: string; agentId: string }): boolean;
   purgeGroup?(key: { accountId: string; agentId: string; groupId: string }): boolean;
   /** Personal Agent stores, used to rotate their forget epoch when the person layer forgets. */

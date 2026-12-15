@@ -12,6 +12,7 @@ import { computeMemoryMetrics } from "../knowledge/memory-metrics.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { personalMemoryIdentity, personalMemoryMarker, personMemoryIdentity } from "../knowledge/personal-memory.ts";
 import { GroupDreamStage, type GroupDreamPorts , type GroupDreamAsk } from "./group-dream.ts";
+import { A2aDreamStage, type A2aDreamAsk } from "./a2a-dream.ts";
 import type { PersonalMemoryManager } from "../knowledge/personal-memory.ts";
 import { validateDreamEntry, type DreamHandle, type InstallationKind } from "../knowledge/memory-policy.ts";
 import type {
@@ -256,6 +257,11 @@ export interface DreamServiceOptions {
      */
     complete?: DreamCompletePort;
   };
+  /** Layered A2A L1 -> Main Agent L2 Dream distillation stage. Absent: Dream does not inspect A2A caller stores. */
+  a2aMemory?: {
+    manager: Pick<PersonalMemoryManager, "a2aCallersOf" | "openA2a">;
+    complete?: DreamCompletePort;
+  };
 }
 
 export class DreamService {
@@ -267,6 +273,8 @@ export class DreamService {
   readonly #resolveModelId: NonNullable<DreamServiceOptions["resolveModelId"]>;
   readonly #groupStage: GroupDreamStage | null;
   readonly #groupComplete: DreamCompletePort | null;
+  readonly #a2aStage: A2aDreamStage | null;
+  readonly #a2aComplete: DreamCompletePort | null;
 
   constructor(options: DreamServiceOptions) {
     this.#resolveModelId = options.resolveModelId ?? ((_agent, id) => {
@@ -280,6 +288,8 @@ export class DreamService {
     this.#now = options.now ?? Date.now;
     this.#groupStage = options.groupMemory === undefined ? null : new GroupDreamStage(options.groupMemory.manager, { ...options.groupMemory.ports, now: () => this.#now() });
     this.#groupComplete = options.groupMemory?.complete ?? options.complete ?? null;
+    this.#a2aStage = options.a2aMemory === undefined ? null : new A2aDreamStage(options.a2aMemory.manager, { now: () => this.#now() });
+    this.#a2aComplete = options.a2aMemory?.complete ?? options.complete ?? null;
   }
 
   /** Resolves the Dream model id, falling back to platform default if the Agent's primary model is an ACP CLI model. */
@@ -514,6 +524,37 @@ export class DreamService {
     }
     // P1-2: personal stores only; a failure here never fails the Dream day.
     if (personalIdentity !== null) {
+      // Layered A2A Dream first: consolidate per-caller L1-a2a stores and distill general domain facts & procedures into Main Agent L2
+      // BEFORE #skillCandidates / #consolidate, so newly distilled A2A procedures & facts flow into L2 skill drafting and consolidation.
+      if (this.#a2aStage !== null) {
+        const marker = personalMemoryMarker(store);
+        if (marker !== null && marker.scope === undefined) {
+          try {
+            let failure: string | null = null;
+            const why = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").slice(0, 200);
+            const ask: A2aDreamAsk = Object.assign(async (input: { system: string; user: string; key: string }): Promise<string | null> => {
+              failure = null;
+              if (this.#a2aComplete !== null) {
+                try { return await this.#a2aComplete({ system: input.system, user: input.user, key: input.key, modelId: this.#dreamModelId(agent) }); }
+                catch (error) { failure = why(error); return null; }
+              }
+              try {
+                const result = await this.#runtime.run({
+                  correlationId: `dream-a2a:${scopeInstallationId}:${day}:${input.key}`,
+                  sessionScopeId: `${scopeInstallationId}:dream-a2a:${day}:fe${store.memory().forgetEpoch()}`,
+                  workspaceId: personalIdentity!.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: [],
+                  requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: personalIdentity!.installationId },
+                  instructions: [agent.instructions, input.system], modelId: this.#dreamModelId(agent),
+                  thinkingEffort: agent.thinkingEffort, message: input.user,
+                });
+                if (result.status !== "completed") failure = `the model run ended ${result.status}`;
+                return result.status === "completed" ? result.resultText : null;
+              } catch (error) { failure = why(error); return null; }
+            }, { lastFailure: () => failure });
+            await this.#a2aStage.run(store, { accountId: marker.accountId, agentId: marker.agentId }, day, ask);
+          } catch { /* a failing A2A stage never fails the Dream day; the next pass retries */ }
+        }
+      }
       // P2-4 first: a recurring procedure becomes a skill draft before consolidation could merge its facts away.
       try { await this.#skillCandidates(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* next day retries */ }
       let merged = new Set<string>();
