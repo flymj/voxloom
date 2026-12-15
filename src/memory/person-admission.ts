@@ -33,6 +33,18 @@ const ASSISTANT_IDENTITY = new RegExp([
   "(?<![A-Za-z])(?:call yourself|your name is|rename yourself|assistant(?:['’]s)? name|agent(?:['’]s)? name|service profile)(?![A-Za-z])",
 ].join("|"), "iu");
 
+/**
+ * Task-, patrol-, schedule-, group-, or repository-specific operational rules belong to one Agent (or to the schedule/watch
+ * prompt itself), never the cross-Agent person layer that is injected into every Agent on every turn.
+ */
+const TASK_OR_ROUTINE_SCOPE = new RegExp([
+  "(?<![A-Za-z0-9_])NO_REPLY(?![A-Za-z0-9_])",
+  "巡检|值守|周期(?:监控|检查|巡检|汇报)|定期(?:监控|检查|巡检|汇报|推送)|定时(?:任务|推送|汇报|检查|巡检)",
+  "告警(?:阈值|条件|推送|通知|静默|升级)|静默(?:输出|回复|处理)?|不(?:要)?打扰(?:主人|用户)|无异常(?:时)?不(?:汇报|回复|推送|发送)|未达到告警条件|达到(?:告警|汇报)条件(?:才|时)",
+  "(?<![A-Za-z0-9_])openConversationId(?![A-Za-z0-9_])|钉钉群|机器人推送|构建健康度|水位(?:告警|监控|阈值)|群消息|群监控|监控通道|监控报告|无新(?:增)?消息|本轮无数据|只推值得说|(?:SLA|掉卡)\\s*群",
+  "(?<![A-Za-z])(?:patrol|health ?check|cron|watch(?:er)?|alert threshold|silent unless|do not disturb)(?![A-Za-z])",
+].join("|"), "iu");
+
 const PREFERENCE_WORDS = /偏好|喜欢|希望|倾向|习惯|更愿意|想要|请(?:用|叫|称呼|以)|以后(?:用|请|都)|(?<![A-Za-z])(?:prefers?|likes?|please|wants?|would like)(?![A-Za-z])/iu;
 
 export type PersonFactType = "preference" | "fact";
@@ -53,6 +65,7 @@ export function qualifiesForPerson(candidate: PersonCandidate): boolean {
   if (text === "" || text.length > 400) return false;
   if (!OWNER_SUBJECT.test(text)) return false;
   if (ASSISTANT_IDENTITY.test(text)) return false;
+  if (TASK_OR_ROUTINE_SCOPE.test(text)) return false;
   if (isSensitiveContent(text) || secretRules(text, text).length > 0) return false;
   // Steer: any non-sensitive owner preference crosses Agents ("用户习惯用 pnpm"); a `fact` must state an identity attribute.
   if (candidate.factType === "preference") return true;

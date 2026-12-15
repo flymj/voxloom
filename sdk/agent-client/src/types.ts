@@ -1202,6 +1202,7 @@ export interface AgentBackend {
   editPersonalMemory?(agent: AgentRef, candidateId: string, input: { content: string; expectedRevision?: number }): Promise<PersonalMemoryReceipt>;
   confirmPersonalMemory?(agent: AgentRef, candidateId: string, input?: { use?: "profile" | "retrieval"; expectedRevision?: number }): Promise<PersonalMemoryReceipt>;
   forgetPersonalMemory?(agent: AgentRef, candidateId: string, options?: { expectedRevision?: number }): Promise<PersonalMemoryForgetResult>;
+  dreamPersonalMemory?(agent: AgentRef): Promise<PersonalMemoryDreamResult>;
   /** Generic background async monitors (`capabilities.watches`). */
   listWatches?(options?: { agentId?: string; status?: "active" | "all" }): Promise<WatchInfo[]>;
   checkWatch?(watchId: string): Promise<WatchInfo>;
@@ -1571,6 +1572,10 @@ export interface PersonalMemoryForgetResult {
   forgetEpoch: number;
   forgotten: number;
 }
+export type PersonalMemoryDreamResult =
+  | { state: "started"; day: string; used: number; limit: number }
+  | { state: "already_running" }
+  | { state: "limit_reached"; used: number; limit: number };
 
 export interface MarketplaceSkillSearchInput {
   ref: string;

@@ -211,8 +211,10 @@ export class DreamScheduler {
         try { agent = this.#resolveOwnerAgent?.(entry) ?? null; } catch { agent = null; }
         if (agent === null || agent.agentId !== entry.agentId) continue;
         if (now < dailyScheduleAt(now, effectivePersonalDreamTime(agent))) continue;
-        try { await this.#service.consolidatePerson(this.#personal!.openPerson!(person.accountId), agent, day); } catch { /* the next tick retries */ }
-        break;
+        try {
+          await this.#service.consolidatePerson(this.#personal!.openPerson!(person.accountId), agent, day);
+          break;
+        } catch { /* try the next healthy agent for this account; next tick retries if all fail */ }
       }
     }
   }

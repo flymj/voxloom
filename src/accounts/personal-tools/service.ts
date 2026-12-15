@@ -93,8 +93,8 @@ import { McpEntryStore, mcpEntryInputSchema, type McpEntryDeclaration, type McpE
 import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { API_CONVERSATION_ID, apiConversationOf, apiConversationSessionKey, apiConversationSourceId, fallbackAgentThreadId } from "./api-conversation.ts";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { API_CONVERSATION_ID, a2aConversationSessionKey, apiConversationOf, apiConversationSessionKey, apiConversationSourceId, fallbackAgentThreadId } from "./api-conversation.ts";
 import { contentDigest, decide } from "./attention-policy.ts";
 import { destinationKey } from "./attention-store.ts";
 import { homedir } from "node:os";
@@ -3402,17 +3402,37 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /**
    * Admits a task an authenticated A2A client (inbound endpoint) asked for. `userId` is the access key's bound account; the caller
-   * has already checked the key's Agent grant and the ingress-specific publication policy. Each A2A task starts its own conversation.
+   * has already checked the key's Agent grant and the ingress-specific publication policy. Sequential tasks sharing the same
+   * `(connectionScope, conversationId)` reuse one durable executor session so multi-turn A2A chats keep context, while distinct
+   * callers or contexts stay isolated.
    */
   async admitA2aTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; idempotencyKey: string }): Promise<PersonalTaskView> {
     if (input.source.provider !== "a2a") fail("INVALID_INPUT");
     if (this.#rehearsal) fail("UNAVAILABLE");
     const allowEmptyPolicy = this.#resolveAgent(userId, input.agent)?.actionIds.length === 0;
+    const sessionKey = a2aConversationSessionKey(
+      userId,
+      input.agent.ownerAccountId,
+      input.agent.agentId,
+      input.source.connectionScope,
+      input.source.conversationId,
+    );
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
+      const activeCollision = [...this.#tracked.values()].some(tracked => {
+        if (tracked.sessionKey !== sessionKey || tracked.final !== null || tracked.retired) return false;
+        try { return this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source.messageId !== input.source.messageId; }
+        catch { return true; }
+      });
+      const parkedCollision = !activeCollision && this.#store.parks().list(1_000).some(park => {
+        if (park.sessionKey !== sessionKey) return false;
+        try { return this.#store.readRequest(park.userId, park.requestId).source.messageId !== input.source.messageId; }
+        catch { return true; }
+      });
+      if (activeCollision || parkedCollision) throw new PersonalControlError("conversation_busy");
       return { policy, source: input.source };
-    }, undefined, undefined, undefined, { allowEmptyPolicy, requester: { kind: "a2a_key", tokenId: a2aTokenId(input.source.connectionScope) } });
+    }, { key: sessionKey }, undefined, undefined, { allowEmptyPolicy, requester: { kind: "a2a_key", tokenId: a2aTokenId(input.source.connectionScope) } });
   }
 
   /**
@@ -5469,6 +5489,12 @@ export class PersonalToolsService implements PersonalHttpService {
       if (a2aInbox !== null) input = { ...input, hostCapabilityBinding: a2aInbox, instructions: [...input.instructions, A2A_INBOX_INSTRUCTION] };
     }
     if (tracked.dryRun === true) input = { ...input, requestedCapabilities: ["read"] };
+    if (tracked.sessionKey !== null) {
+      const leaf = `s-${tracked.sessionKey}`;
+      const workspaceRoot = join(this.#execution!.paths.resourceWorkspacesDir, "personal", leaf);
+      mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
+      input = { ...input, sessionScopeId: `personal:s:${tracked.sessionKey}`, workspaceId: `personal-${leaf}`, workspaceRoot };
+    }
     input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {

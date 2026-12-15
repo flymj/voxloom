@@ -311,7 +311,7 @@ export class MemoryService {
       entries: store.memory().listVisible(now, ["active"]), retrieval,
       outcomes: input.outcomes === true ? new OutcomeMemory(store).activeFailures(now) : [],
       senderId: input.senderId, now, allowSensitive: input.allowSensitive, retrievalMode: input.mode,
-      includeRecentObservations: first.kind === "personal",
+      dedupRetrieval: first.kind === "personal",
       ...(personStore === null ? {} : { personEntries: personStore.memory().listVisible(now, ["active"]) }),
     });
     return { plan, store, personStore, port: () => new ForegroundMemoryInjection(store.memoryInjections(), plan, personStore, () => this.#now()) };

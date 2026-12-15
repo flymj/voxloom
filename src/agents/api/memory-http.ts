@@ -4,6 +4,7 @@
  *
  *   GET  /agents/:owner/:agent/dream-report                       the Dream report with per-group sections (candidates, gates, decision state)
  *   POST /agents/:owner/:agent/dream-report/decisions             {reportId, decisions: [{candidateId, decision}], groupPolicy?, groupId?}
+ *   POST /agents/:owner/:agent/dream                              trigger a manual Dream pass for this Agent (bounded per day)
  *   GET|PUT /agents/:owner/:agent/groups/:groupId/memory          the owner's per-group settings {promote, onLeave}
  *   POST /agents/:owner/:agent/groups/:groupId/forget             {alsoPromoted}: forget what the Agent learnt in the group
  *   PUT  /agents/:owner/:agent/memories/:candidateId/shareable    {shareable}: null | "groups" | "group:<id>"
@@ -48,7 +49,7 @@ export interface MemoryRouteContext {
 export function isMemoryRoute(rest: string[]): boolean {
   const [head, , , a, b, c] = rest;
   if (head !== "agents") return false;
-  if (rest.length === 4 && (a === "dream-report" || a === "memories")) return true;
+  if (rest.length === 4 && (a === "dream-report" || a === "dream" || a === "memories")) return true;
   if (rest.length === 5 && a === "dream-report" && b === "decisions") return true;
   if (rest.length === 5 && a === "memories" && b !== undefined && b !== "") return true;
   if (rest.length === 6 && a === "groups" && c === "memory") return true;
@@ -75,6 +76,7 @@ export async function handleMemoryRoute(ctx: MemoryRouteContext): Promise<Respon
   const scope = { accountId: ctx.accountId, agentId };
   try {
     if (area === "dream-report" && rest.length === 4) { allow("GET"); return json({ report: ctx.memory.dreamReport(scope) }); }
+    if (area === "dream" && rest.length === 4) { allow("POST"); return json({ dream: ctx.memory.dreamNow(scope) }); }
     if (area === "dream-report" && second === "decisions") {
       allow("POST");
       const body = await ctx.body(["reportId", "decisions", "groupPolicy", "groupId"]);

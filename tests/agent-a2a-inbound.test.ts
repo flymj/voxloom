@@ -114,7 +114,7 @@ async function fixture() {
       const base = join(paths.resourceWorkspacesDir, "personal");
       try { for (const dir of readdirSync(base)) { mkdirSync(join(base, dir, "runtime-root", "out"), { recursive: true }); writeFileSync(join(base, dir, "runtime-root", "out", "evidence.bin"), FILE_BYTES); } } catch { /* none yet */ }
       const text = JSON.stringify(request.messages);
-      const marker = /MARK-\d+/u.exec(text)?.[0];
+      const marker = [...text.matchAll(/MARK-\d+/gu)].at(-1)?.[0];
       if (marker === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
       seen.count[marker] = (seen.count[marker] ?? 0) + 1;
       for (let i = 0; i < 400 && hold.has(marker) && (request as { signal?: AbortSignal }).signal?.aborted !== true; i += 1) await Bun.sleep(25);
@@ -774,4 +774,45 @@ test("28 inbound permission denial reports a safe reason to the caller without n
   expect(textOf(status?.message)).toContain("权限不足");
   const data = status?.message?.parts.find(p => p.content?.$case === "data")?.content;
   expect(data?.$case === "data" && data.value).toEqual({ reason: "permission_denied" });
+}, 60_000);
+
+test("29 multi-turn A2A within the same contextId reuses the durable session, while distinct contexts and callers stay isolated", async () => {
+  const f = await fixture();
+  const a = await f.clientFor("vlu_token-a");
+  const b = await f.clientFor("vlu_token-b");
+  const ctx1 = `ctx-${randomUUID()}`;
+  const ctx2 = `ctx-${randomUUID()}`;
+  const t1 = await a.sendMessage(f.request(f.message("MARK-30 first turn mentions nvfp4 gemm", { contextId: ctx1 }))) as Task;
+  expect(TaskState[t1.status!.state]).toBe("TASK_STATE_COMPLETED");
+  const t2 = await a.sendMessage(f.request(f.message("MARK-31 follow up on previous topic", { contextId: ctx1 }))) as Task;
+  expect(TaskState[t2.status!.state]).toBe("TASK_STATE_COMPLETED");
+  // Turn 2 in the same (token, contextId) sees Turn 1's conversation history in the resumed runtime session.
+  expect(f.seen.input["MARK-31"]).toContain("nvfp4 gemm");
+  // Different contextId for the same caller starts a clean session without Turn 1.
+  const t3 = await a.sendMessage(f.request(f.message("MARK-32 brand new context", { contextId: ctx2 }))) as Task;
+  expect(TaskState[t3.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(f.seen.input["MARK-32"]).not.toContain("nvfp4 gemm");
+  // Different caller reusing the exact same contextId string also starts a clean isolated session.
+  const t4 = await b.sendMessage(f.request(f.message("MARK-33 another caller same contextId", { contextId: ctx1 }))) as Task;
+  expect(TaskState[t4.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(f.seen.input["MARK-33"]).not.toContain("nvfp4 gemm");
+}, 60_000);
+
+test("30 concurrent new task on the same A2A contextId is rejected cleanly as conversation_busy without corrupting the active turn", async () => {
+  const f = await fixture();
+  f.hold.add("MARK-34");
+  const a = await f.clientFor("vlu_token-a");
+  const ctx1 = `ctx-${randomUUID()}`;
+  const firstEvents = await collect(a.sendMessageStream(f.request(f.message("MARK-34 slow turn", { contextId: ctx1 }))), ev => kindOf(ev) === "status:TASK_STATE_WORKING");
+  const firstId = taskIdOf(firstEvents);
+  const busy = await a.sendMessage(f.request(f.message("MARK-35 concurrent same context", { contextId: ctx1 }))) as Task;
+  expect(TaskState[busy.status!.state]).toBe("TASK_STATE_REJECTED");
+  expect(textOf(busy.status!.message)).toContain("仍在处理中");
+  f.hold.clear();
+  for (let i = 0; i < 200 && f.inbound.get(firstId)!.terminalProjected === false; i += 1) await Bun.sleep(50);
+  expect(await stateOfTask(a, firstId)).toBe("TASK_STATE_COMPLETED");
+  // Once the first turn completes, the next turn on the same contextId succeeds.
+  const after = await a.sendMessage(f.request(f.message("MARK-36 after completion", { contextId: ctx1 }))) as Task;
+  expect(TaskState[after.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(f.seen.input["MARK-36"]).toContain("MARK-34 slow turn");
 }, 60_000);

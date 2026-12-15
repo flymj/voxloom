@@ -224,7 +224,7 @@ describe("plan", () => {
     expect(bobs.memory().forgetEpoch()).toBe(before[1]!);
   });
 
-  test("personal plans inject recent active Agent observations every turn and deduplicate retrieval against profile", () => {
+  test("personal plans keep unconfirmed observations out of MEMORY_PROFILE, inject them via MEMORY_RETRIEVAL only when relevant, and deduplicate against confirmed profile", () => {
     const { service } = setup();
     const store = service.open(personal());
     const created = store.memory().create({
@@ -240,14 +240,20 @@ describe("plan", () => {
       createdAt: clock,
     });
     expect(created.outcome).toBe("created");
-    // Unrelated query (no FTS keyword match): observation is still injected into MEMORY_PROFILE.
+    // Confirmed profile entry stays in MEMORY_PROFILE every turn.
+    service.remember(personal(), { text: "仓库主分支统一为 main 分支。" });
+    // Unrelated query (no FTS keyword match): unconfirmed observation is NOT blindly stuffed into MEMORY_PROFILE.
     const unrelated = run(service, [personal(), person()], { query: "今天天气怎么样" });
-    expect(unrelated.rechecked.sections.join("\n")).toContain("本 Agent 对外代号是 flyclaw。");
-    expect(unrelated.rechecked.sections.join("\n")).toContain("（未经确认的观察）");
-    // Matching query: appears once in MEMORY_PROFILE, not duplicated in MEMORY_RETRIEVAL.
-    const matching = run(service, [personal(), person()], { query: "flyclaw 代号是什么" });
-    const joined = matching.rechecked.sections.join("\n");
-    expect(joined.split("本 Agent 对外代号是 flyclaw。").length - 1).toBe(1);
-    expect(matching.rechecked.sections.some(s => s.startsWith("MEMORY_RETRIEVAL"))).toBe(false);
+    const unrelatedJoined = unrelated.rechecked.sections.join("\n");
+    expect(unrelatedJoined).not.toContain("本 Agent 对外代号是 flyclaw。");
+    expect(unrelatedJoined).toContain("仓库主分支统一为 main 分支。");
+    // Matching query: observation enters via MEMORY_RETRIEVAL with its unconfirmed marker, and confirmed profile entry is deduplicated out of MEMORY_RETRIEVAL.
+    const matching = run(service, [personal(), person()], { query: "flyclaw 代号和 main 分支是什么" });
+    const profileSection = matching.rechecked.sections.find(s => s.startsWith("MEMORY_PROFILE")) ?? "";
+    const retrievalSection = matching.rechecked.sections.find(s => s.startsWith("MEMORY_RETRIEVAL")) ?? "";
+    expect(profileSection).toContain("仓库主分支统一为 main 分支。");
+    expect(profileSection).not.toContain("本 Agent 对外代号是 flyclaw。");
+    expect(retrievalSection).toContain("（未经确认的观察）本 Agent 对外代号是 flyclaw。");
+    expect(retrievalSection).not.toContain("仓库主分支统一为 main 分支。");
   });
 });

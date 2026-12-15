@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
+import { isAcpModelId } from "../personal/acp-models.ts";
 import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
 import { consolidationMessages, parseConsolidationAnswer } from "../../node_modules/@aerie/agent-core/src/rpc-server/memory-consolidate.ts";
 import { buildSkillDraft, skillEvidence, parsePolishedSteps, planSkillClusters, polishMessages, skillTextHasSecret, SKILL_CANDIDATES_PENDING_MAX, SKILL_CANDIDATES_PER_DAY } from "../memory/skill-candidates.ts";
@@ -228,10 +229,18 @@ export interface DreamRuntimePort {
   run(input: GenericRunInput): Promise<RuntimeRunResult>;
 }
 
+export type DreamCompletePort = (input: { system: string; user: string; modelId: string; key: string }) => Promise<string>;
+
 export interface DreamServiceOptions {
   registry: Registry;
   workspaces: WorkspaceManager;
   runtime: DreamRuntimePort;
+  /**
+   * Plain text-to-JSON completion (no coding session, no agent skills, no knowledge bases), as memory extraction uses.
+   * All Dream stages only ask for JSON/text, so they prefer this over a full Runtime coding session. When absent (e.g.
+   * tests using a mock `DreamRuntimePort`), Dream falls back to `runtime.run` with `skills: []`.
+   */
+  complete?: DreamCompletePort;
   /**
    * Translates a configured model id (possibly the `platform:default` sentinel) to a real catalog id, as a dispatch does.
    * Absent: the sentinel is refused (never handed to the Runtime), explicit ids pass through.
@@ -243,9 +252,9 @@ export interface DreamServiceOptions {
     manager: Pick<PersonalMemoryManager, "groupsOf" | "openGroup">; ports: Omit<GroupDreamPorts, "now">;
     /**
      * A plain model completion (no session, no tools), as memory extraction uses. The group stage only asks for text, so it prefers this over a
-     * Runtime coding session; absent, it runs on `runtime.run` like the rest of the Dream.
+     * Runtime coding session; absent, it runs on `complete` or `runtime.run` like the rest of the Dream.
      */
-    complete?: (input: { system: string; user: string; modelId: string; key: string }) => Promise<string>;
+    complete?: DreamCompletePort;
   };
 }
 
@@ -253,10 +262,11 @@ export class DreamService {
   readonly #registry: Registry;
   readonly #workspaces: WorkspaceManager;
   readonly #runtime: DreamRuntimePort;
+  readonly #complete: DreamCompletePort | null;
   readonly #now: () => number;
   readonly #resolveModelId: NonNullable<DreamServiceOptions["resolveModelId"]>;
   readonly #groupStage: GroupDreamStage | null;
-  readonly #groupComplete: ((input: { system: string; user: string; modelId: string; key: string }) => Promise<string>) | null;
+  readonly #groupComplete: DreamCompletePort | null;
 
   constructor(options: DreamServiceOptions) {
     this.#resolveModelId = options.resolveModelId ?? ((_agent, id) => {
@@ -266,9 +276,54 @@ export class DreamService {
     this.#registry = options.registry;
     this.#workspaces = options.workspaces;
     this.#runtime = options.runtime;
+    this.#complete = options.complete ?? null;
     this.#now = options.now ?? Date.now;
     this.#groupStage = options.groupMemory === undefined ? null : new GroupDreamStage(options.groupMemory.manager, { ...options.groupMemory.ports, now: () => this.#now() });
-    this.#groupComplete = options.groupMemory?.complete ?? null;
+    this.#groupComplete = options.groupMemory?.complete ?? options.complete ?? null;
+  }
+
+  /** Resolves the Dream model id, falling back to platform default if the Agent's primary model is an ACP CLI model. */
+  #dreamModelId(agent: AgentDefinition): string {
+    const preferred = agent.memoryModelId ?? agent.modelId;
+    if (isAcpModelId(preferred)) return this.#resolveModelId(agent, PLATFORM_DEFAULT_MODEL_ID);
+    const resolved = this.#resolveModelId(agent, preferred);
+    return isAcpModelId(resolved) ? this.#resolveModelId(agent, PLATFORM_DEFAULT_MODEL_ID) : resolved;
+  }
+
+  /**
+   * Executes one pure-text Dream prompt. Prefers `complete` (zero coding session, zero skills, zero KB); when falling back
+   * to `runtime.run`, passes `skills: []` so a missing skill snapshot or KB scope never breaks memory reflection.
+   */
+  async #runDreamPrompt(input: {
+    correlationId: string;
+    sessionScopeId: string;
+    workspaceId: string;
+    installationId: string;
+    agent: AgentDefinition;
+    system: string;
+    user: string;
+    key: string;
+  }): Promise<{ ok: boolean; text: string; runtimeRunId: string; errorText: string }> {
+    const modelId = this.#dreamModelId(input.agent);
+    if (this.#complete !== null) {
+      const text = await this.#complete({ system: input.system, user: input.user, modelId, key: input.key });
+      return { ok: true, text, runtimeRunId: input.correlationId, errorText: "" };
+    }
+    const result = await this.#runtime.run({
+      correlationId: input.correlationId,
+      sessionScopeId: input.sessionScopeId,
+      workspaceId: input.workspaceId,
+      instructionRevision: input.agent.revision,
+      agentId: input.agent.agentId,
+      skills: [],
+      requestedCapabilities: ["read"],
+      telemetry: { source: "analysis", installationId: input.installationId },
+      instructions: [input.agent.instructions, input.system],
+      modelId,
+      thinkingEffort: input.agent.thinkingEffort,
+      message: input.user,
+    });
+    return { ok: result.status === "completed", text: result.resultText, runtimeRunId: result.runtimeRunId, errorText: result.errorText };
   }
 
   async runNow(installationId: string): Promise<DreamJournalRecord> {
@@ -418,20 +473,20 @@ export class DreamService {
       }
       try {
         if (chunk.output_json === null) {
-          const result = await this.#runtime.run({
+          const result = await this.#runDreamPrompt({
             correlationId: `dream:${scopeInstallationId}:${chunk.chunk_key}:${chunk.attempt}`,
             // L3: Dream sessions are split by forget epoch, so a replayed
             // session history never carries input from before a forget.
             sessionScopeId: `${scopeInstallationId}:dream:${day}:fe${chunk.start_forget_epoch}`,
-            workspaceId: personalIdentity?.workspaceId ?? installation!.workspaceId, instructionRevision: agent.revision,
-            agentId: agent.agentId, skills: agent.skills, requestedCapabilities: ["read"],
-            telemetry: { source: "analysis", installationId: personalIdentity?.installationId ?? installation!.installationId },
-            instructions: [agent.instructions, personalIdentity === null ? DREAM_INSTRUCTION : PERSONAL_DREAM_INSTRUCTION], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
-            thinkingEffort: agent.thinkingEffort,
-            message: `这是第 ${chunk.seq} 段聊天记录转写。\n\n` + source.map((m, index) => `m${index + 1} ${transcriptLine(m)}`).join("\n"),
+            workspaceId: personalIdentity?.workspaceId ?? installation!.workspaceId,
+            installationId: personalIdentity?.installationId ?? installation!.installationId,
+            agent,
+            system: personalIdentity === null ? DREAM_INSTRUCTION : PERSONAL_DREAM_INSTRUCTION,
+            user: `这是第 ${chunk.seq} 段聊天记录转写。\n\n` + source.map((m, index) => `m${index + 1} ${transcriptLine(m)}`).join("\n"),
+            key: `chunk:${chunk.chunk_key}:${chunk.attempt}`,
           });
-          if (result.status !== "completed") throw new Error(result.errorText || "dream run failed");
-          if (ledger.prepare(chunk.chunk_key,chunk.attempt,result.runtimeRunId,{ ...parseDreamOutput(result.resultText), handles }) === "discarded_by_forget") break;
+          if (!result.ok) throw new Error(result.errorText || "dream run failed");
+          if (ledger.prepare(chunk.chunk_key,chunk.attempt,result.runtimeRunId,{ ...parseDreamOutput(result.text), handles }) === "discarded_by_forget") break;
         }
         const outcome = ledger.commit(chunk.chunk_key,chunk.attempt,day,this.#now(), (entry,sourceRuntimeRunId,current,output) => {
           // M3 host validation against the handles stored with the output.
@@ -475,16 +530,16 @@ export class DreamService {
             const ask: GroupDreamAsk = Object.assign(async (input: { system: string; user: string; key: string }): Promise<string | null> => {
               failure = null;
               if (this.#groupComplete !== null) {
-                try { return await this.#groupComplete({ system: input.system, user: input.user, key: input.key, modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId) }); }
+                try { return await this.#groupComplete({ system: input.system, user: input.user, key: input.key, modelId: this.#dreamModelId(agent) }); }
                 catch (error) { failure = why(error); return null; }
               }
               try {
                 const result = await this.#runtime.run({
                   correlationId: `dream-group:${scopeInstallationId}:${day}:${input.key}`,
                   sessionScopeId: `${scopeInstallationId}:dream-group:${day}:fe${store.memory().forgetEpoch()}`,
-                  workspaceId: personalIdentity!.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
+                  workspaceId: personalIdentity!.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: [],
                   requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: personalIdentity!.installationId },
-                  instructions: [agent.instructions, input.system], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
+                  instructions: [agent.instructions, input.system], modelId: this.#dreamModelId(agent),
                   thinkingEffort: agent.thinkingEffort, message: input.user,
                 });
                 if (result.status !== "completed") failure = `the model run ended ${result.status}`;
@@ -506,6 +561,8 @@ export class DreamService {
   /**
    * P2-3: the account's person store only consolidates (no transcript, so no chunk extraction): near-duplicate preferences and
    * identity facts are merged under the same per-day cluster cap. Once per store and day; the model is the given Agent's.
+   * Only records `dream.person_day` when consolidation succeeds (or there were no clusters to merge), so a failed agent never
+   * blocks fallback to another healthy agent or a later retry.
    */
   async consolidatePerson(store: WorkspaceStore, agent: AgentDefinition, day: string): Promise<void> {
     const marker = personalMemoryMarker(store);
@@ -513,8 +570,8 @@ export class DreamService {
     const memory = store.memory();
     if (memory.audits().some(a => a.action === "dream.person_day" && a.detail.day === day)) return;
     const identity = personMemoryIdentity(marker.accountId);
-    try { await this.#consolidate(memory, agent, `person-memory:${identity.workspaceId}`, identity, day); }
-    finally { memory.recordAudit("dream.person_day", { day }); }
+    await this.#consolidate(memory, agent, `person-memory:${identity.workspaceId}`, identity, day, undefined, { throwOnAllFailed: true });
+    memory.recordAudit("dream.person_day", { day });
   }
 
   /**
@@ -544,15 +601,17 @@ export class DreamService {
         asked += 1;
         try {
           const { system, user } = polishMessages(cluster, absorbed);
-          const result = await this.#runtime.run({
+          const result = await this.#runDreamPrompt({
             correlationId: `dream-skill:${scopeInstallationId}:${day}:${cluster[0]!.candidateId}`,
             sessionScopeId: `${scopeInstallationId}:dream-skill:${day}:fe${epoch}`,
-            workspaceId: identity.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
-            requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: identity.installationId },
-            instructions: [agent.instructions, system], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
-            thinkingEffort: agent.thinkingEffort, message: user,
+            workspaceId: identity.workspaceId,
+            installationId: identity.installationId,
+            agent,
+            system,
+            user,
+            key: `skill:${cluster[0]!.candidateId}`,
           });
-          if (result.status === "completed" && memory.forgetEpoch() === epoch) steps = parsePolishedSteps(result.resultText) ?? undefined;
+          if (result.ok && memory.forgetEpoch() === epoch) steps = parsePolishedSteps(result.text) ?? undefined;
         } catch { /* template steps stand */ }
         if (memory.forgetEpoch() !== epoch) break;
       }
@@ -571,28 +630,37 @@ export class DreamService {
   async #consolidate(
     memory: WorkspaceStore["memory"] extends () => infer M ? M : never, agent: AgentDefinition, scopeInstallationId: string,
     identity: { workspaceId: string; installationId: string }, day: string, meta?: ReturnType<WorkspaceStore["groupMeta"]>,
+    options?: { throwOnAllFailed?: boolean },
   ): Promise<Set<string>> {
     const mergedIds = new Set<string>();
     const budget = CONSOLIDATION_CLUSTERS_PER_DAY - dailyModelCalls(memory, day);
     if (budget <= 0) return mergedIds;
     const epoch = memory.forgetEpoch();
     const clusters = planPersonalConsolidation(memory.list({ status: "active" }), budget, this.#now());
-    let asked = 0, merged = 0, superseded = 0;
+    let asked = 0, succeeded = 0, merged = 0, superseded = 0;
+    let lastError: unknown = null;
     for (const cluster of clusters) {
       if (memory.forgetEpoch() !== epoch) break;
       asked += 1;
       try {
         const [system, user] = consolidationMessages(cluster.records);
-        const result = await this.#runtime.run({
+        const result = await this.#runDreamPrompt({
           correlationId: `dream-consolidate:${scopeInstallationId}:${day}:${cluster.records[0]!.id}`,
           sessionScopeId: `${scopeInstallationId}:dream-consolidate:${day}:fe${epoch}`,
-          workspaceId: identity.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
-          requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: identity.installationId },
-          instructions: [agent.instructions, system!.content], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
-          thinkingEffort: agent.thinkingEffort, message: user!.content,
+          workspaceId: identity.workspaceId,
+          installationId: identity.installationId,
+          agent,
+          system: system!.content,
+          user: user!.content,
+          key: `consolidate:${cluster.records[0]!.id}`,
         });
-        if (result.status !== "completed" || memory.forgetEpoch() !== epoch) continue;
-        const answer = parseConsolidationAnswer(result.resultText, CONSOLIDATION_FACT_TYPES);
+        if (!result.ok) {
+          lastError = new Error(result.errorText || "dream consolidation run failed");
+          continue;
+        }
+        if (memory.forgetEpoch() !== epoch) continue;
+        succeeded += 1;
+        const answer = parseConsolidationAnswer(result.text, CONSOLIDATION_FACT_TYPES);
         if (answer === null || answer.merged === null) continue;
         const applied = applyConsolidation(memory, cluster, answer.merged, {
           now: this.#now(), forgetEpoch: epoch, createdByAgentId: agent.agentId,
@@ -603,9 +671,16 @@ export class DreamService {
           // Group chat G3: the survivor of a merge keeps where every merged entry came from.
           try { meta?.unionInto(applied.entry.candidateId, applied.superseded, this.#now()); } catch { /* provenance is best effort here */ }
         }
-      } catch { /* one cluster failing leaves it for the next day */ }
+      } catch (error) {
+        lastError = error;
+        /* one cluster failing leaves it for the next day */
+      }
     }
-    if (asked > 0) memory.recordAudit("dream.consolidated", { day, clusters: asked, merged, superseded });
+    if (asked > 0 && succeeded === 0) {
+      if (options?.throwOnAllFailed === true) throw (lastError instanceof Error ? lastError : new Error("dream consolidation failed for all clusters"));
+      return mergedIds;
+    }
+    if (asked > 0) memory.recordAudit("dream.consolidated", { day, clusters: succeeded, merged, superseded });
     return mergedIds;
   }
 
@@ -620,15 +695,17 @@ export class DreamService {
       ask: async (group: ContradictionGroup) => {
         try {
           const { system, user } = contradictionMessages(group);
-          const result = await this.#runtime.run({
+          const result = await this.#runDreamPrompt({
             correlationId: `dream-contradiction:${scopeInstallationId}:${day}:${group.key}`,
             sessionScopeId: `${scopeInstallationId}:dream-contradiction:${day}:fe${epoch}`,
-            workspaceId: identity.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
-            requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: identity.installationId },
-            instructions: [agent.instructions, system], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
-            thinkingEffort: agent.thinkingEffort, message: user,
+            workspaceId: identity.workspaceId,
+            installationId: identity.installationId,
+            agent,
+            system,
+            user,
+            key: `contradiction:${group.key}`,
           });
-          return result.status === "completed" ? result.resultText : null;
+          return result.ok ? result.text : null;
         } catch { return null; }
       },
     });

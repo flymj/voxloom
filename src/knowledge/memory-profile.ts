@@ -93,8 +93,7 @@ export function selectPersonalObservations(entries: readonly MemoryEntry[], now:
       && entry.factType !== "episode"
       && entry.tier === "observation")
     .sort((a, b) =>
-      (b.lastUsedAt ?? b.updatedAt ?? b.createdAt) - (a.lastUsedAt ?? a.updatedAt ?? a.createdAt)
-      || b.useCount - a.useCount
+      (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt)
       || a.candidateId.localeCompare(b.candidateId));
   const kept: MemoryEntry[] = [];
   let used = 0;
@@ -109,14 +108,16 @@ export function selectPersonalObservations(entries: readonly MemoryEntry[], now:
 }
 
 /**
- * Person-layer selection: active, unexpired and never sensitive (whatever the caller allows), confirmed entries first, then by use and
- * recency, cut at {@link PERSON_CHAR_LIMIT} characters of lines (a line that does not fit is skipped, a later shorter one may still fit).
+ * Person-layer selection: active, unexpired and never sensitive (whatever the caller allows), confirmed entries first, then by
+ * activation/update recency (never injection count, avoiding a sticky feedback loop), cut at {@link PERSON_CHAR_LIMIT} characters
+ * of lines (a line that does not fit is skipped, a later shorter one may still fit).
  */
 export function selectPersonEntries(entries: readonly MemoryEntry[], now: number): { entries: MemoryEntry[]; truncated: number } {
   const eligible = entries.filter(entry => isVisible(entry, now) && !entry.sensitive && entry.kind !== "outcome")
     .sort((a, b) => {
       const confirmed = (entry: MemoryEntry) => entry.tier === "observation" || entry.tier === "legacy_auto" ? 1 : 0;
-      return confirmed(a) - confirmed(b) || b.useCount - a.useCount || (b.lastUsedAt ?? b.createdAt) - (a.lastUsedAt ?? a.createdAt) || a.candidateId.localeCompare(b.candidateId);
+      const recency = (entry: MemoryEntry) => entry.activatedAt ?? entry.updatedAt ?? entry.createdAt;
+      return confirmed(a) - confirmed(b) || recency(b) - recency(a) || a.candidateId.localeCompare(b.candidateId);
     });
   const kept: MemoryEntry[] = [];
   let used = 0;
@@ -585,8 +586,10 @@ export function planForegroundMemory(input: {
   personEntries?: readonly MemoryEntry[];
   /** P1-3: "small" caps the retrieval channel at 3 entries / 1200 rendered characters; default is the full 6000-character budget. */
   retrievalMode?: "small" | "large";
-  /** Personal runs: surface recent active Agent observations every turn and deduplicate retrieval against profile/person entries. */
+  /** Opt-in: surface recent active Agent observations inside MEMORY_PROFILE every turn (default false to prevent cross-topic contamination). */
   includeRecentObservations?: boolean;
+  /** Personal runs: deduplicate retrieval entries against MEMORY_PROFILE and MEMORY_PERSON digests so confirmed facts are not repeated. */
+  dedupRetrieval?: boolean;
 }): ForegroundMemoryPlan {
   const allowed = (entry: MemoryEntry) => input.allowSensitive === true || !entry.sensitive;
   const visibleAllowed = input.entries.filter(allowed);
@@ -596,8 +599,9 @@ export function planForegroundMemory(input: {
     ? selectPersonalObservations(visibleAllowed, input.now, new Set(profile.entries.map(entry => entry.candidateId)))
     : [];
   const profileEntries = [...profile.entries, ...observations];
-  const dedupIds = input.includeRecentObservations === true ? new Set(profileEntries.map(entry => entry.candidateId)) : null;
-  const dedupDigests = input.includeRecentObservations === true
+  const dedup = input.dedupRetrieval === true || input.includeRecentObservations === true;
+  const dedupIds = dedup ? new Set(profileEntries.map(entry => entry.candidateId)) : null;
+  const dedupDigests = dedup
     ? new Set([
       ...profileEntries.map(entry => entry.statementDigest ?? entry.contentDigest),
       ...(person?.entries.map(entry => entry.statementDigest ?? entry.contentDigest) ?? []),
