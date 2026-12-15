@@ -13,7 +13,7 @@ import { savedLogin } from "../src/cli/local-login.ts";
 import { acquireInstanceLock, InstanceLockHeld } from "../src/personal/instance-lock.ts";
 import { OwnerRefused, resolveOwner, usernameFromOs } from "../src/personal/owner.ts";
 import { rotateLocalKey } from "../src/personal/local-key.ts";
-import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor } from "../src/personal/local-executor.ts";
+import { executorCommand, executorEnvironment, ExecutorSupervisor, planLocalExecutor, prepareLocalExecutor, socketPathLimit } from "../src/personal/local-executor.ts";
 import { EXECUTOR_LIFELINE_ENV, startLinkHeartbeat, watchExecutorLifeline } from "../src/executor/executor-main.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -131,15 +131,19 @@ test("local key: a new key replaces the old one, the old one stops authenticatin
   expect(savedLogin(paths, origin)).toBeNull();
 });
 
-test("executor layout: refuses an over-long socket path first; creates 0700/0750/0600 and reuses a valid secret", () => {
+test("executor layout: a deep data dir moves the socket to a short local dir; creates 0700/0750/0600 and reuses a valid secret", () => {
   const long = join(tmp(), "x".repeat(110));
-  expect(() => planLocalExecutor(long)).toThrow(LocalExecutorRefused);
-  expect(() => planLocalExecutor(long)).toThrow(/unix socket limit/);
-  expect(existsSync(long)).toBe(false);
-  // macOS has the tighter limit.
+  const moved = planLocalExecutor(long);
+  expect(moved.linkDir.startsWith(long)).toBe(false);
+  expect(Buffer.byteLength(moved.socketPath)).toBeLessThanOrEqual(socketPathLimit());
+  expect(existsSync(long)).toBe(false); // planning alone creates nothing under the data dir
+  // macOS has the tighter limit: the same root falls back there too.
   const edge = join(tmp(), "y".repeat(40));
-  expect(() => planLocalExecutor(edge, "linux")).not.toThrow();
-  expect(() => planLocalExecutor(join(edge, "z".repeat(40)), "darwin")).toThrow(LocalExecutorRefused);
+  const linux = planLocalExecutor(edge, "linux");
+  expect(linux.linkDir).toBe(join(edge, "control", "local-link"));
+  const darwin = planLocalExecutor(join(edge, "z".repeat(40)), "darwin");
+  expect(darwin.linkDir.startsWith(edge)).toBe(false);
+  expect(Buffer.byteLength(darwin.socketPath)).toBeLessThanOrEqual(socketPathLimit("darwin"));
   const root = tmp();
   const layout = prepareLocalExecutor(root);
   expect(lstatSync(layout.executorRoot).mode & 0o7777).toBe(0o700);

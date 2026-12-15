@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, statSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, basename, join, resolve } from "node:path";
 import { detectFilesystem, isWalUnsupportedError } from "@aerie/agent-core/storage";
 
 const FSYNC_UNSUPPORTED_CODES: ReadonlySet<string> = new Set(["EINVAL", "EOPNOTSUPP", "ENOTSUP", "EROFS", "EBADF"]);
@@ -107,7 +107,8 @@ export function configureSqliteJournalMode(
 
 function isWritableLocalDir(dir: string): boolean {
   try {
-    if (!statSync(dir).isDirectory()) return false;
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory() || (process.getuid !== undefined && st.uid !== process.getuid!())) return false;
     accessSync(dir, constants.W_OK | constants.X_OK);
     return !detectFilesystem(dir).network;
   } catch {
@@ -115,30 +116,109 @@ function isWritableLocalDir(dir: string): boolean {
   }
 }
 
+/** sun_path limits: 104 bytes on macOS, 108 on Linux, each including the terminating NUL. */
+export function socketPathLimit(platform: string = process.platform): number { return platform === "darwin" ? 103 : 107; }
+
+function socketHeldByLiveProcess(path: string): boolean {
+  const inode = lstatSync(path).ino;
+  let text: string;
+  try { text = readFileSync("/proc/net/unix", "utf8"); } catch { return false; }
+  const pids = new Set<number>();
+  for (const line of text.split("\n")) {
+    const fields = line.trim().split(/\s+/u);
+    const rowInode = fields[fields.length - 2];
+    const rowPath = fields[fields.length - 1];
+    if (rowInode !== String(inode) && rowPath !== path) continue;
+    if (fields.length >= 8 && (fields[fields.length - 3] === "01" || fields[fields.length - 4] !== "00000000")) return true;
+    const pid = pidHoldingSocketInode(Number(rowInode));
+    if (pid !== null) pids.add(pid);
+  }
+  for (const pid of pids) {
+    try { process.kill(pid, 0); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "EPERM") return true; }
+  }
+  return false;
+}
+
+function pidHoldingSocketInode(inode: number): number | null {
+  let entries: string[];
+  try { entries = readdirSync("/proc"); } catch { return null; }
+  const marker = `socket:[${inode}]`;
+  for (const entry of entries) {
+    if (!/^\d+$/u.test(entry)) continue;
+    let fds: string[];
+    try { fds = readdirSync(`/proc/${entry}/fd`); } catch { continue; }
+    for (const fd of fds) {
+      try { if (readlinkSync(`/proc/${entry}/fd/${fd}`) === marker) return Number(entry); } catch { /* raced */ }
+    }
+  }
+  return null;
+}
+
 /**
  * Returns a short, private, local-disk directory for ephemeral runtime files (Unix domain sockets and
- * per-run immutable shims) when the persistent data directory lives on a shared/network filesystem.
+ * per-run immutable shims), keyed by the data path so it never depends on the data directory's depth.
+ * Candidates are tried in order: XDG_RUNTIME_DIR first, then /tmp and tmpdir(); a candidate that cannot
+ * hold the directory plus `tail` within the unix-socket budget is skipped. A socket file no live process
+ * holds is removed; one a live process holds skips the candidate. Only when no candidate works does this
+ * throw, naming the budget, the tail and every attempted path.
  */
-export function ephemeralLocalDir(scope: string, keyPath: string, options: { mode?: number } = {}): string {
+export function ephemeralLocalDir(scope: string, keyPath: string, options: { mode?: number; tail?: string; platform?: string } = {}): string {
   const mode = options.mode ?? 0o700;
   const uid = process.getuid?.() ?? 0;
-  const digest = createHash("sha256").update(`${uid}:${resolve(keyPath)}`).digest("hex").slice(0, 10);
+  const key = resolve(keyPath);
+  let realKey = key;
+  try {
+    realKey = realpathSync(key);
+  } catch {
+    let ancestor = dirname(key);
+    const rest: string[] = [basename(key)];
+    for (;;) {
+      try { realKey = join(realpathSync(ancestor), ...[...rest].reverse()); break; }
+      catch {
+        if (ancestor === dirname(ancestor)) { realKey = key; break; }
+        rest.push(basename(ancestor)); ancestor = dirname(ancestor);
+      }
+    }
+  }
+  const digest = createHash("sha256").update(`${uid}:${realKey}`).digest("hex").slice(0, 10);
   const xdg = process.env.XDG_RUNTIME_DIR;
-  // Prefer short local paths so Unix domain sockets stay well below macOS's 103-byte sun_path limit.
   const baseCandidates = [
-    ...(xdg && xdg.startsWith("/") && Buffer.byteLength(xdg, "utf8") <= 48 ? [xdg] : []),
+    ...(xdg && xdg.startsWith("/") ? [xdg] : []),
     "/tmp",
     tmpdir(),
   ];
-  const base = baseCandidates.find(isWritableLocalDir) ?? tmpdir();
-  const dir = join(realpathSync(base), `vl-${uid}-${scope}-${digest}`);
-  mkdirSync(dir, { recursive: true, mode });
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory() || (process.getuid !== undefined && st.uid !== process.getuid())) {
-    throw new Error(`unsafe ephemeral runtime directory: ${dir}`);
+  const limit = socketPathLimit(options.platform);
+  const tailBytes = options.tail === undefined ? 0 : Buffer.byteLength(options.tail, "utf8") + 1;
+  const tried: string[] = [];
+  for (const candidate of baseCandidates) {
+    if (!isWritableLocalDir(candidate)) continue;
+    const base = realpathSync(candidate);
+    const dir = join(base, `vl-${uid}-${scope}-${digest}`);
+    tried.push(dir);
+    try {
+      if (tailBytes > 0 && Buffer.byteLength(dir, "utf8") + tailBytes > limit) { tried[tried.length - 1] = `${dir} (over the ${limit}-byte budget)`; continue; }
+      mkdirSync(dir, { recursive: true, mode });
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory() || (process.getuid !== undefined && st.uid !== process.getuid!())) { tried[tried.length - 1] = `${dir} (not a private directory of this user)`; continue; }
+      if (options.tail !== undefined) {
+        const socket = join(dir, options.tail);
+        try {
+          const sock = lstatSync(socket);
+          if (!sock.isSocket() || sock.uid !== process.getuid!()) { tried[tried.length - 1] = `${dir} (${options.tail} is not a socket of this user)`; continue; }
+          if (socketHeldByLiveProcess(socket)) { tried[tried.length - 1] = `${dir} (${options.tail} is held by a live process)`; continue; }
+          rmSync(socket, { force: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") { tried[tried.length - 1] = `${dir} (${options.tail} cannot be inspected)`; continue; }
+        }
+      }
+      chmodSync(dir, mode);
+      return realpathSync(dir);
+    } catch (error) {
+      tried[tried.length - 1] = `${dir} (${error instanceof Error ? error.message : String(error)})`;
+      continue;
+    }
   }
-  chmodSync(dir, mode);
-  return realpathSync(dir);
+  throw new Error(`no usable local runtime directory for "${scope}" within the ${limit}-byte unix socket limit (tail "${options.tail ?? ""}"); tried: ${tried.length > 0 ? tried.join(", ") : baseCandidates.join(", ")}`);
 }
 
 export function isPathOnNetworkFilesystem(path: string): boolean {

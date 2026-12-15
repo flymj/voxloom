@@ -6,25 +6,31 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { BUILD_INFO } from "../build-info.ts";
 import { EXECUTOR_LIFELINE_ENV } from "../executor/executor-main.ts";
-import { ephemeralLocalDir, isPathOnNetworkFilesystem } from "../storage/sqlite-mode.ts";
+import { ephemeralLocalDir, isPathOnNetworkFilesystem, socketPathLimit } from "../storage/sqlite-mode.ts";
 
-/** sun_path limits: 104 bytes on macOS, 108 on Linux, each including the terminating NUL. */
-export function socketPathLimit(platform: string = process.platform): number { return platform === "darwin" ? 103 : 107; }
+export { socketPathLimit } from "../storage/sqlite-mode.ts";
 
 export class LocalExecutorRefused extends Error {}
 
 export interface LocalExecutorLayout { executorRoot: string; linkDir: string; secretFile: string; linkGroupGid: number; socketPath: string }
 
-/** Refuses (before creating anything) when the socket path would exceed the unix-socket limit. */
+/**
+ * Plans the executor layout. The link directory keeps its in-data-dir home only while the socket path
+ * fits the platform's unix-socket budget on a local filesystem; a network filesystem or an over-budget
+ * path moves it to a short local directory keyed by the data path. Refuses only when no local candidate
+ * works, before creating anything under the data directory.
+ */
 export function planLocalExecutor(root: string, platform: string = process.platform): LocalExecutorLayout {
-  const network = isPathOnNetworkFilesystem(root);
-  const linkDir = network ? ephemeralLocalDir("link", root, { mode: 0o750 }) : join(root, "control", "local-link");
-  const socketPath = join(linkDir, "executor.sock");
-  const limit = socketPathLimit(platform);
-  if (Buffer.byteLength(socketPath) > limit) {
-    throw new LocalExecutorRefused(`the executor socket path is ${Buffer.byteLength(socketPath)} bytes, over the ${limit}-byte unix socket limit (${socketPath}); use a shorter --data-dir`);
+  const inDataLink = join(root, "control", "local-link");
+  const socketPath = join(inDataLink, "executor.sock");
+  const fits = Buffer.byteLength(socketPath) <= socketPathLimit(platform);
+  let linkDir: string;
+  if (!isPathOnNetworkFilesystem(root) && fits) linkDir = inDataLink;
+  else {
+    try { linkDir = ephemeralLocalDir("link", root, { mode: 0o750, tail: "executor.sock", platform }); }
+    catch (error) { throw new LocalExecutorRefused(error instanceof Error ? error.message : String(error)); }
   }
-  return { executorRoot: join(root, "local-executor"), linkDir, secretFile: join(root, "control", "local-executor-secret"), linkGroupGid: process.getgid?.() ?? -1, socketPath };
+  return { executorRoot: join(root, "local-executor"), linkDir, secretFile: join(root, "control", "local-executor-secret"), linkGroupGid: process.getgid?.() ?? -1, socketPath: join(linkDir, "executor.sock") };
 }
 
 function ownDir(path: string, mode: number, gid?: number): void {
