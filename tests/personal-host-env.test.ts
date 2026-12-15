@@ -17,7 +17,9 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { sealShellSecrets, sealedSecret, unsealShellSecrets } from "../src/config/shell-secrets.ts";
 import { mergePathDirs, isTestEnvironment, probeLoginShellPath, resolveHostEnv } from "../src/personal/host-env.ts";
-import { detectedHostTools, inspectHostEnvironment, probeHostTools } from "../src/personal/host-tools-probe.ts";
+import { detectedHostTools, hostEnvCliGuidance, inspectHostEnvironment, probeHostTools } from "../src/personal/host-tools-probe.ts";
+import { HOST_ENV_MACHINE_INSTRUCTION, MACHINE_INSTRUCTION } from "../src/executor/machine-capability.ts";
+import { taskDeliveryHint } from "../src/accounts/personal-tools/agent-run.ts";
 import { executorEnvironment } from "../src/personal/local-executor.ts";
 import { runUp, UP_EXIT, type UpReady } from "../src/personal/up.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
@@ -405,6 +407,22 @@ test("self-context, account-awareness, and admin-port adapt cleanly to host-env 
   expect(section).toContain("gh（用法技能 github:usage）");
   expect(section).toContain("connect_account");
   expect(section).toContain("原生登录命令");
+  expect(section).toContain("使用本机 ssh");
+  expect(section).not.toContain("远程机器：不可用");
+
+  const guidance = hostEnvCliGuidance([{ id: "github", cli: "gh" }]);
+  expect(guidance).toContain("ssh");
+  expect(guidance).toContain("无需预先在 Flybots");
+
+  expect(HOST_ENV_MACHINE_INSTRUCTION).toContain("local ssh");
+  expect(HOST_ENV_MACHINE_INSTRUCTION).not.toContain("Do not use bare local ssh");
+  expect(MACHINE_INSTRUCTION).toContain("Do not use bare local ssh");
+
+  const routineSource = { provider: "routine" as const, connectionScope: "routine:11111111-1111-4111-8111-111111111111", conversationId: "conv-1", messageId: "msg-1" };
+  const hostRoutineHint = taskDeliveryHint(routineSource, "none", undefined, true);
+  expect(hostRoutineHint).toContain("directly use local ssh");
+  const isolatedRoutineHint = taskDeliveryHint(routineSource, "none", undefined, false);
+  expect(isolatedRoutineHint).not.toContain("directly use local ssh");
 
   const accountCtx = connectedAccountContext({ rehearsal: false, services: [] }, undefined, { hostEnv: true });
   expect(accountCtx).toContain("--host-env");

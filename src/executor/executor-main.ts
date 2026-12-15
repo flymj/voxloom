@@ -100,7 +100,7 @@ import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_INSTRUCTION,
 import { invokeSelfThroughLink } from "./self-forward.ts";
 import { createAdminCapabilityProviders, adminBindingForDispatch, ADMIN_INSTRUCTION, type AdminCapabilityRun } from "./admin-capability.ts";
 import { invokeAdminThroughLink } from "./admin-forward.ts";
-import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
+import { createMachineCapabilityProvider, HOST_ENV_MACHINE_INSTRUCTION, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
 import { setupExecutorNativeCli, type NativeCliRouteRequest } from "./native-cli-process.ts";
 
 /**
@@ -872,7 +872,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         input.hostCapabilityBinding = { ...bindings[0]!, grants: bindings.flatMap(binding => binding.grants) };
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
         const carrier = input as unknown as InstructionCarrier;
-        if (record.machineBinding !== null) appendInstruction(carrier, "machines", MACHINE_INSTRUCTION);
+        if (record.machineBinding !== null) appendInstruction(carrier, "machines", hostEnv ? HOST_ENV_MACHINE_INSTRUCTION : MACHINE_INSTRUCTION);
         if (record.selfBinding !== null) appendInstruction(carrier, "agent_self", SELF_INSTRUCTION);
         if (record.adminBinding !== null) appendInstruction(carrier, "voxloom_admin", ADMIN_INSTRUCTION);
         if (record.agentsBinding !== null) appendInstruction(carrier, "agent_call", AGENT_CALL_INSTRUCTION);
