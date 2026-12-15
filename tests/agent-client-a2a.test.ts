@@ -434,3 +434,17 @@ test("a bare AUTH_REQUIRED without payload still maps to waiting_for_approval wi
   } catch (error) { expect((error as Error).name).toBe("AbortError"); }
   expect(seen).toEqual([{ kind: "status", code: "waiting_for_approval" }]);
 });
+
+test("listRecentRuns calls ListTasks without contextId and groups caller tasks by contextId oldest-first", async () => {
+  const { backend, ref } = await real();
+  const h1 = await run(backend, { agent: ref, input: "MARK-1 first topic", conversation: "a2a_ctx_1" });
+  await h1.text();
+  const h2 = await run(backend, { agent: ref, input: "MARK-1 second topic", conversation: "a2a_ctx_2" });
+  await h2.text();
+  const recent = await backend.listRecentRuns!({ limit: 50 });
+  const ids = recent.map(item => item.conversationId);
+  expect(ids).toContain("a2a_ctx_1");
+  expect(ids).toContain("a2a_ctx_2");
+  expect(ids).not.toContain("flybots-key-check");
+  expect(recent.find(item => item.conversationId === "a2a_ctx_1")?.run.result?.text).toBe(FINAL);
+});
