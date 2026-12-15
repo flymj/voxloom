@@ -1325,10 +1325,18 @@ export class AppHost {
       // R13: Dream (and with it digests and the memory lifecycle ticks) only exists with the `group-memory` feature.
       // S5b-2b: `personal-memory` alone also starts it, for the personal stores only (`installations: false`).
       if (featureEnabled("group-memory") || personalMemory !== null) {
+        const dreamRuntime = runtime;
         dreamScheduler = new DreamScheduler({
           registry,
           workspaces,
-          service: new DreamService({ registry, workspaces, runtime, resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(paths, agent, modelId) }),
+          service: new DreamService({
+            registry, workspaces, runtime: dreamRuntime,
+            complete: async input => await dreamRuntime.completePrompt({
+              requestId: `dream:${crypto.randomUUID()}`, telemetry: { source: "unknown", correlationId: `dream:${input.key}` },
+              modelId: input.modelId, systemPrompt: input.system, message: input.user, signal: AbortSignal.timeout(120_000),
+            }),
+            resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(paths, agent, modelId),
+          }),
           ...(personalMemory === null ? {} : {
             personalMemory,
             // M3: Workbench-only stores (no DM installation) dream under the live owner check of the account's own Agent.

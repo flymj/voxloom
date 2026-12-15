@@ -56,6 +56,13 @@ describe("admission lexicon", () => {
     ["preference", "用户想把当前助手改名为 flyclaw 并更新助手名片"],
     ["preference", "The user wants you to call yourself flyclaw"],
     ["fact", "用户的助手的名字叫 flyclaw"],
+    // Task-, patrol-, schedule-, group-, or repo-scoped operational instructions stay out of the cross-Agent person store.
+    ["preference", "用户要求在进行周期巡检时，如所有主机未达到告警条件则输出 NO_REPLY，不要打扰主人。"],
+    ["preference", "用户希望定时任务无异常时不汇报，仅在告警阈值触发时通过钉钉群机器人推送。"],
+    ["preference", "用户要求定期监控仓库主分支的构建健康度，结果汇总发到指定钉钉群。"],
+    ["preference", "用户希望群监控通道未接通或群消息无法读取时，单独输出并投递固定告警本轮无数据。"],
+    ["preference", "用户偏好用口语化中文汇报 SLA 群增量，无新消息时明确说明本轮无新消息。"],
+    ["preference", "The user wants cron health checks to stay silent unless an alert threshold is hit."],
   ])("does not qualify: %s / %s", (type, statement) => {
     expect(qualifiesForPerson({ factType: type, statement })).toBe(false);
   });

@@ -117,6 +117,7 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/a2a-inbox/:taskId", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/public-draft", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/exchanges", auth: true },
+  { method: "POST", path: "/agents/:ownerAccountId/:agentId/dream", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/dream-report", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/dream-report/decisions", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/memory", auth: true },

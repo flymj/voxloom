@@ -14,6 +14,20 @@ export function apiConversationSessionKey(userId: string, ownerAccountId: string
   return createHash("sha256").update(JSON.stringify(["agent-api", userId, ownerAccountId, agentId, id])).digest("hex");
 }
 
+/**
+ * Inbound A2A conversation session key: binds turns sharing the same `(token/contact, contextId)` on one Agent
+ * to a single durable executor session while isolating different callers and different `contextId`s.
+ */
+export function a2aConversationSessionKey(
+  userId: string,
+  ownerAccountId: string,
+  agentId: string,
+  connectionScope: string,
+  conversationId: string,
+): string {
+  return createHash("sha256").update(JSON.stringify(["a2a", userId, ownerAccountId, agentId, connectionScope, conversationId])).digest("hex");
+}
+
 /** The conversation id an interactive Agent API task source belongs to, or null (never matches routine runs). */
 export function apiConversationOf(source: { provider: string; connectionScope: string; conversationId: string }, userId: string): string | null {
   if (source.provider !== "mcp" || source.connectionScope !== `mcp:${userId}` || !source.conversationId.startsWith(PREFIX)) return null;

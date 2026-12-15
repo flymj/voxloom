@@ -9,6 +9,7 @@ const OWNER = "owner-1";
 const calls: Array<[string, ...unknown[]]> = [];
 const fake = {
   dreamReport: (scope: unknown) => { calls.push(["dreamReport", scope]); return { night: null, groups: null }; },
+  dreamNow: (scope: unknown) => { calls.push(["dreamNow", scope]); return { state: "started", day: "2026-12-15", used: 1, limit: 2 }; },
   dreamDecide: (scope: unknown, input: unknown) => { calls.push(["dreamDecide", scope, input]); return { reportId: "r", results: [], groups: [] }; },
   groupMemorySettings: (_scope: unknown, groupId: string, patch?: unknown) => { calls.push(["settings", groupId, patch]); if (groupId === "missing") throw new PersonalMemoryError("not_found", "nope"); return { groupId, promote: "ask", onLeave: "archive_30d", lastPassAt: 0 }; },
   forgetGroup: (_scope: unknown, groupId: string, also: boolean) => { calls.push(["forget", groupId, also]); return { notebook: true, candidates: 0, promoted: 0 }; },
@@ -33,7 +34,7 @@ const refusal = async (work: Promise<Response>): Promise<{ code: string; toolCod
 const base = `/agents/${OWNER}/agent-1`;
 
 test("which paths are memory routes", () => {
-  for (const path of [`${base}/dream-report`, `${base}/dream-report/decisions`, `${base}/groups/g1/memory`, `${base}/groups/g1/forget`, `${base}/memories`, `${base}/memories/m1`, `${base}/memories/m1/confirm`, `${base}/memories/m1/shareable`]) expect(isMemoryRoute(path.split("/").filter(Boolean))).toBe(true);
+  for (const path of [`${base}/dream-report`, `${base}/dream-report/decisions`, `${base}/dream`, `${base}/groups/g1/memory`, `${base}/groups/g1/forget`, `${base}/memories`, `${base}/memories/m1`, `${base}/memories/m1/confirm`, `${base}/memories/m1/shareable`]) expect(isMemoryRoute(path.split("/").filter(Boolean))).toBe(true);
   for (const path of [`${base}/exchanges`, `${base}/bundle`, `${base}/a2a-invite`, `${base}/groups/g1/other`, "/agents", `${base}/dream-report/x/y`, `${base}/memories/m1/other`]) expect(isMemoryRoute(path.split("/").filter(Boolean))).toBe(false);
 });
 
@@ -92,7 +93,10 @@ test("personal memory CRUD routes: list, remember, edit, confirm and forget vali
   const deleted = await (await handleMemoryRoute(ctx("DELETE", `${base}/memories/a1?expectedRevision=2`))).json();
   expect(deleted).toEqual({ forgotten: { candidateId: "a1", forgetEpoch: 4, forgotten: 1 } });
 
-  expect(calls.map(c => c[0])).toEqual(["listDetails", "listDetails", "remember", "edit", "confirm", "forgetEntry"]);
+  const dreamed = await (await handleMemoryRoute(ctx("POST", `${base}/dream`))).json();
+  expect(dreamed).toEqual({ dream: { state: "started", day: "2026-12-15", used: 1, limit: 2 } });
+
+  expect(calls.map(c => c[0])).toEqual(["listDetails", "listDetails", "remember", "edit", "confirm", "forgetEntry", "dreamNow"]);
   expect(calls[5]).toEqual(["forgetEntry", { accountId: OWNER, agentId: "agent-1" }, "a1", 2]);
 
   // Refusals on bad methods / query / body

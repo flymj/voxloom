@@ -4,7 +4,7 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
 import { sweepGroupNotebooks, type GroupGoneProbe } from "./group-way-down.ts";
 import { DreamScheduler } from "../dream/dream-scheduler.ts";
-import { DreamService, type DreamRuntimePort } from "../dream/dream-service.ts";
+import { DreamService, type DreamCompletePort, type DreamRuntimePort } from "../dream/dream-service.ts";
 import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
 import { PERSONAL_MAX_ACTIVE } from "../knowledge/memory-lifecycle.ts";
 import { OutcomeMemory } from "../knowledge/outcome-memory.ts";
@@ -70,6 +70,8 @@ export interface PersonalMemoryUpkeepOptions {
   groupMemory?: { ports: Omit<GroupDreamPorts, "now">; probe?: GroupGoneProbe; complete?: (input: { system: string; user: string; modelId: string; key: string }) => Promise<string> };
   /** The model runtime a Dream runs on. Lazy by contract: it is only called when a Dream is actually due, so a host may start its Runtime here. */
   runtime: DreamRuntimePort;
+  /** Optional plain-text completion port (no coding session, no skills, no KB) preferred by all Dream stages. */
+  complete?: DreamCompletePort;
   /** Dream scheduler poll period; default 30 s. */
   pollMs?: number;
   /** Hygiene period; default one hour. */
@@ -101,7 +103,7 @@ export class PersonalMemoryUpkeep {
       ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
       ...(now === undefined ? {} : { now }),
       service: new DreamService({
-        registry: options.registry, workspaces: options.workspaces, runtime: options.runtime, ...(now === undefined ? {} : { now }),
+        registry: options.registry, workspaces: options.workspaces, runtime: options.runtime, ...(options.complete === undefined ? {} : { complete: options.complete }), ...(now === undefined ? {} : { now }),
         ...(options.groupMemory === undefined ? {} : { groupMemory: { manager: personalMemory, ports: options.groupMemory.ports, ...(options.groupMemory.complete === undefined ? {} : { complete: options.groupMemory.complete }) } }),
         resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(options.paths, agent, modelId),
       }),

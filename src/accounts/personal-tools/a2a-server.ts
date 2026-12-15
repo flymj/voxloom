@@ -92,6 +92,7 @@ const TEXT = {
   notAccepting: "任务当前不接受新输入",
   textOnly: "仅支持文本与结构化数据（JSON）输入",
   invalidInput: "输入无效或过长",
+  conversationBusy: "当前话题上一条任务仍在处理中，请稍后再试或切换新话题",
   notAdmitted: "暂时无法受理任务",
   attachments: "附件无法导入且没有文字说明",
   failed: "任务执行失败",
@@ -863,7 +864,7 @@ class Projector implements AgentExecutor {
       });
     } catch (error) {
       const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
-      return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, code === "INVALID_INPUT" ? TEXT.invalidInput : TEXT.notAdmitted);
+      return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, code === "INVALID_INPUT" ? TEXT.invalidInput : code === "conversation_busy" ? TEXT.conversationBusy : TEXT.notAdmitted);
     }
     store.setRequestId(task.id, admitted.request.requestId);
     try { this.#grant(admitted.request.requestId, imported.revisionIds); } catch { /* the task still runs; it just cannot read the attachments */ }

@@ -254,6 +254,7 @@ test("personal memory SDK methods hit the documented routes, methods and bodies"
     if (method === "PUT" && path.endsWith("/memories/c1")) return Response.json({ memory: { candidateId: "c1", shortCode: "ABC123", revision: 2, status: "active", use: "profile", forgetEpoch: 1 } });
     if (method === "POST" && path.endsWith("/memories/c1/confirm")) return Response.json({ memory: { candidateId: "c1", shortCode: "ABC123", revision: 3, status: "active", use: "profile", forgetEpoch: 1 } });
     if (method === "DELETE" && path.endsWith("/memories/c1")) return Response.json({ forgotten: { candidateId: "c1", forgetEpoch: 2, forgotten: 1 } });
+    if (method === "POST" && path.endsWith("/dream")) return Response.json({ dream: { state: "started", day: "2026-12-15", used: 1, limit: 2 } });
     return Response.json({ code: "not_found", message: "missing" }, { status: 404 });
   });
   expect(supportsPersonalMemory({ product: "voxloom", version: "x", api: { agent: { major: 1, revision: 4 } }, capabilities: { personalMemory: true } })).toBe(true);
@@ -263,11 +264,13 @@ test("personal memory SDK methods hit the documented routes, methods and bodies"
   expect(await backend.editPersonalMemory!(agent, "c1", { content: "请叫我老罗", expectedRevision: 1 })).toMatchObject({ revision: 2 });
   expect(await backend.confirmPersonalMemory!(agent, "c1", { use: "profile", expectedRevision: 2 })).toMatchObject({ revision: 3 });
   expect(await backend.forgetPersonalMemory!(agent, "c1", { expectedRevision: 3 })).toEqual({ candidateId: "c1", forgetEpoch: 2, forgotten: 1 });
+  expect(await backend.dreamPersonalMemory!(agent)).toEqual({ state: "started", day: "2026-12-15", used: 1, limit: 2 });
   expect(calls.map(c => { const u = new URL(c.url); return [c.init.method ?? "GET", u.pathname + u.search]; })).toEqual([
     ["GET", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories?status=active&limit=50`],
     ["POST", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories`],
     ["PUT", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories/c1`],
     ["POST", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories/c1/confirm`],
     ["DELETE", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories/c1?expectedRevision=3`],
+    ["POST", `${API_BASE_PATH}/agents/o%2F1/a%2F2/dream`],
   ]);
 });
