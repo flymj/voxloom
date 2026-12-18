@@ -298,6 +298,9 @@ describe("DWS", () => {
     expect(parseDwsVersion(FIXTURE_VERSION)).toEqual({ version: "1.0.62", commit: "70323e14" });
     expect(parseDwsVersion("Version:        1.0.62\nCommit:         70323e14\n")).toEqual({ version: "1.0.62", commit: "70323e14" });
     expect(parseDwsVersion("Version: v1.0.63\n")).toEqual({ version: "1.0.63", commit: null });
+    expect(parseDwsVersion("Version:        v1.0.52.1\nCommit:         4fb8794\n")).toEqual({ version: "1.0.52.1", commit: "4fb8794" });
+    expect(parseDwsVersion("Version:        v1.0.72-rc.1\nCommit:         abc1234\n")).toEqual({ version: "1.0.72-rc.1", commit: "abc1234" });
+    expect(parseDwsVersion("dws version v1.0.52.1 (4fb8794, 2026-07-24T08:01:49Z)\n")).toEqual({ version: "1.0.52.1", commit: "4fb8794" });
     expect(parseDwsVersion("garbage")).toBeNull();
   });
   test("version: any build that answers with a parseable version passes; timeout, crash and unparseable output fail", async () => {

@@ -1,4 +1,5 @@
 import { isExtraDwsSlot } from "../../plugins/account-slot.ts";
+import { dwsCliContract } from "./dws-cli-contract.ts";
 import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, normalize } from "node:path";
 import { isProxy } from "node:util/types";
@@ -33,7 +34,11 @@ function hostInput(input: unknown): PersonalProviderEnvironmentInput {
   if (executable === undefined || version === undefined || authRoot === undefined) invalid();
   if (executable !== "a1" && executable !== "acode" && executable !== "dws") unsupported();
   if (executable === "acode" ? a1Binary === undefined : a1Binary !== undefined) invalid();
-  if (version !== VERSIONS[executable]) unsupported();
+  if (executable === "dws") {
+    if (dwsCliContract(version) === undefined) unsupported();
+  } else if (version !== VERSIONS[executable]) {
+    unsupported();
+  }
   return executable === "acode" ? { executable, version, authRoot, a1Binary: a1Binary! } : { executable, version, authRoot };
 }
 
