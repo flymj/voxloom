@@ -63,8 +63,8 @@ export function createNativeDwsHost(options:{path:string;sha256:string;home?:str
     const {cwd,environment:env}=plan([]);
     const version=await (versionFact??=new Promise<string|null>(resolve=>{
       execFile(path,["--version"],{cwd,env,timeout:3_000,maxBuffer:4096,killSignal:"SIGKILL"},(error,out)=>{
-        resolve(error?null:(/^dws version v?(\d+(?:\.\d+){2,3})(?:\s|$)/.exec(out)?.[1]
-          ?? /^Version:[ \t]+v?(\d+(?:\.\d+){2,3})[ \t]*\r?$/m.exec(out)?.[1] ?? null));
+        resolve(error?null:(/^dws version v?(\d+(?:\.\d+){2,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?)(?:\s|$)/.exec(out)?.[1]
+          ?? /^Version:[ \t]+v?(\d+(?:\.\d+){2,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?)[ \t]*\r?$/m.exec(out)?.[1] ?? null));
       });
     }));
     if(!version)versionFact=undefined;

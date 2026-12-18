@@ -432,12 +432,16 @@ function ageText(ms: number): string {
 const dateText = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const sha256Of = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
-/** Parses `dws version`; accepts the `v` prefix the real binary prints (`Version:        v1.0.62`). */
+/** Parses `dws version` or `dws --version`; accepts `v` prefix, 3- or 4-part versions, and prerelease/build tags. */
 export function parseDwsVersion(text: string): { version: string; commit: string | null } | null {
-  const version = /^Version:\s+v?(\d+\.\d+\.\d+)\s*$/mu.exec(text)?.[1];
-  if (!version) return null;
-  const commit = /^Commit:\s+([0-9A-Za-z]+)\s*$/mu.exec(text)?.[1] ?? null;
-  return { version, commit };
+  const version = /^Version:\s+v?(\d+(?:\.\d+){2,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?)\s*$/mu.exec(text)?.[1];
+  if (version) {
+    const commit = /^Commit:\s+([0-9A-Za-z]+)\s*$/mu.exec(text)?.[1] ?? null;
+    return { version, commit };
+  }
+  const single = /^dws version v?(\d+(?:\.\d+){2,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?)(?:\s+\(([0-9A-Za-z]+)(?:,|\)))?/mu.exec(text.trim());
+  if (!single?.[1]) return null;
+  return { version: single[1], commit: single[2] ?? null };
 }
 
 // ------------------------------------------------------------------ executor installation

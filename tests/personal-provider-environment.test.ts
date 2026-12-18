@@ -152,16 +152,22 @@ describe("personal provider environment: pinned STATIC contract, not CLI conform
     expect(readdirSync(f.a1Root)).toEqual(["synthetic-unreadable"]);
   });
 
-  test("rejects unsupported executables and any version other than the exact pins", () => {
+  test("rejects unsupported executables and invalid versions while accepting any valid DWS release", () => {
     const f = fixture();
     for (const executable of ["ncs", "A1", "other", "__proto__", "constructor", "toString"]) {
       rejects({ executable, version: "0.2.72", authRoot: f.a1Root }, UNSUPPORTED);
     }
-    for (const [executable, version] of [["a1", "0.2.72"], ["acode", "1.4.7"], ["dws", "1.0.62"]] as const) {
+    for (const [executable, version] of [["a1", "0.2.72"], ["acode", "1.4.7"]] as const) {
       for (const wrong of ["", "latest", "v" + version, version + " ", version + "-beta", "9.9.9"]) {
-        rejects({ executable, version: wrong, authRoot: executable === "dws" ? f.dwsRoot : f.a1Root,
+        rejects({ executable, version: wrong, authRoot: f.a1Root,
           ...(executable === "acode" ? { a1Binary: f.a1Binary } : {}) }, UNSUPPORTED);
       }
+    }
+    for (const validDws of ["1.0.32", "1.0.52.1", "1.0.62", "1.0.67", "1.0.72", "1.0.72-rc.1", "2.0.0"]) {
+      expect(prepare({ executable: "dws", version: validDws, authRoot: f.dwsRoot }).DWS_CONFIG_DIR).toBe(join(f.dwsRoot, "config"));
+    }
+    for (const wrongDws of ["", "latest", "v1.0.62", "1.0.62 ", "1.0.62\n"]) {
+      rejects({ executable: "dws", version: wrongDws, authRoot: f.dwsRoot }, UNSUPPORTED);
     }
   });
 
