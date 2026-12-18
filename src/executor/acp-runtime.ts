@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { bestEffortFsync } from "../storage/sqlite-mode.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { delimiter as pathDelimiter, dirname } from "node:path";
@@ -14,13 +15,18 @@ import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 
 const ACP_PROTOCOL_VERSION = 1;
 const RPC_REQUEST_TIMEOUT_MS = 30_000;
+const SESSION_NEW_TIMEOUT_MS = 60_000;
 const PROMPT_DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const CANCEL_KILL_GRACE_MS = 3_000;
+const STEER_INTERRUPT_GRACE_MS = 5_000;
 const FORCE_KILL_GRACE_MS = 2_000;
+const EXIT_DRAIN_GRACE_MS = 250;
+const GROUP_CLEANUP_GRACE_MS = 200;
 const MAX_TRANSCRIPT_SESSIONS = 256;
 const MAX_TRANSCRIPT_TURNS = 20;
 const MAX_TRANSCRIPT_CHARS_PER_TURN = 4_000;
 const MAX_TRANSCRIPT_CHARS_PER_SESSION = 32_000;
+const MAX_STEER_PROGRESS_CHARS = 3_000;
 const MAX_STDERR_BYTES = 8 * 1024;
 
 const STRIPPED_INTERNAL_ENV = new Set([
@@ -146,7 +152,12 @@ export type AcpSpawnFn = (
 ) => ChildProcessWithoutNullStreams;
 
 const defaultSpawn: AcpSpawnFn = (command, args, options) =>
-  spawn(command, [...args], { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"] });
+  spawn(command, [...args], {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+  });
 
 export interface AcpRuntimeOptions {
   readonly hostEnv: boolean;
@@ -156,6 +167,7 @@ export interface AcpRuntimeOptions {
   readonly hostProviders: readonly inProcess.HostCapabilityProvider[];
   readonly spawn?: AcpSpawnFn | undefined;
   readonly rpcTimeoutMs?: number | undefined;
+  readonly steerInterruptGraceMs?: number | undefined;
 }
 
 export interface AcpRunExecutionContext {
@@ -165,6 +177,7 @@ export interface AcpRunExecutionContext {
   readonly clientRequestId: string;
   readonly originClientRequestId?: string | undefined;
   readonly deadlineAt: number | null;
+  readonly signal?: AbortSignal | undefined;
   readonly dwsGatePrependPath?: readonly string[] | null | undefined;
   readonly externalMcp?: McpRunGrant | null | undefined;
   readonly externalKnowledge?: PersonalKnowledgeGrant | null | undefined;
@@ -180,6 +193,7 @@ interface ActiveRun {
   readonly runtimeRunId: string;
   status: "running" | "completed" | "failed" | "cancelled";
   cancel(): Promise<void>;
+  steer(message: string): boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -261,6 +275,93 @@ function buildPromptText(options: {
   return sections.join("\n\n");
 }
 
+interface SteerTurnSummary {
+  readonly assistantText: string;
+  readonly tools: readonly string[];
+}
+
+function summarizeInterruptedProgress(segments: readonly SteerTurnSummary[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    const lines: string[] = [];
+    if (seg.tools.length > 0) {
+      const uniqueTools = [...new Set(seg.tools)].slice(0, 16);
+      lines.push(`Tools already run: ${uniqueTools.join(", ")}`);
+    }
+    const text = seg.assistantText.trim();
+    if (text !== "") {
+      lines.push(`Partial response already shown:\n${clipText(text, 1_200)}`);
+    }
+    if (lines.length > 0) {
+      parts.push(segments.length > 1 ? `Attempt ${i + 1}:\n${lines.join("\n")}` : lines.join("\n"));
+    }
+  }
+  return clipText(parts.join("\n\n"), MAX_STEER_PROGRESS_CHARS);
+}
+
+function buildSameSessionSteerPrompt(newSteers: readonly string[]): string {
+  const inputBody = newSteers.join("\n\n");
+  return [
+    "<voxloom_user_interjection>",
+    "The user interjected while you were working and provided additional information or updated instructions.",
+    "Merge this new input with the original user goal and intention:",
+    "- Keep valid findings and completed work that still align with the merged goal.",
+    "- Abandon or revise any assumptions, searches, or steps invalidated by the new input.",
+    "- Continue directly toward the merged goal and provide a clear, complete final response.",
+    "",
+    "<new_user_input>",
+    inputBody,
+    "</new_user_input>",
+    "</voxloom_user_interjection>",
+  ].join("\n");
+}
+
+function buildRestartedSteerPrompt(options: {
+  basePromptWithoutMessage: string;
+  originalMessage: string;
+  priorSteers: readonly string[];
+  newSteers: readonly string[];
+  segments: readonly SteerTurnSummary[];
+}): string {
+  const sections: string[] = [];
+  if (options.basePromptWithoutMessage !== "") {
+    sections.push(options.basePromptWithoutMessage);
+  }
+  sections.push(`<voxloom_original_request>\n${options.originalMessage}\n</voxloom_original_request>`);
+  if (options.priorSteers.length > 0) {
+    sections.push(`<voxloom_earlier_interjections>\n${options.priorSteers.join("\n\n")}\n</voxloom_earlier_interjections>`);
+  }
+  const progress = summarizeInterruptedProgress(options.segments);
+  if (progress !== "") {
+    sections.push(`<voxloom_interrupted_progress>\n${progress}\n</voxloom_interrupted_progress>`);
+  }
+  sections.push([
+    "<voxloom_user_interjection>",
+    "Your previous attempt was interrupted because the user provided additional information or updated instructions.",
+    "Merge the original request, any earlier interjections, and the new user input below into one unified goal/intention:",
+    "- Reuse any valid progress already made; do not repeat invalidated work.",
+    "- Incorporate the new information and constraints immediately and complete the merged goal.",
+    "",
+    "<new_user_input>",
+    options.newSteers.join("\n\n"),
+    "</new_user_input>",
+    "</voxloom_user_interjection>",
+  ].join("\n"));
+  return sections.join("\n\n");
+}
+
+function buildPromptPreamble(options: {
+  input: GenericRunInput;
+  transcripts: readonly TranscriptTurn[];
+  hasVoxloomMcp: boolean;
+  hasExternalMcp: boolean;
+  hasExternalKb: boolean;
+}): string {
+  const full = buildPromptText({ ...options, input: { ...options.input, message: "" } });
+  return full.trimEnd();
+}
+
 function pickPermissionOptionId(
   options: unknown,
   allow: boolean,
@@ -328,12 +429,16 @@ export class AcpExecutorRuntime {
   readonly #transcripts: AcpTranscriptStore;
   readonly #spawn: AcpSpawnFn;
   readonly #rpcTimeoutMs: number;
+  readonly #sessionNewTimeoutMs: number;
+  readonly #steerInterruptGraceMs: number;
   readonly #platform: NodeJS.Platform;
 
   constructor(private readonly options: AcpRuntimeOptions) {
     this.#transcripts = options.transcripts ?? new AcpTranscriptStore(null);
     this.#spawn = options.spawn ?? defaultSpawn;
     this.#rpcTimeoutMs = options.rpcTimeoutMs ?? RPC_REQUEST_TIMEOUT_MS;
+    this.#sessionNewTimeoutMs = options.rpcTimeoutMs ?? SESSION_NEW_TIMEOUT_MS;
+    this.#steerInterruptGraceMs = options.steerInterruptGraceMs ?? STEER_INTERRUPT_GRACE_MS;
     this.#platform = options.platform ?? process.platform;
   }
 
@@ -343,6 +448,12 @@ export class AcpExecutorRuntime {
 
   runStatus(runtimeRunId: string): string | null {
     return this.#active.get(runtimeRunId)?.status ?? null;
+  }
+
+  steerDirect(runtimeRunId: string, message: string): boolean {
+    const active = this.#active.get(runtimeRunId);
+    if (active === undefined || active.status !== "running") return false;
+    return active.steer(message);
   }
 
   async cancelRun(runtimeRunId: string): Promise<boolean> {
@@ -371,7 +482,6 @@ export class AcpExecutorRuntime {
 
     const runtimeRunId = `acp-run-${randomUUID()}`;
     const runtimeSessionId = `acp-session-${randomUUID()}`;
-    const outputId = `out-${randomUUID()}`;
     const abortController = new AbortController();
 
     let seq = 0;
@@ -401,6 +511,10 @@ export class AcpExecutorRuntime {
       const stamped: RuntimeOutputEvent = { ...event, sequence: ++outputSeq, occurredAt: Date.now() };
       outputQueue = outputQueue.then(() => callbacks.onOutput!(stamped)).catch(() => {});
     };
+
+    if (context.signal?.aborted) {
+      throw new Error("cancelled");
+    }
 
     // Start the per-run loopback MCP bridge for VoxLoom host capabilities if this run has grants.
     let mcpBridge: AcpMcpBridgeHandle | null = null;
@@ -442,10 +556,7 @@ export class AcpExecutorRuntime {
 
     const knownMcpNames = new Set((mcpBridge?.tools ?? []).map((tool) => tool.mcpName));
     const childEnv = buildChildEnv(envSource, context.dwsGatePrependPath, this.#platform);
-    const child = this.#spawn(resolved.binary, resolved.preset.args, {
-      cwd: context.workspaceDir,
-      env: childEnv,
-    });
+    const spawnedDetached = this.#spawn === defaultSpawn && this.#platform !== "win32";
 
     interface PendingRpc {
       resolve: (value: unknown) => void;
@@ -453,209 +564,335 @@ export class AcpExecutorRuntime {
       timer: ReturnType<typeof setTimeout> | null;
     }
 
-    let nextRpcId = 1;
-    let dead: Error | null = null;
-    let acpSessionId: string | null = null;
+    interface AcpChildConnection {
+      readonly child: ChildProcessWithoutNullStreams;
+      acpSessionId: string | null;
+      hasVoxloomMcp: boolean;
+      hasExternalMcp: boolean;
+      hasExternalKb: boolean;
+      supportsImagePrompt: boolean;
+      isAlive(): boolean;
+      stderr(): string;
+      requestRpc(method: string, params: Record<string, unknown>, timeoutMs: number | null): Promise<unknown>;
+      sendSessionCancel(): boolean;
+      cancelForRunStop(): Promise<void>;
+      abortForSteerRestart(): void;
+      terminate(): Promise<void>;
+    }
+
+    let currentConn: AcpChildConnection | null = null;
+    let notifiedStarted = false;
     let cancelled = false;
     let timedOut = false;
-    let stderrTail = "";
-    let resultText = "";
-    let startedOutput = false;
-    const seenToolCalls = new Map<string, string>();
-    const pending = new Map<number, PendingRpc>();
+    let finalizing = false;
+    let inFlightPrompt = false;
+    let steerInterrupting = false;
+    let steerForcedRestart = false;
+    let steerInterruptTimer: ReturnType<typeof setTimeout> | null = null;
+    const pendingSteers: string[] = [];
+    const allSteers: string[] = [];
+    const turnSegments: SteerTurnSummary[] = [];
 
-    const failPending = (error: Error): void => {
-      dead ??= error;
-      for (const entry of pending.values()) {
-        if (entry.timer !== null) clearTimeout(entry.timer);
-        entry.reject(error);
+    let currentOutputId = `out-${randomUUID()}`;
+    let currentTurnText = "";
+    let currentStartedOutput = false;
+    let currentTurnTools: string[] = [];
+
+    const clearSteerTimer = (): void => {
+      if (steerInterruptTimer !== null) {
+        clearTimeout(steerInterruptTimer);
+        steerInterruptTimer = null;
       }
-      pending.clear();
     };
 
-    const sendRaw = (payload: Record<string, unknown>): void => {
-      if (dead !== null) throw dead;
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
-    };
+    const spawnConnection = (): AcpChildConnection => {
+      const child = this.#spawn(resolved.binary, resolved.preset.args, {
+        cwd: context.workspaceDir,
+        env: childEnv,
+      });
 
-    const requestRpc = (method: string, params: Record<string, unknown>, timeoutMs: number | null): Promise<unknown> => {
-      if (dead !== null) return Promise.reject(dead);
-      const id = nextRpcId++;
-      return new Promise((resolve, reject) => {
-        const timer = timeoutMs === null ? null : setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`acp_rpc_timeout:${method}`));
-        }, timeoutMs);
-        pending.set(id, { resolve, reject, timer });
-        try {
-          sendRaw({ jsonrpc: "2.0", id, method, params });
-        } catch (error) {
-          pending.delete(id);
-          if (timer !== null) clearTimeout(timer);
-          reject(error instanceof Error ? error : new Error(String(error)));
+      let nextRpcId = 1;
+      let dead: Error | null = null;
+      let stderrTail = "";
+      let exitReason: string | null = null;
+      let exitDrainTimer: ReturnType<typeof setTimeout> | null = null;
+      let cancelKillTimer: ReturnType<typeof setTimeout> | null = null;
+      let killStarted = false;
+      const seenToolCalls = new Map<string, string>();
+      const pending = new Map<number, PendingRpc>();
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
+
+      const failPending = (error: Error): void => {
+        dead ??= error;
+        for (const entry of pending.values()) {
+          if (entry.timer !== null) clearTimeout(entry.timer);
+          entry.reject(error);
         }
-      });
-    };
+        pending.clear();
+      };
 
-    const respondRpc = (id: string | number, result: Record<string, unknown>): void => {
-      try { sendRaw({ jsonrpc: "2.0", id, result }); } catch { /* process exited */ }
-    };
+      const sendRaw = (payload: Record<string, unknown>): void => {
+        if (dead !== null) throw dead;
+        if (child.stdin.destroyed || child.stdin.writableEnded) {
+          throw new Error("acp_stdin_error:EPIPE");
+        }
+        child.stdin.write(`${JSON.stringify(payload)}\n`);
+      };
 
-    const refuseRpc = (id: string | number, code: number, message: string): void => {
-      try { sendRaw({ jsonrpc: "2.0", id, error: { code, message } }); } catch { /* process exited */ }
-    };
-
-    let killStarted = false;
-    const terminateChild = async (): Promise<void> => {
-      if (killStarted) return;
-      killStarted = true;
-      try { child.stdin.end(); } catch { /* ignore */ }
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      try { child.kill("SIGTERM"); } catch { /* already gone */ }
-      const exited = new Promise<void>((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
-        child.once("exit", () => resolve());
-      });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        exited,
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, FORCE_KILL_GRACE_MS); }),
-      ]);
-      if (timer !== undefined) clearTimeout(timer);
-      if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill("SIGKILL"); } catch { /* already gone */ }
-      }
-    };
-
-    let cancelRequested = false;
-    const activeRun: ActiveRun = {
-      runtimeRunId,
-      status: "running",
-      cancel: async () => {
-        if (cancelRequested) return;
-        cancelRequested = true;
-        cancelled = true;
-        activeRun.status = "cancelled";
-        abortController.abort();
-        if (acpSessionId !== null && dead === null) {
+      const requestRpc = (method: string, params: Record<string, unknown>, timeoutMs: number | null): Promise<unknown> => {
+        if (dead !== null) return Promise.reject(dead);
+        const id = nextRpcId++;
+        return new Promise((resolve, reject) => {
+          const timer = timeoutMs === null ? null : setTimeout(() => {
+            pending.delete(id);
+            reject(new Error(`acp_rpc_timeout:${method}`));
+          }, timeoutMs);
+          pending.set(id, { resolve, reject, timer });
           try {
-            sendRaw({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: acpSessionId } });
-          } catch { /* process gone */ }
-        }
-        const timer = setTimeout(() => { void terminateChild(); }, CANCEL_KILL_GRACE_MS);
-        (timer as { unref?: () => void }).unref?.();
-      },
-    };
-    this.#active.set(runtimeRunId, activeRun);
-
-    child.on("error", (error) => {
-      failPending(new Error(`acp_spawn_failed:${error.message}`));
-    });
-    child.on("exit", (code, signal) => {
-      failPending(new Error(`acp_process_exited:${code ?? signal ?? "unknown"}`));
-    });
-    child.stderr.on("data", (chunk: Buffer | string) => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      if (stderrTail.length < MAX_STDERR_BYTES) {
-        stderrTail = `${stderrTail}${text}`.slice(-MAX_STDERR_BYTES);
-      }
-    });
-
-    const handleNotification = (method: string, params: Record<string, unknown>): void => {
-      if (method !== "session/update") return;
-      if (acpSessionId !== null && typeof params.sessionId === "string" && params.sessionId !== acpSessionId) return;
-      const update = isRecord(params.update) ? params.update : null;
-      if (update === null) return;
-      const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
-
-      if (kind === "agent_message_chunk") {
-        const content = isRecord(update.content) ? update.content : null;
-        const text = content !== null && typeof content.text === "string" ? content.text : "";
-        if (text === "") return;
-        if (!startedOutput) {
-          startedOutput = true;
-          emitOutput({ kind: "started", outputId });
-        }
-        resultText += text;
-        emitOutput({ kind: "delta", outputId, delta: text });
-        emitEnvelope("model.content.delta", { delta: text });
-        return;
-      }
-
-      if (kind === "agent_thought_chunk") {
-        const content = isRecord(update.content) ? update.content : null;
-        const text = content !== null && typeof content.text === "string" ? content.text : "";
-        if (text !== "") emitEnvelope("model.reasoning.delta", { delta: text });
-        return;
-      }
-
-      if (kind === "tool_call") {
-        const callId = typeof update.toolCallId === "string" ? update.toolCallId : randomUUID();
-        const title = typeof update.title === "string" && update.title.trim() !== ""
-          ? update.title.trim()
-          : typeof update.kind === "string" ? update.kind : "acp_tool";
-        seenToolCalls.set(callId, title);
-        // Avoid double-emitting VoxLoom MCP bridge tool calls that already emit directly from the bridge.
-        if (isVoxloomMcpPermission(update, knownMcpNames)) return;
-        emitEnvelope("tool.requested", {
-          tool_id: title,
-          projected_tool_name: title,
-          call_id: callId,
-          ...(update.rawInput !== undefined ? { arguments: update.rawInput } : {}),
+            sendRaw({ jsonrpc: "2.0", id, method, params });
+          } catch (error) {
+            pending.delete(id);
+            if (timer !== null) clearTimeout(timer);
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
         });
-        return;
-      }
+      };
 
-      if (kind === "tool_call_update") {
-        const callId = typeof update.toolCallId === "string" ? update.toolCallId : "";
-        const status = typeof update.status === "string" ? update.status : "";
-        const title = typeof update.title === "string" && update.title.trim() !== ""
-          ? update.title.trim()
-          : seenToolCalls.get(callId) ?? "acp_tool";
-        if (isVoxloomMcpPermission({ ...update, title }, knownMcpNames)) return;
-        if (status === "completed") {
-          emitEnvelope("tool.completed", {
-            tool_id: title,
-            projected_tool_name: title,
-            call_id: callId,
-          });
-        } else if (status === "failed" || status === "error") {
-          emitEnvelope("tool.failed", {
-            tool_id: title,
-            projected_tool_name: title,
-            call_id: callId,
-            error_code: "acp_tool_failed",
-          });
+      const respondRpc = (id: string | number, result: Record<string, unknown>): void => {
+        try { sendRaw({ jsonrpc: "2.0", id, result }); } catch { /* process exited */ }
+      };
+
+      const refuseRpc = (id: string | number, code: number, message: string): void => {
+        try { sendRaw({ jsonrpc: "2.0", id, error: { code, message } }); } catch { /* process exited */ }
+      };
+
+      const killProcessGroup = (signal: NodeJS.Signals): boolean => {
+        if (!spawnedDetached || typeof child.pid !== "number" || child.pid <= 0) return false;
+        try {
+          process.kill(-child.pid, signal);
+          return true;
+        } catch {
+          return false;
         }
-      }
-    };
+      };
 
-    const handleIncomingRequest = (id: string | number, method: string, params: Record<string, unknown>): void => {
-      if (method === "session/request_permission") {
-        const allow = shouldAllowPermission(params, context.wantsWrite, knownMcpNames);
-        const optionId = pickPermissionOptionId(params.options, allow);
-        if (optionId !== null) {
-          respondRpc(id, { outcome: { outcome: "selected", optionId } });
+      const signalChildTree = (signal: NodeJS.Signals): void => {
+        if (killProcessGroup(signal)) return;
+        try { child.kill(signal); } catch { /* already gone */ }
+      };
+
+      const terminate = async (): Promise<void> => {
+        if (killStarted) return;
+        killStarted = true;
+        if (cancelKillTimer !== null) {
+          clearTimeout(cancelKillTimer);
+          cancelKillTimer = null;
+        }
+        if (exitDrainTimer !== null) {
+          clearTimeout(exitDrainTimer);
+          exitDrainTimer = null;
+        }
+        try { child.stdin.end(); } catch { /* ignore */ }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          // Reap any lingering grandchildren in the detached process group.
+          if (killProcessGroup("SIGTERM")) {
+            let groupTimer: ReturnType<typeof setTimeout> | undefined;
+            await new Promise<void>((resolve) => { groupTimer = setTimeout(resolve, GROUP_CLEANUP_GRACE_MS); });
+            if (groupTimer !== undefined) clearTimeout(groupTimer);
+            killProcessGroup("SIGKILL");
+          }
+          return;
+        }
+        signalChildTree("SIGTERM");
+        const exited = new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+          child.once("exit", () => resolve());
+        });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          exited,
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, FORCE_KILL_GRACE_MS); }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+        if (child.exitCode === null && child.signalCode === null) {
+          signalChildTree("SIGKILL");
         } else {
-          respondRpc(id, { outcome: { outcome: "cancelled" } });
+          killProcessGroup("SIGKILL");
         }
-        return;
-      }
-      refuseRpc(id, -32601, `Unsupported ACP client method: ${method}`);
-    };
+      };
 
-    let stdoutBuffer = "";
-    child.stdout.on("data", (chunk: Buffer | string) => {
-      stdoutBuffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      for (;;) {
-        const newline = stdoutBuffer.indexOf("\n");
-        if (newline === -1) break;
-        const line = stdoutBuffer.slice(0, newline).trim();
-        stdoutBuffer = stdoutBuffer.slice(newline + 1);
-        if (line === "") continue;
+      const conn: AcpChildConnection = {
+        child,
+        acpSessionId: null,
+        hasVoxloomMcp: false,
+        hasExternalMcp: false,
+        hasExternalKb: false,
+        supportsImagePrompt: resolved.preset.supportsImageInput,
+        isAlive: () => dead === null && !killStarted && child.exitCode === null && child.signalCode === null,
+        stderr: () => stderrTail,
+        requestRpc,
+        sendSessionCancel: () => {
+          if (conn.acpSessionId === null || dead !== null || killStarted) return false;
+          try {
+            sendRaw({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: conn.acpSessionId } });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        cancelForRunStop: async () => {
+          if (conn.acpSessionId !== null && dead === null) {
+            conn.sendSessionCancel();
+            cancelKillTimer = setTimeout(() => { void terminate(); }, CANCEL_KILL_GRACE_MS);
+            (cancelKillTimer as { unref?: () => void }).unref?.();
+          } else {
+            // Still in pre-session startup (initialize / session/new): terminate immediately.
+            failPending(new Error("cancelled"));
+            await terminate();
+          }
+        },
+        abortForSteerRestart: () => {
+          failPending(new Error("acp_steer_restart"));
+          void terminate();
+        },
+        terminate,
+      };
+
+      child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+        // Never allow broken-pipe writes during child shutdown/crash to throw an uncaught exception.
+        if (killStarted || cancelled || dead !== null) return;
+        failPending(new Error(`acp_stdin_error:${error.code ?? error.message}`));
+      });
+      child.stdout.on("error", () => { /* handled via child close/exit */ });
+      child.stderr.on("error", () => { /* best effort */ });
+
+      child.on("error", (error) => {
+        failPending(new Error(`acp_spawn_failed:${error.message}`));
+      });
+      child.on("exit", (code, signal) => {
+        exitReason = `${code ?? signal ?? "unknown"}`;
+        // Allow buffered stdout frames to drain before failing still-pending RPCs.
+        if (exitDrainTimer === null) {
+          exitDrainTimer = setTimeout(() => {
+            exitDrainTimer = null;
+            failPending(new Error(`acp_process_exited:${exitReason ?? "unknown"}`));
+          }, EXIT_DRAIN_GRACE_MS);
+          (exitDrainTimer as { unref?: () => void }).unref?.();
+        }
+      });
+      child.stderr.on("data", (chunk: Buffer | string) => {
+        const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+        if (text === "") return;
+        const next = `${stderrTail}${text}`;
+        stderrTail = next.length > MAX_STDERR_BYTES ? next.slice(-MAX_STDERR_BYTES) : next;
+      });
+      child.stderr.on("end", () => {
+        const tail = stderrDecoder.end();
+        if (tail !== "") {
+          const next = `${stderrTail}${tail}`;
+          stderrTail = next.length > MAX_STDERR_BYTES ? next.slice(-MAX_STDERR_BYTES) : next;
+        }
+      });
+
+      const handleNotification = (method: string, params: Record<string, unknown>): void => {
+        if (currentConn !== conn || cancelled) return;
+        if (method !== "session/update") return;
+        if (conn.acpSessionId !== null && typeof params.sessionId === "string" && params.sessionId !== conn.acpSessionId) return;
+        const update = isRecord(params.update) ? params.update : null;
+        if (update === null) return;
+        const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+
+        if (kind === "agent_message_chunk") {
+          // Drop trailing tokens emitted by an old prompt turn while a steer interrupt is unwinding.
+          if (steerInterrupting) return;
+          const content = isRecord(update.content) ? update.content : null;
+          const text = content !== null && typeof content.text === "string" ? content.text : "";
+          if (text === "") return;
+          if (!currentStartedOutput) {
+            currentStartedOutput = true;
+            emitOutput({ kind: "started", outputId: currentOutputId });
+          }
+          currentTurnText += text;
+          emitOutput({ kind: "delta", outputId: currentOutputId, delta: text });
+          emitEnvelope("model.content.delta", { delta: text });
+          return;
+        }
+
+        if (kind === "agent_thought_chunk") {
+          if (steerInterrupting) return;
+          const content = isRecord(update.content) ? update.content : null;
+          const text = content !== null && typeof content.text === "string" ? content.text : "";
+          if (text !== "") emitEnvelope("model.reasoning.delta", { delta: text });
+          return;
+        }
+
+        if (kind === "tool_call") {
+          const callId = typeof update.toolCallId === "string" ? update.toolCallId : randomUUID();
+          const title = typeof update.title === "string" && update.title.trim() !== ""
+            ? update.title.trim()
+            : typeof update.kind === "string" ? update.kind : "acp_tool";
+          seenToolCalls.set(callId, title);
+          currentTurnTools.push(title);
+          // Avoid double-emitting VoxLoom MCP bridge tool calls that already emit directly from the bridge.
+          if (isVoxloomMcpPermission(update, knownMcpNames)) return;
+          emitEnvelope("tool.requested", {
+            tool_id: title,
+            projected_tool_name: title,
+            call_id: callId,
+            ...(update.rawInput !== undefined ? { arguments: update.rawInput } : {}),
+          });
+          return;
+        }
+
+        if (kind === "tool_call_update") {
+          const callId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+          const status = typeof update.status === "string" ? update.status : "";
+          const title = typeof update.title === "string" && update.title.trim() !== ""
+            ? update.title.trim()
+            : seenToolCalls.get(callId) ?? "acp_tool";
+          if (isVoxloomMcpPermission({ ...update, title }, knownMcpNames)) return;
+          if (status === "completed") {
+            emitEnvelope("tool.completed", {
+              tool_id: title,
+              projected_tool_name: title,
+              call_id: callId,
+            });
+          } else if (status === "failed" || status === "error") {
+            emitEnvelope("tool.failed", {
+              tool_id: title,
+              projected_tool_name: title,
+              call_id: callId,
+              error_code: "acp_tool_failed",
+            });
+          }
+        }
+      };
+
+      const handleIncomingRequest = (id: string | number, method: string, params: Record<string, unknown>): void => {
+        if (method === "session/request_permission") {
+          if (currentConn !== conn || cancelled || steerInterrupting) {
+            respondRpc(id, { outcome: { outcome: "cancelled" } });
+            return;
+          }
+          const allow = shouldAllowPermission(params, context.wantsWrite, knownMcpNames);
+          const optionId = pickPermissionOptionId(params.options, allow);
+          if (optionId !== null) {
+            respondRpc(id, { outcome: { outcome: "selected", optionId } });
+          } else {
+            respondRpc(id, { outcome: { outcome: "cancelled" } });
+          }
+          return;
+        }
+        refuseRpc(id, -32601, `Unsupported ACP client method: ${method}`);
+      };
+
+      let stdoutBuffer = "";
+      const parseStdoutLine = (line: string): void => {
+        if (line === "") return;
         let message: unknown;
-        try { message = JSON.parse(line); } catch { continue; }
-        if (!isRecord(message)) continue;
+        try { message = JSON.parse(line); } catch { return; }
+        if (!isRecord(message)) return;
         if (typeof message.method === "string") {
           const params = isRecord(message.params) ? message.params : {};
           if (typeof message.id === "string" || typeof message.id === "number") {
@@ -663,11 +900,11 @@ export class AcpExecutorRuntime {
           } else {
             handleNotification(message.method, params);
           }
-          continue;
+          return;
         }
         if (typeof message.id === "number") {
           const entry = pending.get(message.id);
-          if (entry === undefined) continue;
+          if (entry === undefined) return;
           pending.delete(message.id);
           if (entry.timer !== null) clearTimeout(entry.timer);
           if (isRecord(message.error)) {
@@ -677,20 +914,49 @@ export class AcpExecutorRuntime {
             entry.resolve(message.result);
           }
         }
-      }
-    });
+      };
+      const drainStdoutLines = (flush: boolean): void => {
+        for (;;) {
+          const newline = stdoutBuffer.indexOf("\n");
+          if (newline === -1) break;
+          const line = stdoutBuffer.slice(0, newline).trim();
+          stdoutBuffer = stdoutBuffer.slice(newline + 1);
+          parseStdoutLine(line);
+        }
+        if (flush) {
+          const remainder = stdoutBuffer.trim();
+          stdoutBuffer = "";
+          if (remainder !== "") parseStdoutLine(remainder);
+        }
+      };
+      let stdoutFlushed = false;
+      const flushStdout = (): void => {
+        if (stdoutFlushed) return;
+        stdoutFlushed = true;
+        stdoutBuffer += stdoutDecoder.end();
+        drainStdoutLines(true);
+      };
+      child.stdout.on("data", (chunk: Buffer | string) => {
+        stdoutBuffer += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+        drainStdoutLines(false);
+      });
+      child.stdout.on("end", () => {
+        flushStdout();
+      });
+      child.on("close", (code, signal) => {
+        flushStdout();
+        if (exitDrainTimer !== null) {
+          clearTimeout(exitDrainTimer);
+          exitDrainTimer = null;
+        }
+        failPending(new Error(`acp_process_exited:${code ?? signal ?? exitReason ?? "unknown"}`));
+      });
 
-    // Compute overall run wall-clock timeout from limits / deadlineAt.
-    const maxWallSeconds = context.input.limits?.max_wall_seconds;
-    const limitMs = typeof maxWallSeconds === "number" && Number.isFinite(maxWallSeconds) && maxWallSeconds > 0
-      ? Math.round(maxWallSeconds * 1_000)
-      : PROMPT_DEFAULT_TIMEOUT_MS;
-    const deadlineMs = context.deadlineAt === null ? limitMs : Math.max(1_000, context.deadlineAt - Date.now());
-    const effectiveTimeoutMs = Math.min(limitMs, deadlineMs);
+      return conn;
+    };
 
-    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const initResult = await requestRpc("initialize", {
+    const initializeSession = async (conn: AcpChildConnection): Promise<void> => {
+      const initResult = await conn.requestRpc("initialize", {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: {},
         clientInfo: { name: "voxloom", version: "1.0.0" },
@@ -702,12 +968,9 @@ export class AcpExecutorRuntime {
       const mcpCaps = isRecord(agentCaps.mcpCapabilities) ? agentCaps.mcpCapabilities : {};
       const promptCaps = isRecord(agentCaps.promptCapabilities) ? agentCaps.promptCapabilities : {};
       const supportsHttpMcp = mcpCaps.http === true;
-      const supportsImagePrompt = promptCaps.image === true || resolved.preset.supportsImageInput;
+      conn.supportsImagePrompt = promptCaps.image === true || resolved.preset.supportsImageInput;
 
       const mcpServers: Array<Record<string, unknown>> = [];
-      let hasVoxloomMcp = false;
-      let hasExternalMcp = false;
-      let hasExternalKb = false;
       if (supportsHttpMcp) {
         if (mcpBridge !== null) {
           mcpServers.push({
@@ -716,7 +979,7 @@ export class AcpExecutorRuntime {
             url: mcpBridge.url,
             headers: [{ name: "Authorization", value: `Bearer ${mcpBridge.token}` }],
           });
-          hasVoxloomMcp = true;
+          conn.hasVoxloomMcp = true;
         }
         if (context.externalMcp != null) {
           mcpServers.push({
@@ -725,7 +988,7 @@ export class AcpExecutorRuntime {
             url: context.externalMcp.url,
             headers: [{ name: "Authorization", value: `Bearer ${context.externalMcp.token}` }],
           });
-          hasExternalMcp = true;
+          conn.hasExternalMcp = true;
         }
         if (context.externalKnowledge != null) {
           mcpServers.push({
@@ -734,66 +997,121 @@ export class AcpExecutorRuntime {
             url: context.externalKnowledge.url,
             headers: [{ name: "Authorization", value: `Bearer ${context.externalKnowledge.token}` }],
           });
-          hasExternalKb = true;
+          conn.hasExternalKb = true;
         }
       }
 
-      const sessionResult = await requestRpc("session/new", {
+      const sessionResult = await conn.requestRpc("session/new", {
         cwd: context.workspaceDir,
         mcpServers,
-      }, this.#rpcTimeoutMs);
+      }, this.#sessionNewTimeoutMs);
       if (!isRecord(sessionResult) || typeof sessionResult.sessionId !== "string" || sessionResult.sessionId === "") {
         throw new Error("acp_session_missing_id");
       }
-      acpSessionId = sessionResult.sessionId;
+      conn.acpSessionId = sessionResult.sessionId;
+    };
+
+    const startFreshConnection = async (): Promise<AcpChildConnection> => {
+      const prev = currentConn;
+      currentConn = null;
+      if (prev !== null) await prev.terminate();
+      const conn = spawnConnection();
+      currentConn = conn;
+      await initializeSession(conn);
+      return conn;
+    };
+
+    const buildImageBlocks = (conn: AcpChildConnection): Array<Record<string, unknown>> => {
+      if (!conn.supportsImagePrompt || !context.input.attachments || context.input.attachments.length === 0) {
+        return [];
+      }
+      return context.input.attachments.map((image) => ({
+        type: "image",
+        data: image.dataBase64,
+        mimeType: image.mime,
+      }));
+    };
+
+    let cancelRequested = false;
+    const activeRun: ActiveRun = {
+      runtimeRunId,
+      status: "running",
+      cancel: async () => {
+        if (cancelRequested) return;
+        cancelRequested = true;
+        cancelled = true;
+        activeRun.status = "cancelled";
+        clearSteerTimer();
+        abortController.abort();
+        if (currentConn !== null) {
+          await currentConn.cancelForRunStop();
+        }
+      },
+      steer: (message: string) => {
+        if (cancelled || finalizing || activeRun.status !== "running") return false;
+        const trimmed = message.trim();
+        if (trimmed === "") return false;
+        pendingSteers.push(trimmed);
+        allSteers.push(trimmed);
+        emitEnvelope("run.steered", { message_length: trimmed.length, pending_count: pendingSteers.length });
+        if (inFlightPrompt && !steerInterrupting) {
+          steerInterrupting = true;
+          const conn = currentConn;
+          if (conn !== null && conn.acpSessionId !== null && conn.isAlive()) {
+            conn.sendSessionCancel();
+            clearSteerTimer();
+            steerInterruptTimer = setTimeout(() => {
+              steerInterruptTimer = null;
+              if (!cancelled && steerInterrupting && currentConn === conn) {
+                steerForcedRestart = true;
+                conn.abortForSteerRestart();
+              }
+            }, this.#steerInterruptGraceMs);
+            (steerInterruptTimer as { unref?: () => void }).unref?.();
+          }
+        }
+        return true;
+      },
+    };
+    this.#active.set(runtimeRunId, activeRun);
+
+    const onExternalAbort = (): void => {
+      void activeRun.cancel();
+    };
+    if (context.signal) {
+      if (context.signal.aborted) {
+        void activeRun.cancel();
+      } else {
+        context.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      currentConn = spawnConnection();
+    } catch (error) {
+      context.signal?.removeEventListener("abort", onExternalAbort);
+      this.#active.delete(runtimeRunId);
+      await mcpBridge?.close().catch(() => {});
+      throw error;
+    }
+
+    // Compute overall run wall-clock timeout from limits / deadlineAt.
+    const maxWallSeconds = context.input.limits?.max_wall_seconds;
+    const limitMs = typeof maxWallSeconds === "number" && Number.isFinite(maxWallSeconds) && maxWallSeconds > 0
+      ? Math.round(maxWallSeconds * 1_000)
+      : PROMPT_DEFAULT_TIMEOUT_MS;
+    const deadlineMs = context.deadlineAt === null ? limitMs : Math.max(1_000, context.deadlineAt - Date.now());
+    const effectiveTimeoutMs = Math.min(limitMs, deadlineMs);
+
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const initialConn = currentConn;
+      await initializeSession(initialConn);
 
       await callbacks.onStarted?.({ runtimeRunId, runtimeSessionId });
-      emitEnvelope("run.started", {
-        model_binding: context.input.modelId,
-        harness: { id: `acp:${resolved.preset.id}` },
-        algorithm: "acp",
-        access_mode: context.wantsWrite ? "controlled_write" : "read_only",
-        tool_exposure_count: hasVoxloomMcp ? (mcpBridge?.tools.length ?? 0) : 0,
-      });
-      emitEnvelope("model.requested", { turn: 1 });
-
-      const promptText = buildPromptText({
-        input: context.input,
-        transcripts: this.#transcripts.getTurns(context.input.sessionScopeId),
-        hasVoxloomMcp,
-        hasExternalMcp,
-        hasExternalKb,
-      });
-
-      const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: promptText }];
-      if (supportsImagePrompt && context.input.attachments && context.input.attachments.length > 0) {
-        for (const image of context.input.attachments) {
-          promptBlocks.push({
-            type: "image",
-            data: image.dataBase64,
-            mimeType: image.mime,
-          });
-        }
-      }
-
-      deadlineTimer = setTimeout(() => {
-        timedOut = true;
-        void activeRun.cancel();
-      }, effectiveTimeoutMs);
-      (deadlineTimer as { unref?: () => void }).unref?.();
-
-      const promptResult = await requestRpc("session/prompt", {
-        sessionId: acpSessionId,
-        prompt: promptBlocks,
-      }, null);
-
-      const stopReason = isRecord(promptResult) && typeof promptResult.stopReason === "string"
-        ? promptResult.stopReason
-        : "end_turn";
-
-      if (cancelled || stopReason === "cancelled") {
+      notifiedStarted = true;
+      if (cancelled || context.signal?.aborted) {
         activeRun.status = "cancelled";
-        if (startedOutput) emitOutput({ kind: "discarded", outputId, reasonCode: "cancelled" });
         emitEnvelope("run.cancelled", { reason: timedOut ? "timeout" : "cancelled" });
         await outputQueue;
         return {
@@ -805,48 +1123,226 @@ export class AcpExecutorRuntime {
           errorText: timedOut ? "timeout" : "cancelled",
         };
       }
+      emitEnvelope("run.started", {
+        model_binding: context.input.modelId,
+        harness: { id: `acp:${resolved.preset.id}` },
+        algorithm: "acp",
+        access_mode: context.wantsWrite ? "controlled_write" : "read_only",
+        tool_exposure_count: initialConn.hasVoxloomMcp ? (mcpBridge?.tools.length ?? 0) : 0,
+      });
 
-      if (stopReason === "refusal") {
-        activeRun.status = "failed";
-        if (startedOutput) emitOutput({ kind: "discarded", outputId, reasonCode: "provider_error" });
-        emitEnvelope("run.failed", { code: "refused" });
+      const transcripts = this.#transcripts.getTurns(context.input.sessionScopeId);
+      const makeRestartPrompt = (conn: AcpChildConnection, priorSteers: readonly string[], newSteers: readonly string[]): Array<Record<string, unknown>> => {
+        const preamble = buildPromptPreamble({
+          input: context.input,
+          transcripts,
+          hasVoxloomMcp: conn.hasVoxloomMcp,
+          hasExternalMcp: conn.hasExternalMcp,
+          hasExternalKb: conn.hasExternalKb,
+        });
+        const text = buildRestartedSteerPrompt({
+          basePromptWithoutMessage: preamble,
+          originalMessage: context.input.message,
+          priorSteers,
+          newSteers,
+          segments: turnSegments,
+        });
+        return [{ type: "text", text }, ...buildImageBlocks(conn)];
+      };
+
+      // If any steer arrived between onStarted and the first session/prompt, fold it directly into turn 1.
+      let priorSteersSent: string[] = [];
+      let currentBatch: string[] = [];
+      let promptBlocks: Array<Record<string, unknown>>;
+      if (pendingSteers.length > 0) {
+        currentBatch = pendingSteers.splice(0);
+        promptBlocks = makeRestartPrompt(initialConn, [], currentBatch);
+      } else {
+        const promptText = buildPromptText({
+          input: context.input,
+          transcripts,
+          hasVoxloomMcp: initialConn.hasVoxloomMcp,
+          hasExternalMcp: initialConn.hasExternalMcp,
+          hasExternalKb: initialConn.hasExternalKb,
+        });
+        promptBlocks = [{ type: "text", text: promptText }, ...buildImageBlocks(initialConn)];
+      }
+
+      deadlineTimer = setTimeout(() => {
+        timedOut = true;
+        void activeRun.cancel();
+      }, effectiveTimeoutMs);
+      (deadlineTimer as { unref?: () => void }).unref?.();
+
+      let turnIndex = 0;
+      let restartedForCurrentTurn = false;
+      emitEnvelope("model.requested", { turn: 1 });
+
+      for (;;) {
+        const conn = currentConn!;
+        inFlightPrompt = true;
+        let promptResult: unknown;
+        let promptError: Error | null = null;
+        try {
+          promptResult = await conn.requestRpc("session/prompt", {
+            sessionId: conn.acpSessionId!,
+            prompt: promptBlocks,
+          }, null);
+        } catch (error) {
+          promptError = error instanceof Error ? error : new Error(String(error));
+        } finally {
+          inFlightPrompt = false;
+          clearSteerTimer();
+        }
+
+        if (cancelled) {
+          activeRun.status = "cancelled";
+          if (currentStartedOutput) emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: "cancelled" });
+          emitEnvelope("run.cancelled", { reason: timedOut ? "timeout" : "cancelled" });
+          await outputQueue;
+          return {
+            correlationId: context.input.correlationId,
+            runtimeSessionId,
+            runtimeRunId,
+            status: "failed",
+            resultText: "",
+            errorText: timedOut ? "timeout" : "cancelled",
+          };
+        }
+
+        // Did the user interject during (or right as) this prompt turn finished?
+        if (pendingSteers.length > 0) {
+          const nextBatch = pendingSteers.splice(0);
+          if (currentStartedOutput) {
+            emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: "cancelled" });
+          }
+          turnSegments.push({
+            assistantText: currentTurnText,
+            tools: [...currentTurnTools],
+          });
+          priorSteersSent = [...priorSteersSent, ...currentBatch];
+          currentBatch = nextBatch;
+          currentOutputId = `out-${randomUUID()}`;
+          currentStartedOutput = false;
+          currentTurnText = "";
+          currentTurnTools = [];
+          steerInterrupting = false;
+          const forced = steerForcedRestart;
+          steerForcedRestart = false;
+          turnIndex += 1;
+          restartedForCurrentTurn = false;
+
+          const stopReason = promptError === null && isRecord(promptResult) && typeof promptResult.stopReason === "string"
+            ? promptResult.stopReason
+            : null;
+          const canReuseSession = promptError === null
+            && !forced
+            && conn.isAlive()
+            && conn.acpSessionId !== null
+            && (stopReason === "cancelled" || stopReason === "end_turn" || stopReason === null);
+
+          if (canReuseSession) {
+            promptBlocks = [{ type: "text", text: buildSameSessionSteerPrompt(nextBatch) }];
+            emitEnvelope("model.requested", { turn: turnIndex + 1, reason: "steer" });
+            continue;
+          }
+
+          // Fallback: respawn a clean ACP process sharing the same MCP bridge/workspace and carry merged goal + progress.
+          const freshConn = await startFreshConnection();
+          restartedForCurrentTurn = true;
+          promptBlocks = makeRestartPrompt(freshConn, priorSteersSent, nextBatch);
+          emitEnvelope("model.requested", { turn: turnIndex + 1, reason: "steer_restart" });
+          continue;
+        }
+
+        if (promptError !== null) {
+          // If a reused session rejected or exited on a post-steer prompt, transparently retry once on a fresh ACP session.
+          if (turnIndex > 0 && !restartedForCurrentTurn && !cancelled) {
+            if (currentStartedOutput) {
+              emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: "cancelled" });
+            }
+            currentOutputId = `out-${randomUUID()}`;
+            currentStartedOutput = false;
+            currentTurnText = "";
+            currentTurnTools = [];
+            restartedForCurrentTurn = true;
+            const freshConn = await startFreshConnection();
+            promptBlocks = makeRestartPrompt(freshConn, priorSteersSent, currentBatch);
+            emitEnvelope("model.requested", { turn: turnIndex + 1, reason: "steer_fallback" });
+            continue;
+          }
+          throw promptError;
+        }
+
+        const stopReason = isRecord(promptResult) && typeof promptResult.stopReason === "string"
+          ? promptResult.stopReason
+          : "end_turn";
+
+        if (stopReason === "cancelled") {
+          activeRun.status = "cancelled";
+          if (currentStartedOutput) emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: "cancelled" });
+          emitEnvelope("run.cancelled", { reason: timedOut ? "timeout" : "cancelled" });
+          await outputQueue;
+          return {
+            correlationId: context.input.correlationId,
+            runtimeSessionId,
+            runtimeRunId,
+            status: "failed",
+            resultText: "",
+            errorText: timedOut ? "timeout" : "cancelled",
+          };
+        }
+
+        if (stopReason === "refusal") {
+          finalizing = true;
+          activeRun.status = "failed";
+          if (currentStartedOutput) emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: "provider_error" });
+          emitEnvelope("run.failed", { code: "refused" });
+          await outputQueue;
+          return {
+            correlationId: context.input.correlationId,
+            runtimeSessionId,
+            runtimeRunId,
+            status: "failed",
+            resultText: "",
+            errorText: "acp_refused",
+          };
+        }
+
+        // Synchronously close the steer window before awaiting outputQueue so a late steer defers cleanly.
+        finalizing = true;
+        const finalStatus: RuntimeRunResult["status"] = stopReason === "max_tokens" || stopReason === "max_turn_requests"
+          ? "partial"
+          : "completed";
+        activeRun.status = "completed";
+        if (!currentStartedOutput && currentTurnText !== "") {
+          currentStartedOutput = true;
+          emitOutput({ kind: "started", outputId: currentOutputId });
+          emitOutput({ kind: "delta", outputId: currentOutputId, delta: currentTurnText });
+        }
+        if (currentStartedOutput) emitOutput({ kind: "accepted", outputId: currentOutputId });
+        emitEnvelope(finalStatus === "completed" ? "run.completed" : "run.partial", { stop_reason: stopReason });
         await outputQueue;
+
+        if (currentTurnText.trim() !== "") {
+          const mergedUser = allSteers.length === 0
+            ? context.input.message
+            : [context.input.message, ...allSteers.map((entry) => `[Follow-up] ${entry}`)].join("\n\n");
+          this.#transcripts.append(context.input.sessionScopeId, mergedUser, currentTurnText);
+        }
+
         return {
           correlationId: context.input.correlationId,
           runtimeSessionId,
           runtimeRunId,
-          status: "failed",
-          resultText: "",
-          errorText: "acp_refused",
+          status: finalStatus,
+          resultText: currentTurnText,
+          errorText: "",
         };
       }
-
-      const finalStatus: RuntimeRunResult["status"] = stopReason === "max_tokens" || stopReason === "max_turn_requests"
-        ? "partial"
-        : "completed";
-      activeRun.status = "completed";
-      if (!startedOutput && resultText !== "") {
-        startedOutput = true;
-        emitOutput({ kind: "started", outputId });
-        emitOutput({ kind: "delta", outputId, delta: resultText });
-      }
-      if (startedOutput) emitOutput({ kind: "accepted", outputId });
-      emitEnvelope(finalStatus === "completed" ? "run.completed" : "run.partial", { stop_reason: stopReason });
-      await outputQueue;
-
-      if (resultText.trim() !== "") {
-        this.#transcripts.append(context.input.sessionScopeId, context.input.message, resultText);
-      }
-
-      return {
-        correlationId: context.input.correlationId,
-        runtimeSessionId,
-        runtimeRunId,
-        status: finalStatus,
-        resultText,
-        errorText: "",
-      };
     } catch (error) {
+      finalizing = true;
+      const stderrTail = currentConn?.stderr() ?? "";
       const errorText = timedOut
         ? "timeout"
         : cancelled
@@ -855,11 +1351,11 @@ export class AcpExecutorRuntime {
             ? `${error.message}${stderrTail.trim() === "" ? "" : ` (${stderrTail.trim().slice(-300)})`}`
             : String(error);
       activeRun.status = cancelled ? "cancelled" : "failed";
-      if (startedOutput) emitOutput({ kind: "discarded", outputId, reasonCode: cancelled ? "cancelled" : "provider_error" });
+      if (currentStartedOutput) emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: cancelled ? "cancelled" : "provider_error" });
       emitEnvelope(cancelled ? "run.cancelled" : "run.failed", { code: cancelled ? "cancelled" : "acp_failed", message: errorText });
       await outputQueue;
-      // If the run never even started (e.g. initialize/session failed), propagate rejection so dispatch reports failure cleanly.
-      if (acpSessionId === null) throw error;
+      // If the run never even started (e.g. initialize/session/onStarted failed), propagate rejection so dispatch reports failure cleanly.
+      if (!notifiedStarted) throw error;
       return {
         correlationId: context.input.correlationId,
         runtimeSessionId,
@@ -869,9 +1365,14 @@ export class AcpExecutorRuntime {
         errorText,
       };
     } finally {
+      finalizing = true;
+      clearSteerTimer();
+      context.signal?.removeEventListener("abort", onExternalAbort);
       if (deadlineTimer !== null) clearTimeout(deadlineTimer);
       abortController.abort();
-      await terminateChild();
+      if (currentConn !== null) {
+        await currentConn.terminate();
+      }
       await mcpBridge?.close().catch(() => {});
       // Keep terminal status briefly readable for status/await closure checks, then forget.
       const cleanup = setTimeout(() => {

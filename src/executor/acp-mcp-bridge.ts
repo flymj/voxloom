@@ -217,7 +217,12 @@ export function startAcpMcpBridge(options: AcpMcpBridgeOptions): AcpMcpBridgeHan
     return jsonRpcError(id, -32601, `Method not found: ${method}`);
   };
 
-  const server = Bun.serve({
+  const hasToolCall = (value: unknown): boolean =>
+    (isRecord(value) && value.method === "tools/call")
+    || (Array.isArray(value) && value.some((item) => isRecord(item) && item.method === "tools/call"));
+
+  let server: ReturnType<typeof Bun.serve> | null = null;
+  server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 255,
@@ -251,6 +256,10 @@ export function startAcpMcpBridge(options: AcpMcpBridgeOptions): AcpMcpBridgeHan
       } catch {
         return Response.json(jsonRpcError(null, -32700, "Parse error"), { status: 400 });
       }
+      if (hasToolCall(parsed)) {
+        // Long-running host capability calls (e.g. approval waits or delegated agent calls) can exceed 255s.
+        try { server?.timeout(request, 0); } catch { /* best effort */ }
+      }
       if (Array.isArray(parsed)) {
         const responses = (await Promise.all(parsed.map((item) => handleMessage(item))))
           .filter((item): item is Record<string, unknown> => item !== null);
@@ -263,7 +272,8 @@ export function startAcpMcpBridge(options: AcpMcpBridgeOptions): AcpMcpBridgeHan
     },
   });
 
-  const url = `http://127.0.0.1:${server.port}/mcp`;
+  const listener = server;
+  const url = `http://127.0.0.1:${listener.port}/mcp`;
   let closed = false;
   return {
     url,
@@ -273,7 +283,7 @@ export function startAcpMcpBridge(options: AcpMcpBridgeOptions): AcpMcpBridgeHan
     async close() {
       if (closed) return;
       closed = true;
-      await server.stop(true);
+      await listener.stop(true);
     },
   };
 }

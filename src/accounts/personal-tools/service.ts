@@ -542,8 +542,10 @@ function summarizeDryRunArgs(args: unknown): string {
 
 interface Tracked {
   dryRun?: boolean;
+  isAcp?: boolean;
   managedCloudChild?: boolean;
   executionWork?: Promise<void>;
+  runtimeReady?: PromiseWithResolvers<void>;
   deliveryOutput?: string;
   deliveryInterrupt?: string;
   ingressContext: InstallationRunContext | null;
@@ -4748,6 +4750,7 @@ export class PersonalToolsService implements PersonalHttpService {
       sessionKey: p.sessionKey, privateRoute: null, backupPrivateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks), secretCalls: new SecretCallRedactor(),
       deadlineCapAt: p.deadlineCapAt,
       runRound: 0, producer: null, sink: null, teamEnvelope: null,
+      runtimeReady: Promise.withResolvers<void>(),
     };
   }
   /** The host-side results of the Agent's run that the tracker keeps: private model routes and the self context (shared by start and rehydration). */
@@ -4816,6 +4819,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   #scheduleExecution(tracked: Tracked, input: GenericRunInput): void {
     if (this.#shutdownStarted) return;
+    tracked.isAcp = isAcpModelId(input.modelId);
     const work = this.#execute(tracked, input);
     tracked.executionWork = work;
     this.#executionWork.add(work);
@@ -5770,6 +5774,7 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
+      tracked.runtimeReady?.resolve();
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
     }, onOutput: async (event) => { this.#pushOutput(tracked, event); await this.#drainProducer(tracked); },
       onFollowupRouted: route => this.#routeFollowup(tracked.requestId, route),
@@ -6859,6 +6864,7 @@ export class PersonalToolsService implements PersonalHttpService {
         throw new Error("park_continuation_mismatch");
       }
       tracked.runRef = started.runRef; tracked.runtimeRunId ??= started.runtimeRunId;
+      tracked.runtimeReady?.resolve();
       this.#byRunRef.set(started.runRef, tracked);
       this.#note(tracked, "run.dispatched", "执行服务已开始运行", { run_id: started.runtimeRunId });
       // Revoked (or already failed, e.g. its binding was refused) while the dispatch call was in flight.
@@ -7195,6 +7201,7 @@ export class PersonalToolsService implements PersonalHttpService {
       await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(interrupted && tracked.deliveryOutput !== undefined ? { outputId: tracked.deliveryOutput } : {}), ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }), ...(failureLine === null ? {} : { modelFailureLine: failureLine }) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;
+    tracked.runtimeReady?.resolve();
     // Collaboration is best effort here: it must never keep the task from retiring.
     try { this.#agentCalls?.onChildFinal(tracked.requestId, final, tracked.result?.text ?? null, reason); } catch { /* the call stays as recorded */ }
     const initiator = this.#initiatorOf(tracked);
@@ -8680,7 +8687,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (existing.digest !== digest) fail("CONFLICT");
       return existing.receipt;
     }
-    if (tracked.deliveryInterrupt !== undefined || tracked.retired || tracked.final !== null || tracked.roundClosed || !tracked.runtimeRunId || this.#parkOf(taskId) !== null) return "deferred";
+    if (tracked.deliveryInterrupt !== undefined || tracked.retired || tracked.final !== null || tracked.roundClosed || this.#parkOf(taskId) !== null) return "deferred";
     if (inputs.size >= 128) fail("CONFLICT");
     if (options?.continueDelivery === true && tracked.deliveryOutput !== undefined && tracked.executionWork !== undefined) {
       tracked.deliveryInterrupt = inputId;
@@ -8689,6 +8696,20 @@ export class PersonalToolsService implements PersonalHttpService {
       return receipt;
     }
     const deliver = async (): Promise<DirectInputStatus> => {
+      // Allow a brief window when a freshly-started run (for example an ACP CLI completing initialize + session/new)
+      // has not yet published its runtimeRunId, so immediate follow-up messages steer cleanly instead of bouncing.
+      if (!tracked.runtimeRunId && tracked.runtimeReady !== undefined) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            tracked.runtimeReady.promise,
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, 6_000); }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
+      if (tracked.deliveryInterrupt !== undefined || tracked.retired || tracked.final !== null || tracked.roundClosed || !tracked.runtimeRunId || this.#parkOf(taskId) !== null) return "deferred";
       if (tracked.ownerRuntime) return tracked.ownerRuntime.steerDirect === undefined ? "unsupported" : await tracked.ownerRuntime.steerDirect(tracked.runtimeRunId!, message) ? "accepted" : "deferred";
       return tracked.ownerLink?.steerDirect && tracked.runRef ? await tracked.ownerLink.steerDirect(tracked.runRef, message) : "unsupported";
     };

@@ -88,7 +88,7 @@ const EXECUTOR_FAILURE_LABELS: Readonly<Record<string, string>> = {
   "executor.run.deadline_exceeded": "运行超出时限被执行服务终止",
 };
 
-const KNOWN_ERROR_CODE_RE = /\b(SQLITE_[A-Z0-9_]{2,32}|EACCES|EPERM|ENOENT|ENOSPC|EROFS|EINVAL|EOPNOTSUPP|ENOTSUP|EMFILE|ENFILE|EIO|EAGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTDIR|EISDIR|ENAMETOOLONG|EXDEV|ESTALE|ENOTFOUND|EAI_AGAIN|workspace_binding_invalid|workspace_binding_conflict|dws_gate_refused|plugin_command_refused|model_token_unavailable|personal_model_unavailable|session_conflict|link_closed|runtime_unavailable)\b/u;
+const KNOWN_ERROR_CODE_RE = /\b(SQLITE_[A-Z0-9_]{2,32}|EACCES|EPERM|ENOENT|ENOSPC|EROFS|EINVAL|EOPNOTSUPP|ENOTSUP|EMFILE|ENFILE|EIO|EAGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTDIR|EISDIR|ENAMETOOLONG|EXDEV|ESTALE|ENOTFOUND|EAI_AGAIN|workspace_binding_invalid|workspace_binding_conflict|dws_gate_refused|plugin_command_refused|model_token_unavailable|personal_model_unavailable|session_conflict|link_closed|runtime_unavailable|acp_model_unavailable|acp_spawn_failed|acp_process_exited|acp_rpc_timeout|acp_stdin_error|acp_session_missing_id|acp_refused)\b/u;
 
 export function executorErrorCode(error: unknown): string | undefined {
   const { code, message } = rec(error);
