@@ -50,6 +50,8 @@ export interface UpOptions {
   hostEnv?: boolean;
   /** The local desktop opts its supervised personal host into its existing DWS organization profiles. */
   nativeDwsProfiles?: boolean;
+  /** Explicit absolute path to the DWS binary or executable wrapper script (overrides `VOXLOOM_DWS_BINARY` and PATH). */
+  dwsBinary?: string;
   /** Serve the built-in browser Console Web UI (`false` via `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1`). */
   serveWebUi?: boolean;
   /** Resolves when the process should stop (signals); `exitWithParent` adds stdin EOF to it. */
@@ -158,7 +160,9 @@ async function ensureDefaultAgent(origin: string, token: string, ownerAccountId:
 
 export async function runUp(options: UpOptions): Promise<UpResult> {
   const { paths } = options;
-  const env = options.env ?? process.env;
+  const baseEnv = options.env ?? process.env;
+  const dwsBinaryOverride = options.dwsBinary?.trim();
+  const env = dwsBinaryOverride ? { ...baseEnv, VOXLOOM_DWS_BINARY: dwsBinaryOverride } : baseEnv;
   const out = options.out ?? ((text: string) => { process.stdout.write(text); });
   const err = options.err ?? ((text: string) => { process.stderr.write(text); });
   mkdirSync(paths.root, { recursive: true, mode: 0o700 });
@@ -205,7 +209,13 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const serveWebUi = options.serveWebUi ?? (env.VOXLOOM_NO_WEB_UI !== "1");
     const resolvedEnv = await resolveHostEnv({ env, hostEnv });
     const hostEnvironment = inspectHostEnvironment({ hostEnv, env: resolvedEnv });
-    const nativeDws = personalDwsPin({ enabled: options.nativeDwsProfiles === true, hostEnv, ownerAccountId: owner.accountId, path: resolvedEnv.PATH ?? "" });
+    const nativeDws = personalDwsPin({
+      enabled: options.nativeDwsProfiles === true,
+      hostEnv,
+      ownerAccountId: owner.accountId,
+      path: resolvedEnv.PATH ?? "",
+      binary: resolvedEnv.VOXLOOM_DWS_BINARY,
+    });
     const a2aIngress = personalA2aIngress(env);
     const sshA2aIngress = personalSshA2aIngress(env);
     const p2pRelay = p2pRelayConfigFromEnv(env);

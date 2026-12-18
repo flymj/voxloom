@@ -1,4 +1,4 @@
-import {join} from "node:path";
+import { isAbsolute, join } from "node:path";
 import { KnowledgeOfferService, listOwnerKnowledge } from "./knowledge/knowledge-offers.ts";
 import {readPlatformModelSyncStatus,syncPlatformModels,readPlatformModelReferences} from "./config/platform-model-sync.ts";
 import { readMaskedSecret } from "./cli/prompt.ts";
@@ -3353,17 +3353,23 @@ export async function runCli(
     if (command === "up") {
       // Personal mode: one owner, one machine. Everything is in src/personal/; only the console server starts (never `serve`).
       installRootProcessLogging(invocation.paths);
-      const options = parseOptions(args, ["--port"], ["--exit-with-parent", "--json", "--host-env", "--isolated-cli", "--no-web-ui", "--native-dws-profiles"]);
+      const options = parseOptions(args, ["--port", "--dws-binary"], ["--exit-with-parent", "--json", "--host-env", "--isolated-cli", "--no-web-ui", "--native-dws-profiles"]);
       if (options.flags.has("--host-env") && options.flags.has("--isolated-cli")) {
         throw new Error("--host-env and --isolated-cli cannot be used together");
       }
       const rawPort = options.values.get("--port");
       if (rawPort !== undefined && (!/^\d+$/u.test(rawPort) || Number(rawPort) > 65_535)) throw new Error("--port must be an integer from 0 to 65535");
+      const rawDwsBinary = options.values.get("--dws-binary");
+      const dwsBinary = rawDwsBinary === undefined ? undefined : rawDwsBinary.trim();
+      if (dwsBinary !== undefined && (dwsBinary === "" || !isAbsolute(dwsBinary))) {
+        throw new Error("--dws-binary must be an absolute path to a dws binary or executable script");
+      }
       const { runUp } = await import("./personal/up.ts");
       const result = await runUp({
         paths: invocation.paths, json: invocation.json || options.flags.has("--json"), exitWithParent: options.flags.has("--exit-with-parent"),
         hostEnv: !options.flags.has("--isolated-cli"),
         nativeDwsProfiles: options.flags.has("--native-dws-profiles"),
+        ...(dwsBinary === undefined ? {} : { dwsBinary }),
         ...(options.flags.has("--no-web-ui") ? { serveWebUi: false } : {}),
         ...(rawPort === undefined ? {} : { port: Number(rawPort) }), shutdown: waitForShutdownSignal,
       });

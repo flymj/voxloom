@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   buildMacOsDwsSeatbeltProfile,
   classifyDwsCommand,
+  discoverHostDwsBinaries,
   executeHostDwsBinary,
   formatDwsApprovalSummary,
 } from "../src/personal/dws-gate.ts";
@@ -287,6 +288,79 @@ describe("physical DWS gate enforcement", () => {
       expect(await Bun.file(sentinel).exists()).toBe(false);
     } finally {
       await gate.close();
+    }
+  });
+
+  test("explicit VOXLOOM_DWS_BINARY script wins over native PATH dws, blocks both, fails closed when missing, and handles ENOEXEC cleanly", async () => {
+    const root = tempDir("voxloom-dws-explicit-");
+    const pathBinDir = join(root, "path-bin");
+    const scriptsDir = join(root, "scripts");
+    mkdirSync(pathBinDir, { recursive: true });
+    mkdirSync(scriptsDir, { recursive: true });
+
+    // A compiled-looking native binary on PATH (ELF on Linux, Mach-O on macOS)
+    const pathNativeDws = join(pathBinDir, "dws");
+    const nativeHeader = Buffer.from(process.platform === "linux" ? "7f454c4602010100" : "cffaedfe00000000", "hex");
+    writeFileSync(pathNativeDws, nativeHeader, { mode: 0o755 });
+    chmodSync(pathNativeDws, 0o755);
+
+    // A user-configured wrapper script with arbitrary name outside PATH
+    const customScript = join(scriptsDir, "my-dws-wrapper.sh");
+    writeFileSync(customScript, "#!/bin/sh\necho \"custom-script:$*\"\n", { mode: 0o755 });
+    chmodSync(customScript, 0o755);
+
+    const envWithScript = {
+      HOME: root,
+      PATH: `${pathBinDir}:/usr/bin:/bin`,
+      VOXLOOM_DWS_BINARY: customScript,
+    };
+    const discovered = discoverHostDwsBinaries(envWithScript, process.platform);
+    expect(discovered.parentBinary).toBe(customScript);
+    expect(discovered.blockedExecutables).toContain(customScript);
+    expect(discovered.blockedExecutables).toContain(pathNativeDws);
+
+    const execResult = await executeHostDwsBinary({
+      argv: ["version"],
+      signal: new AbortController().signal,
+      env: envWithScript,
+    });
+    expect(execResult.status).toBe("completed");
+    expect(execResult.returncode).toBe(0);
+    expect(execResult.stdout.trim()).toBe("custom-script:version");
+
+    // Missing explicit VOXLOOM_DWS_BINARY must fail closed instead of silently running pathNativeDws
+    const missingPath = join(scriptsDir, "does-not-exist.sh");
+    const envWithMissing = {
+      HOME: root,
+      PATH: `${pathBinDir}:/usr/bin:/bin`,
+      VOXLOOM_DWS_BINARY: missingPath,
+    };
+    const missingDiscovered = discoverHostDwsBinaries(envWithMissing, process.platform);
+    expect(missingDiscovered.parentBinary).toBeNull();
+    expect(missingDiscovered.blockedExecutables).toContain(pathNativeDws);
+
+    const missingResult = await executeHostDwsBinary({
+      argv: ["version"],
+      signal: new AbortController().signal,
+      env: envWithMissing,
+    });
+    expect(missingResult.status).toBe("failed");
+    expect(missingResult.reason).toBe("dws_gate_binary_missing");
+    expect(missingResult.stderr).toContain(missingPath);
+
+    // Executable text file without a #! shebang fails cleanly with actionable message instead of throwing
+    const noShebangScript = join(scriptsDir, "no-shebang.sh");
+    writeFileSync(noShebangScript, "echo hello\n", { mode: 0o755 });
+    chmodSync(noShebangScript, 0o755);
+    const enoexecResult = await executeHostDwsBinary({
+      argv: ["version"],
+      signal: new AbortController().signal,
+      env: { HOME: root, PATH: "/usr/bin:/bin", VOXLOOM_DWS_BINARY: noShebangScript },
+    });
+    expect(enoexecResult.status).toBe("failed");
+    expect(["dws_gate_spawn_failed", null]).toContain(enoexecResult.reason);
+    if (enoexecResult.reason === "dws_gate_spawn_failed") {
+      expect(enoexecResult.stderr).toContain("shebang");
     }
   });
 

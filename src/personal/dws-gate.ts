@@ -499,8 +499,12 @@ export function discoverHostDwsBinaries(
   const sep = platform === "win32" ? ";" : delimiter;
   const candidateFiles = new Set<string>();
 
-  if (env.VOXLOOM_DWS_BINARY && isAbsolute(env.VOXLOOM_DWS_BINARY)) {
-    candidateFiles.add(env.VOXLOOM_DWS_BINARY);
+  const explicitRaw = env.VOXLOOM_DWS_BINARY?.trim();
+  const hasExplicit = explicitRaw !== undefined && explicitRaw !== "";
+  let explicitBinary: string | null = null;
+  if (hasExplicit && isAbsolute(explicitRaw) && !isVoxLoomShimPath(dirname(explicitRaw)) && isExecutableFile(explicitRaw, platform)) {
+    explicitBinary = explicitRaw;
+    candidateFiles.add(explicitRaw);
   }
   const searchDirs = new Set<string>([
     ...(env.PATH ?? "").split(sep).filter((dir) => isAbsolute(dir) && !isVoxLoomShimPath(dir)),
@@ -554,7 +558,7 @@ export function discoverHostDwsBinaries(
   }
 
   return {
-    parentBinary: nativeBinary ?? fallbackBinary,
+    parentBinary: hasExplicit ? explicitBinary : (nativeBinary ?? fallbackBinary),
     blockedExecutables: [...blocked].sort(),
     blockedCredentialPaths: [...credentialPaths].sort(),
   };
@@ -672,10 +676,13 @@ export async function executeHostDwsBinary(input: {
   const sourceEnv = input.env ?? process.env;
   const binary = input.binaryOverride ?? discoverHostDwsBinaries(sourceEnv).parentBinary;
   if (!binary) {
+    const configured = sourceEnv.VOXLOOM_DWS_BINARY?.trim();
     return {
       status: "failed",
       stdout: "",
-      stderr: "[VoxLoom DWS 门禁] 未在本机找到原生 dws 可执行文件，无法执行命令。\n",
+      stderr: configured
+        ? `[VoxLoom DWS 门禁] 指定的 DWS 路径不存在或不可执行（${configured}），无法执行命令。\n`
+        : "[VoxLoom DWS 门禁] 未在本机找到原生 dws 可执行文件，无法执行命令。\n",
       returncode: 127,
       truncated: false,
       reason: "dws_gate_binary_missing",
@@ -687,12 +694,25 @@ export async function executeHostDwsBinary(input: {
 
   const stdinBytes = input.stdinBase64 === undefined ? undefined : Buffer.from(input.stdinBase64, "base64");
   const childEnv = parentDwsEnvironment(sourceEnv, process.platform);
-  const child = Bun.spawn([binary, ...input.argv], {
-    env: childEnv,
-    stdin: stdinBytes === undefined ? "ignore" : new Blob([stdinBytes]),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  let child: ReturnType<typeof Bun.spawn>;
+  try {
+    child = Bun.spawn([binary, ...input.argv], {
+      env: childEnv,
+      stdin: stdinBytes === undefined ? "ignore" : new Blob([stdinBytes]),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      status: "failed",
+      stdout: "",
+      stderr: `[VoxLoom DWS 门禁] 无法启动 DWS（${binary}）：${detail}。若为脚本，请确认具备可执行权限且首行包含 #!/bin/sh 等 shebang。\n`,
+      returncode: 126,
+      truncated: false,
+      reason: "dws_gate_spawn_failed",
+    };
+  }
 
   let timedOut = false;
   let cancelled = false;

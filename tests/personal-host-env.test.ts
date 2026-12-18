@@ -316,6 +316,29 @@ test("host-tools-probe performs read-only PATH inspection and ignores shims, dir
     mode: "isolated",
     detectedTools: [],
   });
+
+  // Explicit VOXLOOM_DWS_BINARY (including a custom script outside PATH) overrides PATH detection and fails closed when unusable.
+  const customScripts = join(root, "custom-scripts");
+  mkdirSync(customScripts, { recursive: true });
+  const customDwsScript = writeScript(customScripts, "my-dws.sh", "#!/bin/sh\necho custom\n");
+  expect(probeHostTools({ ...env, VOXLOOM_DWS_BINARY: customDwsScript }, "darwin")[0]).toEqual({
+    id: "dws",
+    cli: "dws",
+    binary: customDwsScript,
+    found: true,
+  });
+  expect(probeHostTools({ ...env, VOXLOOM_DWS_BINARY: join(customScripts, "missing.sh") }, "darwin")[0]).toEqual({
+    id: "dws",
+    cli: "dws",
+    binary: null,
+    found: false,
+  });
+  expect(probeHostTools({ ...env, VOXLOOM_DWS_BINARY: join(pluginBinDir, "dws") }, "darwin")[0]).toEqual({
+    id: "dws",
+    cli: "dws",
+    binary: null,
+    found: false,
+  });
 });
 
 test("sealShellSecrets preserves host user credentials in hostEnv mode while still sealing VoxLoom/Flybots secrets", () => {
@@ -557,10 +580,13 @@ test("AgentApiHttp omits hostEnvironment when unset (multi-tenant serve mode)", 
 });
 
 test("voxloom up defaults to host-env (no native-cli-bin shims, inherits GH_TOKEN/HTTP_PROXY, strips internal secrets, loads usage skills) and --isolated-cli restores shims", async () => {
-  // 1. CLI mutually exclusive flag guard.
+  // 1. CLI mutually exclusive flag guard and --dws-binary validation.
   const cliBad = await runCli(["--data-dir", tempRoot("voxloom-cli-"), "up", "--host-env", "--isolated-cli"]);
   expect(cliBad.code).not.toBe(0);
   expect(cliBad.stderr).toContain("--host-env and --isolated-cli cannot be used together");
+  const cliRelDws = await runCli(["--data-dir", tempRoot("voxloom-cli-"), "up", "--dws-binary", "relative/dws.sh"]);
+  expect(cliRelDws.code).not.toBe(0);
+  expect(cliRelDws.stderr).toContain("--dws-binary must be an absolute path");
 
   // 2. Mock OpenAI model server that invokes skill.load("github:usage") and run_command verifying host binary & env.
   let modelStep = 0;

@@ -1,5 +1,5 @@
 import { accessSync, constants, statSync } from "node:fs";
-import { basename, delimiter as pathDelimiter, join } from "node:path";
+import { basename, delimiter as pathDelimiter, dirname, isAbsolute, join } from "node:path";
 
 export interface HostToolSpec {
   readonly id: "dws" | "a1" | "github" | "gitlab" | "gerrit";
@@ -39,26 +39,30 @@ function isVoxLoomShimDir(dir: string): boolean {
   return parts.includes("plugin-command-bins") || parts.includes("native-cli-bin") || parts.includes("dws-gate-bin") || parts.includes("dws-gate-bins");
 }
 
+function isExecutableCandidate(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    const stats = statSync(candidate);
+    if (!stats.isFile()) return false;
+    accessSync(candidate, platform === "win32" ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findExecutableInPathDirs(cli: string, dirs: readonly string[], platform: NodeJS.Platform): string | null {
   const candidates = platform === "win32" ? [cli, `${cli}.exe`, `${cli}.cmd`, `${cli}.bat`] : [cli];
   for (const dir of dirs) {
     for (const fileName of candidates) {
       const candidate = join(dir, fileName);
-      try {
-        const stats = statSync(candidate);
-        if (!stats.isFile()) continue;
-        accessSync(candidate, platform === "win32" ? constants.F_OK : constants.X_OK);
-        return candidate;
-      } catch {
-        // Missing, unreadable, or non-executable candidate: try next PATH entry.
-      }
+      if (isExecutableCandidate(candidate, platform)) return candidate;
     }
   }
   return null;
 }
 
 /**
- * Read-only scan of `PATH` for known personal developer CLIs.
+ * Read-only scan of `PATH` for known personal developer CLIs (honoring explicit `VOXLOOM_DWS_BINARY` for `dws`).
  * Never executes binaries and never inspects credential stores or config files.
  */
 export function probeHostTools(
@@ -71,6 +75,18 @@ export function probeHostTools(
     .filter((dir) => dir.length > 0 && !isVoxLoomShimDir(dir));
 
   return KNOWN_HOST_TOOLS.map((spec) => {
+    if (spec.id === "dws") {
+      const explicit = env.VOXLOOM_DWS_BINARY?.trim();
+      if (explicit !== undefined && explicit !== "") {
+        const usable = isAbsolute(explicit) && !isVoxLoomShimDir(dirname(explicit)) && isExecutableCandidate(explicit, platform);
+        return {
+          id: spec.id,
+          cli: spec.cli,
+          binary: usable ? explicit : null,
+          found: usable,
+        };
+      }
+    }
     const binary = findExecutableInPathDirs(spec.cli, dirs, platform);
     return {
       id: spec.id,
