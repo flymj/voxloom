@@ -249,6 +249,7 @@ import { ASSISTANT_FIELDS, confirmationKeys, mcpServerChangeItems } from "./agen
 import { ASSISTANT_MAX_HISTORY, ASSISTANT_MAX_TEXT } from "./agent-assistant.ts";
 import { RuntimeAgentAssistantPort, type AgentAssistantPort } from "./agent-assistant-port.ts";
 import { hostSkillsRoute } from "./host-skills-route.ts";
+import { HOST_SKILLS_BODY_LIMIT } from "../skills/workspace-upload-limits.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { workspaceSandboxState } from "../workspaces/write-isolation.ts";
 import {
@@ -1720,8 +1721,10 @@ export async function startAdminConsole(options: {
         if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && !isRunFileUpload(request, new URL(request.url).pathname) && request.body !== null) {
           // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
           const bodyPath = new URL(request.url).pathname;
-          // host_skills.install may carry a small Skill package an executor read from the run's workspace (executor/skill-upload.ts).
-          const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES : bodyPath === `${AGENT_API_PATH}/runs` ? MCP_MAX_REQUEST_BYTES : bodyPath === MCP_INBOUND_PATH || /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
+          const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES
+            : bodyPath === `${AGENT_API_PATH}/runs` || bodyPath === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES
+            : request.method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? HOST_SKILLS_BODY_LIMIT
+            : MAX_BODY_BYTES;
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
@@ -3998,7 +4001,7 @@ async function routeRequest(
   if (agentHostSkills !== null && request.method === "POST") {
     const result = await hostSkillsRoute({
       manager: admin.hostSkillManager(), agentId: decodeURIComponent(agentHostSkills[1]!),
-      body: await requestBody(request), signal: request.signal,
+      body: await requestBody(request, HOST_SKILLS_BODY_LIMIT), signal: request.signal,
     });
     return jsonResponse(result.status, result.body);
   }
@@ -5097,13 +5100,13 @@ async function routeRequest(
   return jsonResponse(404, { code: "not_found", message: "Not found." });
 }
 
-async function requestBody(request: Request): Promise<unknown> {
+async function requestBody(request: Request, limit = MAX_BODY_BYTES): Promise<unknown> {
   const length = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
+  if (Number.isFinite(length) && length > limit) {
     throw new Error("request body is too large");
   }
   const text = await request.text();
-  if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) {
+  if (Buffer.byteLength(text) > limit) {
     throw new Error("request body is too large");
   }
   return JSON.parse(text) as unknown;

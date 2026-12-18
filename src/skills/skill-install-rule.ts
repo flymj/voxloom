@@ -33,7 +33,7 @@ export function skillInstallRoutes(): string {
 
 const REMOTE_SOURCES = "Git 仓库或 tree/blob 链接（https 或 ssh，可选 subdirectory、ref；默认允许 GitHub / GitLab / code.alibaba-inc.com / gitlab.alibaba-inc.com / gitlab-sp.alibaba-inc.com 及 operator 白名单主机）、https 的 .zip / .tar.gz 压缩包、raw 的 SKILL.md 链接";
 const COLLECTION = "文件夹里没有 SKILL.md 而是若干技能（例如 Claude Code 插件或 Vivarium 这类 marketplace 的 checkout）时，一次安装其中全部技能（最多 16 个）；用到 ${CLAUDE_PLUGIN_ROOT} 的技能会带上插件的共享文件，放在技能内的 plugin-root/。";
-const WORKSPACE_SOURCES = `Git 仓库或 https 压缩包链接，或你本轮工作目录里的一个文件夹（source 写相对路径，例如 skills/my-skill；宿主读取后上传安装，上限 2 MiB、256 个文件，不含符号链接，更大的放到 Git）。其它链接形式同样可用：${REMOTE_SOURCES}。${COLLECTION}工作目录以外的路径、其它 Agent 的目录不可用；私有仓库宿主取不到时，先 clone 到工作目录再安装该文件夹（clone 只是准备来源，不是安装）。`;
+const WORKSPACE_SOURCES = `Git 仓库或 https 压缩包链接，或你本轮工作目录里的一个文件夹（source 写相对路径，例如 skills/my-skill；宿主读取后上传安装，每个技能上限 32 MiB、256 个文件，不含符号链接，更大的放到 Git）。其它链接形式同样可用：${REMOTE_SOURCES}。${COLLECTION}工作目录以外的路径、其它 Agent 的目录不可用；私有仓库宿主取不到时，先 clone 到工作目录再安装该文件夹（clone 只是准备来源，不是安装）。`;
 const HOST_LOCAL_SOURCES = `${REMOTE_SOURCES}，或本机上的一个文件夹——必须写绝对路径，且只能在你自己 Agent 的主目录、它的 skill-sources 目录或账号的 projects 目录之内。相对路径不是文件夹：它会被当作 Git 链接解析并失败。其它 Agent 的目录、VoxLoom 私有状态和这些位置之外的任何路径都会被拒绝。`;
 
 /** What `source` of host_skills.install accepts on the given execution path. */

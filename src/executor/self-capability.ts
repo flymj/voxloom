@@ -52,7 +52,7 @@ const messages: Record<SelfErrorCode, string> = {
   self_skill_invalid: "技能包无效：需要一个含 SKILL.md 的文件夹（frontmatter 要有 name 和 description），不能含符号链接，文件数和大小在上限内。改好后再安装。",
   self_skill_exists: "同名技能已经安装。用户确认要替换时，带 force: true 再安装一次。",
   self_skill_path_not_found: "在你本轮的工作目录里找不到这个路径。source 写工作目录里的相对路径（例如 skills/my-skill），先确认文件夹里有 SKILL.md。",
-  self_skill_too_large: "工作目录里的这个技能包太大（上限 2 MiB、256 个文件）。较大的技能请放到 Git 仓库或 https 压缩包里，再用那个地址安装。",
+  self_skill_too_large: "每个工作区技能包上限 32 MiB、256 个文件，每次最多安装 16 个技能。请分批安装，或改用 Git 仓库或 HTTPS 压缩包链接。",
   admin_scheduled_run: "定时触发的运行不能管理账号。",
   admin_delegated_run: "由其他 Agent 或外部调用方发起的运行不能管理账号。",
   admin_not_account_owner: "本次运行不是以发起人本人的账号进行，不能管理账号。",
