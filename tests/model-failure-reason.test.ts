@@ -114,4 +114,7 @@ test("runtime startup retains only known error codes from structured errors", ()
   const error = Object.assign(new Error("open /secret/path"), { code: "EACCES" });
   expect(executorFailureReasonLine([{ kind: "executor.runtime_unavailable", detail: { error } }])).toBe("执行服务内的 Runtime 未能启动（EACCES）");
   expect(executorFailureReasonLine([{ kind: "executor.runtime_unavailable", detail: { error: "model_config" } }])).toBe("执行服务内的 Runtime 未能启动（model_config）");
+  expect(executorFailureReasonLine([{ kind: "executor.run.rejected", detail: { error: "Error: acp_rpc_timeout:session/new" } }])).toBe("运行在执行服务内异常结束（acp_rpc_timeout）");
+  expect(executorFailureReasonLine([{ kind: "executor.run.rejected", detail: { error: "Error: acp_process_exited:1" } }])).toBe("运行在执行服务内异常结束（acp_process_exited）");
+  expect(executorFailureReasonLine([{ kind: "executor.run.rejected", detail: { error: "Error: acp_stdin_error:EPIPE" } }])).toBe("运行在执行服务内异常结束（acp_stdin_error）");
 });
