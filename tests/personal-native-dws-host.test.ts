@@ -1,6 +1,6 @@
 import {expect,test} from "bun:test";
 import {createHash,randomUUID} from "node:crypto";
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from "node:fs";
+import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {attachNativeDwsHost,createNativeDwsHost} from "../src/accounts/personal-tools/native-dws-host.ts";
@@ -174,4 +174,21 @@ test("a twin on a managed login can use a verified native profile, while generic
    expect(readFileSync(join(f.home,"calls"),"utf8").trim().split("\n")).toEqual(["--profile A:a "+request.argv.join(" ")]);
   }finally{store.releaseClaim(claim);}
  }finally{await host.shutdown();store.close();removeAccountTestRoot(f.root);}
+});
+test("native DWS host sanitizes optional pathEnv so wrapper scripts find safe tools while stripping world-writable and shim dirs",async()=>{
+ const f=files();
+ const safeTools=join(f.root,"safe-tools"),worldWritable=join(f.root,"world-bin"),shimDir=join(f.root,"dws-gate-bin");
+ try{
+  mkdirSync(safeTools,{mode:0o755});
+  mkdirSync(worldWritable,{mode:0o777});
+  chmodSync(worldWritable,0o777);
+  mkdirSync(shimDir,{mode:0o755});
+  writeFileSync(join(safeTools,"dws-helper"),"#!/bin/sh\necho 'dws version v1.0.99 (helper)'\n",{mode:0o755});
+  writeFileSync(join(worldWritable,"dws-helper"),"#!/bin/sh\necho 'dws version v9.9.9 (evil)'\n",{mode:0o755});
+  writeFileSync(join(shimDir,"dws-helper"),"#!/bin/sh\necho 'dws version v8.8.8 (shim)'\n",{mode:0o755});
+  const wrapper=`#!/bin/sh\nif [ "$1" = --version ]; then\n  case ":$PATH:" in\n    *":${worldWritable}:"*|*":${shimDir}:"*) exit 42 ;;\n  esac\n  exec dws-helper\nfi\nif [ "$3" = --help ]; then printf '  --device\\n  --no-browser\\n  --profile\\n  --format\\n'; exit 0; fi\nexit 1\n`;
+  writeFileSync(f.path,wrapper,{mode:0o700});
+  const host=createNativeDwsHost({...f.options,sha256:hash(wrapper),pathEnv:`${worldWritable}:${shimDir}:${safeTools}:/usr/bin:/bin`});
+  expect(await host.diagnose()).toMatchObject({path:f.path,version:"1.0.99",canLogin:true,state:"ready"});
+ }finally{rmSync(f.root,{recursive:true,force:true});}
 });

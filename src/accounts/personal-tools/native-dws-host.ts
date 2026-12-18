@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
-import { isAbsolute } from "node:path";
+import { delimiter, isAbsolute } from "node:path";
 import type { PluginCommandRequest, PluginIsolationPolicy } from "../../plugins/command-host.ts";
 import type { PersonalControlStore } from "./control-store.ts";
 import { verifyFixedFile } from "./dws-binary.ts";
@@ -41,7 +41,32 @@ interface Capability {
 const internals=new WeakMap<NativeDwsHost,Capability>();
 const hosts=new WeakMap<PersonalControlStore,Capability & {cli:NativeDwsHost}>();
 
-export function createNativeDwsHost(options:{path:string;sha256:string;home?:string}):NativeDwsHost {
+const NATIVE_DWS_SHIM_SEGMENTS = new Set(["native-cli-bin", "plugin-command-bins", "dws-gate-bin", "dws-gate-bins"]);
+function safeNativeDwsPath(pathEnv?: string): string {
+  if (!pathEnv) return "/usr/bin:/bin";
+  const uid = process.getuid?.();
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  const add = (dir: string) => {
+    if (!dir || seen.has(dir) || !isAbsolute(dir) || /[\u0000-\u001f\u007f-\u009f]/.test(dir)) return;
+    if (dir.split("/").some(seg => NATIVE_DWS_SHIM_SEGMENTS.has(seg))) return;
+    try {
+      const stat = statSync(dir);
+      if (!stat.isDirectory()) return;
+      if (uid !== undefined && stat.uid !== uid && stat.uid !== 0) return;
+      // Reject world-writable directories (such as /tmp) while allowing Homebrew/local tool dirs owned by uid/root.
+      if ((stat.mode & 0o002) !== 0) return;
+      seen.add(dir);
+      dirs.push(dir);
+    } catch { /* missing or unreadable directory */ }
+  };
+  for (const dir of pathEnv.split(delimiter)) add(dir);
+  add("/usr/bin");
+  add("/bin");
+  return dirs.length > 0 ? dirs.join(delimiter) : "/usr/bin:/bin";
+}
+
+export function createNativeDwsHost(options:{path:string;sha256:string;home?:string;pathEnv?:string}):NativeDwsHost {
   const {path,sha256}=options, home=options.home??userInfo().homedir;
   const verifyPin=()=>{
     const dws=verifyFixedFile({path,executable:true,canonical:true});
@@ -51,10 +76,11 @@ export function createNativeDwsHost(options:{path:string;sha256:string;home?:str
   if (!isAbsolute(home) || home==="/" || realpathSync(home)!==home) denied();
   const info=lstatSync(home);
   if (!info.isDirectory() || info.uid!==process.getuid?.() || (info.mode & 0o022)!==0) denied();
+  const safePath=safeNativeDwsPath(options.pathEnv);
   // The native CLI alone uses its own default login/keychain on this host. Never inherit
   // environment overrides, runtime/plugin configuration, a shell, or the caller's directory.
   const plan=(argv:readonly string[]):PreparedPersonalIsolation=>({
-    command:[path,...argv],cwd:"/",environment:{HOME:home,PATH:"/usr/bin:/bin",LANG:"en_US.UTF-8"},
+    command:[path,...argv],cwd:"/",environment:{HOME:home,PATH:safePath,LANG:"en_US.UTF-8"},
   });
   let versionFact:Promise<string|null>|undefined;
   let loginHelp:Promise<boolean>|undefined;
@@ -62,7 +88,7 @@ export function createNativeDwsHost(options:{path:string;sha256:string;home?:str
     verifyPin();
     const {cwd,environment:env}=plan([]);
     const version=await (versionFact??=new Promise<string|null>(resolve=>{
-      execFile(path,["--version"],{cwd,env,timeout:3_000,maxBuffer:4096,killSignal:"SIGKILL"},(error,out)=>{
+      execFile(path,["--version"],{cwd,env,timeout:5_000,maxBuffer:4096,killSignal:"SIGKILL"},(error,out)=>{
         resolve(error?null:(/^dws version v?(\d+(?:\.\d+){2,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?)(?:\s|$)/.exec(out)?.[1]
           ?? /^Version:[ \t]+v?(\d+(?:\.\d+){2,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?)[ \t]*\r?$/m.exec(out)?.[1] ?? null));
       });
@@ -76,7 +102,7 @@ export function createNativeDwsHost(options:{path:string;sha256:string;home?:str
     try {version=await readVersion();verifyPin();} catch {return {path,version:null,canLogin:false,state:"binary_changed" as const};}
     const {cwd,environment:env}=plan([]);
     const canLogin=!!dwsCliContract(version) && await (loginHelp??=new Promise<boolean>(resolve=>{
-      execFile(path,["auth","login","--help"],{cwd,env,timeout:3_000,maxBuffer:16_384,killSignal:"SIGKILL"},(error,out)=>{
+      execFile(path,["auth","login","--help"],{cwd,env,timeout:5_000,maxBuffer:16_384,killSignal:"SIGKILL"},(error,out)=>{
         if(error)loginHelp=undefined;
         const flags=new Set(Array.from(out.matchAll(/^[ \t]*(?:-\w, )?(--[a-z-]+)(?=\s|$)/gm),m=>m[1]));
         resolve(!error && ["--device","--no-browser","--profile","--format"].every(flag=>flags.has(flag)));

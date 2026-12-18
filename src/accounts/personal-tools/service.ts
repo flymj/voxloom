@@ -1222,7 +1222,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // Invalid home permissions or a changed executable disable the DWS directory.
       // The rest of the local Agent and its conversations must still start normally.
       let host: ReturnType<typeof createNativeDwsHost> | undefined;
-      try { host = createNativeDwsHost({ path, sha256 }); } catch { /* surfaced to the duty directory */ }
+      try { host = createNativeDwsHost({ path, sha256, ...(options.dwsGateHostEnv?.PATH ? { pathEnv: options.dwsGateHostEnv.PATH } : {}) }); } catch { /* surfaced to the duty directory */ }
       if (host) attachNativeDwsHost(this.#store, host);
       this.#store.setNativeDwsHost({ ownerAccountId, listProfiles: async () => {
         if (!host) throw Error("twin_native_dws_profiles_unavailable");
@@ -1325,8 +1325,9 @@ export class PersonalToolsService implements PersonalHttpService {
     // Deterministic assets, admission and historical cleanup backfill complete before any lifecycle exists.
     if(!this.#rehearsal){
       try{
-        const runtime=options.dws?.create(this.#store)??createDwsProviderRuntime({platformRoot:options.platformRoot,store:this.#store});
-        this.#pluginBootstrap = bootstrapBuiltinPlugins(this.#store,process.env,{dws:runtime.verifyBinary()});
+        const dwsEnv = options.dwsGateHostEnv ?? process.env;
+        const runtime=options.dws?.create(this.#store)??createDwsProviderRuntime({platformRoot:options.platformRoot,store:this.#store,env:dwsEnv});
+        this.#pluginBootstrap = bootstrapBuiltinPlugins(this.#store,dwsEnv,{dws:runtime.verifyBinary()});
         const inflight=new DwsInflightRegistry();
         const beginTwinChange = async (user: string, plugin: string, mode: "authorize" | "check" | "revoke") => this.#twinHost?.beginAccountChange(user, plugin, mode) ?? (() => {});
         this.#dws=new DwsAccountLifecycle({store:this.#store,runtime,inflight,beginTwinChange,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
