@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { pluginCommandRequestSchema, type PluginCommandRequest } from "./plugin-contract.ts";
 import { chmodSync, mkdirSync, mkdtempSync, lstatSync, realpathSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   NATIVE_CLI_FORWARDER_FLAG, NATIVE_CLI_MAX_REQUEST_LINE_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_ROUTE_ERROR_CODES,
@@ -13,8 +13,28 @@ import { pumpDrain, pumpWrite, type NativeCliPumpSocket } from "./native-cli-pum
 import { ephemeralLocalDir, isPathOnNetworkFilesystem, socketPathLimit } from "../storage/sqlite-mode.ts";
 
 function runtimeIpcRoot(executorRoot: string, tail: string): string {
-  if (!isPathOnNetworkFilesystem(executorRoot) && Buffer.byteLength(join(executorRoot, tail)) <= socketPathLimit()) return executorRoot;
-  return ephemeralLocalDir("exec-ipc", executorRoot, { mode: 0o700, tail });
+  const resolvedRoot = resolve(executorRoot);
+  if (!isPathOnNetworkFilesystem(resolvedRoot) && Buffer.byteLength(join(resolvedRoot, tail), "utf8") <= socketPathLimit()) return resolvedRoot;
+  return ephemeralLocalDir("exec-ipc", resolvedRoot, { mode: 0o700, tail });
+}
+
+/**
+ * Local directory for per-run immutable shims next to an already-bound socket.
+ * Reuses the live socket's private local directory directly instead of re-probing or unlinking the socket.
+ */
+function runtimeShimRoot(executorRoot: string, socketPath: string): string {
+  const socketDir = dirname(socketPath);
+  if (socketDir !== "" && !isPathOnNetworkFilesystem(socketDir)) {
+    try {
+      const st = lstatSync(socketDir);
+      if (!st.isSymbolicLink() && st.isDirectory() && (process.getuid === undefined || st.uid === process.getuid())) {
+        return realpathSync(socketDir);
+      }
+    } catch { /* fall through */ }
+  }
+  const resolvedRoot = resolve(executorRoot);
+  if (!isPathOnNetworkFilesystem(resolvedRoot)) return realpathSync(resolvedRoot);
+  return ephemeralLocalDir("exec-ipc", resolvedRoot, { mode: 0o700 });
 }
 
 export type { NativeCliName, NativeCliRouteRequest, NativeCliStatus, NativeCliWireResult } from "./native-cli-contract.ts";
@@ -199,7 +219,7 @@ export function materializePluginCliBin(input:{executorRoot:string;socketPath:st
     if(!/^[a-z][a-z0-9-]{0,63}$/.test(binding.alias) || aliases.has(binding.alias)) throw Error("plugin_alias_conflict");
     aliases.add(binding.alias);
   }
-  const root=realpathSync(runtimeIpcRoot(input.executorRoot, "native-cli.sock")), parent=join(root,"plugin-command-bins");
+  const root=runtimeShimRoot(input.executorRoot, input.socketPath), parent=join(root,"plugin-command-bins");
   mkdirSync(parent,{recursive:true,mode:0o700});
   if(lstatSync(parent).isSymbolicLink() || realpathSync(parent)!==parent || lstatSync(parent).uid!==process.getuid!()) throw Error("plugin_command_refused");
   const dir=mkdtempSync(join(parent,`${input.runRef}-`));
@@ -229,7 +249,7 @@ export function materializePluginCliBin(input:{executorRoot:string;socketPath:st
  */
 export function materializeDwsGateBin(input: { executorRoot: string; socketPath: string; bun: string; runRef: string }) {
   if (!NATIVE_CLI_RUN_REF.test(input.runRef)) throw Error("dws_gate_refused");
-  const root = realpathSync(runtimeIpcRoot(input.executorRoot, "dws-gate.sock"));
+  const root = runtimeShimRoot(input.executorRoot, input.socketPath);
   const parent = join(root, "dws-gate-bins");
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (lstatSync(parent).isSymbolicLink() || realpathSync(parent) !== parent || lstatSync(parent).uid !== process.getuid!()) {
