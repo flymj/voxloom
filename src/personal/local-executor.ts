@@ -14,23 +14,28 @@ export class LocalExecutorRefused extends Error {}
 
 export interface LocalExecutorLayout { executorRoot: string; linkDir: string; secretFile: string; linkGroupGid: number; socketPath: string }
 
-/**
- * Plans the executor layout. The link directory keeps its in-data-dir home only while the socket path
- * fits the platform's unix-socket budget on a local filesystem; a network filesystem or an over-budget
- * path moves it to a short local directory keyed by the data path. Refuses only when no local candidate
- * works, before creating anything under the data directory.
- */
-export function planLocalExecutor(root: string, platform: string = process.platform): LocalExecutorLayout {
-  const inDataLink = join(root, "control", "local-link");
+function resolveLocalExecutorLayout(root: string, platform: string, create: boolean): LocalExecutorLayout {
+  const resolvedRoot = resolve(root);
+  const inDataLink = join(resolvedRoot, "control", "local-link");
   const socketPath = join(inDataLink, "executor.sock");
-  const fits = Buffer.byteLength(socketPath) <= socketPathLimit(platform);
+  const fits = Buffer.byteLength(socketPath, "utf8") <= socketPathLimit(platform);
   let linkDir: string;
-  if (!isPathOnNetworkFilesystem(root) && fits) linkDir = inDataLink;
+  if (!isPathOnNetworkFilesystem(resolvedRoot) && fits) linkDir = inDataLink;
   else {
-    try { linkDir = ephemeralLocalDir("link", root, { mode: 0o750, tail: "executor.sock", platform }); }
+    try { linkDir = ephemeralLocalDir("link", resolvedRoot, { mode: 0o750, tail: "executor.sock", platform, create }); }
     catch (error) { throw new LocalExecutorRefused(error instanceof Error ? error.message : String(error)); }
   }
-  return { executorRoot: join(root, "local-executor"), linkDir, secretFile: join(root, "control", "local-executor-secret"), linkGroupGid: process.getgid?.() ?? -1, socketPath: join(linkDir, "executor.sock") };
+  return { executorRoot: join(resolvedRoot, "local-executor"), linkDir, secretFile: join(resolvedRoot, "control", "local-executor-secret"), linkGroupGid: process.getgid?.() ?? -1, socketPath: join(linkDir, "executor.sock") };
+}
+
+/**
+ * Plans the executor layout without creating or mutating anything on disk. The link directory keeps its
+ * in-data-dir home only while the socket path fits the platform's unix-socket budget on a local filesystem;
+ * a network filesystem or an over-budget path moves it to a short local directory keyed by the data path.
+ * Refuses only when no local candidate works.
+ */
+export function planLocalExecutor(root: string, platform: string = process.platform): LocalExecutorLayout {
+  return resolveLocalExecutorLayout(root, platform, false);
 }
 
 function ownDir(path: string, mode: number, gid?: number): void {
@@ -51,8 +56,8 @@ function secretValid(path: string): boolean {
 
 /** Creates the executor root (0700), link directory (0750, our gid) and registration secret (0600, reused when valid). */
 export function prepareLocalExecutor(root: string, platform: string = process.platform): LocalExecutorLayout {
-  const layout = planLocalExecutor(root, platform);
-  ownDir(join(root, "control"), 0o700);
+  const layout = resolveLocalExecutorLayout(root, platform, true);
+  ownDir(join(resolve(root), "control"), 0o700);
   ownDir(layout.executorRoot, 0o700);
   ownDir(layout.linkDir, 0o750, layout.linkGroupGid);
   if (!secretValid(layout.secretFile)) {

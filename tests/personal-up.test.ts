@@ -137,6 +137,7 @@ test("executor layout: a deep data dir moves the socket to a short local dir; cr
   expect(moved.linkDir.startsWith(long)).toBe(false);
   expect(Buffer.byteLength(moved.socketPath)).toBeLessThanOrEqual(socketPathLimit());
   expect(existsSync(long)).toBe(false); // planning alone creates nothing under the data dir
+  expect(existsSync(moved.linkDir)).toBe(false); // nor in the ephemeral socket base directory
   // macOS has the tighter limit: the same root falls back there too.
   const edge = join(tmp(), "y".repeat(40));
   const linux = planLocalExecutor(edge, "linux");
