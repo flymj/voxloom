@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { assertAgentSkillSourcePath } from "./agent-skill-source-path.ts";
 import { hostSkillsInfoInstructions } from "./skill-install-rule.ts";
+import { SKILL_UPLOAD_MAX_BASE64, SKILL_UPLOAD_MAX_BYTES, SKILL_UPLOAD_MAX_FILES } from "./workspace-upload-limits.ts";
 import { collectionPackages } from "./skill-library-import.ts";
 import { agentSkillRefSchema, agentSkillsSchema, idSchema, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import type { AgentSkillOperationRecord, Registry } from "../storage/registry.ts";
@@ -85,8 +86,8 @@ const uploadedPackageSchema = z.object({
   files: z.array(z.object({
     path: relativeSubdirectorySchema,
     executable: z.boolean(),
-    data: z.string().max(4 * 1024 * 1024).regex(/^[A-Za-z0-9+/]*={0,2}$/u),
-  }).strict()).min(1).max(256),
+    data: z.string().max(SKILL_UPLOAD_MAX_BASE64).regex(/^[A-Za-z0-9+/]*={0,2}$/u),
+  }).strict()).min(1).max(SKILL_UPLOAD_MAX_FILES),
 }).strict();
 const installArgsSchema = z.object({
   source: z.string().trim().min(1).max(8_192).optional(),
@@ -97,7 +98,6 @@ const installArgsSchema = z.object({
   enable: z.boolean().default(false),
 }).strict().refine(value => (value.source === undefined) !== (value.package === undefined), "Give exactly one of source or package")
   .refine(value => value.package === undefined || (value.subdirectory === undefined && value.ref === undefined), "An uploaded package takes no subdirectory or ref");
-const UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
 
 /** Writes an uploaded package to a private temporary folder; the caller stages it like any other source and removes it. */
 function materializeUpload(upload: z.infer<typeof uploadedPackageSchema>): ResolvedAgentSkillSource {
@@ -111,7 +111,7 @@ function materializeUpload(upload: z.infer<typeof uploadedPackageSchema>): Resol
       seen.add(file.path);
       const bytes = Buffer.from(file.data, "base64");
       total += bytes.length;
-      if (total > UPLOAD_MAX_BYTES) throw new Error("Agent Skill package total size is too large");
+      if (total > SKILL_UPLOAD_MAX_BYTES) throw new Error("Agent Skill package total size is too large");
       const target = join(folder, ...file.path.split("/"));
       if (!isInside(folder, target)) throw new Error("Agent Skill path traversal is not allowed");
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });

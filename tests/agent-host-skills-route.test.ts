@@ -3,6 +3,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import { packWorkspaceSkill, SKILL_UPLOAD_MAX_BYTES } from "../src/executor/skill-upload.ts";
 import { hostSkillsRoute } from "../src/admin/host-skills-route.ts";
 import { AgentSkillManagerService } from "../src/skills/agent-skill-manager.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -26,8 +28,36 @@ function fixture() {
   const call = (agentId: string, body: unknown) => hostSkillsRoute({ manager, agentId, body, signal: new AbortController().signal });
   const body = (operation: string, args: Record<string, unknown>, callId: string, extra: Record<string, unknown> = {}) =>
     ({ context: { subject_revision: agent.revision, session_id: SESSION, run_id: "run-1", call_id: callId, ...extra }, operation, args });
-  return { agent, source, call, body, registry };
+  return { agent, source, call, body, registry, paths };
 }
+
+for (const size of [120 * 1024, SKILL_UPLOAD_MAX_BYTES - 1024]) {
+  test(`worker installs a workspace Skill with a ${size}-byte reference over HTTP`, async () => {
+    const f = fixture();
+    writeFileSync(join(f.source, "reference.txt"), "x".repeat(size));
+    const pack = packWorkspaceSkill(f.paths.root, "projects/research");
+    const worker = await startAdminConsole({ paths: f.paths, accountWorker: true, port: 0, token: crypto.randomUUID() });
+    try {
+      const url = `${worker.origin}/api/admin/v1/agents/${f.agent.agentId}`;
+      const init = {
+        method: "POST",
+        headers: { origin: worker.origin, authorization: `Bearer ${worker.token}`, "content-type": "application/json" },
+        body: JSON.stringify(f.body("install", { package: pack }, "upload")),
+      };
+      expect((await fetch(`${url}/self-apply`, init)).status).toBe(413);
+      const result = await fetch(`${url}/host-skills`, init);
+      expect(await result.json()).toMatchObject({ installed: { name: "research" }, provenance: { sha256: pack.sha256 } });
+      expect(result.status).toBe(200);
+    } finally { await worker.stop(); }
+  });
+}
+
+test("workspace upload reports the observed byte count before encoding an oversized file", () => {
+  const f = fixture();
+  expect(SKILL_UPLOAD_MAX_BYTES).toBe(32 * 1024 * 1024);
+  writeFileSync(join(f.source, "SKILL.md"), Buffer.alloc(SKILL_UPLOAD_MAX_BYTES + 1));
+  expect(() => packWorkspaceSkill(f.paths.root, "projects/research")).toThrow(/32 MiB.*33554433/);
+});
 
 test("list and install run for the path Agent and replay by run/call id without a second mutation", async () => {
   const f = fixture();

@@ -9,9 +9,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { HostSkillCallError } from "./skills-forward.ts";
 
-/** Sent in one link frame and one worker request (base64 adds a third): small Skills only; larger ones go through Git or an archive. */
-export const SKILL_UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
-export const SKILL_UPLOAD_MAX_FILES = 256;
+import { SKILL_UPLOAD_MAX_BYTES, SKILL_UPLOAD_MAX_FILES } from "../skills/workspace-upload-limits.ts";
+export { SKILL_UPLOAD_MAX_BYTES, SKILL_UPLOAD_MAX_FILES };
 const MAX_DEPTH = 16;
 
 export interface SkillUploadPackage {
@@ -61,7 +60,7 @@ function readTree(dir: string, skip: (relativePath: string) => boolean = () => f
       if (entry.isDirectory()) { walk(full, depth + 1); continue; }
       if (!entry.isFile()) throw new HostSkillCallError("self_skill_invalid");
       total += entry.size;
-      if (out.length >= SKILL_UPLOAD_MAX_FILES || total > SKILL_UPLOAD_MAX_BYTES) throw new HostSkillCallError("self_skill_too_large");
+      checkSize(out.length + 1, total);
       out.push({ path: rel, executable: (entry.mode & 0o111) !== 0, bytes: readFileSync(full) });
     }
   };
@@ -70,7 +69,7 @@ function readTree(dir: string, skip: (relativePath: string) => boolean = () => f
 }
 
 function toPackage(root: string, folder: string, files: Array<{ path: string; executable: boolean; bytes: Buffer }>): SkillUploadPackage {
-  if (files.length > SKILL_UPLOAD_MAX_FILES || files.reduce((sum, file) => sum + file.bytes.length, 0) > SKILL_UPLOAD_MAX_BYTES) throw new HostSkillCallError("self_skill_too_large");
+  checkSize(files.length, files.reduce((sum, file) => sum + file.bytes.length, 0));
   if (!files.some(file => file.path === "SKILL.md")) throw new HostSkillCallError("self_skill_invalid");
   const encoded = files.map(file => ({ path: file.path, executable: file.executable, data: file.bytes.toString("base64") }));
   const digest = createHash("sha256");
@@ -90,6 +89,13 @@ export function packWorkspaceSkill(workspaceDir: string, source: string, subdire
 
 /** At most this many skills from one folder (a plugin, a marketplace checkout or any folder of skills) in one install call. */
 export const SKILL_COLLECTION_MAX = 16;
+
+function checkSize(count: number, bytes: number): void {
+  if (count <= SKILL_UPLOAD_MAX_FILES && bytes <= SKILL_UPLOAD_MAX_BYTES) return;
+  const error = new HostSkillCallError("self_skill_too_large");
+  error.message += ` 已统计 ${count} 个文件，共 ${bytes} 字节。`;
+  throw error;
+}
 /** A Claude Code plugin's skills reach the plugin's own files through this variable; it is rewritten to the bundled copy. */
 const PLUGIN_ROOT_VARIABLE = /\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT\b/gu;
 /** Where a skill's copy of its plugin's shared files goes (skill-relative). */
