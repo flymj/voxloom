@@ -55,14 +55,15 @@ test("actual Skill tools use Agent-selected packages and explicit empty scope ex
     { kind: "model.stop", payload: { reason: "stop" } },
   ];
   const actions = (id: string) => [
-    tool("skill.search", { query: "private-research" }, `${id}-search`),
+    tool("tool_search", { query: "read_file", limit: 1 }, `${id}-discover`),
+    tool("skill_search", { query: "private-research" }, `${id}-search`),
     tool("skill.load", { skill_id: "private-research" }, `${id}-load`),
     tool("skill.read_resource", { resource_ref: "private-research:guide.md" }, `${id}-read`), done,
   ];
   const scripts: Record<string, llmGateway.ScriptedCorpusGateway> = {
     alpha: new llmGateway.ScriptedCorpusGateway(actions("alpha")),
     bravo: new llmGateway.ScriptedCorpusGateway(actions("bravo")),
-    empty: new llmGateway.ScriptedCorpusGateway([tool("skill.search", { query: "private-research" }, "empty-search"), done]),
+    empty: new llmGateway.ScriptedCorpusGateway([tool("skill_search", { query: "private-research" }, "empty-search"), tool("glob", { pattern: "*.md" }, "undiscovered"), done]),
   };
   const requests: Record<string, llmGateway.ModelRequest[]> = { alpha: [], bravo: [], empty: [] };
   const gateway: llmGateway.ModelGateway = {
@@ -76,6 +77,8 @@ test("actual Skill tools use Agent-selected packages and explicit empty scope ex
       requests[id]!.push(request); yield* scripts[id]!.astream(request);
     },
   };
+  const previous = process.env.FLYCLAW_SEARCH_FIRST;
+  process.env.FLYCLAW_SEARCH_FIRST = "1";
   const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
   try {
     await host.config("runtime.config.add_skill_root", { path: ambientRoot });
@@ -92,6 +95,13 @@ test("actual Skill tools use Agent-selected packages and explicit empty scope ex
       });
       expect(result.status).toBe("completed");
       const own = requests[id]!;
+      const names = own.map(request => request.tool_schemas.map(schema => String((schema.function as {name:string}).name)));
+      expect(names[0]?.sort()).toEqual(["skill_search", "tool_search"]);
+      if (marker) {
+        expect(names[1]).toContain("read_file");
+        expect(names[2]).toContain("skill.load");
+        expect(names[3]).toContain("skill.read_resource");
+      } else expect(names[1]).not.toContain("skill.load");
       const messages = JSON.stringify(own.map((request) => request.messages));
       expect(messages).not.toContain("AMBIENT_ONLY");
       expect(messages).not.toContain(excluded);
@@ -100,9 +110,14 @@ test("actual Skill tools use Agent-selected packages and explicit empty scope ex
         expect(messages.includes(marker + " resource")).toBe(true);
       } else {
         const replies = own.at(-1)!.messages.filter((item) => item.role === "tool");
-        expect(replies).toHaveLength(1);
+        expect(replies).toHaveLength(2);
+        expect(JSON.parse(String(replies[1]!.content)).error_code).toBe("model_tool_not_exposed");
         expect(JSON.parse(String(replies[0]!.content)).output.skills).toEqual([]);
       }
     }));
-  } finally { await host.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    if (previous === undefined) delete process.env.FLYCLAW_SEARCH_FIRST;
+    else process.env.FLYCLAW_SEARCH_FIRST = previous;
+    await host.close(); registry.close(); rmSync(root, { recursive: true, force: true });
+  }
 }, 30_000);
