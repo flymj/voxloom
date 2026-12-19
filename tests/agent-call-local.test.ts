@@ -36,7 +36,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 type Args = Record<string, unknown> | ((toolResults: string[]) => Record<string, unknown>);
-type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "list" | "ask"; args: Args; id?: string };
+type Step = { tool: "tool_search" | "call" | "submit" | "wait" | "send_input" | "cancel" | "list" | "ask"; args: Args; id?: string };
 const NAMES = ["ALPHA", "BETA", "GAMMA", "DELTA"] as const;
 type Name = (typeof NAMES)[number];
 const marker = (name: Name) => `AGENT-${name}-MARK`;
@@ -109,7 +109,7 @@ async function fixture() {
         return;
       }
       const names = request.tool_schemas.map(schemaName);
-      const wanted = step.tool === "ask" ? "ask_user_question" : names.find(n => flat(n) === `agentcall${step.tool.replace(/_/g, "")}`);
+      const wanted = step.tool === "tool_search" ? names.find(n => n === "tool_search") : step.tool === "ask" ? "ask_user_question" : names.find(n => flat(n) === `agentcall${step.tool.replace(/_/g, "")}`);
       expect(wanted).toBeDefined();
       const args = typeof step.args === "function" ? step.args(results) : step.args;
       yield* toolCall(wanted!, args, step.id ?? `call-${name}-${results.length}`);
@@ -412,6 +412,24 @@ test("9 wait_seconds 0 returns still_waiting; a later wait returns the result", 
   expect(results[0]).not.toContain("B-RESULT");
   expect(results[1]).toContain("B-RESULT");
   expect(results[1]).not.toContain("still_waiting");
+}, 60_000);
+
+test("search first exposes and executes an authorized host tool", async () => {
+  const previous = process.env.FLYCLAW_SEARCH_FIRST;
+  process.env.FLYCLAW_SEARCH_FIRST = "1";
+  try {
+    const f = await fixture();
+    f.scripts.ALPHA = [{ tool: "tool_search", args: { query: "agent_call.list", limit: 1 } }, { tool: "list", args: {} }];
+    const created = await f.start("ALPHA");
+    await f.until(created.request.requestId, v => v.status === "completed" || v.status === "failed");
+    const requests = f.requests.get("ALPHA")!;
+    expect(requests[0]!.tool_schemas.map(schemaName).sort()).toEqual(["skill_search", "tool_search"]);
+    expect(requests[1]!.tool_schemas.map(schemaName).map(flat)).toContain("agentcalllist");
+    expect(f.results("ALPHA").join("")).toContain(f.agents.BETA.agentId);
+  } finally {
+    if (previous === undefined) delete process.env.FLYCLAW_SEARCH_FIRST;
+    else process.env.FLYCLAW_SEARCH_FIRST = previous;
+  }
 }, 60_000);
 
 test("list shows the callable agents except the caller", async () => {
