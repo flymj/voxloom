@@ -3754,6 +3754,20 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The durable schedules of this service's control store (every method is scoped by user id). */
   #watchObserver: ((userId: string, event: WatchHostEvent | WakeRunStartedEvent) => void) | null = null;
   schedules(): PersonalScheduleStore { return this.#store.schedules(); }
+  /**
+   * Private MCP and knowledge use is fenced only when the result can be published through a channel ledger: a DingTalk
+   * message, a Workbench task, or a schedule whose destination is a DingTalk conversation. A desktop schedule
+   * (`agent_thread` or `task_page`) has no channel intake. `protectKnowledge` throws there, and the run stops before
+   * the model with `personal_mcp_visibility_unavailable`. A schedule row that cannot be read stays fenced.
+   */
+  #needsChannelVisibilityFence(source: PersonalRequestSource): boolean {
+    if (source.provider === "dingtalk" || source.provider === "workbench") return true;
+    const origin = source.schedule;
+    if (origin === undefined) return false;
+    try {
+      return this.schedules().occurrence(origin.scheduleId, origin.scheduledFor)?.destination.kind === "conversation";
+    } catch { return true; }
+  }
   watches(): PersonalWatchStore { return this.#store.watches(); }
   /** The wake queue of this service's control store (every method but the delivery pass's is scoped by user id). */
   wakes(): PersonalWakeStore { return this.#store.wakes(); }
@@ -6210,7 +6224,7 @@ export class PersonalToolsService implements PersonalHttpService {
             && (entryKnowledge === null || this.#isUserEnabled(entryKnowledge.ownerAccountId)) && link.isLive(),
           beforeAccess: async access => {
             if (!(await this.#executionTrusted(tracked.target))) throw new Error("personal_knowledge_execution_untrusted");
-            if (request.source.provider === "dingtalk" || request.source.provider === "digital_twin" || request.source.schedule !== undefined || request.source.provider === "workbench") {
+            if (request.source.provider === "digital_twin" || this.#needsChannelVisibilityFence(request.source)) {
               const bound = new Set(boundKbIds);
               if (request.source.provider === "digital_twin") {
                 // The owner explicitly selected these KBs for this group; every access must stay inside that set.
@@ -6267,7 +6281,8 @@ export class PersonalToolsService implements PersonalHttpService {
         let stage: "visibility" | "mount" = "visibility";
         try {
           // Public web lookups and the group's shared reads do not mark the conversation as containing private MCP data; the member's own servers do.
-          if (ownIds.length > 0 && (request.source.provider === "dingtalk" || request.source.schedule !== undefined || request.source.provider === "workbench")) {
+          // Desktop schedules have no channel intake, so they are not fenced here (see #needsChannelVisibilityFence).
+          if (ownIds.length > 0 && this.#needsChannelVisibilityFence(request.source)) {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
             // The run starts while the channel is still recording which task the message became; the fence is written against that record.
             await this.#channelPublisher.whenLinked?.(tracked.requestId);
