@@ -70,8 +70,8 @@ chmod +x "${REMOTE_TMPDIR}/knowloom-contract-probe.sh"
 "${REMOTE_TMPDIR}/knowloom-contract-probe.sh" "${REMOTE_DATA_DIR}"
 EOF
 
-info "step 3/7 — push to alibaba"
-git push alibaba HEAD:master
+info "step 3/7 — push to origin"
+git push origin HEAD:main
 
 # A parallel session can push between the local verify and the remote pull. The
 # target checkouts used to absorb that silently, so the deployed triple was
