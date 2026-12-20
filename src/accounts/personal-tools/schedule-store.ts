@@ -155,7 +155,13 @@ export class PersonalScheduleStore {
     if (!parsedSource.success || (parsedSource.data?.kind === "conversation" && (parsedSource.data.agentId !== input.agentId || parsedSource.data.ownerAccountId !== input.userId))) return fail("invalid_input");
     const userId = text(input.userId), owner = text(input.ownerAccountId), agentId = text(input.agentId), requestId = text(input.createdFromRequestId);
     return this.#db.transaction(() => {
-      const live = this.#db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM personal_schedules s WHERE s.user_id=? AND s.deleted_at IS NULL AND NOT (${finishedOneShot(this.#db)})`).get(userId)!.n;
+      // Same rows as the old account cap (paused and unfinished one-shots count; deleted and finished one-shots do not).
+      // A create names an Agent, so only that Agent's rows count. An empty owner or agent id is not a product path
+      // (`text` rejects it first); if one is ever absent, keep the account cap instead of an open quota.
+      const base = `SELECT COUNT(*) AS n FROM personal_schedules s WHERE s.user_id=? AND s.deleted_at IS NULL AND NOT (${finishedOneShot(this.#db)})`;
+      const live = owner === "" || agentId === ""
+        ? this.#db.query<{ n: number }, [string]>(base).get(userId)!.n
+        : this.#db.query<{ n: number }, [string, string, string]>(`${base} AND s.owner_account_id=? AND s.agent_id=?`).get(userId, owner, agentId)!.n;
       if (live >= SCHEDULE_LIMIT) return fail("schedule_limit");
       const scheduleId = randomUUID();
       const next = nextRoutineOccurrence(schedule, input.now);

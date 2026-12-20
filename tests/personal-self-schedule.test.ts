@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { runScheduleOperation } from "../src/accounts/personal-tools/self-schedule.ts";
+import { selfRefusalMessage } from "../src/executor/self-capability.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { SelfExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -131,6 +132,16 @@ describe("runScheduleOperation gates", () => {
     const h = harness();
     for (let i = 0; i < 20; i += 1) await h.run("schedule_create", { message: `m${i}`, schedule: daily });
     await expect(h.run("schedule_create", { message: "extra", schedule: daily })).rejects.toMatchObject({ code: "self_schedule_limit" });
+    expect(selfRefusalMessage("self_schedule_limit")).toBe("这个 Agent 的定时任务数量已达上限（20 个），请先删除不用的。");
+  });
+  test("another agent's 20 schedules do not fill this agent's self_schedule_limit", async () => {
+    const h = harness();
+    const now = Date.parse("2026-10-07T00:00:00Z");
+    for (let i = 0; i < 20; i += 1) {
+      const row = h.store().create({ userId: A, ownerAccountId: B, agentId: "other-agent", message: `o${i}`, schedule: daily, destination: { kind: "task_page" }, createdFromRequestId: `other-${i}`, now });
+      h.store().setEnabled(A, row.scheduleId, 1, false, now);
+    }
+    await expect(h.run("schedule_create", { message: "mine", schedule: daily })).resolves.toMatchObject({ revision: 1 });
   });
 });
 

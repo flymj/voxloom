@@ -79,7 +79,7 @@ export function mapScheduleError(error: unknown): ToolOutcome {
     switch (error.code) {
       case "not_found": return toolError("not_found", "Schedule not found.");
       case "stale": return toolError("revision_conflict", "Schedule changed since expectedRevision.", error.currentRevision === undefined ? undefined : { currentRevision: error.currentRevision });
-      case "schedule_limit": return toolError("limit_exceeded", `At most ${SCHEDULE_LIMIT} schedules per account are allowed.`);
+      case "schedule_limit": return toolError("limit_exceeded", `This Agent already has ${SCHEDULE_LIMIT} schedules.`);
       default: return toolError("invalid_arguments", "Schedule update is invalid (or an expired one-shot cannot be resumed).");
     }
   }

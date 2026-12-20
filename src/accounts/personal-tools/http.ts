@@ -63,7 +63,7 @@ const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
 const FAILURES = {
-  schedule_limit: [409, "Schedule limit reached."],
+  schedule_limit: [409, "This Agent already has 20 schedules."],
   unauthorized: [401, "Sign in to continue."],
   account_changed: [409, "The active account changed. Reload before continuing."],
   origin_rejected: [403, "Request origin was rejected."],

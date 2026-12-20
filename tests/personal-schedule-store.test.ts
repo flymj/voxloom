@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalScheduleError, type PersonalScheduleStore } from "../src/accounts/personal-tools/schedule-store.ts";
+import { mapScheduleError } from "../src/control/schedule-tools.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
@@ -71,6 +72,23 @@ describe("schedule store", () => {
     for (let i = 0; i < 19; i += 1) store.create(base());
     expect(code(() => store.create(base()))).toBe("schedule_limit");
     expect(code(() => store.create(base({ userId: B, ownerAccountId: B })))).toBeNull();
+  });
+  test("the cap is 20 live schedules of the target agent; other agents and a full account do not block it", () => {
+    const { store, base } = fixture();
+    for (let i = 0; i < 20; i += 1) {
+      const row = store.create(base({ agentId: "crowded" }));
+      store.setEnabled(A, row.scheduleId, 1, false, NOW);
+    }
+    expect(code(() => store.create(base({ agentId: "crowded" })))).toBe("schedule_limit");
+    expect(code(() => store.create(base({ ownerAccountId: B, agentId: "crowded" })))).toBeNull();
+    for (let i = 0; i < 19; i += 1) store.create(base({ agentId: "open" }));
+    expect(code(() => store.create(base({ agentId: "open" })))).toBeNull();
+    expect(code(() => store.create(base({ agentId: "open" })))).toBe("schedule_limit");
+    expect(store.list(A).filter(row => row.agentId === "open")).toHaveLength(20);
+    expect(store.list(A)).toHaveLength(41);
+    expect(mapScheduleError(new PersonalScheduleError("schedule_limit"))).toEqual({
+      isError: true, payload: { code: "limit_exceeded", message: "This Agent already has 20 schedules." },
+    });
   });
   test("update, pause, resume and delete are revision-CAS and per user", () => {
     const { store, base } = fixture();

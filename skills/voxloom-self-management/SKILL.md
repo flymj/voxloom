@@ -157,11 +157,11 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 本节只描述个人计划。普通会话另有宿主 `schedule.*` 会话推送计划，固定间隔至少 60 秒，支持原会话或已绑定机器人投递，变更需要系统确认提案；其参数和历史与本节不同。根据实际可用工具选择，细节读取 `voxloom-product-guide` 的 `references/schedules.md`，不要混用两套 ID、参数或投递限制。
 
 1. 创建前先把计划摘要（做什么、什么时候、哪个时区）向用户确认。时间按 `schedule` 里的 `timezone` 解释，默认 `Asia/Shanghai`；用户的时间有歧义时先问清时区。
-2. `schedule_create`：`message` 是到点要执行的指令；`schedule` 为 `{kind:"once",at}`、`{kind:"interval",everySeconds(不小于 900),startAt?}`、`{kind:"daily",time:"HH:mm"}` 或 `{kind:"weekly",time:"HH:mm",daysOfWeek:[0-6]}`，可带 `timezone`。`destination` 目前只有 `task_page`（结果显示在任务页）；`conversation` 不可用。每人最多 20 个。
+2. `schedule_create`：`message` 是到点要执行的指令；`schedule` 为 `{kind:"once",at}`、`{kind:"interval",everySeconds(不小于 900),startAt?}`、`{kind:"daily",time:"HH:mm"}` 或 `{kind:"weekly",time:"HH:mm",daysOfWeek:[0-6]}`，可带 `timezone`。`destination` 目前只有 `task_page`（结果显示在任务页）；`conversation` 不可用。这个 Agent 最多 20 个。
 3. 把返回的 `schedule_id`、`next_run_at`、`summary` 原样告诉用户。
 4. `schedule_list` 取得每个计划的 `revision`；`schedule_update`、`schedule_pause`、`schedule_resume`、`schedule_delete` 都需要 `schedule_id` 和 `expected_revision`。删除前先向用户确认。`self_stale_revision` 时重新 `schedule_list` 再确认。
 5. `schedule_history` 看最近的运行记录：`created` 表示已创建任务（附 `request_id`），`skipped` 表示被跳过及原因（如 `agent_unavailable`、`model_unavailable`、`user_disabled`、`missed_while_down`）。
-6. 超出上限返回 `self_schedule_limit`：告诉用户先删除不用的。找不到的 `schedule_id` 一律是 `self_unavailable`，不要猜测别人的计划。
+6. 超出上限返回 `self_schedule_limit`：告诉用户这个 Agent 已满 20 个，先删除不用的。找不到的 `schedule_id` 一律是 `self_unavailable`，不要猜测别人的计划。
 
 ## 结果记忆（MEMORY_OUTCOMES）
 
@@ -190,7 +190,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `self_delegated_run` | 本次运行由另一个 Agent 调用或经 A2A 发起 | 被其他 Agent 调用时不能修改自己的配置或技能；请用户直接和你对话提出修改。 |
 | `self_stale_revision` | Agent 在此期间被更新 | 配置已被更新；先重新调用 describe 看最新版本，再向用户确认后重试。 |
 | `self_model_unavailable` | 所选模型当前不可用 | 该模型现在不可用；请用户换一个可用的模型。 |
-| `self_schedule_limit` | 定时任务已达 20 个上限 | 先删除不用的定时任务再创建。 |
+| `self_schedule_limit` | 这个 Agent 的定时任务已达 20 个上限 | 先删除这个 Agent 不用的定时任务再创建。 |
 | `self_mcp_server_unknown` | 该 MCP 服务不在所有者的范围内 | 没有这个服务；用 mcp_list 看可用的，或请所有者先在 Console 配置。 |
 | `self_mcp_not_authenticated` | 服务尚未配置凭据 | 该服务还没有认证；请所有者到 Console「个人资源 → MCP」完成认证。 |
 | `self_mcp_upstream_unavailable` | 服务暂时无法访问 | 服务现在连不上，稍后再试；不要尝试用其他途径访问。 |

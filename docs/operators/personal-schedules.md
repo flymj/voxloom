@@ -22,7 +22,7 @@
 
 创建回执包含 `schedule_id`、`revision`、`next_run_at`、计划摘要和脱敏的 `destination`。Agent 应原样说明回执中的时间及修订号。通过 `schedule_list` 读取计划，通过 `schedule_update` 更新消息、时间或 `patch.destination`；更新、暂停、恢复和删除都需要当前 `expected_revision`。修订冲突应重新读取，避免覆盖其他变更。把去向改成 `conversation` 时，宿主重新绑定当前可信会话并记录新的授权时间。
 
-最短运行间隔为 15 分钟，每个账号最多保留 20 个未删除计划。服务停机期间错过多次时只处理最近一次，较早记录为 `missed_while_down`，不会集中重放所有任务。
+最短运行间隔为 15 分钟，每个 Agent 最多保留 20 个未删除计划。停用的计划仍占用该 Agent 的名额。服务停机期间错过多次时只处理最近一次，较早记录为 `missed_while_down`，不会集中重放所有任务。
 
 ## 后台任务（run_in_background）
 
@@ -31,7 +31,7 @@
 - 投递位置：显式 `report_to` 按 `schedule_create` 的规则绑定，不可用时返回 `self_destination_unsupported` 或 `self_schedule_forbidden`。省略时依次尝试 conversation、initiator，都不可用则回退到 Console 任务页（task_page）。
 - 群投递仍受共享身份所有者限制，规则与 `schedule_create` 完全一致，不放宽。
 - 可用性同定时任务操作：routine 来源（`self_scheduled_run`）和数字分身来源（`self_delegated_run`）不可用。
-- 已触发完毕的一次性计划（`once`、不再有下次运行、且没有 pending 的运行或投递）离开活动列表（`schedule_list`、Console 视图）并且不再占用每人 20 个计划的配额；仍可按 id 用 `schedule_get` / `schedule_history` 查看。尚未触发或仍在投递中的计划照常计数。
+- 已触发完毕的一次性计划（`once`、不再有下次运行、且没有 pending 的运行或投递）离开活动列表（`schedule_list`、Console 视图）并且不再占用该 Agent 20 个计划的配额；仍可按 id 用 `schedule_get` / `schedule_history` 查看。尚未触发或仍在投递中的计划照常计数。
 
 ## 读取投递回执
 

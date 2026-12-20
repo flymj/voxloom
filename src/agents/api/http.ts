@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
 import { personalScheduleMessageSchema } from "../../accounts/personal-tools/http-contract.ts";
 import { fallbackAgentThreadId } from "../../accounts/personal-tools/api-conversation.ts";
-import { PersonalScheduleError, SCHEDULE_MIN_INTERVAL_SECONDS } from "../../accounts/personal-tools/schedule-store.ts";
+import { PersonalScheduleError, SCHEDULE_LIMIT, SCHEDULE_MIN_INTERVAL_SECONDS } from "../../accounts/personal-tools/schedule-store.ts";
 import { PersonalWatchError, toWatchView, type WatchRecord, type WatchStatus } from "../../accounts/personal-tools/watch-store.ts";
 import { schedulePayload, scheduleTitle } from "../../control/schedule-tools.ts";
 import { QcaOutboundError } from "../../accounts/personal-tools/qca-outbound.ts";
@@ -1033,7 +1033,7 @@ export class AgentApiHttp {
             if (error instanceof PersonalScheduleError) {
               if (error.code === "not_found") throw new AgentApiError("not_found", "Schedule not found.");
               if (error.code === "stale") throw new AgentApiError("revision_conflict", "Schedule changed. Reload before editing.");
-              if (error.code === "schedule_limit") throw new AgentApiError("invalid_request", "The account has reached its schedule limit.");
+              if (error.code === "schedule_limit") throw new AgentApiError("invalid_request", `This Agent already has ${SCHEDULE_LIMIT} schedules.`);
               throw new AgentApiError("invalid_request", "The schedule or requested change is invalid.");
             }
             throw error;
