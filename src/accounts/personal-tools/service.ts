@@ -9139,7 +9139,9 @@ export class PersonalToolsService implements PersonalHttpService {
       try {
         const wiring = this.#admin;
         const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
-        const result = await dispatchChangeTool(wiring, principal, apply.control.tool, apply.control.args, { fields });
+        const result = await dispatchChangeTool(wiring, principal, apply.control.tool, apply.control.args, {
+          fields, ...(apply.control.definitionFingerprint === undefined ? {} : { definitionFingerprint: apply.control.definitionFingerprint }),
+        });
         if (result === null) return { outcome: "failed" };
         const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
         const code = result.isError ? payload.code : undefined;
@@ -9695,7 +9697,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // D5: a standing approval for exactly this scope re-runs the frozen call as the owner; the receipt below is the same as a direct write.
         if (standingAutoAppliable(tool, proposal.agentId ?? "", { kind: "control_tool", control: proposal, expectedRevision: 0, patch: {}, items: [] })
           && this.standingMatch(userId, userId, proposal.agentId ?? "", tool) !== null) {
-          const retried = await run(tool, args, true);
+          const retried = await dispatchChangeTool(wiring, principal, tool, args, proposal.definitionFingerprint === undefined ? {} : { definitionFingerprint: proposal.definitionFingerprint });
           if (retried === null) return refuse("unavailable", "Account management is unavailable.");
           // Still held (or another refusal): fall through to the card / the tool's own code — a standing grant never forces a write.
           if (!retried.isError || codeOf(retried) !== "confirmation_required") { outcome = retried; code = codeOf(outcome); }

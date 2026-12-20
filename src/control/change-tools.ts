@@ -22,7 +22,7 @@ export async function dispatchChangeTool(
   principal: ControlPrincipal,
   name: string,
   args: Record<string, unknown>,
-  approval?: { fields?: Record<string, string> | undefined },
+  approval?: { fields?: Record<string, string> | undefined; definitionFingerprint?: string | undefined },
 ): Promise<ToolOutcome | null> {
   if (ports === null) return null;
   if (TENANT_AGENT_TOOLS.has(name)) {
@@ -40,5 +40,6 @@ export async function dispatchChangeTool(
   if (context === null) return null;
   return await executeControlTool(name, args, approval === undefined ? context : {
     ...context, ownerConfirmed: true, ...(approval.fields === undefined ? {} : { ownerFields: approval.fields }),
+    ...(approval.definitionFingerprint === undefined ? {} : { confirmedDefinitionFingerprint: approval.definitionFingerprint }),
   });
 }

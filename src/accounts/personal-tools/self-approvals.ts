@@ -78,6 +78,8 @@ export interface FrozenControlCall {
   items: Array<{ key: string; label: string; before: string; after: string }>;
   /** What the owner must supply to approve (design D4): names and host-written labels, never values. */
   fields?: ChangeField[];
+  /** Host-only sha256 of the target Agent's instructions and service profile when the proposal was built. */
+  definitionFingerprint?: string;
 }
 /** One input the owner supplies when approving a Change. The value is never part of any record or view. */
 export interface ChangeField { name: string; label: string; secret: true; kind?: "file" }
@@ -368,7 +370,7 @@ export class SelfApprovals {
       ...(placement === undefined ? {} : { placement }),
       fields, origin, tool, tier: "confirm", texts, undoStale: false, undoneAt: null, endedAt: null,
       // The digest covers the frozen arguments and the field declarations; the values are not known yet and never will be stored.
-      digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null, ...(fields.length === 0 ? {} : { fields }), ...(placement === undefined ? {} : { placement }) }),
+      digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null, ...(fields.length === 0 ? {} : { fields }), ...(placement === undefined ? {} : { placement }), ...(control?.definitionFingerprint === undefined ? {} : { definitionFingerprint: control.definitionFingerprint }) }),
     };
     this.#records.set(record.approvalId, record);
     // A pending Change that cannot be stored would vanish at the next restart: refuse it now instead.

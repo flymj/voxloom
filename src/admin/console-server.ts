@@ -1495,7 +1495,8 @@ export async function startAdminConsole(options: {
             const current = resolver.get(userId, ref);
             if (current === null) throw new PersonalControlError("NOT_FOUND");
             if (current.kind !== "local") throw new PersonalControlError("NOT_FOUND"); // external A2A Agents are agent_call targets only
-            if (current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
+            // A revision below 1 means "the current local Agent" (chat schedule confirmation passes 0, the same latest pin as loadTenantAgentDefinition). An admitted run still pins a revision of 1 or more.
+            if (selected.revision >= 1 && current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
           };
           assertCurrent();
           const policy = (options.personalTaskPolicy ?? defaultPersonalTaskPolicy)(userId, ref);

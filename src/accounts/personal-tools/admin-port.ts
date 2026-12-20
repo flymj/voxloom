@@ -10,6 +10,7 @@ import { searchTools } from "../../control/discovery.ts";
 import { declaredFields, fieldsForToolArgs, SECRET_ARGUMENT_MESSAGE, secretInArguments } from "../../control/owner-fields.ts";
 import { validateAgainstSchema } from "../../control/schema-validate.ts";
 import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
+import { DEFINITION_FINGERPRINT_RE } from "../../control/agent-definition.ts";
 import { executeControlTool, type ControlContext, type ControlProposal } from "../../control/execute.ts";
 import { MEMORY_TOOLS } from "../../control/memory-tools.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
@@ -82,7 +83,8 @@ export function proposalOf(value: unknown, tool: string): ControlProposal | null
   const rawFields = spec === undefined ? [] : fieldsForToolArgs(spec, value.args);
   const declared = rawFields.length === 0 ? [] : rawFields.map(field => ({ name: field.name, label: field.label, secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
   if (JSON.stringify(Array.isArray(value.fields) ? value.fields : []) !== JSON.stringify(declared)) return null;
-  return { tool, args: value.args, summary: value.summary, items, ...(declared.length === 0 ? {} : { fields: declared }), ...(typeof value.agentId === "string" ? { agentId: value.agentId } : {}) };
+  const definitionFingerprint = typeof value.definitionFingerprint === "string" && DEFINITION_FINGERPRINT_RE.test(value.definitionFingerprint) ? value.definitionFingerprint : undefined;
+  return { tool, args: value.args, summary: value.summary, items, ...(declared.length === 0 ? {} : { fields: declared }), ...(typeof value.agentId === "string" ? { agentId: value.agentId } : {}), ...(definitionFingerprint === undefined ? {} : { definitionFingerprint }) };
 }
 
 export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {

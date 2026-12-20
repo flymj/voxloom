@@ -16,6 +16,7 @@ import {
   mcpStdioProposal,
   mcpUpdateWideningReasons,
 } from "./mcp-chat-tools.ts";
+import { fingerprintOwnedAgent } from "./agent-definition.ts";
 import { checkCreateScheduleArgs, createScheduleProposal } from "./schedule-tools.ts";
 import { describeSchedule } from "../accounts/personal-tools/schedule-store.ts";
 import { StandingApprovals } from "../accounts/personal-tools/standing-approvals.ts";
@@ -257,7 +258,11 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
     case "create_schedule": {
       const checked = checkCreateScheduleArgs(args, context);
       if (!checked.ok) return checked.error;
-      return createScheduleProposal(checked.value, checked.agentName, args);
+      const proposal = createScheduleProposal(checked.value, checked.agentName, args);
+      // Pin 指令 and 人设 as they are now. A later numeric revision, timestamp, or shared-instruction write is not this pin.
+      let definitionFingerprint: string | undefined;
+      try { definitionFingerprint = fingerprintOwnedAgent(context.ownedAgents?.(), checked.value.ref.agentId); } catch { definitionFingerprint = undefined; }
+      return definitionFingerprint === undefined ? proposal : { ...proposal, definitionFingerprint };
     }
     case "delete_schedule": {
       const id = text(args.scheduleId) ?? "";

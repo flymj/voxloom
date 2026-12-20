@@ -38,6 +38,11 @@ export interface ControlProposal {
   items: Array<{ key: string; label: string; before: string; after: string }>;
   /** The owner-supplied inputs the approval must collect (host-written from the catalog's declaration; never values). */
   fields?: Array<{ name: string; label: string; secret: true; kind?: "file" }>;
+  /**
+   * Host-only sha256 of the target Agent's instructions and service profile at proposal time.
+   * Absent when the call does not pin a definition. Never a model argument.
+   */
+  definitionFingerprint?: string;
 }
 
 export interface ControlContext {
@@ -49,6 +54,11 @@ export interface ControlContext {
    * Change. Used once by the executor; never derived from tool arguments, never stored, logged or echoed.
    */
   ownerFields?: Readonly<Record<string, string>>;
+  /**
+   * Host-only: the definition fingerprint frozen on the proposal, present only when an approved re-run must
+   * reject a real change to instructions or service profile. Never derived from tool arguments.
+   */
+  confirmedDefinitionFingerprint?: string;
   /** Platform port (accounts, groups, channels, settings). Wired by the root process for operator principals only. */
   platform?: PlatformPort;
   agents: {

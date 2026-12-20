@@ -6,6 +6,7 @@ import {
   scheduleDestinationView, PersonalScheduleError, type PersonalScheduleStore, type ScheduleDestination, type ScheduleRecord,
 } from "../accounts/personal-tools/schedule-store.ts";
 import type { PersonalToolsService } from "../accounts/personal-tools/service.ts";
+import { agentDefinitionDrifted } from "./agent-definition.ts";
 import type { ControlProposal, ControlContext } from "./execute.ts";
 import { McpToolError, ok, optionalString, parseAgentRef, requireRevision, requireString, toolError, type McpPrincipal, type ToolOutcome } from "./catalog.ts";
 
@@ -164,6 +165,10 @@ export function executeCreateScheduleTool(args: Record<string, unknown>, context
     const checked = checkCreateScheduleArgs(args, context);
     if (!checked.ok) return checked.error;
     const { ref, message, schedule, destination } = checked.value;
+    // revision 0 authorizes the current local Agent. A frozen definition pin, when the proposal carried one, is the only "changed" check.
+    if (agentDefinitionDrifted(context.confirmedDefinitionFingerprint, context.ownedAgents, ref.agentId)) {
+      return toolError("revision_conflict", "The object changed since the expected revision.");
+    }
     context.service.assertScheduleCreate(context.principal.userId, { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: 0 });
     const store = context.service.schedules();
     const created = store.create({
