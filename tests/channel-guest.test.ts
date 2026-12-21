@@ -1,3 +1,4 @@
+import { agentRun } from "@aerie/agent-core";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -130,6 +131,7 @@ test("explicit onboarding questions receive embedded documentation and the curre
   for (const name of ["Aone / Code", "钉钉 DWS", "GitHub"]) expect(prompt).toContain(name);
   expect(prompt).toContain("authenticationRequired 为 false");
   expect(prompt).toContain("answer 正文使用中文");
+  expect(prompt.split(agentRun.AGENT_VOICE_INSTRUCTIONS)).toHaveLength(2);
 });
 
 for (const malformed of ["not JSON", '{"answer":"done","authenticationRequired":"false"}', '{"answer":"done","authenticationRequired":false,"recipient":"somebody"}', '{"answer":"","authenticationRequired":false}']) {

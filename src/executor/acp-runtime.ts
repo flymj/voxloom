@@ -1,3 +1,4 @@
+import { HOST_VOICE_SECTIONS } from "../runtime/agent-awareness.ts";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -237,6 +238,8 @@ function buildPromptText(options: {
   const instructions = options.input.instructions
     .map((block) => block.trim())
     .filter((block) => block.length > 0);
+  // An ACP CLI never sees the Runtime's system prompt.
+  instructions.push(...HOST_VOICE_SECTIONS);
 
   if (options.hasVoxloomMcp) {
     instructions.push(

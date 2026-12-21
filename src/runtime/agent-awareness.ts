@@ -1,12 +1,13 @@
 /** Shared product awareness. This describes host facts; it never creates a tool grant. */
-import type { inProcess } from "@aerie/agent-core";
+import { agentRun, type inProcess } from "@aerie/agent-core";
 import { builtinSkillIndex } from "../skills/host-skills.ts";
 import { isVoxloomProductTurn } from "./product-turn.ts";
-import { NARRATION_RULE } from "../presentation/run-narration.ts";
 import { skillInstallRuleLines, skillScopeRule, type SkillSourceMode } from "../skills/skill-install-rule.ts";
 
 export interface AgentAwarenessInput {
   mode?: "runtime" | "chat" | "external";
+  /** `external` only: the receiving executor runs the Runtime, whose system prompt already has the voice and default language. */
+  runtimeExecutor?: boolean;
   /** The user message for this turn. Product skills stay hidden unless it asks about VoxLoom. */
   message?: string;
   /** Durable coding task. Exposes only the delivery skill, not the product guide. */
@@ -22,11 +23,17 @@ export interface AgentAwarenessInput {
 }
 
 const baselineRules = [
-  "面向用户的回答、提问和可见进展使用中文。若本轮宿主资料明确指定了当前发送者的回复语言，以该指定为准。",
   "宿主与答疑对象：VoxLoom 是承载当前 Agent 的宿主。宿主不是用户正在询问的产品；你的职责与被问产品由 Agent 指令、当前对话和用户问题确定。宿主的工具、自管理能力和说明文档不改变该职责。",
   "环境证据边界：执行服务器配置不能当作用户环境。普通知识答疑、操作方法和产品使用咨询，不要读取执行服务器的 HOME、安装目录、配置或运行状态来推断提问者的机器。只有用户明确要求操作或排查指定环境，且本轮工具获准访问该环境时，才查对应环境；用户给出的配置片段是用户资料，宿主状态只是宿主事实，知识文档是产品规则，三者不得互相冒充。",
   "知识答疑先回答被问产品的问题。结合当前问题、Agent 职责与公开对话识别省略的产品名；不确定时做一次简短澄清，不默认跳到宿主。说明如何操作不等于请求代为执行；不要主动改配置、记录建议、创建任务或扩展后续回复格式。",
 ];
+
+/** The whole language rule, for a prompt that does not carry the Runtime's system prompt. */
+export const HOST_LANGUAGE_RULE = "回复语言：面向用户的回答、提问和可见进展默认使用简体中文，代码、命令、路径、标识符和专有名词保持原样。当前用户本轮明确要求其他语言时按其要求；否则本轮宿主资料明确指定了当前发送者的回复语言时按该指定。";
+/** For a Runtime run: the Runtime's system prompt states the default; only the host profile is added to it. */
+export const RUNTIME_LANGUAGE_RIDER = "回复语言补充：若本轮宿主资料明确指定了当前发送者的回复语言，以该指定替代默认的简体中文；当前用户本轮明确要求其他语言时仍按其要求。";
+/** The Runtime's voice and the language rule, for a prompt VoxLoom assembles without the Runtime's system prompt. */
+export const HOST_VOICE_SECTIONS: readonly string[] = [agentRun.AGENT_VOICE_INSTRUCTIONS, HOST_LANGUAGE_RULE];
 
 const productCapabilityRules = [
   "VoxLoom 通用能力与能力边界",
@@ -81,6 +88,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
   ];
   if (mode === "external") return [
     ...baselineRules,
+    input.runtimeExecutor === true ? RUNTIME_LANGUAGE_RIDER : HOST_LANGUAGE_RULE,
     ...(product ? productCapabilityRules : []),
     ...externalBoundary,
   ].join("\n");
@@ -105,8 +113,9 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
     : [];
   return [
     ...baselineRules,
+    // A Runtime run gets the voice and the default language from the Runtime; a tool-free chat completion does not.
+    ...(mode === "runtime" ? [RUNTIME_LANGUAGE_RIDER] : HOST_VOICE_SECTIONS),
     ...(product ? productCapabilityRules : []),
-    ...(mode === "runtime" ? [NARRATION_RULE] : []),
     `本轮管理工具入口：${entries.join("、") || "无"}。入口已绑定当前身份；宿主仍会逐次校验所有权、任务来源和操作权限。`,
     ...(entries.some(entry => entry.startsWith("agent_loop.")) ? ["本轮具备持续任务能力：只有用户要求持续跟进时才创建 Loop；由你自主查询已授权工具、决定行动和下次检查时间，并保存检查点。等待不会结束逻辑任务，结果继续回原会话；仅工具成功回执才能声称已启动、等待、暂停或完成。"] : []),
     ...(entries.some(entry => entry.startsWith("task_connector.")) ? ["本轮可用 task_connector.create_task 在外部任务系统创建任务：由宿主记录并执行；返回 pending/unknown 时不要重复创建，只向用户如实说明状态。"] : []),
@@ -130,6 +139,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
 export function answerLaneAwareness(input: { modelId?: string; revision?: number } = {}): string {
   return [
     ...baselineRules,
+    ...HOST_VOICE_SECTIONS,
     "本轮为知识问答直答：没有工具，不能执行操作、读取文件或联网；只根据 Agent 指令、当前对话和下方宿主提供的资料回答。资料里没有的内容直接说明没有，不要猜测，也不要用宿主说明代替被问产品的事实。",
     ...(input.modelId === undefined ? [] : [`本轮模型：${JSON.stringify(input.modelId)}；Agent 修订：${input.revision ?? "未提供"}。`]),
   ].join("\n");

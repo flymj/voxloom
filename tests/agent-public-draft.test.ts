@@ -1,3 +1,5 @@
+import { agentRun } from "@aerie/agent-core";
+import { HOST_LANGUAGE_RULE } from "../src/runtime/agent-awareness.ts";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +25,8 @@ test("runs only the selected public model completion and honors the Agent's peer
     expect(input).toMatchObject({ modelId: "configured-model", signal, message: "public question" });
     for (const field of ["history", "tools", "workspace", "attachments", "conversation"]) expect(input).not.toHaveProperty(field);
     expect(input.systemPrompt).not.toContain("private-owner-instructions");
+    expect(input.systemPrompt.split(agentRun.AGENT_VOICE_INSTRUCTIONS)).toHaveLength(2);
+    expect(input.systemPrompt.split(HOST_LANGUAGE_RULE)).toHaveLength(2);
     expect(input.systemPrompt).not.toContain("internal-name");
     expect(input.systemPrompt).not.toContain("# Bot 与团队设计方法论");
     expect(input.systemPrompt.includes("weathering")).toBe(current.serviceProfile.cardFacts !== "profile");

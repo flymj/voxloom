@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { inProcess } from "@aerie/agent-core";
+import { agentRun, type inProcess } from "@aerie/agent-core";
 import { answerLaneAwareness, commonAgentAwareness } from "../src/runtime/agent-awareness.ts";
 
 const subject = { subject_id: "private-agent-id", subject_revision: 4 };
@@ -9,7 +9,7 @@ const binding = (provider_id: string, operations: string[]): inProcess.HostCapab
 
 test("an ordinary turn does not advertise builtin product skills or the capability essay", () => {
   const text = commonAgentAwareness({ message: "蚀刻工艺的选择比怎么计算？" });
-  expect(text).toContain("使用中文");
+  expect(text).toContain("默认的简体中文");
   expect(text).toContain("本轮管理工具入口：无");
   expect(text).toContain("宿主不是用户正在询问的产品");
   for (const concept of ["VoxLoom 通用能力与能力边界", "voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "skill.load"])
@@ -19,7 +19,7 @@ test("an ordinary turn does not advertise builtin product skills or the capabili
 
 test("an explicit VoxLoom question still lists builtin product skills without management grants", () => {
   const text = commonAgentAwareness({ message: "VoxLoom 怎么配置定时任务和技能？" });
-  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "skill.load", "当前运行", "后续", "回执", "使用中文"])
+  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "skill.load", "当前运行", "后续", "回执", "默认的简体中文"])
     expect(text).toContain(concept);
   expect(text).toContain("本轮管理工具入口：无");
 });
@@ -155,13 +155,12 @@ test("a coding task may name the delivery skill without opening the product guid
   expect(text).not.toContain("VoxLoom 通用能力与能力边界");
 });
 
-test("the progress narration rule is rendered for runtime runs only, before the management entries", () => {
+test("a runtime run adds no narration rule and no second voice; the completion lanes include the Runtime's voice once", () => {
+  const voice = agentRun.AGENT_VOICE_INSTRUCTIONS;
   const runtime = commonAgentAwareness({});
-  expect(runtime).toContain("进展旁白：");
-  expect(runtime.match(/进展旁白：/gu)).toHaveLength(1);
-  expect(runtime.indexOf("进展旁白：")).toBeLessThan(runtime.indexOf("本轮管理工具入口"));
-  expect(commonAgentAwareness({ mode: "runtime", message: "VoxLoom 怎么配置定时任务？" })).toContain("进展旁白：");
-  expect(commonAgentAwareness({ mode: "chat" })).not.toContain("进展旁白");
+  expect(runtime).not.toContain("进展旁白");
+  expect(runtime).not.toContain(voice);
   expect(commonAgentAwareness({ mode: "external" })).not.toContain("进展旁白");
-  expect(answerLaneAwareness({ modelId: "m", revision: 1 })).not.toContain("进展旁白");
+  expect(commonAgentAwareness({ mode: "chat" }).split(voice)).toHaveLength(2);
+  expect(answerLaneAwareness({ modelId: "m", revision: 1 }).split(voice)).toHaveLength(2);
 });

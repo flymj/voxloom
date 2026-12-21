@@ -1,3 +1,5 @@
+import { agentRun } from "@aerie/agent-core";
+import { HOST_LANGUAGE_RULE } from "../src/runtime/agent-awareness.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -298,6 +300,8 @@ rl.on("line", async (line) => {
     expect(result2.status).toBe("completed");
     const observed2 = JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, any>;
     const prompt2Text = String(observed2.prompts[0][0].text);
+    expect(prompt2Text.split(agentRun.AGENT_VOICE_INSTRUCTIONS)).toHaveLength(2);
+    expect(prompt2Text.split(HOST_LANGUAGE_RULE)).toHaveLength(2);
     expect(prompt2Text).toContain("You are NewBot.");
     expect(prompt2Text).toContain("<voxloom_conversation_history>");
     expect(prompt2Text).toContain("Rename yourself to NewBot");
