@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- One voice and one language rule (needs a FlyClaw Runtime release that exports `AGENT_VOICE_INSTRUCTIONS`; move the release pin
+  with this change). VoxLoom no longer adds its own narration or cadence rules: Runtime runs get the voice from the Runtime;
+  answers VoxLoom assembles itself (answer lane, tool-free chat, ACP and Qoder executors, channel guest, public draft) include it once.
+  Chinese stays the default; the sender's profile language replaces the default, and an explicit request in the message wins.
+- A2A callers no longer receive the generic "先理一下这个问题…" line, which was kept in the task history.
+- SDK 1.5.5: the progress prose filter is part of `@voxloom/agent-client` (`acceptMonologueLine` and related).
 - Update the FlyClaw Runtime release pin to `9a55884c`.
 - Update the Aerie deploy pin to `a84bb9d7`.
 - Personal mode: the supervised executor link no longer closes after 30 s without a pong (`link_heartbeat_lost`), so a stalled but alive
