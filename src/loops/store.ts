@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { checkpointStateOf, parseCheckpointState } from "./checkpoint-state.ts";
 import type { CheckpointState } from "./protocol.ts";
+import type { LoopStoreSurface } from "./surface.ts";
 
 export type LoopStatus = "running" | "waiting" | "pausing" | "paused" | "stopping" | "stopped" | "completed" | "blocked";
 export interface LoopRecord {
@@ -18,7 +19,7 @@ export interface LoopRecord {
 type Row = { loop_id: string; conversation_key: string; agent_id: string; goal: string; resources: string; source: string; session_key: string; status: LoopStatus; revision: number; generation: number; request_id: string | null; next_wake_at: number | null; summary: string; checkpoint: string | null; last_error: string | null; updated_at: number; intent: string | null; wake_requested: number; resumed_block_reason: string | null; checkpoint_state: string | null; block_notified_revision: number | null };
 function record(r: Row): LoopRecord { return { loopId: r.loop_id, conversationKey: r.conversation_key, agentId: r.agent_id, goal: r.goal, resources: JSON.parse(r.resources), source: JSON.parse(r.source), sessionKey: r.session_key, status: r.status, revision: r.revision, generation: r.generation, requestId: r.request_id, nextWakeAt: r.next_wake_at, summary: r.summary, checkpoint: r.checkpoint, lastError: r.last_error, updatedAt: r.updated_at, resumedBlockReason: r.resumed_block_reason ?? null, checkpointState: parseCheckpointState(r.checkpoint_state ?? null), blockNotifiedRevision: r.block_notified_revision ?? null }; }
 const terminal = ["completed", "stopped"];
-export class LoopStore {
+export class LoopStore implements LoopStoreSurface {
   constructor(private readonly db: Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS agent_loops (loop_id TEXT PRIMARY KEY, conversation_key TEXT NOT NULL, agent_id TEXT NOT NULL, goal TEXT NOT NULL, resources TEXT NOT NULL, source TEXT NOT NULL, session_key TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL, generation INTEGER NOT NULL, request_id TEXT, next_wake_at INTEGER, summary TEXT NOT NULL, checkpoint TEXT, last_error TEXT, updated_at INTEGER NOT NULL, intent TEXT, wake_requested INTEGER NOT NULL DEFAULT 0);
       CREATE UNIQUE INDEX IF NOT EXISTS agent_loops_live_conversation ON agent_loops(conversation_key) WHERE status NOT IN ('completed','stopped');
