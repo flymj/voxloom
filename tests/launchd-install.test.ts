@@ -246,6 +246,10 @@ function baselineConsolePlist(f: ReturnType<typeof fixture>): string {
         <string>${path}</string>
         <key>HOME</key>
         <string>${f.home}</string>
+        <key>VOXLOOM_LAUNCHD_STDOUT</key>
+        <string>${logs}/console.out.log</string>
+        <key>VOXLOOM_LAUNCHD_STDERR</key>
+        <string>${logs}/console.err.log</string>
         <key>VOXLOOM_CODING_EXECUTOR</key>
         <string>runtime</string>
 
@@ -271,7 +275,7 @@ function baselineConsolePlist(f: ReturnType<typeof fixture>): string {
 `;
 }
 
-test("T4: with none of the new variables the console plist is byte-identical to the pre-T4 rendering", () => {
+test("without trial variables the console plist matches the managed logging baseline", () => {
   const f = fixture();
   const result = f.run();
   expect(result.status, result.stderr).toBe(0);

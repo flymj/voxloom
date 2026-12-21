@@ -2,6 +2,8 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import { z } from "zod";
 import type { Registry } from "../storage/registry.ts";
 import { accountFailure, accountJson, readAccountJson } from "./http.ts";
+import { storageSnapshot } from "../observability/storage.ts";
+import { readActivity } from "../observability/log-activity.ts";
 import type { AgentCatalog, CatalogRow } from "./agent-catalog.ts";
 import type { AccountWorkerPool } from "./worker-manager.ts";
 import { readThroughWorker, platformReadTarget } from "./platform-reads.ts";
@@ -38,6 +40,12 @@ export async function handleAccountAdminRequest(
     const grantRows = (refs: AgentGrantRef[]): Array<CatalogRow | (AgentGrantRef & { missing: true })> =>
       refs.map((ref) => catalog?.get(ref) ?? { ...ref, missing: true as const });
     const withAgents = (group: AccountGroup) => ({ ...group, agents: grantRows(accounts.listGroupAgents(group.groupId)) });
+    if (path === "/api/admin/v1/platform/logs") {
+      if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
+      if (!options.paths || !options.health) return accountJson(503, { code: "unavailable" });
+      const [storage, activity] = await Promise.all([storageSnapshot(options.paths.root), readActivity(options.paths.root)]);
+      return accountJson(200, { ...storage, activity });
+    }
     if (path === "/api/admin/v1/platform/health") {
       if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
       return options.health === undefined ? accountJson(503, { code: "unavailable", message: "Platform health is unavailable." }) : accountJson(200, options.health());

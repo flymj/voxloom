@@ -58,7 +58,7 @@ export function Header({ actions }: { actions?: React.ReactNode }) {
       )}
       <div className="min-w-[7rem] flex-[0_1_auto]">
         <h1 className="truncate text-[15px] font-semibold leading-5">
-          {agent ? <button type="button" data-header-card="" aria-label={cardLabel} onClick={openCard} className="max-w-full truncate rounded text-start outline-none hover:underline focus-visible:ring-2 focus-visible:ring-focus/70">{title}</button> : title}
+          {agent ? <button type="button" data-header-card="" title={title} aria-label={cardLabel} onClick={openCard} className="min-h-6 max-w-full truncate rounded text-start outline-none hover:underline focus-visible:ring-2 focus-visible:ring-focus/70">{title}</button> : title}
         </h1>
         {subtitle && (
           <p data-stage-status="" className="flex min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-secondary">

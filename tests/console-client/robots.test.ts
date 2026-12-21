@@ -46,7 +46,7 @@ test("status badges separate stopped, credential trouble, cooling down, unchecke
 });
 test("an empty list explains robots in one sentence with one button; a failed read is not an empty list", async () => {
   const e = await setup(undefined, { "/robots": [], "/robot-bindings": [] }); await e.page.refresh(); await flush();
-  expect(e.page.node.textContent).toContain("群机器人是固定钉钉群的 Webhook"); expect(e.page.node.querySelectorAll(".vl-empty")[0]!.querySelectorAll("button").map((b: TestNode) => b.textContent)).toEqual(["添加群机器人"]); e.dispose();
+  expect(e.page.node.textContent).toContain("群机器人是固定钉钉群的 Webhook"); expect(e.page.node.querySelectorAll("button").filter((b: TestNode) => b.textContent === "添加群机器人")).toHaveLength(1); e.dispose();
   const f = await setup(undefined, { "/robots": () => { throw Object.assign(new Error("Failed to fetch"), { status: 503, code: "request_failed" }); } }); await f.page.refresh(); await flush();
   expect(f.page.node.textContent).toContain("读取失败"); expect(f.page.node.textContent).not.toContain("还没有") ; expect(f.page.node.textContent).not.toContain("Failed to fetch"); expect(f.page.node.textContent).not.toContain("request_failed"); f.dispose();
 });

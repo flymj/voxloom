@@ -95,10 +95,13 @@ function evidencePage(ctx: FeatureContext, factory: (ctx: FeatureContext) => Fea
   const alive = () => !disposed && ctx.isCurrent() && ctx.session.operator === operator;
   const picker = select("health-account", [["", "选择账号"]], platformScope.accountId ?? "");
   picker.setAttribute("aria-label", "选择账号");
-  bar.append(el("label", "", "查看账号"), picker, note("只读视图：不会改动该账号的任何数据。"));
-  node.append(bar, message, slot);
+  const accountLabel = el("label", "", "查看账号");
+  accountLabel.htmlFor = picker.id;
+  bar.append(accountLabel, picker, note("只读视图，只能查看所选账号的数据。"));
+  const heading = el("h1", "", factory === createRunsPage ? "运行记录" : factory === createTelemetryPage ? "诊断" : factory === createRoutinesPage ? "定时任务" : "主动广播");
+  node.append(heading, bar, message, slot);
   const platformRequest: FeatureContext["request"] = (path, options) => (platformScope.accountId === null ? ctx.request(path, options) : scopedContext(ctx, platformScope.accountId).request(path, options));
-  function dropInner() { inner?.dispose(); inner = null; slot.replaceChildren(); }
+  function dropInner() { inner?.dispose(); inner = null; slot.replaceChildren(); heading.hidden = false; }
   async function mount(accountId: string) {
     const ticket = ++mountEpoch;
     dropInner();
@@ -109,6 +112,7 @@ function evidencePage(ctx: FeatureContext, factory: (ctx: FeatureContext) => Fea
     try { await page.refresh(); } catch { /* the page reports its own read failure */ }
     if (!alive() || ticket !== mountEpoch || inner !== page) return;
     hideWriteControls(page.node);
+    heading.hidden = page.node.querySelector("h1") !== null;
     // Controls are rebuilt as the page re-renders; sweep again after anything is clicked inside it.
     page.node.addEventListener("click", () => { setTimeout(() => { if (inner === page) hideWriteControls(page.node); }, 0); });
   }

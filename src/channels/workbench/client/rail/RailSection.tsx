@@ -27,7 +27,7 @@ export function RailSection({
   const Chevron = open ? ChevronDown : ChevronRight;
   return (
     <section data-rail-group={id} className="flex flex-col gap-0.5">
-      <h2 className="sticky top-0 z-10 m-0 flex h-7 items-center gap-1 bg-panel px-0.5 text-[11px] font-semibold text-ink-secondary">
+      <h2 className="sticky top-0 z-10 m-0 flex h-7 items-center gap-1 bg-panel px-0.5 text-[12px] font-semibold text-ink-secondary">
         <button
           type="button"
           data-toggle-section={id}

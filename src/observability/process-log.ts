@@ -1,15 +1,43 @@
 import {
   appendFileSync,
   existsSync,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
   statSync,
 } from "node:fs";
 import { join } from "node:path";
-import { addLogSink } from "./logger.ts";
+import { addLogSink, MAX_LOG_LINE_BYTES } from "./logger.ts";
 
 const MAX_LOG_BYTES = 4 * 1024 * 1024;
+const CAPTURE_BYTES = 16 * 1024 * 1024;
+
+/** launchd retains the open file description across restarts. Renaming would leave it writing to the old inode. */
+export function trimLaunchdLog(fd: number, path: string): void {
+  try {
+    const open = fstatSync(fd);
+    if (!open.isFile() || open.nlink !== 1 || open.size < CAPTURE_BYTES) return;
+    const named = lstatSync(path);
+    if (named.isFile() && named.dev === open.dev && named.ino === open.ino) ftruncateSync(fd, 0);
+  } catch { /* logging must not interrupt service */ }
+}
+
+export function monitorLaunchdLogs(): void {
+  const out = process.env.VOXLOOM_LAUNCHD_STDOUT;
+  const err = process.env.VOXLOOM_LAUNCHD_STDERR;
+  if (!out && !err) return;
+  delete process.env.VOXLOOM_LAUNCHD_STDOUT;
+  delete process.env.VOXLOOM_LAUNCHD_STDERR;
+  const check = () => {
+    if (out) trimLaunchdLog(1, out);
+    if (err) trimLaunchdLog(2, err);
+  };
+  check();
+  setInterval(check, 10_000).unref();
+}
 
 export function processLogFile(root: string): string {
   return join(root, "logs", "voxloom.log");
@@ -20,10 +48,13 @@ export function appendProcessLog(root: string, line: string): void {
     const dir = join(root, "logs");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = processLogFile(root);
-    if (existsSync(file) && statSync(file).size > MAX_LOG_BYTES) {
+    const bytes = Buffer.byteLength(line);
+    const message = bytes > MAX_LOG_LINE_BYTES ? `[oversized log omitted: ${bytes} bytes]` : line;
+    const record = `${new Date().toISOString()} ${message}\n`;
+    if (existsSync(file) && statSync(file).size + Buffer.byteLength(record) > MAX_LOG_BYTES) {
       renameSync(file, `${file}.1`);
     }
-    appendFileSync(file, `${new Date().toISOString()} ${line}\n`, "utf8");
+    appendFileSync(file, record, { encoding: "utf8", mode: 0o600 });
   } catch {
     return;
   }

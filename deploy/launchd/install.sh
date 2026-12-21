@@ -194,7 +194,7 @@ warn_dropped_console_keys() {
   while IFS= read -r key; do
     [[ -n "$key" ]] || continue
     case "$key" in
-      PATH|HOME|VOXLOOM_CODING_EXECUTOR) continue ;;
+      PATH|HOME|VOXLOOM_CODING_EXECUTOR|VOXLOOM_LAUNCHD_STDOUT|VOXLOOM_LAUNCHD_STDERR) continue ;;
       VOXLOOM_KNOWLOOM_SUPERVISE_URL) [[ "$WITH_KNOWLOOM" == true ]] && continue ;;
       VOXLOOM_AERIE_BINARY) [[ -n "$AERIE_BIN" ]] && continue ;;
       VOXLOOM_QCA_ENDPOINT) [[ -n "$QCA_ENDPOINT" ]] && continue ;;
@@ -314,6 +314,10 @@ $(xml_strings "${args[@]}")
         <string>$(xml_escape "$AGENT_PATH")</string>
         <key>HOME</key>
         <string>$(xml_escape "$HOME")</string>
+        <key>VOXLOOM_LAUNCHD_STDOUT</key>
+        <string>$(xml_escape "$out_path")</string>
+        <key>VOXLOOM_LAUNCHD_STDERR</key>
+        <string>$(xml_escape "$err_path")</string>
         <key>VOXLOOM_CODING_EXECUTOR</key>
         <string>$(xml_escape "$CODING_EXECUTOR")</string>
 $( [[ "$WITH_KNOWLOOM" == true ]] && printf '        <key>VOXLOOM_KNOWLOOM_SUPERVISE_URL</key>\n        <string>%s</string>\n' "$(xml_escape "http://127.0.0.1:${SUPERVISE_PORT}")" )

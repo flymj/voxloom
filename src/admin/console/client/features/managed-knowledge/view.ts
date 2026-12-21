@@ -30,13 +30,12 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   const kbHost = el("section", "panel config-section"), uploadHost = el("section", "panel config-section"), stageListHost = el("div"), stageHost = el("div"), docsHost = el("section", "panel config-section"), historyHost = el("div"), jobsHost = el("section", "panel config-section"), jobHost = el("div"), reviewHost = el("section", "panel config-section"), bindHost = el("section", "panel config-section");
   // --- 知识库 page (spec §6.9): pageShell + list/detail; the managed build flow is a stepper inside the detail pane. ---
   const emptyBox = el("div"), placeholder = el("div", "vk-placeholder"), managedPane = el("div", "vk-pane"), otherPane = el("div", "vk-pane"), headHost = el("div"), stepsBody = el("div", "vk-steps-body");
-  const manualCreate = button("新建空知识库", () => { void openCreate(); }, "button small");
   const advancedBar = el("div", "vk-advanced-bar"), advancedToggle = button("高级选项", () => { advanced = !advanced; paintAdvanced(); }, "button small");
   advancedToggle.setAttribute("aria-expanded", "false");
-  advancedBar.append(advancedToggle, manualCreate);
+  advancedBar.append(advancedToggle);
   let advanced = false;
   function paintAdvanced() { managedPane.className = "vk-pane" + (advanced ? "" : " vk-simple"); advancedToggle.setAttribute("aria-expanded", String(advanced)); }
-  placeholder.append(note("选择左侧的知识库查看详情。"), note("可以先建空知识库再导入整个文件夹，或直接从钉钉文档 / 本地文件夹新建知识库。"), button("新建知识库", () => { void openWizard(); }, "button primary"), button("新建空知识库", () => { void openCreate(); }, "button"));
+  placeholder.append(note("选择知识库查看详情。"));
   const steps = stepper([...STEPS]);
   steps.el.className += " vk-stepper"; steps.el.setAttribute("aria-label", "构建流程");
   Array.from(steps.el.children).forEach((item, index) => { (item as HTMLElement).addEventListener("click", () => { if (current()) { viewStep = index; syncSteps(); } }); });
@@ -48,7 +47,10 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   const shell = pageShell({
     title: "知识库", subtitle: "",
     primary: { label: "新建知识库", onClick: () => { openWizard(); } },
-    secondary: { label: "接入 KnowLoom 来源", onClick: () => { void sources.openAdd(); } },
+    secondary: [
+      { label: "接入 KnowLoom 来源", onClick: () => { void sources.openAdd(); } },
+      { label: "新建空知识库", onClick: () => { void openCreate(); } },
+    ],
     refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt },
   });
   const table = dataTable<LibraryRow>({
@@ -576,7 +578,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const loaded = kbs !== null || sources.loaded() || managedDown;
     if (managedDown || sources.failed() || sources.partial()) emptyBox.append(emptyState({ message: "未能完整读取知识库，请先按上方提示重试；失败或部分失败不等于空目录。" }));
     else if (!loaded) emptyBox.append(emptyState({ message: "正在读取知识库…" }));
-    else emptyBox.append(emptyState({ message: "还没有知识库。可以先建空库，或直接从钉钉文档 / 本地文件夹创建。", action: { label: "新建知识库", onClick: () => { void openWizard(); } } }), button("新建空知识库", () => { void openCreate(); }, "button"));
+    else emptyBox.append(emptyState({ message: search && rowList.length ? "没有符合条件的知识库。" : "还没有知识库。可以先建空库，或直接从钉钉文档 / 本地文件夹创建。" }));
   }
   function paintError() {
     errorHost.replaceChildren();
@@ -594,7 +596,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     paintEmpty(); table.setRows(shown); table.select(rowId);
     const own = rowList.filter(r => r.origin === "本人").length, shared = rowList.length - own;
     if (kbs !== null || sources.loaded()) shell.setSubtitle(subtitle(own, shared));
-    table.setCounts(shown.length + " 个");
+    table.setCounts(search ? "筛选结果 " + shown.length + " 个" : "");
     if (rowId !== null && !rowList.some(r => r.id === rowId)) md.select(null);
   }
   function selectRow(id: string) { if (current() && rowList.some(r => r.id === id)) { table.select(id); md.select(id); } }
@@ -711,7 +713,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   function paintPane() {
     if (disposed) return;
     const row = rowList.find(r => r.id === rowId) ?? null;
-    placeholder.hidden = row !== null; managedPane.hidden = row?.kind !== "kb"; otherPane.hidden = row === null || row.kind === "kb";
+    placeholder.hidden = row !== null || !rowList.length; managedPane.hidden = row?.kind !== "kb"; otherPane.hidden = row === null || row.kind === "kb";
     if (!row) return;
     if (row.kind === "kb") headHost.replaceChildren(head(row), offers.render(row.kbId!), dingtalkEntry(row), usedSection(row), deleteSection(row)); else renderOther(row);
   }

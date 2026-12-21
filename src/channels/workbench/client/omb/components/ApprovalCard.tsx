@@ -45,7 +45,7 @@ export function ApprovalCard({ id, title, lines, status, outcome, countdown, dis
               <dt className="flex flex-wrap items-baseline gap-2 text-ink">
                 <span className="min-w-0 break-words font-medium">{line.label}</span>
                 {line.tag && (
-                  <span className={cn("rounded-full px-2 py-px text-[11px]", line.tag.strong ? "bg-accent/15 text-accent-text" : "bg-ink/[0.06] text-ink-secondary")}>{line.tag.text}</span>
+                  <span className={cn("rounded-full px-2 py-px text-[12px]", line.tag.strong ? "bg-accent/15 text-accent-text" : "bg-ink/[0.06] text-ink-secondary")}>{line.tag.text}</span>
                 )}
               </dt>
               <dd className="mt-0.5 whitespace-pre-wrap break-words rounded-lg bg-inset px-3 py-2 font-mono text-[13px] leading-relaxed text-ink">{line.detail}</dd>

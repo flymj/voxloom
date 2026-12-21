@@ -11,7 +11,7 @@ import type { RobotSecurityMode } from "./notify/dingtalk-robot.ts";
 import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
-import { installProcessLogMirror } from "./observability/process-log.ts";
+import { installProcessLogMirror, monitorLaunchdLogs } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
 import { DEFAULT_GIT_HOSTS, MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import {
@@ -3077,6 +3077,7 @@ export async function runCli(
   argv: readonly string[],
   seams: { announcementDraft?: AnnouncementDraftPort } = {},
 ): Promise<CliResult> {
+  monitorLaunchdLogs();
   const knownSecrets = collectCliSecrets(argv, ["--api-key", "--password"]);
   try {
     const invocation = parseInvocation(argv);

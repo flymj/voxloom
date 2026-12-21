@@ -69,6 +69,8 @@ flowchart TD
 - [Coding 投递恢复](../../src/coding/delivery-recovery.ts)、[个人 stream pump](../../src/dispatch/stream-pump.ts)、[Ops worker](../../src/ops/task-worker.ts) 与 [Watch Host](../../src/accounts/personal-tools/watch-host.ts) 分别拥有自己的补偿动作。用户能看见的状态一律循各自的终态和脱敏投影。
 - [结构化 logger](../../src/observability/logger.ts)、[进程日志](../../src/observability/process-log.ts)、运行 trace、运行事件、遥测事实和原始运行捕获各有消费者。原始运行捕获的动态凭证边界见 [已有债务](../tech-debt.md#one-append-boundary-window-for-credentials-rotated-mid-run)。
 
+日志的容量预算、回收条件和 launchd 升级步骤见[日志存储与磁盘保护](log-storage.md)。
+
 ## 依赖、构建与部署
 
 - `src` 放产品主机、业务、端口与 UI，`sdk` 放外部客户端，`contracts` / `docs/contracts` 放协议工件，`plugins` / `skills` 放可分发扩展。执行层不回写 UI 状态。新增跨进程交互先检查 [executor link 协议](../../src/executor/link-protocol.ts) 或 [群 peer 端口](../../src/groups/ports.ts)。

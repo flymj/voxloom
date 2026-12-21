@@ -95,25 +95,48 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
   function render() {
     list.replaceChildren();
     const accountsPanel = el("section", "panel"), accountsTitle = el("div", "panel-title");
-    accountsTitle.append(el("h2", "", "帐号")); accountsPanel.append(accountsTitle);
-    const table = el("table", "agents-table fluid"), head = el("tr");
+    accountsTitle.append(el("h2", "", "帐号列表（" + users.length + "）")); accountsPanel.append(accountsTitle);
+    const table = el("table", "agents-table fluid account-table"), head = el("tr");
     for (const title of ["帐号", "标识", "来源", "状态", "钉钉任务", "操作"]) head.append(el("th", "", title)); table.append(head);
     for (const user of users) {
-      const row = el("tr"), actions = el("td"), permission = el("td");
+      const row = el("tr"), actions = el("td", "account-actions"), permission = el("td", "account-permission");
+      const rowButton = (label: string, run: () => void, name = label) => {
+        const control = button(label, run, "button account-action");
+        control.setAttribute("aria-label", name + " " + user.username);
+        return control;
+      };
       const access = user.channelTaskPermission;
-      permission.append(el("span", "", access ? (access.enabled ? "已开通" : "未开通") : "不可用"));
+      permission.append(el("span", access?.enabled ? "account-state granted" : "account-state", access ? (access.enabled ? "已开通" : "未开通") : "不可用"));
       if (access !== undefined) {
-        const toggle = button((access.enabled ? "撤销任务 " : "开通任务 ") + user.username, () => {
+        const toggle = rowButton(access.enabled ? "撤销" : "开通", () => {
           void action("/users/" + encodeURIComponent(user.userId) + "/channel-task-permission",
             access.enabled ? "撤销 " + user.username + " 发起新钉钉任务的权限？知识问答和共享代码读取仍可继续；已开始的任务不会因此取消。"
               : "允许 " + user.username + " 在绑定钉钉身份后发起任务？个人插件和具体操作仍受现有权限与确认规则约束。",
             { enabled: !access.enabled });
-        });
+        }, access.enabled ? "撤销任务" : "开通任务");
         toggle.disabled = !user.enabled && !access.enabled;
         permission.append(toggle);
       }
-      actions.append(button("有效 Agent " + user.username, () => { void transition(() => effectiveAgents(user)); }), button("重置密码 " + user.username, () => { void transition(() => resetForm(user)); }), button((user.enabled ? "停用 " : "启用 ") + user.username, () => { void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"), (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？"); }));
-      row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.origin === "dingtalk" ? "钉钉自动创建" : "控制台注册"), el("td", "", user.enabled ? "已启用" : "已停用"), permission, actions); table.append(row);
+      const changeStatus = rowButton(user.enabled ? "停用" : "启用", () => {
+        void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"),
+          (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？");
+      });
+      if (user.enabled) changeStatus.className += " account-disable";
+      const group = el("div", "account-controls");
+      group.append(
+        rowButton("有效 Agent", () => { void transition(() => effectiveAgents(user)); }),
+        rowButton("重置密码", () => { void transition(() => resetForm(user)); }),
+        changeStatus,
+      );
+      actions.append(group);
+      const identity = el("td"), name = el("div", "account-name");
+      name.append(el("strong", "", user.displayName || user.username));
+      if (user.displayName && user.displayName !== user.username) name.append(el("span", "muted", user.username));
+      identity.append(name);
+      const state = el("td");
+      state.append(el("span", user.enabled ? "account-state granted" : "account-state", user.enabled ? "已启用" : "已停用"));
+      row.append(identity, el("td", "mono", user.userId), el("td", "", user.origin === "dingtalk" ? "钉钉自动创建" : "控制台注册"), state, permission, actions);
+      table.append(row);
     }
     accountsPanel.append(note("钉钉任务权限控制需要执行的操作；知识问答和读取会话已绑定的共享代码无需注册或开通。修改后立即生效。"), tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，用户可在控制台或工作台直接注册。"));
     list.append(accountsPanel);

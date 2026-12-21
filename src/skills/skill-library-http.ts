@@ -310,7 +310,7 @@ export function createSkillLibraryHandler(options: SkillLibraryHttpOptions): (re
         const entries = library.list().map((entry) => ({
           ...publicEntry(entry), updateAvailable: updateAvailableOf(provenance.get(entry.name, entry.digest)),
         }));
-        return accountJson(200, { owner, entries, audit: library.audit().slice(-20).reverse().map(publicEntry) });
+        return accountJson(200, { owner, entries, audit: library.audit(20).reverse().map(publicEntry) });
       }
       if (rest === "/overview" && request.method === "GET") {
         return accountJson(200, buildSkillOverview(library, owner, options.overview));

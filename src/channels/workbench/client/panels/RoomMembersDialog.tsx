@@ -26,7 +26,7 @@ export function RoomMembersDialog({ room, onFullCard, onClose }: { room: Session
                   <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                     <p className="flex items-baseline gap-1.5 text-[14px] font-medium text-ink">
                       <span className="truncate">{member.displayName}</span>
-                      {answerer?.id === member.id && <em className="shrink-0 rounded-full bg-accent/15 px-1.5 text-[10px] font-semibold not-italic leading-4 text-accent-text">{t("wb.room.defaultMark")}</em>}
+                      {answerer?.id === member.id && <em className="shrink-0 rounded-full bg-accent/15 px-1.5 text-[12px] font-semibold not-italic leading-4 text-accent-text">{t("wb.room.defaultMark")}</em>}
                     </p>
                     {cardHasContent(card) && <CompactCard card={card} />}
                     <button type="button" data-card-full="" onClick={() => onFullCard(roomAgentCardRef(room, member), member.displayName)} className="ui-button ui-button-sm self-start">{t("wb.card.full")}</button>

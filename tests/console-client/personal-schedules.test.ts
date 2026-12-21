@@ -115,7 +115,7 @@ test("selecting a schedule shows its last five runs", async () => {
 test("an empty list keeps schedule creation discoverable without creating a task", async () => {
   const h = await open({ schedules: [] });
   expect(h.page.node.querySelector(".vl-empty")).not.toBeNull(); expect(rowsOf(h)).toHaveLength(0);
-  for (const part of ["暂无定时任务", "创建一个计划", "新建定时任务"]) expect(h.page.node.querySelector(".vl-empty").textContent).toContain(part);
+  for (const part of ["暂无定时任务", "创建一个计划"]) expect(h.page.node.querySelector(".vl-empty").textContent).toContain(part);
   h.button("新建定时任务").click(); await flush();
   expect(h.navigations).toEqual([]);
   expect(posts(h)).toEqual([]);
@@ -123,7 +123,8 @@ test("an empty list keeps schedule creation discoverable without creating a task
 });
 test("a failed read shows one short error line", async () => {
   const h = await open({ schedules: new Error("down") });
-  expect(h.page.node.textContent).toContain("定时任务暂时无法读取"); expect(rowsOf(h)).toHaveLength(0); expect(h.page.node.querySelectorAll(".vl-bar-error")).toHaveLength(1); h.dispose();
+  expect(h.page.node.textContent.match(/定时任务暂时无法读取/g)).toHaveLength(1);
+  expect(rowsOf(h)).toHaveLength(0); expect(h.page.node.querySelectorAll(".vl-bar-error")).toHaveLength(1); h.dispose();
 });
 test("a malformed schedule answer is the error line, not a guess", async () => {
   const h = await open({ schedules: [{ scheduleId, summary: 1 }] });

@@ -156,12 +156,14 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
     scrub(emptyPage);
     const rows = schedules ?? [];
     if (!rows.length && !schedulesFailed && schedules !== null && !editing && !creator) {
-      showPage(emptyState({ message: "暂无定时任务。创建一个计划，让助手按时执行；结果保存在「我的任务」。", action: { label: "新建定时任务", onClick: () => { void startSchedule(); } } }));
+      showPage(emptyState({ message: "暂无定时任务。创建一个计划，让助手按时执行；结果保存在「我的任务」。" }));
       return;
     }
     showPage(null);
-    emptyBox.replaceChildren(schedulesFailed ? listEmpty("定时任务暂时无法读取", "请点击右上角刷新图标重新读取。") : listEmpty(schedules === null ? "正在读取定时任务…" : "暂无定时任务", ""));
-    scheduleTable.setRows(rows); scheduleTable.select(openSchedule.id); scheduleTable.setCounts(rows.length + " 个" + (rows.some(item => !item.enabled) ? " · " + rows.filter(item => !item.enabled).length + " 已暂停" : ""));
+    if (schedulesFailed) emptyBox.replaceChildren();
+    else emptyBox.replaceChildren(listEmpty(schedules === null ? "正在读取定时任务…" : "暂无定时任务", ""));
+    scheduleTable.setRows(rows); scheduleTable.select(openSchedule.id);
+    scheduleTable.setCounts(schedules === null ? "" : rows.length + " 个" + (rows.some(item => !item.enabled) ? " · " + rows.filter(item => !item.enabled).length + " 已暂停" : ""));
     paintScheduleDetail();
   }
   function paintScheduleDetail() {
@@ -198,6 +200,8 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   function applySchedules(read: { ok: true; value: unknown } | { ok: false; error: unknown }) {
     schedules = null; schedulesFailed = false;
     if (read.ok) { try { schedules = scheduleList(read.value); } catch { schedulesFailed = true; } } else schedulesFailed = true;
+    if (schedulesFailed) showError("定时任务暂时无法读取，请重新读取。");
+    else errorHost.replaceChildren();
     if (!editing && !schedulesFailed && openSchedule.id !== null && !(schedules ?? []).some(item => item.id === openSchedule.id)) { scheduleEpoch++; scheduleRecordValue = null; openSchedule = { id: null, runs: null }; }
     updatedAt = Date.now(); shell.tick();
     paintSchedules();
@@ -367,10 +371,11 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
     if (!taskTable) return;
     const visible = (list ?? []).filter(matchesFilters), task = selected();
     if (task !== null && !liveStates.includes(task.state)) terminalTasks.delete(task.id + "@" + task.revision);
-    emptyBox.replaceChildren(listFailed ? listEmpty("任务列表暂时无法读取", "请点击右上角刷新图标重新读取。") : list === null ? listEmpty("正在读取个人任务…", "") : listEmpty("没有匹配的任务", "换个关键词，或切换筛选条件。"));
+    if (listFailed) emptyBox.replaceChildren();
+    else emptyBox.replaceChildren(list === null ? listEmpty("正在读取个人任务…", "") : listEmpty("没有匹配的任务", "换个关键词，或切换筛选条件。"));
     taskTable.setRows(visible); taskTable.select(task?.id ?? null);
     const waiting = counts?.attention ?? 0;
-    taskTable.setCounts(visible.length + " 个" + (waiting ? " · " + waiting + " 等待我" : ""));
+    taskTable.setCounts(list === null ? "" : visible.length + " 个" + (waiting ? " · " + waiting + " 等待我" : ""));
     renderFoot(visible.length);
   }
   function paintDetail(forceDetail: boolean) {
@@ -433,7 +438,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   function render() {
     const nothing = !listFailed && list !== null && !list.length && memory.status === "all" && taskId === undefined;
     syncAgentOptions();
-    if (nothing) { showPage(emptyState({ message: "还没有任务。选一个助手，写下要做的事，进度和结果都会保存在这里，需要你处理时也会提醒。", action: { label: "去首页开始", onClick: () => { if (current() && !loading) ctx.navigate("#home"); } } })); return; }
+    if (nothing) { showPage(emptyState({ message: "还没有任务。选一个助手，写下要做的事，进度和结果都会保存在这里，需要你处理时也会提醒。" })); return; }
     showPage(null); paintList(); paintDetail(true);
     // Narrow screens keep the detail in a drawer: a routed task opens it.
     if (taskId !== undefined && !splitMode() && md.selected() !== taskId) md.select(taskId);
@@ -447,7 +452,6 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       if (!current() || ticket !== epoch) return;
       applySchedules(read);
       if (openSchedule.id && !editing && !schedulesFailed) await readSchedule(openSchedule.id);
-      if (schedulesFailed) showError("定时任务暂时无法读取，请重新读取。");
       message.textContent = notice;
     } finally { if (current() && ticket === epoch) loading = false; }
   }

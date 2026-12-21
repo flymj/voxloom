@@ -135,6 +135,16 @@ test("collection over 20 tenants stays cheap enough to call on every render", as
 });
 test("the health route is operator-only: the gateway refuses it to a signed-in account, the parent serves it", async () => {
   const f = await fixture();
+  const logs = "http://x/api/admin/v1/platform/logs";
+  const denied = await proxyAccountRequest(new Request(logs), {
+    auth: { user: () => ({ userId: "u1", username: "u", displayName: "u", enabled: true }) } as never,
+    workers: { ensure: async () => { throw new Error("must not be reached"); } } as never, kind: "console" });
+  expect(denied.status).toBe(403);
+  const options = { paths: f.paths, health: () => ({}) };
+  const snapshot = await handleAccountAdminRequest(new Request(logs), f.platform, options);
+  expect(snapshot?.status).toBe(200);
+  expect(await snapshot!.json()).toHaveProperty("totals");
+  expect((await handleAccountAdminRequest(new Request(logs, { method: "POST" }), f.platform, options))?.status).toBe(405);
   const response = await proxyAccountRequest(new Request("http://x/api/admin/v1/platform/health", { headers: { "x-voxloom-account-id": "u1" } }), {
     auth: { user: () => ({ userId: "u1", username: "u", displayName: "u", enabled: true }) } as never, workers: { ensure: async () => { throw new Error("must not be reached"); } } as never, kind: "console" });
   expect(response.status).toBe(403);

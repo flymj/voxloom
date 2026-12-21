@@ -59,10 +59,19 @@ export function sectionHeading(text: string): HTMLDivElement {
   row.append(el("h3", "", text));
   return row;
 }
-/** Wide tables keep their 620px floor on narrow viewports; the wrapper scrolls
- * horizontally instead of letting the table push the whole document sideways. */
+/** Keep a single set of controls. Simple tables can show the column label beside each
+ * value on phones. Complex tables retain their horizontal scroll container. */
 export function tableScroll<T extends HTMLElement>(table: T): HTMLDivElement {
   const wrap = el("div", "table-scroll");
+  if (table.tagName === "TABLE" && table.className.split(/\s+/).includes("fluid")) {
+    const [head, ...rows] = Array.from(table.querySelectorAll("tr"));
+    const labels = Array.from(head?.querySelectorAll("th") ?? [], th => th.textContent?.trim());
+    if (labels.length && labels.every(Boolean) && rows.every(row => row.children.length === labels.length)) {
+      table.dataset.layout = "stack";
+      head!.dataset.columns = "true";
+      for (const row of rows) Array.from(row.children).forEach((cell, i) => cell.setAttribute("data-column", labels[i]!));
+    }
+  }
   wrap.append(table);
   return wrap;
 }

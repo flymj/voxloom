@@ -205,6 +205,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
     metricsHost.textContent = metrics === null || failed || entries === null || agents.length === 0 ? "" : metricsLine(metrics);
     select.replaceChildren(...agents.map(agent => { const option = el("option", "", agent.name); option.value = agent.agentId; return option; }));
     select.value = agentId;
+    picker.hidden = agents.length === 0;
     form.hidden = agents.length === 0;
     if (agents.length === 0) { body.replaceChildren(emptyState({ message: "你还没有自己的 Agent。创建 Agent 并和它对话后，这里会出现它记住的内容。" })); return; }
     if (failed) { body.replaceChildren(errorBar({ message: "记忆暂时无法读取。", retry: () => { void load(); } })); return; }

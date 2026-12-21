@@ -627,9 +627,10 @@ test("an initially partial catalog does not invent history, but marks unavailabl
 test("an empty library offers the DingTalk wizard", async () => {
   const h = await sourcesSetup({ sources: [], kbs: [] });
   const empty = h.page.node.querySelector(".vl-empty"); expect(empty).toBeTruthy(); expect(empty.querySelectorAll("p")).toHaveLength(1);
-  expect(empty.textContent).toContain("还没有知识库"); expect(empty.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["新建知识库"]);
+  expect(empty.textContent).toContain("还没有知识库"); expect(h.page.node.querySelectorAll("button").filter((b: any) => b.textContent === "新建知识库")).toHaveLength(1);
+  expect(h.page.node.querySelectorAll("button").filter((b: any) => b.textContent === "新建空知识库")).toHaveLength(1);
   expect(h.page.node.textContent).toContain("本人 0 · 平台共享 2");
-  empty.querySelector("button").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeTruthy(); h.dispose();
+  h.button("新建知识库").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeTruthy(); h.dispose();
 });
 
 test("an empty knowledge base can be deleted only after explicit confirmation", async () => {

@@ -26,6 +26,77 @@ async function open(view: string, handler: (path: string, options?: any) => unkn
 }
 const text = (h: any) => h.page.node.textContent;
 
+test("log monitor flags low space and unavailable Linux journal metrics", async () => {
+  const h = await featureHarness("./features/health/logs.ts", "createLogMonitor", async path => {
+    expect(path).toBe("/platform/logs");
+    return { platform: "linux", at: 1, disk: { available: 4, total: 100, inodesFree: 5 },
+      totals: { logs: 1024, traces: 0, events: 0, audit: 0, archives: 0 }, suppressed: 9,
+      journal: { usage: null, units: [{ unit: "voxloom-serve", count: 500 }] } };
+  }, true);
+  try {
+    await h.page.refresh();
+    for (const part of ["空间严重不足", "不可用", "1 KiB", "≥ 500 条", "9 条"]) expect(text(h)).toContain(part);
+  } finally { h.dispose(); }
+});
+
+test("log monitor groups missing metrics but keeps a measured zero", async () => {
+  const units: { unit: string; count: number | null }[] = ["a", "b"].map(unit => ({ unit, count: null }));
+  const h = await featureHarness("./features/health/logs.ts", "createLogMonitor", async () => ({
+    platform: "linux", at: 1, disk: null, suppressed: 1, journal: { usage: null, units },
+    totals: { logs: 0, traces: 0, events: 0, audit: 0, archives: 0 },
+  }), true);
+  try {
+    await h.page.refresh();
+    expect(text(h).match(/不可用/g)).toHaveLength(1);
+    expect(text(h)).toContain("journalctl");
+    units[0]!.count = 0;
+    await h.page.refresh();
+    expect(text(h)).toContain("0 条");
+    expect(text(h)).not.toContain("journalctl");
+  } finally { h.dispose(); }
+});
+
+test("log volume and Top 10 switch together, persist across refresh and cap entries", async () => {
+  const rows = Array.from({length: 11}, (_, i) => ({ id: String(i), date: "2026-12-21", name: "群组" + String(i).padStart(2, "0"), count: i + 1, bytes: (11 - i) * 100 }));
+  const h = await featureHarness("./features/health/logs.ts", "createLogMonitor", async () => ({
+    platform: "linux", at: 1, disk: null, suppressed: 0, journal: null,
+    totals: { logs: 0, traces: 0, events: 0, audit: 0, archives: 0 },
+    activity: { since: "2026-12-19", at: Date.parse("2026-12-21T03:00:00Z"), gap: false, groups: { rows, partial: false },
+      daily: [{ date: "2026-12-20", count: 8, bytes: 600, warnings: 5, warningBytes: 500 }] },
+  }), true);
+  try {
+    await h.page.refresh();
+    expect(text(h)).toContain("系统警告500 B5 条");
+    expect(text(h)).toContain("区间总量7 KiB74 条");
+    const axis = () => h.page.node.querySelector(".log-plot").textContent;
+    expect(axis()).toContain("累计 7 KiB");
+    expect(axis()).not.toContain("条");
+    expect(text(h)).toContain("群组00");
+    const original = axis();
+    h.button("条数").click();
+    expect(axis()).toBe(original);
+    expect(text(h)).toContain("群组10");
+    expect(text(h)).not.toContain("群组00");
+    expect(h.page.node.querySelectorAll(".log-point")).toHaveLength(3);
+    expect(h.page.node.querySelectorAll("polyline")).toHaveLength(1);
+    h.button("周").click();
+    expect(h.page.node.querySelectorAll(".log-point")).toHaveLength(2);
+    h.button("月").click(); h.button("字节数").click();
+    await h.page.refresh();
+    expect(h.page.node.querySelectorAll(".log-point")).toHaveLength(1);
+    expect(text(h)).toContain("群组00");
+    expect(text(h)).not.toContain("群组10");
+    expect(h.page.node.querySelectorAll(".log-rank")).toHaveLength(10);
+    h.input("log-end", "2026-12-20", "change");
+    expect(text(h)).toContain("区间总量600 B");
+    expect(h.page.node.querySelectorAll(".log-rank")).toHaveLength(0);
+    h.input("log-start", "2026-12-21", "change");
+    expect(text(h)).toContain("开始日期不能晚于结束日期");
+    h.button("恢复默认").click();
+    expect(h.page.node.querySelectorAll(".log-rank")).toHaveLength(10);
+  } finally { h.dispose(); }
+});
+
 describe("exceptions", () => {
   test("lists exceptions grouped by kind with the account name", async () => {
     const h = await open("exceptions");

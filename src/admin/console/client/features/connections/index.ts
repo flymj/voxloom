@@ -79,14 +79,14 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
       loading && rows === null ? el("p", "vl-empty-text", "正在读取连接…")
         : loadFailed && rows === null ? errorBar({ message: "连接列表读取失败，状态未知。", retry: () => { void load(); } })
         : (rows ?? []).length ? el("p", "vl-empty-text", "没有符合条件的连接。")
-        : emptyState({ message: "连接让钉钉、飞书等渠道的消息进入 VoxLoom。接入后，渠道里的群和单聊会出现在「会话」中，再绑定 Agent。", action: { label: "接入连接", onClick: () => openAdd() } }));
+        : emptyState({ message: "连接让钉钉、飞书等渠道的消息进入 VoxLoom。接入后，渠道里的群和单聊会出现在「会话」中，再绑定 Agent。" }));
   }
   function paintRows() {
     const all = rows ?? [], q = search.trim().toLowerCase();
     const shown = all.filter(c => !q || (c.displayName + " " + providerName(c.provider)).toLowerCase().includes(q));
     paintEmpty(); table.setRows(shown);
     if (selectedId !== null) table.select(selectedId);
-    table.setCounts(`${shown.length} 个`);
+    table.setCounts(shown.length === all.length ? "" : `筛选结果 ${shown.length} 个`);
     shell.setSubtitle(rows === null ? "" : `${all.length} 个连接 · ${all.filter(c => c.enabled).length} 已启用`);
     shell.tick();
   }

@@ -1225,7 +1225,8 @@ body {
 }
 /* A menu row shows keyboard focus as its hover fill. */
 [role="menu"] :is(button, [role^="menuitem"]):focus-visible {
-  outline: none;
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
   background-color: var(--color-menu-hover);
 }
 
@@ -1821,6 +1822,15 @@ button:disabled.bg-danger {
 }
 @media (prefers-reduced-motion: reduce) {
   .turn-answer { animation: none; }
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+@media (pointer: coarse) {
+  .ui-icon-button { min-width: 32px; min-height: 32px; }
 }
 
 /* Mention editor and inline mentions: upstream styles.css 17-70. The marked text keeps the surrounding font metrics so
@@ -1854,8 +1864,12 @@ button:disabled.bg-danger {
   background: var(--color-raised-hover);
 }
 /* Safari zooms smaller form text on focus; keep the native editor at a readable touch size. */
-@media (pointer: coarse) {
-  .mention-editor textarea { font-size: 16px; }
+@media (pointer: coarse), (max-width: 768px) {
+  .mention-editor textarea, .mention-editor-mirror, textarea[placeholder] { font-size: 16px; }
+  [data-chat-bubble="simple"] :is(.chat-md, .chat-text),
+  [data-chat-bubble="simple"].chat-text { font-size: 16px; line-height: 24px; }
+  [data-chat-bubble="simple"] .chat-md > * + * { margin-top: 8px; }
+  .ui-icon-button { min-width: 40px; min-height: 40px; }
 }
 @media (forced-colors: active) {
   .mention-editor-mirror { display: none; }
@@ -1896,3 +1910,13 @@ button:disabled.bg-danger {
   color: var(--color-ink-tertiary);
 }
 body:has([data-drawer-open="true"]) > .wb-ime-hint { display: none; }
+
+[data-agent][aria-current="true"] {
+  box-shadow: inset 3px 0 var(--color-accent-text);
+  background: color-mix(in srgb, var(--color-accent-text) 10%, var(--color-card));
+}
+[data-composer-box] { border: 1px solid var(--color-hairline); }
+[data-composer-box]:focus-within {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}

@@ -14,6 +14,7 @@ export interface LogRecord { at: string; level: LogLevel; component: string; cor
 export type LogSink = (line: string, record: LogRecord) => void;
 
 const sinks = new Set<LogSink>();
+export const MAX_LOG_LINE_BYTES = 64 * 1024;
 let writer: (line: string) => void = line => { try { process.stderr.write(line); } catch { /* stderr is best effort */ } };
 const lastAt = new Map<string, number>();
 
@@ -30,7 +31,29 @@ export function setLogWriterForTest(next: (line: string) => void): () => void {
   const previous = writer; writer = next;
   return () => { writer = previous; };
 }
-export function resetLoggerForTest(): void { lastAt.clear(); sinks.clear(); }
+const errors = new Map<string, { record: LogRecord; count: number; until: number }>();
+let suppressed = 0;
+let timer: ReturnType<typeof setInterval> | undefined;
+export function suppressedErrors(): number { return suppressed; }
+
+function emit(record: LogRecord, line = JSON.stringify(record)): void {
+  const output = line + "\n";
+  writer(output);
+  for (const sink of sinks) { try { sink(output, record); } catch { /* isolate failed sinks */ } }
+}
+
+export function flushRepeatedErrors(now = Date.now()): void {
+  for (const [key, group] of errors) {
+    if (now < group.until) continue;
+    errors.delete(key);
+    if (group.count) emit({ ...group.record, at: new Date().toISOString(), repeated: group.count });
+  }
+  if (!errors.size && timer) { clearInterval(timer); timer = undefined; }
+}
+
+export function resetLoggerForTest(): void {
+  lastAt.clear(); sinks.clear(); errors.clear(); suppressed = 0; flushRepeatedErrors();
+}
 
 export function logEnabled(level: LogLevel): boolean { return ORDER[level] >= ORDER[logThreshold()]; }
 
@@ -42,7 +65,7 @@ export function log(level: LogLevel, component: string, msg: string, fields: Rec
       : Array.isArray(value) ? value.map(clean)
       : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clean(v)])) : value;
     const { correlation_id: correlation, ...rest } = clean(fields) as Record<string, unknown>;
-    const record: LogRecord = {
+    let record: LogRecord = {
       at: new Date().toISOString(), level, component,
       ...(typeof correlation === "string" && correlation !== "" ? { correlation_id: correlation } : {}),
       msg: redactWithConsoleSecrets(msg), ...rest,
@@ -50,9 +73,26 @@ export function log(level: LogLevel, component: string, msg: string, fields: Rec
     let line: string;
     try { line = JSON.stringify(record); }
     catch { line = JSON.stringify({ at: record.at, level, component, msg: record.msg, fields_unserializable: true }); }
-    line = `${line}\n`;
-    writer(line);
-    for (const sink of sinks) { try { sink(line, record); } catch { /* a sink never breaks the caller */ } }
+    const bytes = Buffer.byteLength(line);
+    if (bytes > MAX_LOG_LINE_BYTES) {
+      record = {
+        at: new Date().toISOString(), level, component: redactWithConsoleSecrets(component).slice(0, 128),
+        msg: "Oversized log omitted", original_bytes: bytes,
+      };
+      line = JSON.stringify(record);
+    }
+    if (level === "error" && bytes <= 8192) {
+      const key = JSON.stringify({ ...record, at: undefined });
+      const now = Date.now();
+      const group = errors.get(key);
+      if (group && group.until > now) { group.count++; suppressed++; return; }
+      if (group) flushRepeatedErrors(now);
+      if (errors.size < 256) {
+        errors.set(key, { record, count: 0, until: now + 60_000 });
+        timer ??= setInterval(flushRepeatedErrors, 5000).unref();
+      }
+    }
+    emit(record, line);
   } catch { /* logging never throws */ }
 }
 

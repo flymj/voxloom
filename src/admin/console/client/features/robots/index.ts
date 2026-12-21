@@ -63,7 +63,7 @@ export function createRobotsPage(ctx: FeatureContext): FeaturePage {
       loading && robots === null ? el("p", "vl-empty-text", "正在读取群机器人…")
         : loadFailed && robots === null ? errorBar({ message: "群机器人列表读取失败，状态未知。", retry: () => { void load(); } })
         : (robots ?? []).length ? el("p", "vl-empty-text", "没有符合条件的机器人。")
-        : emptyState({ message: "群机器人是固定钉钉群的 Webhook，让 Agent 单向向群里推送消息。添加后可绑定 Agent，添加不会自动发送测试消息。", action: { label: "添加群机器人", onClick: () => openAdd("robot") } }));
+        : emptyState({ message: "群机器人是固定钉钉群的 Webhook，让 Agent 单向向群里推送消息。添加后可绑定 Agent，添加不会自动发送测试消息。" }));
   }
   function paintRows() {
     const all = robots ?? [], q = search.trim().toLowerCase();
@@ -71,7 +71,7 @@ export function createRobotsPage(ctx: FeatureContext): FeaturePage {
     paintEmpty(); table.setRows(shown);
     if (selectedId !== null) table.select(selectedId);
     const attention = all.filter(r => r.enabled && robotStatus(r).kind !== "ok" && robotStatus(r).text !== "未检查").length;
-    table.setCounts(`${shown.length} 个` + (attention ? ` · ${attention} 需处理` : ""));
+    table.setCounts(shown.length === all.length ? "" : `筛选结果 ${shown.length} 个`);
     shell.setSubtitle(robots === null ? "" : `${all.length} 个机器人 · ${bindings.length} 个 Agent 绑定` + (attention ? ` · ${attention} 需处理` : ""));
     shell.tick();
   }

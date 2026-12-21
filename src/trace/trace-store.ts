@@ -10,7 +10,7 @@
  * Bounded: a trace stops growing at {@link TRACE_STORE_LIMITS} (one final `trace.truncated` step says so), and files
  * older than the retention window are removed when a store is opened.
  */
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, readdirSync, statfsSync, statSync, unlinkSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { bumpCounter } from "../telemetry/process-counters.ts";
@@ -22,6 +22,7 @@ export const TRACE_STORE_LIMITS = Object.freeze({
   retentionMs: 30 * 86_400_000,
   /** Newest files kept per user regardless of age; more than this are removed oldest first. */
   maxFilesPerUser: 500,
+  totalBytes: 1024 ** 3,
   pageMax: 1_000,
 });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -81,12 +82,32 @@ export class PersonalTraceStore {
   readonly #masks: TraceMasks;
   readonly #cursors = new Map<string, Cursor>();
   readonly #limits: { maxSteps: number; maxBytes: number };
+  #nextSweep = Infinity;
+  #nextSpaceCheck = 0;
+  #paused = false;
+
+  #spaceLow(): boolean {
+    const now = Date.now();
+    if (now >= this.#nextSpaceCheck) {
+      this.#nextSpaceCheck = now + 10_000;
+      try {
+        const { blocks, bavail } = statfsSync(this.#root);
+        this.#paused = blocks > 0 && bavail < blocks * 0.05;
+      } catch { this.#paused = false; }
+    }
+    return this.#paused;
+  }
   constructor(root: string, options: { masks?: TraceMasks; maxSteps?: number; maxBytes?: number; readonly?: boolean } = {}) {
     this.#root = root;
     this.#dir = personalTraceDir(root);
     this.#masks = options.masks ?? [];
     this.#limits = { maxSteps: options.maxSteps ?? TRACE_STORE_LIMITS.maxSteps, maxBytes: options.maxBytes ?? TRACE_STORE_LIMITS.maxBytes };
-    if (options.readonly !== true) { try { this.prune(); } catch { /* housekeeping never blocks a start */ } }
+    if (options.readonly !== true) this.#sweep();
+  }
+
+  #sweep(): void {
+    this.#nextSweep = Date.now() + 3_600_000;
+    try { this.prune(); } catch { /* housekeeping never blocks a run */ }
   }
 
   /** The trace file of one task. Throws on ids that are not canonical UUIDs (they become path segments). */
@@ -129,6 +150,8 @@ export class PersonalTraceStore {
    * describes. A failure is never thrown; it is counted (`trace.append_failed`) and logged once a minute per file.
    */
   appendTo(owner: TraceOwner, steps: readonly TraceStepInput[], options: TraceAppendOptions = {}): void {
+    if (Date.now() >= this.#nextSweep) this.#sweep();
+    if (this.#spaceLow()) return;
     let guard: Database | null = null;
     try {
       const path = this.ownerFile(owner);
@@ -194,7 +217,7 @@ export class PersonalTraceStore {
     const dir = this.#layoutDir(kind);
     const files: TraceOwnerFileInfo[] = [];
     let owners: string[];
-    try { owners = ownerId === undefined ? readdirSync(dir).filter(valid) : [ownerId]; } catch { return []; }
+    try { owners = ownerId === undefined ? readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory() && valid(e.name)).map(e => e.name) : [ownerId]; } catch { return []; }
     for (const owner of owners) {
       let names: string[];
       try { names = readdirSync(join(dir, owner)); } catch { continue; }
@@ -214,8 +237,9 @@ export class PersonalTraceStore {
   }
 
   /** Removes files past the retention window and, per owner, everything beyond the newest {@link TRACE_STORE_LIMITS.maxFilesPerUser}. */
-  prune(now = Date.now()): number {
+  prune(now = Date.now(), budget: number = TRACE_STORE_LIMITS.totalBytes): number {
     let removed = 0;
+    const retained: TraceOwnerFileInfo[] = [];
     for (const kind of ["user", "installation"] as const) {
       const perOwner = new Map<string, number>();
       try { chmodSync(this.#layoutDir(kind), 0o700); } catch { /* not created yet */ }
@@ -223,7 +247,24 @@ export class PersonalTraceStore {
         const kept = perOwner.get(file.ownerId) ?? 0;
         if (now - file.updatedAt > TRACE_STORE_LIMITS.retentionMs || kept >= TRACE_STORE_LIMITS.maxFilesPerUser) {
           try { unlinkSync(file.path); this.#cursors.delete(file.path); removed += 1; } catch { /* best effort */ }
-        } else perOwner.set(file.ownerId, kept + 1);
+        } else {
+          perOwner.set(file.ownerId, kept + 1);
+          retained.push(file);
+        }
+      }
+    }
+    let bytes = retained.reduce((sum, file) => sum + file.bytes, 0);
+    if (bytes > budget) {
+      for (const file of retained.sort((a, b) => a.updatedAt - b.updatedAt)) {
+        if (bytes <= budget) break;
+        try {
+          const current = statSync(file.path);
+          if (Math.round(current.mtimeMs) !== file.updatedAt || current.size !== file.bytes) continue;
+          unlinkSync(file.path);
+          this.#cursors.delete(file.path);
+          bytes -= file.bytes;
+          removed++;
+        } catch { /* raced with another store */ }
       }
     }
     return removed;

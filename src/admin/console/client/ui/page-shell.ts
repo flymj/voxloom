@@ -3,13 +3,13 @@ import { relativeTime } from "./time.ts";
 
 /** pageShell({title,subtitle?,primary?,secondary?,refresh?}): standard page head
  *  (spec §3): title + one-line subtitle on the left; on the right at most one
- *  primary and one secondary button and a refresh icon button followed by
+ *  primary action, optional secondary actions and a refresh icon followed by
  *  「更新于 N 分钟前」 (read from refresh.updatedAt, re-rendered every 30s and by
  *  `tick()`). Put `.vl-page` on the feature root so the content fills the
  *  viewport. Returns {el, tick, setSubtitle, dispose}. */
 export interface ShellAction { label: string; onClick: () => void }
 export function pageShell(options: {
-  title: string; subtitle?: string; primary?: ShellAction; secondary?: ShellAction;
+  title: string; subtitle?: string; primary?: ShellAction; secondary?: ShellAction | ShellAction[];
   refresh?: { onClick: () => void; updatedAt?: () => number | null };
 }): { el: HTMLElement; tick(): void; setSubtitle(text: string): void; dispose(): void } {
   const root = el("header", "vl-page-head");
@@ -25,7 +25,10 @@ export function pageShell(options: {
     refresh.setAttribute("aria-label", "刷新"); refresh.title = "刷新";
     actions.append(stamp, refresh);
   }
-  if (options.secondary) actions.append(button(options.secondary.label, options.secondary.onClick, "button"));
+  const secondary = options.secondary;
+  for (const action of Array.isArray(secondary) ? secondary : secondary ? [secondary] : []) {
+    actions.append(button(action.label, action.onClick, "button"));
+  }
   if (options.primary) actions.append(button(options.primary.label, options.primary.onClick, "button primary"));
   root.append(titles, actions);
   function tick() {

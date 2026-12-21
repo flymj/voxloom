@@ -67,14 +67,14 @@ export function createMcpPage(ctx: FeatureContext): FeaturePage {
       loading && servers === null ? el("p", "vl-empty-text", "正在读取 MCP 服务…")
         : loadFailed && servers === null ? errorBar({ message: "MCP 服务列表读取失败，状态未知。", retry: () => { void load("stale"); } })
         : (servers ?? []).length ? el("p", "vl-empty-text", "没有符合条件的服务。")
-        : emptyState({ message: "MCP 是 Agent 调用外部工具的服务。添加后可先读取并确认每个工具的读写级别，再交给 Agent 使用。", action: { label: "添加 MCP 服务", onClick: () => openAdd() } }));
+        : emptyState({ message: "MCP 是 Agent 调用外部工具的服务。添加后可先读取并确认每个工具的读写级别，再交给 Agent 使用。" }));
   }
   function paintRows() {
     const all = servers ?? [], rows = rowsOf();
     paintEmpty(); table.setRows(rows);
     if (selectedId !== null) table.select(selectedId);
     const attention = all.filter(needsAttention).length;
-    table.setCounts(`${rows.length} 个` + (attention ? ` · ${attention} 需处理` : ""));
+    table.setCounts(rows.length === all.length ? "" : `筛选结果 ${rows.length} 个`);
     shell.setSubtitle(servers === null ? "" : `${all.length} 个服务 · ${all.filter(s => s.status.state === "connected").length} 可用 · ${attention} 需处理`);
     shell.tick();
   }
