@@ -20,7 +20,7 @@ const CHIP_TONE: Readonly<Record<WorkbenchActivityCall["state"], string>> = {
 };
 
 export function StateChip({ state }: { state: WorkbenchActivityCall["state"] }) {
-  return <em data-call-state={state} className={cn("shrink-0 rounded-full px-1.5 text-[10px] font-semibold not-italic leading-4", CHIP_TONE[state])}>{t(CALL_STATE_KEYS[state])}</em>;
+  return <em data-call-state={state} className={cn("shrink-0 rounded-full px-1.5 text-[12px] font-semibold not-italic leading-4", CHIP_TONE[state])}>{t(CALL_STATE_KEYS[state])}</em>;
 }
 
 export function peerName(call: Pick<WorkbenchActivityCall, "targetName" | "targetOwnerName">): string {
@@ -41,8 +41,8 @@ export function ActivityCall({ call, onCancel, cancelling = false }: { call: Wor
             <span className="flex min-w-0 items-center gap-1.5">
               <span dir="auto" className="min-w-0 truncate text-[13px] font-medium text-ink">{name}</span>
               <StateChip state={call.state} />
-              {call.own && <em data-call-own="" className="shrink-0 rounded-full bg-accent/15 px-1.5 text-[10px] font-semibold not-italic leading-4 text-accent-text">{t("wb.activity.own")}</em>}
-              {call.detached && <em data-call-background="" className="shrink-0 rounded-full bg-ink/[0.08] px-1.5 text-[10px] font-semibold not-italic leading-4 text-ink-secondary">{t("wb.activity.background")}</em>}
+              {call.own && <em data-call-own="" className="shrink-0 rounded-full bg-accent/15 px-1.5 text-[12px] font-semibold not-italic leading-4 text-accent-text">{t("wb.activity.own")}</em>}
+              {call.detached && <em data-call-background="" className="shrink-0 rounded-full bg-ink/[0.08] px-1.5 text-[12px] font-semibold not-italic leading-4 text-ink-secondary">{t("wb.activity.background")}</em>}
               {callIsWorking(call) && <span className="shrink-0 text-ink-secondary" data-call-working=""><WorkingDots size={3} /></span>}
             </span>
             {!open && call.brief && <span dir="auto" className="truncate text-[12px] leading-4 text-ink-secondary">{call.brief}</span>}

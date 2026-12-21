@@ -42,12 +42,12 @@ export function RailRow({ avatar, title, pill, specialty, card, snippet, time, a
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex min-w-0 items-baseline gap-1.5">
           <span dir="auto" className={cn("min-w-0 truncate text-[13px]", active ? "font-semibold text-ink" : "font-medium text-ink")}>{title}</span>
-          {specialty && <span data-row-specialty="" className="min-w-0 max-w-[45%] shrink truncate text-[11px] leading-4 text-ink-tertiary">{specialty}</span>}
-          {pill && <em className={cn("shrink-0 rounded-full px-1.5 text-[10px] font-semibold not-italic leading-4", PILL_TONE[pill.tone ?? "quiet"])}>{pill.text}</em>}
+          {specialty && <span data-row-specialty="" className="min-w-0 max-w-[45%] shrink truncate text-[12px] leading-4 text-ink-tertiary">{specialty}</span>}
+          {pill && <em className={cn("shrink-0 rounded-full px-1.5 text-[12px] font-semibold not-italic leading-4", PILL_TONE[pill.tone ?? "quiet"])}>{pill.text}</em>}
         </span>
-        {snippet !== undefined && snippet !== "" && <span dir="auto" className="truncate text-[12px] leading-4 text-ink-secondary">{snippet}</span>}
+        {snippet !== undefined && snippet !== "" && <span dir="auto" className="truncate text-[12px] leading-[18px] text-ink-secondary">{snippet}</span>}
       </span>
-      {time ? <time className="shrink-0 self-start pt-0.5 text-[11px] tabular-nums text-ink-tertiary">{time}</time> : null}
+      {time ? <time className="shrink-0 self-start pt-0.5 text-[12px] tabular-nums text-ink-tertiary">{time}</time> : null}
     </>
   );
   if (disabled) {
@@ -68,6 +68,7 @@ export function RailRow({ avatar, title, pill, specialty, card, snippet, time, a
     <button
       type="button"
       data-agent={agentId}
+      title={title}
       data-team={teamId}
       aria-current={active ? "true" : undefined}
       onClick={onSelect}

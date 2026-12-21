@@ -47,7 +47,7 @@ export function Rail() {
       className="flex w-72 shrink-0 flex-col border-r border-edge bg-panel max-[720px]:hidden max-[720px]:data-[drawer-open=true]:fixed max-[720px]:data-[drawer-open=true]:inset-y-0 max-[720px]:data-[drawer-open=true]:left-0 max-[720px]:data-[drawer-open=true]:z-40 max-[720px]:data-[drawer-open=true]:flex max-[720px]:data-[drawer-open=true]:w-[min(20rem,85vw)] max-[720px]:data-[drawer-open=true]:shadow-xl"
     >
       <div className="px-3 pb-1 pt-3">
-        <p className="text-[10px] font-semibold tracking-[0.12em] text-ink-tertiary">VOXLOOM</p>
+        <p className="text-[12px] font-semibold tracking-[0.12em] text-ink-tertiary">VOXLOOM</p>
         <strong className="block truncate text-[15px] font-semibold">
           {operator ? t("wb.who.spaceOperator") : t("wb.who.spacePersonal")}
         </strong>

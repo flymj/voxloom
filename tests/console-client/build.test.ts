@@ -15,7 +15,7 @@ const html = `<!doctype html>
 const entry = `import { message } from "./message.ts";
 const root = document.getElementById("console-root");
 if (root) { root.textContent = message; root.setAttribute("aria-busy", "false"); }`;
-const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }", ".vl-fill { flex: 1; }", ".vc-page { gap: 0; }", ".vt-list { gap: 0; }", ".va-page { gap: 0; }", ".vk-page { gap: 0; }", ".vr-page { gap: 0; }"];
+const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }", ".vl-fill { flex: 1; }", ".vc-page { gap: 0; }", ".vt-list { gap: 0; }", ".va-page { gap: 0; }", ".vk-page { gap: 0; }", ".vr-page { gap: 0; }", ".compact-path { display: none; }"];
 
 async function bundler() {
   // Keep a missing implementation a contract assertion during the first RED run.
@@ -36,7 +36,7 @@ async function fixture() {
   await put(client, "entry.ts", entry);
   await put(client, "message.ts", 'export const message = "控制台模块已就绪";');
   await put(client, "index.html", html);
-  for (const [index, name] of ["tokens", "layout", "components", "ui", "channels", "tasks", "account", "knowledge", "resources"].entries()) {
+  for (const [index, name] of ["tokens", "layout", "components", "ui", "channels", "tasks", "account", "knowledge", "resources", "responsive"].entries()) {
     await put(client, `styles/${name}.css`, styles[index]!);
   }
   return { root, client };
@@ -441,7 +441,7 @@ export const message = state.Bun() === label && state.require === state.Buffer ?
     expect(bundle.html).toMatch(/<script src="\/assets\/console\.js" defer><\/script>/);
     expect(bundle.html).toContain('aria-busy="true"');
     expect(bundle.html).not.toMatch(/<form|<button|<nav/i);
-    for (const color of ["#f3f6f8", "#fff", "#223140", "#657788", "#d9e2e8", "#166f75"]) {
+    for (const color of ["#f3f6f8", "#fff", "#223140", "#536779", "#d9e2e8", "#166f75"]) {
       expect(bundle.css).toContain(color);
     }
   });

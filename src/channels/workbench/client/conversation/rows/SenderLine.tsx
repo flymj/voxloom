@@ -9,8 +9,8 @@ export function SenderLine({ actorId, name, isAgent = false, at = 0 }: { actorId
     <div data-sender="" className="mb-1 flex items-center gap-2 px-0.5">
       <ConversationAvatar kind="agent" id={actorId} name={name} size={24} />
       <span className="min-w-0 truncate text-[13px] font-medium text-ink-secondary">{name}</span>
-      {isAgent && <span data-ai-badge="" className="rounded bg-accent/15 px-1 text-[10px] font-semibold leading-4 text-accent-text">{t("wb.conv.ai")}</span>}
-      {at > 0 && <time className="text-[11px] text-ink-tertiary">{clockText(at)}</time>}
+      {isAgent && <span data-ai-badge="" className="shrink-0 rounded bg-accent/15 px-1 text-[12px] font-semibold leading-4 text-accent-text">{t("wb.conv.ai")}</span>}
+      {at > 0 && <time className="shrink-0 tabular-nums leading-[18px] text-[12px] text-ink-tertiary">{clockText(at)}</time>}
     </div>
   );
 }

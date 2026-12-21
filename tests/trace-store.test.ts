@@ -17,6 +17,18 @@ const root = () => { const dir = realpathSync(mkdtempSync(join(tmpdir(), "trace-
 const step = (kind: string, extra: Partial<TraceStepInput> = {}): TraceStepInput => ({ at: 1_700_000_000_000, origin: "host", kind, level: "info", title: kind, ...extra });
 
 describe("PersonalTraceStore", () => {
+  test("one byte budget covers both trace layouts, oldest first", () => {
+    const store = new PersonalTraceStore(root());
+    store.append(A, T1, [step("old")]);
+    const old = store.file(A, T1);
+    utimesSync(old, new Date(), new Date(Date.now() - 60000));
+    const owner = { ownerKind: "installation", ownerId: "group", fileId: "run" } as const;
+    store.appendTo(owner, [step("recent")]);
+    const recent = store.ownerFile(owner);
+    expect(store.prune(Date.now(), statSync(recent).size)).toBe(1);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(recent)).toBe(true);
+  });
   test("appends ordered JSON lines into an owner-only file and pages them back", () => {
     const dir = root(), store = new PersonalTraceStore(dir);
     expect(existsSync(join(dir, "traces"))).toBe(false); // nothing is created until a step is recorded

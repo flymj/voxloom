@@ -209,7 +209,7 @@ describe("machine table and login workflows", () => {
   });
   test("an empty list shows a sentence and 添加机器 instead of a bare table head", async () => {
     const h = await setup(); h.state.targets = []; await h.page.refresh();
-    expect(h.page.node.textContent).toContain("还没有机器"); expect(h.page.node.querySelector(".vl-empty").querySelector(".primary").textContent).toBe("添加机器");
+    expect(h.page.node.textContent).toContain("还没有机器"); expect(h.page.node.querySelector(".vl-page-actions").querySelector(".primary").textContent).toBe("添加机器");
     h.dispose();
   });
   test("HTTP without randomUUID can open and save a new machine", async () => {

@@ -57,6 +57,8 @@ executor_environment = {key: value for key, value in environment.items()
 executor_environment.update(HOME=str(Path.home()), VOXLOOM_EXECUTOR_MODE='local', VOXLOOM_CODING_EXECUTOR='runtime')
 logs = Path.home() / 'Library/Logs/voxloom'
 label = 'com.voxloom.local-executor'
+executor_environment.update(VOXLOOM_LAUNCHD_STDOUT=str(logs / 'local-executor.out.log'),
+                            VOXLOOM_LAUNCHD_STDERR=str(logs / 'local-executor.err.log'))
 executor_path = agent_dir / (label + '.plist')
 executor = dict(Label=label, ProgramArguments=[str(binary), 'agent-executor', '--data-dir', str(executor_root),
                  '--link', str(link_dir / 'executor.sock'), '--secret-file', str(secret_path)],

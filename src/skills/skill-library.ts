@@ -11,6 +11,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeSync,
 } from "node:fs";
@@ -293,17 +294,23 @@ export class SkillLibrary {
     }
   }
 
-  audit(): SkillLibraryAuditEntry[] {
-    const path = join(this.#root, "audit.jsonl");
-    let text: string;
-    try {
-      if (lstatSync(path).isSymbolicLink()) throw new Error("Skill library audit log must not be a symbolic link");
-      text = readFileSync(path, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
+  audit(limit = Infinity): SkillLibraryAuditEntry[] {
+    let names: string[];
+    try { names = readdirSync(this.#root).filter(name => /^audit-\d+-[a-f0-9-]+\.jsonl$/.test(name)).sort().reverse(); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    const entries: SkillLibraryAuditEntry[] = [];
+    for (const name of ["audit.jsonl", ...names]) {
+      const path = join(this.#root, name);
+      try {
+        if (!lstatSync(path).isFile()) throw new Error("Skill library audit log must be a regular file");
+        const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+        for (let i = lines.length - 1; i >= 0 && entries.length < limit; i--) {
+          if (lines[i]) entries.push(JSON.parse(lines[i]!));
+        }
+        if (entries.length >= limit) break;
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
-    return text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as SkillLibraryAuditEntry);
+    return entries.reverse();
   }
 
   #actor(actor: string): string {
@@ -345,7 +352,12 @@ export class SkillLibrary {
   #audit(entry: Omit<SkillLibraryAuditEntry, "at">): void {
     mkdirSync(this.#root, { recursive: true, mode: 0o700 });
     const record: SkillLibraryAuditEntry = { at: new Date().toISOString(), ...entry };
-    const fd = openSync(join(this.#root, "audit.jsonl"), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    const path = join(this.#root, "audit.jsonl");
+    const existing = lstatSync(path, { throwIfNoEntry: false });
+    if (existing?.isFile() && existing.size >= 16 * 1024 ** 2) {
+      renameSync(path, join(this.#root, `audit-${Date.now()}-${randomUUID()}.jsonl`));
+    }
+    const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
     try {
       if (!fstatSync(fd).isFile()) throw new Error("Skill library audit log is not a regular file");
       fchmodSync(fd, 0o600);

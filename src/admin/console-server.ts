@@ -1,5 +1,7 @@
 import { SUPERVISED_HEARTBEAT_INTERVAL_MS } from "../executor/link-channel.ts";
 import { startEventLoopMonitor } from "../observability/event-loop-monitor.ts";
+import { startActivity } from "../observability/log-activity.ts";
+import { groupActivity } from "./group-log-activity.ts";
 import { WorkbenchLoopTransport } from '../loops/workbench-transport.ts';
 import { startWorkbenchLoopConsumer } from '../loops/workbench-gateway.ts';
 import { WorkbenchGroupSharing } from '../channels/workbench/group-sharing.ts';
@@ -1000,6 +1002,7 @@ export async function startAdminConsole(options: {
   let endpointPublished = false;
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let pumpTimer: ReturnType<typeof setInterval> | null = null;
+  let stopActivity: (() => Promise<void>) | undefined;
   let pumpPending: Promise<void> | null = null;
   let workerReconcile: Promise<void> | null = null;
   const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
@@ -3025,6 +3028,7 @@ export async function startAdminConsole(options: {
       });
       memoryUpkeep.start();
     }
+    if (!accountContext.worker) stopActivity = startActivity(options.paths.root, () => groupActivity(options.paths, registry));
     return {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
@@ -3041,6 +3045,7 @@ export async function startAdminConsole(options: {
         accountContext.agentApi?.close();
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
         if (pumpTimer !== null) clearInterval(pumpTimer);
+        await stopActivity?.();
         // Before anything the Dream uses (the personal service, the Runtime, the registry) goes away.
         await memoryUpkeep?.stop();
         // Let an in-flight push settle before the registry closes, so a delivery is

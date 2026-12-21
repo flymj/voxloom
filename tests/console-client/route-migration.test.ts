@@ -277,9 +277,9 @@ describe("navigation convergence", () => {
     }
   });
 
-  test("operator: five primary destinations; complete secondary coverage including the moved pages", async () => {
+  test("operator: six primary destinations; complete secondary coverage including the moved pages", async () => {
     const h = await operatorHarness(path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : undefined);
-    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["用户与授权", "供给", "群接入", "运行与健康", "平台设置"]);
+    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["用户与授权", "供给", "群接入", "运行与健康", "平台设置", "日志监控"]);
     expect(h.root.querySelectorAll("button").some(node => node.textContent === "我的账号")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     const found: string[] = [];
@@ -298,8 +298,13 @@ describe("navigation convergence", () => {
       }
     }
     h.button("平台设置").click(); await tick(); expect(h.location.hash).toBe("#config"); expect(mounted(h)).toEqual(["settings"]); found.push("settings");
-    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台设置视图")).toBe(false);
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(21);
+    const config = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "平台设置视图")!;
+    expect(config.querySelectorAll("button").map(node => node.textContent)).toEqual(["模型与供应商", "运行设置", "网页访问"]);
+    h.button("日志监控").click(); await tick();
+    expect(h.location.hash).toBe("#logs"); expect(mounted(h)).toEqual(["healthLogs"]); found.push("healthLogs");
+    h.button("平台设置").click(); await tick();
+    expect(h.location.hash).toBe("#config");
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(22);
   });
 
   test.each(["#unknown?token=private-fixture", "#resources/unknown", "#tasks/OVERVIEW", "#agents/%2f/edit", "#agents/%5c/edit", "#agents/%00/edit", "#agents/%2e%2e/edit", "#agents/%zz/edit", "#agents?selected=ok&token=private-fixture", "#runs?token=private-fixture", "#account/extra"])("invalid %s never falls back or reflects URL input", async hash => {
@@ -388,6 +393,12 @@ describe("navigation convergence", () => {
 import snapshot from "./fixtures/route-tables.snapshot.json" with { type: "json" };
 
 const op = (hash: string) => canonicalHash(hash, "operator");
+test("log monitoring has a single operator-only destination", () => {
+  for (const hash of ["#health/logs", "#config/logs", "#logs"]) {
+    expect(op(hash)).toBe("#logs");
+    expect(parseRoute(hash, "participant").page).toBe("not-found");
+  }
+});
 /** [old or new spelling, canonical destination]. Every row of spec §4.6 plus the new roots themselves. */
 export const operatorMatrix: ReadonlyArray<readonly [string, string]> = [
   ["", "#health"], ["#", "#health"],

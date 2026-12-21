@@ -63,7 +63,7 @@ export function LoginScreen() {
         aria-busy={busy}
         className="flex w-full max-w-[420px] flex-col gap-3.5 rounded-2xl border border-hairline/50 bg-menu p-6 shadow-xl"
       >
-        <p className="text-[11px] font-semibold tracking-[0.12em] text-ink-tertiary">{t("wb.auth.eyebrow")}</p>
+        <p className="text-[12px] font-semibold tracking-[0.12em] text-ink-tertiary">{t("wb.auth.eyebrow")}</p>
         <h1 id="login-title" className="text-[20px] font-semibold">{t(TITLE[screen])}</h1>
         <p role="status" className={cn("text-[13px] leading-snug", error ? "text-danger" : "text-ink-secondary")}>
           {error || t(operator ? "wb.auth.hint.operator" : "wb.auth.hint.account")}

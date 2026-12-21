@@ -3,7 +3,7 @@
   --canvas: #f3f6f8;
   --surface: #fff;
   --ink: #223140;
-  --muted: #657788;
+  --muted: #536779;
   --line: #d9e2e8;
   --accent: #166f75;
   --tint: #eaf3f3;
@@ -29,9 +29,22 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 [hidden] { display: none !important; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .muted, .hint { color: var(--muted); }
-.mono { font: 10px var(--mono); }
-pre.mono { font-size: 11px; line-height: 1.7; }
+.mono { font: var(--text-caption) var(--mono); }
+pre.mono { font-size: var(--text-label); line-height: 1.7; }
 .warning { color: var(--warning); }
+.log-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 860px) { .log-grid { grid-template-columns: minmax(0, 1fr); } }
+.page.log-monitor .log-grid > .panel.panel { margin: 0; min-width: 0; padding: 18px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.log-grid .panel-title { padding: 0 0 12px; }
+.log-grid .panel-title h2 { font-size: 15px; }
+.log-grid .panel-title > span, .log-grid .hint { font-size: 12px; }
+.log-grid .panel-title, .log-reading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.log-reading { padding: 9px 0; border-bottom: 1px solid var(--line); }
+.log-total { display: block; margin: 18px 0 8px; font-size: 24px; }
+.log-grid progress { display: block; width: 100%; height: 12px; accent-color: var(--accent); }
+.log-grid progress.warning { accent-color: var(--warning); }
+.log-grid progress.error { accent-color: var(--danger); }
+.log-monitor .page-head button { min-height: 36px; min-width: 64px; }
 .error { color: var(--danger); }
 .status-on { color: var(--success); }
 h1, h2, h3, p { overflow-wrap: anywhere; }

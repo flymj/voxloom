@@ -3,7 +3,7 @@
 .vc-errors:empty, .vc-chips:empty { display: none; }
 .vc-chip { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); font-size: 12px; }
 .vc-name { display: grid; gap: 2px; min-width: 0; }
-.vc-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.vc-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-caption); }
 .vc-name .muted, .vc-muted { color: var(--muted); }
 .vc-badges { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .vc-placeholder { padding: 24px 16px; }
