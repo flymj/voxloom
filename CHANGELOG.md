@@ -14,8 +14,8 @@ when `--notes` is omitted.
   Chinese stays the default; the sender's profile language replaces the default, and an explicit request in the message wins.
 - A2A callers no longer receive the generic "先理一下这个问题…" line, which was kept in the task history.
 - SDK 1.5.5: the progress prose filter is part of `@voxloom/agent-client` (`acceptMonologueLine` and related).
-- Update the FlyClaw Runtime release pin to `9a55884c`.
-- Update the Aerie deploy pin to `a84bb9d7`.
+- Update the FlyClaw Runtime release pin to `6eb8b17f`.
+- Update the Aerie deploy pin to `519853e3`.
 - Personal mode: the supervised executor link no longer closes after 30 s without a pong (`link_heartbeat_lost`), so a stalled but alive
   peer (CPU starvation, machine sleep) no longer ends runs as `executor_disconnected`. A dead peer still closes the socket or exits;
   external/dedicated executors and `serve` keep the heartbeat close. The supervised link also pings once a minute instead of every 2 s (executor) and 5 s (engine).
