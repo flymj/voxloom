@@ -940,10 +940,16 @@ const OPS_DISPATCH_METHODS = new Set([
   "runtime.coding.lookup_submission",
 ]);
 
+/** Final-delivery policies the host can ask for, most preferred first. Each is valid only with its own capability. */
+const FINAL_DELIVERY_POLICIES = [
+  { policy: "verbatim_v1", capability: "runtime.verbatim-final-delivery.v1" },
+  { policy: "irrevocable_v1", capability: "runtime.irrevocable-final-delivery.v1" },
+] as const;
+
 export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   pluginCommandsSupported = false;
-  #irrevocableFinalDeliverySupported = false;
+  #finalDelivery: typeof FINAL_DELIVERY_POLICIES[number] | undefined;
   #conversationFollowupsSupported = false;
   #followupReceiptRecoverySupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
@@ -1166,7 +1172,8 @@ export class RuntimeHost implements CodingRuntimePort {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
         host.pluginCommandsSupported=options.hostProcessPath!==undefined && Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.host-process-path.v1");
-        host.#irrevocableFinalDeliverySupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.irrevocable-final-delivery.v1");
+        const protocols: unknown[] = Array.isArray(advertised.runtime_protocol_capabilities) ? advertised.runtime_protocol_capabilities : [];
+        host.#finalDelivery = FINAL_DELIVERY_POLICIES.find(candidate => protocols.includes(candidate.capability));
         host.#conversationFollowupsSupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes(CONVERSATION_FOLLOWUPS_CAPABILITY);
         host.#followupReceiptRecoverySupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.conversation-followup-receipts.v1");
         const scope = advertised.repository_scope_capability;
@@ -1762,7 +1769,8 @@ export class RuntimeHost implements CodingRuntimePort {
         catch { /* Runtime already persisted the receipt. Host reconciliation retries without interrupting execution. */ }
       }
       const deliveryData = optionalRecord(envelope.data);
-      if (deliveryData.delivery_policy === "irrevocable_v1" && deliveryData.delivery_status === "interrupted") finalDeliveryInterrupted = true;
+      // Any policy: a Run keeps the one it was submitted with, which an upgraded host may no longer choose for new Runs.
+      if (deliveryData.delivery_status === "interrupted" && FINAL_DELIVERY_POLICIES.some(candidate => candidate.policy === deliveryData.delivery_policy)) finalDeliveryInterrupted = true;
       if (envelope.type === "run.partial") partialSnapshot = extractPartialEnvelope(deliveryData);
       if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
       if (this.capabilities.personalAuthorityResume === true && envelope.type === "run.suspended" && optionalRecord(envelope.data).status === "waiting_personal_authority") {
@@ -3089,7 +3097,7 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     const submitParams: Record<string, unknown> = {
       ...(streaming && this.#conversationFollowupsSupported ? { conversation_followups: true } : {}),
-      ...(streaming && this.#irrevocableFinalDeliverySupported ? { final_delivery_policy: "irrevocable_v1" } : {}),
+      ...(streaming && this.#finalDelivery ? { final_delivery_policy: this.#finalDelivery.policy } : {}),
       skill_scope: skillScope,
       mcp_scope: knowledge.mcp_scope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
@@ -3112,7 +3120,7 @@ export class RuntimeHost implements CodingRuntimePort {
       instructions: instructionTexts,
       negotiated_protocol_capabilities: [
         ...(streaming && this.#conversationFollowupsSupported ? [CONVERSATION_FOLLOWUPS_CAPABILITY] : []),
-        ...(streaming && this.#irrevocableFinalDeliverySupported ? ["runtime.irrevocable-final-delivery.v1"] : []),
+        ...(streaming && this.#finalDelivery ? [this.#finalDelivery.capability] : []),
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
         "runtime.mcp-scope.v1",

@@ -149,11 +149,11 @@ test("a resume the host port refuses leaves the call parked with nothing execute
   } finally { await second.close(); }
 }, 60_000);
 
-// The executor submits every run with a live output stream, which makes the Runtime use irrevocable final delivery. The park must survive that
+// The executor submits every run with a live output stream, which makes the Runtime use verbatim final delivery. The park must survive that
 // (Runtime 8f2b4972 decorates the suspension payload in place, so the private wait proof is kept), and the final delivery is still honoured.
 const streamed = (out: unknown[]) => ({ onOutput: async (event: unknown) => { out.push(event); } });
 
-test("a run submitted with a live output stream (irrevocable final delivery, as the executor does) parks, resumes in a fresh host and delivers once", async () => {
+test("a run submitted with a live output stream (final delivery, as the executor does) parks, resumes in a fresh host and delivers once", async () => {
   const root = newRoot();
   const first = await boot(root, [WAIT("approval-1")]);
   const out1: unknown[] = [];
@@ -162,8 +162,9 @@ test("a run submitted with a live output stream (irrevocable final delivery, as 
   expect(typeof parked.personalAuthority!.callId).toBe("string");
   expect(first.p.executes()).toBe(0);
   await first.close();
-  const second = await boot(root, []);
-  const out2: Array<{ type?: string; data?: Record<string, unknown>; text?: string }> = [];
+  const requests: llmGateway.ModelRequest[] = [];
+  const second = await boot(root, [], requests);
+  const out2: Array<{ kind?: string; delta?: string }> = [];
   try {
     const done = await second.host.run(settle(parked, "resume", "res-s", "pa-5"), streamed(out2));
     expect(done.runtimeRunId).toBe(parked.runtimeRunId);
@@ -172,6 +173,10 @@ test("a run submitted with a live output stream (irrevocable final delivery, as 
     expect(done.errorText).toBe("");
     expect(second.p.executes()).toBe(1);
     expect(JSON.stringify(out2)).toContain("Done.");
+    // The answer is published once, unchanged, without a delivery model call.
+    expect(out2.filter(event => event.kind === "delta").map(event => event.delta)).toEqual(["Done."]);
+    expect(out2.filter(event => event.kind === "accepted")).toHaveLength(1);
+    expect(requests.filter(request => request.purpose === "final_delivery")).toEqual([]);
     // A retried dispatch with the same resume id replays: nothing executes twice.
     await second.host.run(settle(parked, "resume", "res-s", "pa-5"), streamed([])).catch(() => undefined);
     expect(second.p.executes()).toBe(1);
