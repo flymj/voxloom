@@ -57,7 +57,7 @@ const releases: Array<() => void> = [];
 afterEach(async () => { for (const release of releases.splice(0)) release(); const errors: unknown[] = []; for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch (error) { errors.push(error); } } if (errors.length) throw new AggregateError(errors, "fixture cleanup failed"); });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 
-type Step = "search" | "ask" | "fail" | "hold" | "self" | "break" | "memory_note" | "memory_search";
+type Step = "search" | "ask" | "fail" | "hold" | "self" | "break" | "live" | "memory_note" | "memory_search";
 /** Stops a streamed model response until the test calls `upstream.go()`. */
 const HOLD = Symbol("hold");
 /** Scripted task text by tool-result count; terminal text is replayed as chunks during checked final delivery. */
@@ -143,7 +143,7 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
         : step === "memory_note" ? { text: "团队的发布评审人是 Chen", idempotency_key: "e2e-note-1" } : step === "memory_search" ? { query: "发布评审人 Chen" } : { prompt: "Which project?" };
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const streamed = marker === undefined ? undefined : streams[marker]?.[index];
-      if (streamed !== undefined && body.stream !== false && (name !== undefined || step === "break")) {
+      if (streamed !== undefined && body.stream !== false && (name !== undefined || step === "break" || step === "live")) {
         const sse = (c: unknown) => new TextEncoder().encode(`data: ${JSON.stringify(c)}\n\n`);
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
@@ -173,7 +173,7 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
   return { url: `http://127.0.0.1:${server.port}`, log, go };
 }
 
-async function harness(scripts: Record<string, Step[]>, options: { memory?: boolean; workbench?: boolean; stream?: Streams; loop?: { url: string; commands?: string[] }; plugin?: { id: "a1" | "gitlab"; binary: string; token: string; baseUrl?: string } } = {}) {
+async function harness(scripts: Record<string, Step[]>, options: { memory?: boolean; workbench?: boolean; stream?: Streams; loop?: { url: string; commands?: string[] }; plugin?: { id: "a1" | "gitlab"; binary: string; token: string; baseUrl?: string }; irrevocableOnly?: boolean } = {}) {
   const dispatch = makeDispatchFixture({ provider: "workbench" });
   const root = tmp("wb-e2e-");
   const paths = resolvePaths(root);
@@ -238,7 +238,7 @@ async function harness(scripts: Record<string, Step[]>, options: { memory?: bool
   cleanups.push(() => server!.stop());
   await (async () => {
     const stderr = { text: "" };
-    const proc = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
+    const proc = Bun.spawn([process.execPath, ...(options.irrevocableOnly ? ["--preload", join(REPO, "tests/helpers/irrevocable-only-preload.ts")] : []), join(REPO, "src/main.ts"), "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
       { cwd: REPO, env: { PATH: process.env.PATH ?? "", HOME: executorRoot, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1" }, stdout: "pipe", stderr: "pipe" });
     cleanups.push(() => { proc.kill("SIGKILL"); });
     void (async () => { for await (const c of proc.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
@@ -677,9 +677,9 @@ describe("streamed answers in the workbench conversation (real executor child, r
   };
   const visible = (events: Array<{ content: string }>) => events.map((e) => e.content).filter((c) => c.trim() !== "");
 
-  test("the answer arrives token by token in order, is stored once, and nothing of it reaches the transcript, memory or peers", async () => {
+  test("irrevocable_v1 Runtime: the answer arrives token by token in order, is stored once, and nothing of it reaches the transcript, memory or peers", async () => {
     // Turn 1 produces private provisional words and asks a question; turn 2 streams the checked final answer.
-    const h = await harness({ "M-STREAM": ["ask"] }, { workbench: true, stream: { "M-STREAM": { 0: ["Let me ", "check first."], 1: ["Hel", "lo, ", "stream", "ed ", "world"] } } });
+    const h = await harness({ "M-STREAM": ["ask"] }, { workbench: true, irrevocableOnly: true, stream: { "M-STREAM": { 0: ["Let me ", "check first."], 1: ["Hel", "lo, ", "stream", "ed ", "world"] } } });
     const s = await session(h);
     await s.say("M-STREAM please");
     await s.until(async () => (await s.read()).messages.some((m) => String(m.text).includes("Which project?")), "the question");
@@ -730,8 +730,8 @@ describe("streamed answers in the workbench conversation (real executor child, r
     expect(h.dispatch.runtime.calls).toHaveLength(0);
   }, 240_000);
 
-  test("a reload while the answer streams shows the text so far, and the stream goes on to the one stored answer", async () => {
-    const h = await harness({ "M-RELOAD": [] }, { workbench: true, stream: { "M-RELOAD": { 0: ["First half ", HOLD, "second half"] } } });
+  test("irrevocable_v1 Runtime: a reload while the answer streams shows the text so far, and the stream goes on to the one stored answer", async () => {
+    const h = await harness({ "M-RELOAD": [] }, { workbench: true, irrevocableOnly: true, stream: { "M-RELOAD": { 0: ["First half ", HOLD, "second half"] } } });
     const s = await session(h);
     await s.say("M-RELOAD please");
     await s.until(() => visible(s.deltas()).some((c) => c.includes("First half")), "the first part of the answer");
@@ -759,8 +759,8 @@ describe("streamed answers in the workbench conversation (real executor child, r
     expect(done.messages.filter((m) => String(m.text).includes("First half"))).toHaveLength(1);
   }, 240_000);
 
-  test("取消 while the answer streams stops it: the cancelled text replaces the live answer and no text arrives afterwards", async () => {
-    const h = await harness({ "M-CANCEL": [] }, { workbench: true, stream: { "M-CANCEL": { 0: ["Working on ", HOLD, "never shown"] } } });
+  test("irrevocable_v1 Runtime: 取消 while the answer streams stops it: the cancelled text replaces the live answer and no text arrives afterwards", async () => {
+    const h = await harness({ "M-CANCEL": [] }, { workbench: true, irrevocableOnly: true, stream: { "M-CANCEL": { 0: ["Working on ", HOLD, "never shown"] } } });
     const s = await session(h);
     await s.say("M-CANCEL long job");
     await s.until(() => visible(s.deltas()).some((c) => c.includes("Working on")), "the first part of the answer");
@@ -781,6 +781,100 @@ describe("streamed answers in the workbench conversation (real executor child, r
     expect(record.terminalVersion).not.toBeNull();
     expect(h.ledger.pendingStreamIds()).toEqual([]);
     expect(after.messages.filter((m) => String(m.text).includes("取消") && m.direction === "assistant")).toHaveLength(1);
+  }, 240_000);
+
+  // With `verbatim_v1` the Runtime publishes the checked answer itself, at once. "live" streams the model's own draft, so
+  // HOLD stops the run before completion.
+  test("verbatim_v1: the answer appears complete only once checked, is stored once, and nothing of it reaches the transcript, memory or peers", async () => {
+    const answer = "Hello, streamed world";
+    const h = await harness({ "M-VERB": ["ask", "live"] }, { workbench: true, stream: { "M-VERB": { 0: ["Let me ", "check first."], 1: ["Hel", "lo, ", HOLD, "stream", "ed ", "world"] } } });
+    const s = await session(h);
+    await s.say("M-VERB please");
+    await s.until(async () => (await s.read()).messages.some((m) => String(m.text).includes("Which project?")), "the question");
+    const beforeAnswer = s.deltas().length;
+    const requests = h.upstream.log.requests.length;
+    await s.say("Project Atlas");
+    await s.until(() => h.upstream.log.requests.length > requests, "the model writing its draft");
+    await h.quiet(10);
+    expect(visible(s.deltas()).some((c) => c.includes("Let me") || c.includes("Hel"))).toBe(false);
+    expect((await s.read()).stream).toBeNull();
+    expect(await s.answers("Hel")).toHaveLength(0);
+
+    h.upstream.go();
+    await s.until(async () => (await s.answers(answer)).length > 0, "the stored answer");
+    await h.quiet(10);
+    // whatever was shown live was the whole answer, never a part of it
+    expect(visible(s.deltas().slice(beforeAnswer)).filter((c) => c !== answer)).toEqual([]);
+    expect(h.upstream.log.deliveries).toEqual([]);
+    expect((await s.answers(answer)).map((m) => m.text)).toEqual([answer]);
+    expect(s.w.events.filter((e) => e.type === "finalized" && JSON.stringify(e).includes(answer))).toHaveLength(1);
+    const after = await s.read();
+    expect(after.stream).toBeNull();
+    expect(after.task).toBeNull();
+    expect(h.ledger.pendingStreamIds()).toEqual([]);
+    expect((await h.service.task(U1, h.taskIds()[0]!)).status).toBe("completed");
+    const installation = h.registry.findInstallation("workbench", s.w.connectionId, s.w.conversationId)!;
+    const transcript = h.dispatch.workspaceManager.open(installation).listConversationMessages();
+    expect(transcript.some((m) => m.direction !== "inbound" && (m.text.includes("Let me") || m.text.includes("world")))).toBe(false);
+    expect(h.dispatch.runtime.calls).toHaveLength(0);
+  }, 240_000);
+
+  test("verbatim_v1: a reload before completion shows the running task and none of the draft, and the answer is stored once", async () => {
+    const h = await harness({ "M-VRELOAD": ["live"] }, { workbench: true, stream: { "M-VRELOAD": { 0: ["First half ", HOLD, "second half"] } } });
+    const s = await session(h);
+    await s.say("M-VRELOAD please");
+    await s.until(() => h.upstream.log.requests.length > 0, "the model writing its draft");
+    await h.quiet(10);
+    const reloaded = await s.read();
+    expect(reloaded.task).toMatchObject({ state: "running" });
+    expect(reloaded.stream).toBeNull();
+    expect(reloaded.messages.some((m) => m.direction === "assistant" && String(m.text).includes("First half"))).toBe(false);
+    const events = await s.api(`/conversations/${s.cid}/events`);
+    const reader = events.body!.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    await reader.cancel();
+    expect(first).toContain('"type":"snapshot"');
+    expect(first).not.toContain("second half");
+
+    h.upstream.go();
+    await s.until(async () => (await s.answers("First half second half")).length > 0, "the stored answer");
+    await h.quiet(8);
+    expect(await s.answers("First half")).toHaveLength(1);
+    expect((await s.read()).stream).toBeNull();
+    expect(h.upstream.log.deliveries).toEqual([]);
+  }, 240_000);
+
+  test("verbatim_v1: 取消 before completion leaves no answer", async () => {
+    const h = await harness({ "M-VCANCEL": ["live"] }, { workbench: true, stream: { "M-VCANCEL": { 0: ["Working on ", HOLD, "never shown"] } } });
+    const s = await session(h);
+    await s.say("M-VCANCEL long job");
+    await s.until(() => h.upstream.log.requests.length > 0, "the model writing its draft");
+    await s.say("取消");
+    await s.until(async () => (await s.read()).messages.some((m) => m.direction === "assistant" && String(m.text).includes("取消")), "the cancelled text");
+    await h.quiet(10);
+    h.upstream.go();
+    await h.quiet(20);
+    expect((await h.service.task(U1, h.taskIds()[0]!)).status).toBe("cancelled");
+    const after = await s.read();
+    expect(after.stream).toBeNull();
+    expect(after.task).toBeNull();
+    expect(visible(s.deltas()).some((c) => c.includes("Working on") || c.includes("never shown"))).toBe(false);
+    expect(after.messages.some((m) => m.direction === "assistant" && (String(m.text).includes("Working on") || String(m.text).includes("never shown")))).toBe(false);
+    expect(h.ledger.pendingStreamIds()).toEqual([]);
+  }, 240_000);
+
+  test("verbatim_v1: 取消 after completion does not remove the answer", async () => {
+    const h = await harness({ "M-VDONE": [] }, { workbench: true, stream: { "M-VDONE": { 0: ["Finished ", "answer"] } } });
+    const s = await session(h);
+    await s.say("M-VDONE please");
+    await s.until(async () => (await s.answers("Finished answer")).length > 0, "the stored answer");
+    await h.quiet(10);
+    const id = h.taskIds()[0]!;
+    await s.say("取消");
+    await s.until(async () => (await s.answers("当前没有进行中的任务")).length > 0, "the reply that there is nothing to cancel");
+    await h.quiet(10);
+    expect((await h.service.task(U1, id)).status).toBe("completed");
+    expect((await s.answers("Finished answer")).map((m) => m.text)).toEqual(["Finished answer"]);
   }, 240_000);
 
   test("a failure after a streamed turn ends the stream with the failure text, never the partial text as an answer", async () => {
