@@ -6,7 +6,15 @@ import {
   normalizeRelayUrl, p2pOriginOf, parseP2pOrigin, TUNNEL_FRAME,
 } from "../src/p2p/crypto.ts";
 import { startP2pRelay, type P2pRelayServer } from "../src/p2p/relay-server.ts";
-import { P2pTransport } from "../src/p2p/transport.ts";
+import { P2pTransport, advertiseDirectOrigin } from "../src/p2p/transport.ts";
+
+test("mDNS origins stay local when a relay can carry contact and group invitations", () => {
+  const origin = `https://fb-${"a".repeat(24)}.local:47822`;
+  expect(advertiseDirectOrigin(origin, true)).toBe(false);
+  expect(advertiseDirectOrigin(origin, false)).toBe(true);
+  expect(advertiseDirectOrigin("https://192.168.1.5:47822", true)).toBe(true);
+  expect(advertiseDirectOrigin("https://example.org:47822", true)).toBe(true);
+});
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
