@@ -1579,6 +1579,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
             yield { kind: "model.stop", payload: { reason: "stop" } };
             return;
           }
+          // Only a Runtime without verbatim delivery asks a model to restate the checked answer.
           if (request.purpose === "final_delivery") {
             const payload = JSON.parse(String(request.messages.at(-1)?.content ?? "{}"));
             yield { kind: "model.content.delta", payload: { delta: String(payload.checked_task_answer ?? "") } };

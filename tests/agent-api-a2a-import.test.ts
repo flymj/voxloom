@@ -417,7 +417,8 @@ test.skipIf(!featureEnabled("a2a"))("symmetric dual-peer A2A flow: preview, secr
 
   const turn2 = await conv.send("turn-2 follow-up");
   const ans2 = await turn2.text();
-  expect(ans2).toBe("Done.");
+  // The turn carries the STREAM history, so the checked answer is "Hello world." and verbatim delivery publishes it unchanged.
+  expect(ans2).toBe("Hello world.");
 
   // Durable local conversation history is persisted and readable.
   const convList = await consumerClient.conversations();
@@ -425,7 +426,7 @@ test.skipIf(!featureEnabled("a2a"))("symmetric dual-peer A2A flow: preview, secr
   const convHistory = await consumerClient.conversationRuns(conv.id);
   expect(convHistory.runs).toHaveLength(2);
   expect(convHistory.runs[0]!.run.result?.text).toBe("Hello world.");
-  expect(convHistory.runs[1]!.run.result?.text).toBe("Done.");
+  expect(convHistory.runs[1]!.run.result?.text).toBe("Hello world.");
 
   // Verify CredentialStore holds the A2A token under owner/agentId and A2aCallAdapter (agent_call) works over pinned TLS.
   const consumerTenant = prepareAccountTenant(consumer.paths, consumer.alice.user.userId);

@@ -31,7 +31,7 @@ const ask = () => [
 ];
 
 async function fixture(options: {
-  standalone?: boolean; ownCoordinator?: boolean; oldCapability?: boolean; oldFinalDelivery?: boolean; web?: boolean;
+  standalone?: boolean; ownCoordinator?: boolean; oldCapability?: boolean; withheld?: readonly string[]; web?: boolean;
   scripts?: ConstructorParameters<typeof llmGateway.ScriptedCorpusGateway>[0]; seed?: boolean;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-host-knowledge-")));
@@ -103,7 +103,7 @@ async function fixture(options: {
         }
       }
       if (result && method === "runtime.coding.capabilities" && options.oldCapability) delete result.mcp_scope_capability;
-      if (result && method === "runtime.coding.capabilities" && options.oldFinalDelivery) result.runtime_protocol_capabilities = (result.runtime_protocol_capabilities as string[]).filter(value => value !== "runtime.irrevocable-final-delivery.v1");
+      if (result && method === "runtime.coding.capabilities" && options.withheld) result.runtime_protocol_capabilities = (result.runtime_protocol_capabilities as string[]).filter(value => !options.withheld!.includes(value));
       if (result) mutate?.(method, result);
       return response;
     };
@@ -192,20 +192,40 @@ test("actual Runtime model sees only its Agent's private tools and available pub
   expect(f.calls.filter(call => call.method === "runtime.coding.mcp_status").map(call => call.params.inventory_run_scoped_ids)).toEqual([[], [ids[0]], [ids[1]], []]);
 });
 
-test.each([false, true])("streamed generic reply negotiates final delivery only when supported (legacy=%s)", async legacy => {
-  const f = await fixture({ oldFinalDelivery: legacy, scripts: [answer("Checked task answer."), answer("最终交付正文。")] });
+const VERBATIM = "runtime.verbatim-final-delivery.v1";
+const IRREVOCABLE = "runtime.irrevocable-final-delivery.v1";
+
+test.each([
+  { advertised: "both policies", withheld: [], policy: "verbatim_v1", capability: VERBATIM },
+  { advertised: "verbatim only", withheld: [IRREVOCABLE], policy: "verbatim_v1", capability: VERBATIM },
+  { advertised: "irrevocable only", withheld: [VERBATIM], policy: "irrevocable_v1", capability: IRREVOCABLE },
+  { advertised: "neither", withheld: [VERBATIM, IRREVOCABLE], policy: undefined, capability: undefined },
+])("a streamed reply negotiates the preferred final delivery ($advertised)", async ({ withheld, policy, capability }) => {
+  const rewritten = policy === "irrevocable_v1";
+  const f = await fixture({ withheld, scripts: [answer("Checked task answer."), answer("最终交付正文。")] });
   const output: string[] = [];
   const result = await f.host.run(f.input({ knowloomKbs: [] }), { onOutput: async event => { if (event.kind === "delta") output.push(event.delta); } });
   const submission = f.calls.find(call => call.method === "runtime.coding.submit_run")!;
-  expect((submission.params.negotiated_protocol_capabilities as string[]).includes("runtime.irrevocable-final-delivery.v1")).toBe(!legacy);
-  expect(submission.params.final_delivery_policy).toBe(legacy ? undefined : "irrevocable_v1");
+  expect((submission.params.negotiated_protocol_capabilities as string[]).filter(value => value === VERBATIM || value === IRREVOCABLE)).toEqual(capability ? [capability] : []);
+  expect(submission.params.final_delivery_policy).toBe(policy);
   expect(result.status).toBe("completed");
-  expect(output.join("")).toBe(legacy ? "Checked task answer." : "最终交付正文。");
-  expect(f.requests.filter(request => request.purpose === "final_delivery")).toHaveLength(legacy ? 0 : 1);
+  expect(output.join("")).toBe(rewritten ? "最终交付正文。" : "Checked task answer.");
+  expect(result.resultText).toBe(rewritten ? "最终交付正文。" : "Checked task answer.");
+  const delivery = f.requests.filter(request => request.purpose === "final_delivery");
+  expect(delivery).toHaveLength(rewritten ? 1 : 0);
+  if (rewritten) expect(delivery[0]!.tool_schemas).toEqual([]);
+});
+
+test("a reply without a live stream asks for no final delivery", async () => {
+  const f = await fixture({ scripts: [answer("Checked task answer.")] });
+  await f.host.run(f.input({ knowloomKbs: [] }));
+  const submission = f.calls.find(call => call.method === "runtime.coding.submit_run")!;
+  expect(submission.params.final_delivery_policy).toBeUndefined();
+  expect((submission.params.negotiated_protocol_capabilities as string[]).filter(value => value === VERBATIM || value === IRREVOCABLE)).toEqual([]);
 });
 
 test.each(["", "已输出前缀"])("interrupted final delivery retains only delivered text and marks interruption (%s)", async prefix => {
-  const f = await fixture({ scripts: [answer("PRIVATE CHECKED CANDIDATE"), [
+  const f = await fixture({ withheld: [VERBATIM], scripts: [answer("PRIVATE CHECKED CANDIDATE"), [
     ...(prefix ? [{ kind: "model.content.delta", payload: { delta: prefix } }] : []),
     { kind: "model.error", payload: { code: "provider_failure" } },
   ]] });

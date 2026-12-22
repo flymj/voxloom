@@ -230,7 +230,7 @@ function chatFixture(primary: Record<string, unknown>, backupFails = false, back
   return { get host() { return host; }, input, calls, requests, paths, async restart() { await host.close(); host = makeHost(); }, async close() { await host.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
-test.each(["buffered", "streaming"])("QA escalation preserves a consumed backup across the general run and replay (%s)", async mode => {
+test.each(["buffered", "streaming", "streaming-irrevocable"])("QA escalation preserves a consumed backup across the general run and replay (%s)", async mode => {
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "fixtures/chat-backup-qa.ts"), mode], {
     stdout: "pipe", stderr: "pipe", timeout: 25_000,
   });

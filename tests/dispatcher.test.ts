@@ -2889,3 +2889,32 @@ test("an outbound send that fails with no definite answer is retried and counted
   await dispatcher.tick(600_000);
   expect(fixture.registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "completed", resentAfterUnknown: 1 });
 });
+
+test.each([
+  { name: "delivers it once on a later attempt", pendingAttempts: 1 },
+  { name: "says so once the attempts are spent", pendingAttempts: 3 },
+])("an answer the Runtime still owes keeps the inbox retryable and $name", async ({ pendingAttempts }) => withFeatures(withoutCoding(), async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "Assistant", "Answer only");
+  const inboxId = fixture.acceptMention("group-a", "event-owed", "question");
+  const run = fixture.runtime.run.bind(fixture.runtime);
+  let attempts = 0;
+  fixture.runtime.run = async (input, options = {}) => {
+    if (++attempts > pendingAttempts) return await run(input, options);
+    return { correlationId: input.correlationId, runtimeSessionId: "session-owed", runtimeRunId: "run-owed", status: "partial" as const,
+      resultText: "答复尚未送达。", errorText: "", answerDelivery: "verbatim_delivery_pending" as const };
+  };
+  const dispatcher = new Dispatcher(fixture.dependencies);
+
+  await dispatcher.tick(1_000);
+  expect(fixture.registry.getInbox(inboxId)).toMatchObject({ status: "retry", attemptCount: 1 });
+  expect(fixture.registry.getRun(inboxId)).toBeNull();
+  expect(fixture.channel.updates.filter((update) => update.final)).toEqual([]);
+  for (let index = 1; index < 3; index += 1) await dispatcher.tick(1_000 + index * 3_600_000);
+
+  const finals = fixture.channel.updates.filter((update) => update.final);
+  expect(finals).toHaveLength(1);
+  expect(finals[0]!.content).toContain(pendingAttempts < 3 ? "answer:question" : "答复尚未送达。");
+  expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+  expect(attempts).toBe(pendingAttempts < 3 ? 2 : 3);
+}));

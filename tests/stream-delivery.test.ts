@@ -805,3 +805,24 @@ test("reaction failures do not block delivery and card errors are persisted safe
   expect(effect.cardState).toBe("failed");
   expect(effect.lastError).not.toContain("secret-ticket");
 });
+
+test("verbatim delivery's large deltas update the card per delta and finalize the sanitized answer once", async () => {
+  const fixture = setup(new PublicPathPolicy({ systemRoots: ["/Users/name"], discloseCodePaths: true }));
+  const delivery = fixture.delivery();
+  await delivery.start();
+  // A private path straddles the first 4096-unit boundary.
+  const answer = `${"段".repeat(4_085)} /Users/name/private/key.txt\n${"落".repeat(4_096)}\n尾部 ${"句".repeat(100)}`;
+  const deltas = [answer.slice(0, 4_096), answer.slice(4_096, 8_192), answer.slice(8_192)];
+  await delivery.onOutput({ sequence: 1, outputId: "run-1:final-delivery-v1", occurredAt: 1, kind: "started" });
+  for (const [index, delta] of deltas.entries()) {
+    await delivery.onOutput({ sequence: index + 2, outputId: "run-1:final-delivery-v1", occurredAt: 1, kind: "delta", delta });
+  }
+  await delivery.onOutput({ sequence: 5, outputId: "run-1:final-delivery-v1", occurredAt: 1, kind: "accepted" });
+  await delivery.finish(fixture.run("completed", answer));
+
+  // At most one unthrottled update per delta, then exactly one final; no partial path is ever shown.
+  expect(fixture.channel.updates.length).toBeLessThanOrEqual(deltas.length + 1);
+  expect(fixture.channel.updates.filter((update) => update.final)).toHaveLength(1);
+  expect(fixture.channel.updates.map((update) => update.content).join("")).not.toContain("/Users/name");
+  expect(fixture.channel.updates.at(-1)?.content).toBe(answer.replace("/Users/name/private/key.txt", "本地文件"));
+});

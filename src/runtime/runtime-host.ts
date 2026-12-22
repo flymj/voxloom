@@ -487,7 +487,28 @@ export interface RuntimeRunResult {
   questionInteraction?: RuntimeQuestionInteraction;
   /** Set with `waitingStatus: "waiting_personal_authority"`. */
   personalAuthority?: PersonalAuthorityWait;
+  /** The task completed but the Runtime has not written its checked answer; `resultText` says so instead. */
+  answerDelivery?: AnswerDeliveryState;
 }
+
+/**
+ * `verbatim_v1` only. A pending answer is retried by the Runtime when a Run is next claimed in the session or when it restarts,
+ * and running the same request again then delivers it. A failed one is never retried.
+ */
+export type AnswerDeliveryState = "verbatim_delivery_pending" | "verbatim_delivery_failed";
+
+export const ANSWER_DELIVERY_TEXT: Record<AnswerDeliveryState, string> = {
+  verbatim_delivery_pending: "任务已完成并通过检查，但答复暂时无法保存，尚未送达。Runtime 会在本会话下一次运行开始时或重启后重试。",
+  verbatim_delivery_failed: "任务已完成并通过检查，但答复无法送达，且不会再重试。",
+};
+
+function answerDeliveryState(run: unknown): AnswerDeliveryState | undefined {
+  const { status, reconciliation_reason: reason } = optionalRecord(run);
+  return status === "reconciliation_required" && (reason === "verbatim_delivery_pending" || reason === "verbatim_delivery_failed") ? reason : undefined;
+}
+
+/** How long a followed stream is quiet before the host checks whether its answer is stuck. */
+const ANSWER_DELIVERY_QUIET_MS = 2_000;
 
 export interface KnowledgeAnalysisInput {
   correlationId: string;
@@ -940,10 +961,16 @@ const OPS_DISPATCH_METHODS = new Set([
   "runtime.coding.lookup_submission",
 ]);
 
+/** Final-delivery policies the host can ask for, most preferred first. Each is valid only with its own capability. */
+const FINAL_DELIVERY_POLICIES = [
+  { policy: "verbatim_v1", capability: "runtime.verbatim-final-delivery.v1" },
+  { policy: "irrevocable_v1", capability: "runtime.irrevocable-final-delivery.v1" },
+] as const;
+
 export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   pluginCommandsSupported = false;
-  #irrevocableFinalDeliverySupported = false;
+  #finalDelivery: typeof FINAL_DELIVERY_POLICIES[number] | undefined;
   #conversationFollowupsSupported = false;
   #followupReceiptRecoverySupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
@@ -1166,7 +1193,8 @@ export class RuntimeHost implements CodingRuntimePort {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
         host.pluginCommandsSupported=options.hostProcessPath!==undefined && Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.host-process-path.v1");
-        host.#irrevocableFinalDeliverySupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.irrevocable-final-delivery.v1");
+        const protocols: unknown[] = Array.isArray(advertised.runtime_protocol_capabilities) ? advertised.runtime_protocol_capabilities : [];
+        host.#finalDelivery = FINAL_DELIVERY_POLICIES.find(candidate => protocols.includes(candidate.capability));
         host.#conversationFollowupsSupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes(CONVERSATION_FOLLOWUPS_CAPABILITY);
         host.#followupReceiptRecoverySupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.conversation-followup-receipts.v1");
         const scope = advertised.repository_scope_capability;
@@ -1700,6 +1728,10 @@ export class RuntimeHost implements CodingRuntimePort {
       correlationId: input.correlationId, runtimeSessionId: session.runtimeSessionId, runtimeRunId, status: "partial",
       waitingForInput: true, waitingStatus: "waiting_personal_authority", resultText: "", errorText: "", personalAuthority: wait,
     });
+    const undelivered = (state: AnswerDeliveryState): RuntimeRunResult => ({
+      correlationId: input.correlationId, runtimeSessionId: session.runtimeSessionId, runtimeRunId, status: "partial",
+      resultText: ANSWER_DELIVERY_TEXT[state], errorText: "", answerDelivery: state,
+    });
     const suspended = async (status: string, state: Record<string, unknown>): Promise<RuntimeRunResult> => {
       if (status === "waiting_user") await this.#bindSuspendedQuestions(input, session.runtimeSessionId, runtimeRunId);
       return suspendedResult(status, state);
@@ -1721,6 +1753,8 @@ export class RuntimeHost implements CodingRuntimePort {
       pluginResourceDigest=scope.resource_digest;
     }
     await options.onStarted?.({ runtimeSessionId: session.runtimeSessionId, runtimeRunId, ...(pluginResourceDigest===undefined?{}:{pluginResourceDigest}) });
+    const owed = answerDeliveryState(initial.run);
+    if (owed !== undefined) return undelivered(owed);
     if (this.capabilities.personalAuthorityResume === true && initialTask.status === "waiting_personal_authority") {
       const wait = await this.#personalAuthorityParked(session.runtimeSessionId, runtimeRunId);
       if (wait !== null) return suspendedPersonal(wait);
@@ -1747,7 +1781,20 @@ export class RuntimeHost implements CodingRuntimePort {
     let finalDeliveryInterrupted = false;
     let partialSnapshot: PartialResultSnapshot | null = null;
     let lastSequence = afterSequence;
-    for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence)) {
+    // A Run that owes its answer is not terminal, so the tail would stay open for as long as no retry happens.
+    const stalled = new AbortController();
+    let lastEventAt = Date.now();
+    let checking = false;
+    const answerOwed = async () => answerDeliveryState((await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId })).run) !== undefined;
+    // The pending row is best effort, so a quiet stream is checked too.
+    const watch = this.#finalDelivery?.policy !== "verbatim_v1" || options.onOutput === undefined ? undefined : setInterval(() => {
+      if (checking || Date.now() - lastEventAt < ANSWER_DELIVERY_QUIET_MS) return;
+      checking = true;
+      void answerOwed().then(stuck => { if (stuck) stalled.abort(); }, () => {}).finally(() => { checking = false; });
+    }, ANSWER_DELIVERY_QUIET_MS);
+    try {
+    for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence, stalled.signal)) {
+      lastEventAt = Date.now();
       const envelope = record(event, "run event");
       const sequence = requiredInteger(envelope.sequence, "run event sequence");
       if (sequence <= lastSequence) {
@@ -1762,7 +1809,8 @@ export class RuntimeHost implements CodingRuntimePort {
         catch { /* Runtime already persisted the receipt. Host reconciliation retries without interrupting execution. */ }
       }
       const deliveryData = optionalRecord(envelope.data);
-      if (deliveryData.delivery_policy === "irrevocable_v1" && deliveryData.delivery_status === "interrupted") finalDeliveryInterrupted = true;
+      // Any policy: a Run keeps the one it was submitted with, which an upgraded host may no longer choose for new Runs.
+      if (deliveryData.delivery_status === "interrupted" && FINAL_DELIVERY_POLICIES.some(candidate => candidate.policy === deliveryData.delivery_policy)) finalDeliveryInterrupted = true;
       if (envelope.type === "run.partial") partialSnapshot = extractPartialEnvelope(deliveryData);
       if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
       if (this.capabilities.personalAuthorityResume === true && envelope.type === "run.suspended" && optionalRecord(envelope.data).status === "waiting_personal_authority") {
@@ -1776,6 +1824,8 @@ export class RuntimeHost implements CodingRuntimePort {
         }
         continue;
       }
+      // Replaying a delivered Run passes this row too; only a Run that still owes the answer stops here.
+      if (envelope.type === "run.suspended" && deliveryData.reason === "verbatim_delivery_pending" && await answerOwed()) break;
       if (envelope.type === "run.suspended") {
         const data = record(envelope.data, "suspension data");
         if (isHostInputWait(data.status)) {
@@ -1814,12 +1864,17 @@ export class RuntimeHost implements CodingRuntimePort {
         await options.onOutput(output);
       }
     }
+    } finally {
+      clearInterval(watch);
+    }
 
     const result = await this.#dispatchResult("runtime.coding.get_run", {
       run_id: runtimeRunId,
     });
     const task = record(result.task, "get_run task");
     assertScope(result.run ?? {});
+    const stillOwed = answerDeliveryState(result.run);
+    if (stillOwed !== undefined) return undelivered(stillOwed);
     const runtimeStatus = String(task.status ?? "failed");
     const deliveredText = String(task.message ?? "");
     const deliveryInterrupted = finalDeliveryInterrupted || String(optionalRecord(result.run).terminal_reason ?? "").startsWith("final_delivery_");
@@ -2456,7 +2511,7 @@ export class RuntimeHost implements CodingRuntimePort {
   /** Authoritative Runtime task status of a run (RuntimeRunResult maps cancelled to failed). */
   async runStatus(runtimeRunId: string): Promise<string> {
     const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
-    return String(record(result.task, "get_run task").status ?? "unknown");
+    return answerDeliveryState(result.run) ?? String(record(result.task, "get_run task").status ?? "unknown");
   }
 
   get conversationFollowupsSupported(): boolean { return this.#conversationFollowupsSupported; }
@@ -3089,7 +3144,7 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     const submitParams: Record<string, unknown> = {
       ...(streaming && this.#conversationFollowupsSupported ? { conversation_followups: true } : {}),
-      ...(streaming && this.#irrevocableFinalDeliverySupported ? { final_delivery_policy: "irrevocable_v1" } : {}),
+      ...(streaming && this.#finalDelivery ? { final_delivery_policy: this.#finalDelivery.policy } : {}),
       skill_scope: skillScope,
       mcp_scope: knowledge.mcp_scope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
@@ -3112,7 +3167,7 @@ export class RuntimeHost implements CodingRuntimePort {
       instructions: instructionTexts,
       negotiated_protocol_capabilities: [
         ...(streaming && this.#conversationFollowupsSupported ? [CONVERSATION_FOLLOWUPS_CAPABILITY] : []),
-        ...(streaming && this.#irrevocableFinalDeliverySupported ? ["runtime.irrevocable-final-delivery.v1"] : []),
+        ...(streaming && this.#finalDelivery ? [this.#finalDelivery.capability] : []),
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
         "runtime.mcp-scope.v1",

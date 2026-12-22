@@ -221,7 +221,7 @@ test.each([
     } else {
       expect(draft.text).toBe("Controlled answer");
       if (change === "none") {
-        expect(requests.map(request => request.phase)).toEqual(["agent", "completion_confirmation", "final_delivery"]);
+        expect(requests.map(request => request.phase)).toEqual(["agent", "completion_confirmation"]);
         expect(requests.at(-1)?.taskAnswer).toBe("Controlled answer");
         expect(requests.at(-1)?.taskAnswer).toHaveLength(17);
       }

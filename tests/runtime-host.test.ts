@@ -1522,11 +1522,10 @@ test(
       expect(requests).not.toContain("conversationId");
       expect(requests).not.toContain("connectionId");
       expect(requests).not.toContain("agentId");
-      expect(gateway.requests).toHaveLength(3);
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests.filter((request) => request.purpose === "final_delivery")).toEqual([]);
       expect(gateway.requests[0]?.tool_schemas.length).toBeGreaterThan(0);
-      expect(gateway.requests[1]?.purpose).toBe("final_delivery");
-      expect(gateway.requests[1]?.tool_schemas).toEqual([]);
-      expect(gateway.requests[2]?.tool_schemas.length).toBeGreaterThan(0);
+      expect(gateway.requests[1]?.tool_schemas.length).toBeGreaterThan(0);
       const readOnlyToolNames = gateway.requests[0]!.tool_schemas.map((schema) =>
         String((schema.function as Record<string, unknown>)?.name ?? "")
       );
@@ -1883,6 +1882,47 @@ test("R12: gitCredentialPolicy points the process at the managed gitconfig only 
     expect(process.env.GIT_SSH_COMMAND).toContain("IdentityAgent=none");
     await host.close();
     expect(keys.map((key) => process.env[key])).toEqual(before);
+  } finally {
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.each(["verbatim_v1", "irrevocable_v1"])("an interrupted %s delivery is reported as interrupted and keeps only the published text", async policy => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-interrupted-delivery-")));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  let clientRequestId: unknown = null;
+  let mcpScope: unknown = null;
+  const run = () => ({ run_id: "run-cut", session_id: "session-cut", client_request_id: clientRequestId, mcp_scope: mcpScope, terminal_reason: "cancel_requested" });
+  const handle = {
+    async dispatch(method: string, params?: Record<string, unknown>) {
+      if (method === "runtime.coding.lookup_submission") return { status: 404, payload: { ok: false, error: { code: "not_found", message: "not found" } } };
+      if (method === "runtime.coding.submit_run") { clientRequestId = params?.client_request_id; mcpScope = params?.mcp_scope; }
+      const result = method === "runtime.coding.register_repository" ? { repository: { repository_id: "repo-cut" } }
+        : method === "runtime.coding.create_session" ? { session: { session_id: "session-cut", capability_defaults: ["read"] } }
+        : method === "runtime.coding.mcp_status" ? { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, servers: [], total: 0 } }
+        : method === "runtime.coding.list_mcp_servers" ? { servers: [] }
+        : method === "runtime.coding.submit_run" ? { receipt: { run_id: "run-cut" }, run: run() }
+        : method === "runtime.coding.get_run" ? { run: run(), task: { task_id: "run-cut", status: "cancelled", message: "已发布前缀", error: "" } }
+        : method === "runtime.coding.capabilities" ? { runtime_protocol_capabilities: ["runtime.mcp-scope.v1"], mcp_scope_capability: {
+          schema_version: "flyclaw.runtime.mcp-scope.v1", max_servers: 64, max_server_id_length: 128, empty_selection: "deny_all",
+          unscoped_run_scoped_servers: "hidden", child_scope: "inherit_or_narrow" } }
+        : null;
+      if (result === null) throw new Error(`Unexpected Runtime dispatch: ${method}`);
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents() {
+      yield { type: "run.cancelled", sequence: 1, occurred_at: 1_788_031_231.0, data: { delivery_policy: policy, delivery_status: "interrupted", final_answer: "已发布前缀" } };
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined]) as RuntimeHost;
+  try {
+    const result = await host.run({ correlationId: "cut", sessionScopeId: "scope-cut", workspaceId: "workspace-cut", instructionRevision: 1,
+      requestedCapabilities: ["read"], instructions: [], modelId: "fixture:model", message: "你好" });
+    // The host's run status has no cancelled value; a cancelled Run maps to failed.
+    expect(result.status).toBe("failed");
+    expect(result.resultText).toBe("已发布前缀\n\n答复传输中断，已输出内容予以保留。可回复“继续”获取完整答复。");
   } finally {
     registry.close();
     rmSync(root, { recursive: true, force: true });

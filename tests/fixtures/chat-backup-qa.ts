@@ -6,10 +6,14 @@ import { resolvePaths } from "../../src/config/paths.ts";
 import { AnswerLaneEscalated, RuntimeHost } from "../../src/runtime/runtime-host.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { checkedDeliveryAnswer } from "../helpers/checked-delivery.ts";
+import { irrevocableOnlyRuntime } from "../helpers/irrevocable-only-runtime.ts";
 
 // Other Runtime tests inject a process-wide model gateway. A fresh process is
 // required here to exercise the real HTTP provider instead of that replay seam.
-const streaming = process.argv[2] === "streaming";
+const streaming = process.argv[2] !== "buffered";
+// A Runtime without verbatim delivery asks a model to deliver a streamed answer; that call must stay on the consumed backup.
+const irrevocable = process.argv[2] === "streaming-irrevocable";
+if (irrevocable) irrevocableOnlyRuntime();
 const root = mkdtempSync(join(tmpdir(), "qa-backup-escalation-")), paths = resolvePaths(root);
 const registry = Registry.open(paths.registryDb), models: string[] = [];
 const requests: Array<{ model: string; phase: string; content: string }> = [];
@@ -45,7 +49,7 @@ try {
   assert.ok(models.slice(beforeGeneral).every(model => model === "backup"), diagnostic);
   if (streaming) {
     assert.equal(output.join(""), "已完成处理。", diagnostic);
-    assert.deepEqual(requests.find(request => request.phase === "final_delivery"), { model: "backup", phase: "final_delivery", content: "已完成处理。" }, diagnostic);
+    assert.deepEqual(requests.filter(request => request.phase === "final_delivery"), irrevocable ? [{ model: "backup", phase: "final_delivery", content: "已完成处理。" }] : [], diagnostic);
   }
   const beforeReplay = models.length;
   assert.equal((await host.run(input)).runtimeRunId, completed.runtimeRunId);

@@ -3,6 +3,7 @@ import type { llmGateway } from "@aerie/agent-core";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gatewayTexts, runFixtureCleanups, setup } from "./agent-api-fixture.ts";
+import { irrevocableOnlyRuntime } from "./helpers/irrevocable-only-runtime.ts";
 
 afterEach(runFixtureCleanups);
 
@@ -88,7 +89,9 @@ test("owner can steer the same live run, and repeating a receipt cannot add the 
   expect(history.body.runs[0].steers).toEqual([expect.objectContaining({ id: input.inputId, text: input.message })]);
 }, 20_000);
 
+// Only a Runtime without verbatim delivery streams the answer from a model, which is what leaves time to interrupt it.
 test("interrupting a streaming answer preserves its public prefix and starts one new turn", async () => {
+  const oldRuntime = irrevocableOnlyRuntime();
   const gate = Promise.withResolvers<void>();
   const f = await setup({ pauseDelivery: () => gate.promise, afterCancel: gate.resolve });
   const created = await f.run("PAUSE-FIRST-DELIVERY", { conversation: "interrupt" });
@@ -115,5 +118,5 @@ test("interrupting a streaming answer preserves its public prefix and starts one
     expect(history.map((entry: any) => entry.input)).toEqual(["PAUSE-FIRST-DELIVERY", "CHANGE-DIRECTION"]);
     expect(history[0].run.result.text).toBe("The part you already saw.");
     expect(gatewayTexts.some(entry => entry.includes("CHANGE-DIRECTION") && entry.includes("The part you already saw."))).toBe(true);
-  } finally { gate.resolve(); await reader.cancel(); }
+  } finally { gate.resolve(); await reader.cancel(); oldRuntime.mockRestore(); }
 }, 20_000);
