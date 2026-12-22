@@ -4349,6 +4349,18 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#sharedPlugins?.forRun({ installation, senderAccountId: userId })?.fingerprint ?? null;
   }
 
+  /** A channel delivers the whole answer: the bounded view text stands in only when the log no longer holds the full one. */
+  #wholeAnswer(taskId: string, bounded: string): string {
+    if (bounded.length <= RESULT_TEXT_MAX / 2) return bounded;
+    try {
+      if (this.#runEventLog.finalStatus(taskId) !== "completed") return bounded;
+      const full = cleanVisibleText(this.#runEventLog.finalBody(taskId) ?? "");
+      return full.length > RESULT_TEXT_MAX ? full : bounded;
+    } catch {
+      return bounded;
+    }
+  }
+
   /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
   async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null; mcpConfirmation?: ChannelMcpConfirmation | null; selfConfirmation?: ChannelSelfConfirmation | null; modelFailureLine?: string | null }> {
     const view = this.#view(userId, taskId, false);
@@ -4398,7 +4410,7 @@ export class PersonalToolsService implements PersonalHttpService {
       minutes: Math.max(1, Math.ceil((pendingSelf.expiresAt - Date.now()) / 60_000)),
       ...(pendingSelf.needsFields ? { needsFields: true as const } : {}),
     };
-    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? this.#partialFinalBody(taskId, view.status), usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation, modelFailureLine: modelFailures.line() };
+    return { status: view.status, reason, question: view.question, resultText: view.result === null ? this.#partialFinalBody(taskId, view.status) : this.#wholeAnswer(taskId, view.result.text), usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation, modelFailureLine: modelFailures.line() };
   }
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */

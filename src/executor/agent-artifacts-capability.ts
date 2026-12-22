@@ -59,6 +59,14 @@ const UUID_PATTERN = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{
 const uuid = { type: "string", pattern: UUID_PATTERN } as const;
 const MEDIA_TYPE_PATTERN = "^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$";
 
+/** Media types a reply can offer as a page. The host signs the reference when the reply is sent, never the model. */
+function withPageLink(result: { artifact: { revision_id: string; media_type: string } }): Record<string, unknown> {
+  const media = result.artifact.media_type.toLowerCase();
+  if (!media.startsWith("text/") && media !== "application/json") return result;
+  return { ...result, link: `artifact://${result.artifact.revision_id}`,
+    note: "只有你在回复里写出这个链接（例如 [查看详情](artifact://…)），对方才看得到这份页面；不引用就不会出现在任何地方。" };
+}
+
 // One object schema with a `kind` enum rather than oneOf: the Runtime validator is simplest and the invocation
 // schema (a discriminated union) enforces the exact per-kind field set.
 const publishParameters = {
@@ -158,7 +166,7 @@ export function createAgentArtifactCapabilityProvider(options: AgentArtifactCapa
     provider_id: AGENT_ARTIFACT_PROVIDER_ID, revision: "1", namespace: AGENT_ARTIFACT_NAMESPACE,
     operations: {
       publish: {
-        description: "把一份文本、结构化 JSON 或本任务工作目录内的文件登记为不可变的产物版本，返回 artifact 元信息（含 revision_id、sha256）。kind=text 用 text；kind=json 用 data；kind=file 用 path（相对工作目录的路径，只能是普通文件，最大 8 MiB）。修订旧版本用 supersedes_revision_id，派生自某证据用 derived_from_revision_id；source 记录来源（机器、进程、采集时间等）。",
+        description: "把一份文本、结构化 JSON 或本任务工作目录内的文件登记为不可变的产物版本，返回 artifact 元信息（含 revision_id、sha256）。kind=text 用 text；kind=json 用 data；kind=file 用 path（相对工作目录的路径，只能是普通文件，最大 8 MiB）。修订旧版本用 supersedes_revision_id，派生自某证据用 derived_from_revision_id；source 记录来源（机器、进程、采集时间等）。要给对方一个可打开的详情页时，发布 Markdown（media_type text/markdown）或完整 HTML（text/html，只支持内联样式，不执行脚本）：结果里带 link，把它写进回复即可。详情页适合对方需要慢慢查阅的长证据、大表格或会反复打开的报告；几句话能答清的问题不需要页面。",
         parameters: publishParameters,
       },
       list: {
@@ -214,7 +222,8 @@ export function createAgentArtifactCapabilityProvider(options: AgentArtifactCapa
         if (op !== "read") {
           const safe = agentArtifactResultSchemaFor(op).safeParse(result);
           if (!safe.success) throw refusal("agent_artifact_failed");
-          return safe.data as Record<string, unknown>;
+          if (op !== "publish") return safe.data as Record<string, unknown>;
+          return withPageLink(safe.data as { artifact: { revision_id: string; media_type: string } });
         }
         const read = agentArtifactLinkReadResultSchema.safeParse(result);
         if (!read.success) throw refusal("agent_artifact_failed");

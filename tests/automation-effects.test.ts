@@ -98,19 +98,24 @@ test("completed routine results enter the durable announcement queue exactly onc
   expect(announcements).toHaveLength(1);
   expect(announcements[0]).toMatchObject({ status: "queued", agentId: f.agent.agentId });
   expect(announcements[0]!.targets[0]).toMatchObject({ kind: "conversation", installationId: f.installation.installationId });
-  expect(announcements[0]!.body).toContain("定时任务");
+  expect(announcements[0]!.body).toBe("A complete report");
+  expect(announcements[0]!.title).toContain("定时任务");
   expect(f.registry.getAutomationJob(job.jobId)!.deliveryAnnouncementId).toBe(announcements[0]!.announcementId);
 });
 
-test("full results stay in job history while outbound summaries are bounded and redacted", async () => {
+test("full results are sent whole in bounded, redacted parts and stay in job history", async () => {
   const f = fixture(); const routine = f.create();
   const body = "fake-private-key-0123456789\n" + "结果".repeat(12_000);
   const job = f.finish(routine.routineId, body);
   await new RoutineEffects({ registry: f.registry, channels: noSend, knownSecrets: () => ["fake-private-key-0123456789"] }).tick(12_000);
-  const message = f.registry.announcements().list()[0]!;
-  expect(message.body).not.toContain("fake-private-key-0123456789");
-  expect(Buffer.byteLength(message.body)).toBeLessThan(15_000);
-  expect(message.body).toContain("摘要");
+  const messages = f.registry.announcements().list().sort((a, b) => a.announcementId.localeCompare(b.announcementId));
+  expect(messages.length).toBeGreaterThan(1);
+  for (const message of messages) {
+    expect(message.body).not.toContain("fake-private-key-0123456789");
+    expect(Buffer.byteLength(message.body)).toBeLessThan(15_000);
+  }
+  const received = messages.map((message) => message.body.replace(/^（\d+\/\d+）\s*/u, "").replace(/\s*（\d+\/\d+）$/u, "")).join("");
+  expect(received.replaceAll("\n", "")).toBe("[REDACTED]" + "结果".repeat(12_000));
   expect(f.registry.getAutomationJob(job.jobId)!.resultText).toBe(body);
 });
 

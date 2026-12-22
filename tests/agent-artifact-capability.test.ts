@@ -59,8 +59,10 @@ test("provider exposes the five operations; text/json/list/describe pass through
   const { provider, calls } = setup(null, op => op === "list" ? { artifacts: [view()] } : { artifact: view() });
   expect(provider.namespace).toBe("agent_artifacts");
   expect(Object.keys(provider.operations)).toEqual([...AGENT_ARTIFACT_OPERATIONS]);
-  expect(await provider.invoke(context(), "publish", { kind: "text", name: "n", text: "hi" })).toEqual({ artifact: view() });
-  expect(await provider.invoke(context(), "publish", { kind: "json", name: "n", data: { a: 1 } })).toEqual({ artifact: view() });
+  // A text or JSON publish also says how to show it: only a link the Agent writes into its reply.
+  const published = { artifact: view(), link: `artifact://${view().revision_id}`, note: expect.stringContaining("引用") };
+  expect(await provider.invoke(context(), "publish", { kind: "text", name: "n", text: "hi" })).toEqual(published);
+  expect(await provider.invoke(context(), "publish", { kind: "json", name: "n", data: { a: 1 } })).toEqual(published);
   expect(await provider.invoke(context(), "list", {})).toEqual({ artifacts: [view()] });
   expect(await provider.invoke(context(), "describe", { revision_id: REV })).toEqual({ artifact: view() });
   expect(calls[0]).toEqual({ op: "publish", args: { kind: "text", name: "n", media_type: "text/plain", text: "hi" }, toolCallId: "tool-call-1" });

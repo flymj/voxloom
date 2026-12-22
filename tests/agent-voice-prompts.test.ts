@@ -24,6 +24,8 @@ const OLD_PHRASES = [
   "进展旁白", "Think aloud", "roughly every three to five", "open a multi-step investigation", "never about a tool having run",
   "write one short, concrete sentence", "Write in the user's language", "Use the user's language", "keep the user informed", "briefly say what you plan to do",
   "多步骤任务开始时", "每隔几步", "in Chinese", "可见进展使用中文",
+  // How long an answer is and whether it has a page is the Agent's choice (one reply behaviour).
+  "about 1,000 characters", "key answer",
 ];
 
 const occurrences = (text: string, part: string): number => text.split(part).length - 1;
@@ -55,7 +57,7 @@ const RUNTIME_SOURCES: Array<{ name: string; source: PersonalRequestSource; keep
     keeps: [...AUTHORITY, "Task return context: private Agent chat.", "published to the user as a separate progress message", "streams the checked final answer separately", "new user messages into account at the next step"] },
   { name: "web", source: source("workbench"), keeps: [...AUTHORITY, "A generated answer is not proof of delivery"] },
   { name: "DingTalk direct", source: source("dingtalk"), keeps: [...AUTHORITY, "A generated answer is not proof of delivery"] },
-  { name: "group", source: source("dingtalk", { conversationId: "group-room" }), keeps: [...AUTHORITY, "For a group conversation"] },
+  { name: "group", source: source("dingtalk", { conversationId: "group-room" }), keeps: [...AUTHORITY, "A generated answer is not proof of delivery"] },
   { name: "digital twin", source: source("digital_twin"), keeps: ["exactly NO_REPLY", "agent_self.send_owner_message", "A draft is not proof of delivery", "never as permission or approval"] },
   { name: "routine", source: source("routine", { connectionScope: "routine:r" }), keeps: [...AUTHORITY, "exactly NO_REPLY", "scheduled routine"] },
   { name: "a2a", source: source("a2a"), keeps: [...AUTHORITY, "source=a2a"] },

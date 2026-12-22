@@ -15,7 +15,7 @@ import { resolveAgentRuntimeModel } from "./accounts/personal-tools/agent-run.ts
 import { PLATFORM_DEFAULT_MODEL_ID } from "./config/managed-model-selection.ts";
 import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
-import { accessSync, constants, existsSync, mkdirSync, realpathSync } from "node:fs";
+import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { applyTenantProvisions } from "./accounts/provision-applier.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
@@ -27,9 +27,8 @@ import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
 import { personalMemoryDir, resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
-import { resolveLongReplyThreshold } from "./channels/delivery-limits.ts";
 import type { SharedKnowledgeProvision } from "./config/provisions.ts";
-import { artifactUrl, reportSigningKey, reportUrl } from "./admin/report-link.ts";
+import { resolvePageLinks } from "./admin/page-links.ts";
 import { readPublishedConsoleOrigin } from "./admin/console-origin.ts";
 import { PersonalMemoryManager } from "./knowledge/personal-memory.ts";
 import { effectiveRepoCache } from "./config/git-hosts.ts";
@@ -47,7 +46,6 @@ import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
 import { CHANNEL_DELIVERY_CODES, createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
 import { StreamDeliveryPump, type StreamDeliveryPumpPorts, type StreamSendPort } from "./dispatch/stream-pump.ts";
-import { createAnswerSummaryPort } from "./dispatch/answer-summary.ts";
 import { personalRequestRevoked } from "./accounts/personal-tools/run-events/approval.ts";
 import { RunEventLog } from "./accounts/personal-tools/run-events/log-store.ts";
 import { loadTaskCardVerdict, taskCardPolicy } from "./accounts/personal-tools/run-events/e0-verdict.ts";
@@ -219,44 +217,17 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
         return null;
       }
     },
-    longReplyThresholdChars: (conversationKind) => {
-      try {
-        const longReply = readSettings(resolvePaths(options.dataRoot)).longReply;
-        return resolveLongReplyThreshold(conversationKind, longReply);
-      } catch {
-        return resolveLongReplyThreshold(conversationKind);
-      }
-    },
     taskUrl: (streamId) => {
       const record = options.ledger.streamRecord(streamId);
       const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
       const taskId = intake?.requestId ?? record?.intakeId ?? streamId;
       return `${origin() ?? "/"}#tasks/${encodeURIComponent(taskId)}`;
     },
-    reportUrl: (taskId: string) => {
-      const base = origin();
-      return base === undefined ? null : reportUrl(base, reportSigningKey(options.dataRoot), taskId);
-    },
-    artifactLinks: (streamId: string, body: string) => {
-      const base = origin();
-      if (base === undefined) return [];
+    resolveLinks: (streamId, text) => {
       const record = options.ledger.streamRecord(streamId);
       const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
-      const userId = intake?.userId ?? null;
-      if (userId === null) return [];
-      const key = reportSigningKey(options.dataRoot);
-      const name = /`([^`\n]{1,120}\.(?:md|markdown|txt|csv|json))`/u.exec(body)?.[1] ?? null;
-      const links: Array<{ label: string; url: string; report?: boolean }> = [];
-      const seen = new Set<string>();
-      for (const match of body.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu)) {
-        const revision = match[0].toLowerCase();
-        if (seen.has(revision)) continue;
-        seen.add(revision);
-        if (!existsSync(join(options.dataRoot, "artifacts", userId, revision))) continue;
-        links.push({ label: name === null ? `打开产物报告（${revision.slice(0, 8)}）` : `打开产物 ${name}`, url: artifactUrl(base, key, userId, revision), ...(name !== null && /\.(?:md|markdown|txt)$/iu.test(name) ? { report: true } : {}) });
-        if (links.length >= 3) break;
-      }
-      return links;
+      return resolvePageLinks({ root: options.dataRoot, origin: origin(), text,
+        reader: intake?.userId && intake.requestId ? { userId: intake.userId, requestId: intake.requestId } : null });
     },
     trace: (step) => {
       const diagnostic = diagnostics[step.kind];
@@ -1173,6 +1144,11 @@ export class AppHost {
           : {}),
       });
       const settings = readSettings(paths);
+      const retired = [...(settings.longReply === undefined ? [] : ["settings longReply"]),
+        ...["VOXLOOM_LONG_REPLY_CHARS", "VOXLOOM_LONG_REPLY_GROUP_CHARS", "VOXLOOM_LONG_REPLY_DIRECT_CHARS"].filter(name => (process.env[name] ?? "") !== "")];
+      if (retired.length > 0 && options.accountWorker !== true && options.chatWorker !== true) {
+        console.warn(`${retired.join(", ")}: ignored. Replies are no longer shortened by length; long ones continue in further messages.`);
+      }
       const delegateProbe = codingPipeline && featureEnabled("qca")
         ? qcaDelegateProbe({ endpoint: paths.qcaEndpoint, token: qcaToken })
         : undefined;
@@ -1399,7 +1375,11 @@ export class AppHost {
           ledger: channelLedger,
           hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
           send: async (delivery, intake) => {
-            await sendPersonal(delivery, intake);
+            // Page references become links here, in the parent, which owns the artifacts and the signing key.
+            const linked = intake.sender.subjectKind === "account" ? delivery : { ...delivery, text: resolvePageLinks({ root: paths.root,
+              origin: readPublishedConsoleOrigin(paths.root), text: delivery.text,
+              reader: intake.userId && intake.requestId ? { userId: intake.userId, requestId: intake.requestId } : null }) };
+            await sendPersonal(linked, intake);
             try { await replyReactions?.delivery(delivery, intake); } catch { /* Emoji cleanup must not resend the answer. */ }
           },
         });
@@ -1424,7 +1404,6 @@ export class AppHost {
             finalBody: (id) => log.finalBody(taskLogId(id)),
           },
           send,
-          summarizeAnswer: createAnswerSummaryPort({ runtime: runtime!, paths, ledger }),
           scheduleFence: createScheduleStreamFence(paths, registry, ledger),
           replyStarted: (record, window) => replyReactions?.stream(record, window) ?? Promise.resolve(),
           // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.

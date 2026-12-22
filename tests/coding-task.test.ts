@@ -1438,7 +1438,7 @@ test("protocol-v2 background completion waits for acceptance then delivers group
     conversationKind: "group",
     addressing: "conversation",
   });
-  expect(sent[1]?.text).toContain("User group-a 发起的编程任务已完成");
+  expect(sent[1]?.text).toStartWith("@User group-a README 已更新。");
   expect(sent[2]?.target).toMatchObject({
     conversationKind: "direct",
     senderId: "staff-group-a",
@@ -1534,12 +1534,13 @@ test("protocol-v2 direct completion uses a titled feedback card", async () => {
   expect(starts[0]).toMatchObject({
     templateId: "coding-template-v1",
     contentKey: "content",
-    title: "编程任务结果",
+    title: "任务回复",
     feedbackEnabled: true,
     generationMeta: "",
     target: { conversationKind: "direct", addressing: "originator" },
   });
-  expect(starts[0]?.content).toContain("闭环：Comments");
+  expect(starts[0]?.content).toContain("架构分析完成。");
+  expect(starts[0]?.content).not.toContain("闭环");
   expect(updates).toHaveLength(1);
   expect(updates[0]).toMatchObject({
     final: true,
@@ -1637,7 +1638,7 @@ test("protocol-v2 direct completion falls back to the built-in coding card templ
   expect(starts[0]).toMatchObject({
     templateId: DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
     contentKey: "content",
-    title: "编程任务结果",
+    title: "任务回复",
     target: { conversationKind: "direct", addressing: "originator" },
   });
   expect(updates).toHaveLength(1);
@@ -1815,8 +1816,9 @@ test("protocol-v2 group completion sanitizes textual attribution and local paths
   const firstLine = store
     .getCodingTaskMessageEffect(task.taskId, "completion_group")!
     .content.split("\n")[0]!;
-  expect(firstLine).toBe("Bad Name 本地文件 发起的编程任务已完成。");
-  expect(firstLine).not.toContain("@");
+  expect(firstLine).toBe("@Bad Name 本地文件 请修改 group-a 的 README 并运行测试");
+  // The only "@" is the one the host writes to address the asker.
+  expect(firstLine.slice(1)).not.toContain("@");
   expect(firstLine).not.toContain("\r");
   expect(firstLine).not.toContain("/Users/operator");
 });
@@ -3474,13 +3476,13 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
       resultId: result!.resultId,
       terminalStatus: "completed",
       state: "pending",
-      content: expect.stringContaining("闭环：Comments"),
+      content: expect.stringContaining("还没完成的部分"),
     }),
   ]));
   const directDelivery = completionDeliveries.find((delivery) =>
     delivery.kind === "completion_direct"
   )!;
-  expect(directDelivery.content).toContain("已知缺口");
+  expect(directDelivery.content).not.toMatch(/闭环|结果质量|证据：|交付物/u);
   expect(value.registry.getCodingDeliverySchedule(
     directDelivery.deliveryId,
   )).toMatchObject({ status: "pending" });
@@ -3519,8 +3521,8 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
   })).resolves.toBe(true);
   expect(sent).toEqual([]);
   expect(starts).toEqual([expect.objectContaining({
-    title: "编程任务结果",
-    content: expect.stringContaining("闭环：Comments"),
+    title: "任务回复",
+    content: expect.stringContaining(result!.summary),
     feedbackEnabled: true,
   })]);
   expect(updates).toEqual([expect.objectContaining({
@@ -3563,9 +3565,9 @@ test("a usable executor partial completes the immutable attempt with gaps", asyn
     now: 45,
     delegate: null,
   }).find((delivery) => delivery.kind === "completion_direct")!;
-  expect(writeClosure.content).toContain("闭环：Commit 或 PR");
-  expect(writeClosure.content).toContain("全量测试（test）：test-suite");
-  expect(writeClosure.content).toContain("实现提交（commit）：commit:abc1234");
+  // No host-appended artifact or evidence lists: the reply is the Agent's text and the recorded gaps.
+  expect(writeClosure.content).toStartWith(result!.summary);
+  expect(writeClosure.content).not.toMatch(/闭环|test-suite|commit:abc1234/u);
   const deadLetter = store.createCodingTaskDelivery({
     delivery: {
       ...directDelivery,
@@ -6608,7 +6610,7 @@ test("brief-bearing protocol-v1 completion waits for its acknowledgement", async
   expect(value.registry.completeOutbound(acknowledgement.outboundId, { owner: "outbound-a", attempt: claimedAck!.attemptCount }, "ack-receipt")).toBe(true);
   await scheduler.tick(41);
 
-  expect(sent).toEqual([expect.stringContaining("完成")]);
+  expect(sent).toEqual(["请修改 group-a 的 README 并运行测试"]);
 });
 
 test("notification falls back once to the source group on permanent direct failure", async () => {

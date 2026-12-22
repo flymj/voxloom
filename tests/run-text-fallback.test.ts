@@ -7,7 +7,6 @@ import {
   extractSavedDraftPath,
   formatPriorFailureContext,
   MAX_INLINE_CODING_INPUT_CHARS,
-  PARTIAL_SUMMARY_TOTAL_MAX_CHARS,
   prepareBoundedCodingInput,
   saveAndSummarizePartialResult,
   saveOversizedCompletedCopy,
@@ -86,7 +85,7 @@ test("saveAndSummarizePartialResult persists draft + goal_gaps and returns conci
   expect(out.summaryText).toContain("继续");
 });
 
-test("saveAndSummarizePartialResult bounds huge drafts to a structured summary while preserving full text on disk", () => {
+test("saveAndSummarizePartialResult keeps a huge draft whole in the reply and on disk", () => {
   const ws = tempWorkspace();
   const hugeDraft = [
     "## 第一部分：核心发现",
@@ -108,11 +107,9 @@ test("saveAndSummarizePartialResult bounds huge drafts to a structured summary w
 
   expect(out.savedPath).not.toBeNull();
   expect(readFileSync(join(ws, out.savedPath!), "utf8")).toContain(hugeDraft);
-  expect(out.summaryText.length).toBeLessThanOrEqual(PARTIAL_SUMMARY_TOTAL_MAX_CHARS);
-  expect(out.summaryText).toContain("内容提纲");
-  expect(out.summaryText).toContain("第一部分：核心发现");
-  expect(out.summaryText).toContain("最终建议");
-  expect(out.summaryText).toContain("完整正文请查看工作区文件");
+  expect(out.summaryText).toContain(hugeDraft);
+  expect(out.summaryText).toContain("Check TileKV exact ratio.");
+  expect(out.summaryText).not.toContain("摘要");
 });
 
 test("extractPartialEnvelope captures partial_draft, fallback final_answer, and deduplicated outstanding gaps", () => {

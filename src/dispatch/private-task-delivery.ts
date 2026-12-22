@@ -3,6 +3,7 @@
  * producer chose, and records only fixed codes in the ledger. The pump never interprets or rewrites the text and
  * never decides who sees it.
  */
+import { announcementParts } from "../channels/delivery-limits.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { ChannelTaskLedger, ClaimedDelivery, DeliveryKind, IntakeView } from "../accounts/personal-tools/channel-ledger.ts";
 import { ChannelSendError, type MessageTarget, type SendReceipt, type FinalizedSend } from "../channels/contracts.ts";
@@ -238,21 +239,25 @@ export function createRobotAnnouncementSend(ports: { registry: Registry; knownSe
     const subject = { agentId: input.agentId, agentRevision: input.agentRevision };
     const policy = ports.policyFor?.(subject) ?? robotPublicPolicy(registry, subject, ports.knownSecrets?.() ?? []);
     let title: string; let body: string;
+    const baseId = `private-task-${createHash("sha256").update(input.deliveryId).digest("hex").slice(0, 32)}`;
+    let parts: { id: string; body: string }[];
     try {
       title = policy.sanitize(`${agent.displayName} · 任务结果`).slice(0, 120).replace(/[\uD800-\uDBFF]$/u, "");
       body = policy.sanitize(input.text);
       if (body.trim() === "") throw new Error("empty");
-      robotPublicContent({ title, body, links: [], origin: "operator", request: null, agentDisplayName: agent.displayName }, policy);
+      parts = announcementParts(baseId, body);
+      for (const part of parts) robotPublicContent({ title, body: part.body, links: [], origin: "operator", request: null, agentDisplayName: agent.displayName }, policy);
     } catch { throw new PrivateTaskSendRejected("robot content rejected", "robot_content_rejected"); }
-    const announcementId = `private-task-${createHash("sha256").update(input.deliveryId).digest("hex").slice(0, 32)}`;
     const store = registry.announcements();
     const now = (ports.now ?? Date.now)();
-    const target = { kind: "robot" as const, targetId: `private-task-target:${announcementId}`, bindingId: found.binding.bindingId, robotId: input.robotId, displayName: found.robot.displayName };
-    const created = store.createDraft({
-      commandId: `${announcementId}:draft`, announcementId, agentId: input.agentId, agentRevision: input.agentRevision,
-      agentDisplayName: agent.displayName, prompt: "私有任务结果", title, body, targets: [target], now,
-    });
-    if (created.status === "draft") store.confirm({ commandId: `${announcementId}:confirm`, announcementId, expectedRevision: created.revision, now });
+    const target = { kind: "robot" as const, targetId: `private-task-target:${baseId}`, bindingId: found.binding.bindingId, robotId: input.robotId, displayName: found.robot.displayName };
+    for (const part of parts) {
+      const created = store.createDraft({
+        commandId: `${part.id}:draft`, announcementId: part.id, agentId: input.agentId, agentRevision: input.agentRevision,
+        agentDisplayName: agent.displayName, prompt: "私有任务结果", title, body: part.body, targets: [target], now,
+      });
+      if (created.status === "draft") store.confirm({ commandId: `${part.id}:confirm`, announcementId: part.id, expectedRevision: created.revision, now });
+    }
   };
 }
 

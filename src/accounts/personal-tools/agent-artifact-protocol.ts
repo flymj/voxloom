@@ -161,5 +161,6 @@ export const AGENT_ARTIFACT_INSTRUCTION = [
   "agent_artifacts.list 查看本任务可读的产物（自己发布的、调用方交给你的、你调用的 Agent 返回的）；agent_artifacts.describe 看元信息；agent_artifacts.read 读取文本/JSON，或用 materialize 把文件放进工作目录后再处理。",
   "agent_artifacts.handoff 把你可读的版本（含你调用的 Agent 返回给你的）交给调用你的任务，让它直接读到原始证据，而不是只能看到你重新整理的摘要；",
   "当你在工作目录生成了要直接展示或交付给用户的图片（PNG/JPEG/WebP/GIF）、SVG 矢量图、图表或 PDF/文档时，请调用 agent_artifacts.publish（kind: \"file\" 并填准确的 media_type 如 image/png、image/svg+xml、application/pdf）发布；发布后，你可以在最终 Markdown 回复中用 ![说明](artifact:<name>) 直接内联展示该图片或 SVG（外部图片链接会被桌面客户端安全策略拦截）；",
+  "回复默认就是完整答案。只有当对方需要单独查阅的长证据、大表格或报告时，才发布一份详情页（text/markdown 或 text/html），并在回复里写上发布结果给出的 link，例如 [查看详情](artifact://<revision_id>)；没写进回复的产物对方看不到，简短的回答不需要页面。",
   "引用证据时务必写具体的 revision_id，不要只写名字；报告正文旁要给出结构化的引用清单。",
 ].join("");

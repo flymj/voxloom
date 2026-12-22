@@ -387,7 +387,7 @@ test("group progress renders a rolling 4-thought Markdown monologue, final strea
  expect(f.calls.some(call=>call.content.includes("完整最终结论"))).toBe(false);
  append({kind:"body.commit",outputId:"accepted",text:"完整最终结论"});append({kind:"terminal",code:"completed",resultOutputId:"accepted"});
  f.ledger.publishStreamVersion(f.id,5,"done");f.ledger.markStreamTerminal(f.id,5);await f.tick();
- card=f.calls.at(-1)!.content;expect(card).toContain("完整最终结论");expect(card).not.toContain("进展12：");expect(card).not.toContain("思考与排查中");expect(card).toContain("查看完整执行过程");
+ card=f.calls.at(-1)!.content;expect(card).toContain("完整最终结论");expect(card).not.toContain("进展12：");expect(card).not.toContain("思考与排查中");expect(card).not.toContain("查看完整执行过程");
  expect(f.log.readPage(f.id,0,100).events.filter(x=>x.event.kind==="body.commit")).toHaveLength(14);
  expect(f.calls.filter(x=>x.op==="start")).toHaveLength(1);
 });
@@ -481,17 +481,17 @@ test.each(["direct", "group"] as const)("%s card presents the long answer while 
     { source: { taskId: f.id, runRound: 1, sourceSeq: 3 }, event: { kind: "body.delta", outputId: "answer", delta: answer } },
   ]);
   f.ledger.publishStreamVersion(f.id, 2, "long-answer"); await f.tick();
-  expect(f.calls.some(call => call.content.includes(answer))).toBe(kind === "direct");
+  // A draft only previews what the card can show; the whole text arrives with the result.
+  expect(f.calls.some(call => call.content.includes(answer))).toBe(false);
   f.log.appendBatch(f.id, f.user, true, [
     { source: { taskId: f.id, runRound: 1, sourceSeq: 4 }, event: { kind: "body.commit", outputId: "answer", text: answer } },
     { source: { taskId: f.id, runRound: 1, sourceSeq: 5 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } },
   ]);
   f.ledger.publishStreamVersion(f.id, 3, "long-final"); f.ledger.markStreamTerminal(f.id, 3); await f.tick();
+  expect(f.calls.at(-1)?.content).toContain("开头必须保留");
+  // This fixture's channel has no follow-up messages: a private card is handed the whole answer, a group card its first part.
   if (kind === "direct") expect(f.calls.at(-1)?.content).toContain(answer);
-  else {
-    expect(f.calls.at(-1)?.content).toContain("开头必须保留");
-    expect(f.calls.at(-1)?.content.length).toBeLessThan(answer.length);
-  }
+  else expect(f.calls.at(-1)?.content.length).toBeLessThanOrEqual(10_000);
   expect(f.log.finalBody(f.id)).toBe(answer);
   expect(f.calls.at(-1)?.content).not.toContain("全文：");
   expect(f.calls.filter(c => c.op === "start")).toHaveLength(1);
@@ -513,14 +513,12 @@ test.each(["direct", "group"] as const)("%s stream failure fallback preserves th
   expect(f.ledger.pendingStreamIds()).toEqual([]);
 });
 
-test.each([undefined, "https://console.example.test/"])("group history never publishes an unusable relative URL (%s)", async consoleUrl => {
+test.each([undefined, "https://console.example.test/"])("a completed group answer carries no execution link (console base %s)", async consoleUrl => {
   const f = fixture("group");
   f.publish(1, "完整回答", true); f.pump("group", true, false, consoleUrl); await f.tick();
   const text = f.calls.at(-1)!.content;
   expect(text).not.toContain("](/#tasks/");
-  expect(text).toContain("查看完整执行过程");
-  if (consoleUrl) expect(text).toContain(`](https://console.example.test/#tasks/${f.id})`);
-  else expect(text).toContain("Console");
+  expect(text).not.toContain("查看完整执行过程");
 });
 
 
@@ -687,7 +685,8 @@ test("tool-count recap footer stays absent on both plain and split completed ans
   expect(plain.calls.at(-1)!.content).not.toContain("用时");
   expect(plain.calls.at(-1)!.generationMeta).toBeUndefined();
   const long = await finishedRun("group", "开头\n\n" + "核对完整正文。\n".repeat(1600) + "\n结尾");
-  expect(long.calls.at(-1)!.content).toContain("后续内容见下方消息");
+  expect(long.calls.at(-1)!.content).not.toContain("后续内容见下方消息");
+  expect(long.calls.at(-1)!.content.length).toBeLessThanOrEqual(10_000);
   expect(long.calls.at(-1)!.content).not.toContain("用时");
   expect(long.calls.at(-1)!.generationMeta).toBeUndefined();
 });

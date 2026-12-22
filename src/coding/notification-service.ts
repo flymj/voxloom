@@ -48,6 +48,8 @@ import {
   delegateAttributionName,
   delegateSignature,
 } from "../presentation/delegate-attribution.ts";
+import { clipResultText, taskOutcomeText, type TaskOutcome } from "../presentation/task-outcome-text.ts";
+import { CARD_BODY_MAX_CHARS } from "../channels/delivery-limits.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -70,7 +72,7 @@ export function buildCodingAttemptCompletionDeliveries(input: {
     const raw = kind === "completion_group"
       ? durableGroupCompletionContent(input)
       : durableDirectCompletionContent(input);
-    const content = policy.sanitize(raw).trim().slice(0, 12_000);
+    const content = clipResultText(policy.sanitize(raw).trim(), CARD_BODY_MAX_CHARS);
     policy.assertSafe(content);
     return {
       deliveryId: `${input.attempt.attemptId}:delivery:${kind}`,
@@ -986,7 +988,7 @@ async function deliverDurableTaskMessage(input: {
         ? "编程任务未完成"
         : input.delivery.terminalStatus === "cancelled"
         ? "编程任务已取消"
-        : "编程任务结果",
+        : "任务回复",
       feedbackEnabled: true,
       generationMeta: "",
     });
@@ -1133,7 +1135,7 @@ async function deliverTaskMessage(
         templateId: codingTemplateId,
         contentKey: connection.streamingCardContentKey,
         content: message.text,
-        title: "编程任务结果",
+        title: "任务回复",
         feedbackEnabled: true,
         generationMeta: "",
       });
@@ -1362,52 +1364,27 @@ function messageEffectTarget(
   };
 }
 
-function groupCompletionBody(task: CodingTaskRecord): string {
-  const name = task.actorDisplayName
+/** Addresses the asker by name in a group; the rest is the answer itself. */
+function addressed(actorDisplayName: string, body: string): string {
+  const name = actorDisplayName
     .replace(/[\u0000-\u001f\u007f@]/g, " ")
     .replace(/\s+/g, " ")
     .trim() || "任务发起人";
-  const status = task.status === "completed"
-    ? "已完成"
-    : task.status === "cancelled"
-    ? "已取消"
-    : task.status === "waiting"
-    ? "已暂停，等待继续"
-    : "未顺利完成";
-  const summary = task.publicProjection.summary
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line !== "")
-    ?.slice(0, 300) ?? "请查看单聊中的详细结果。";
-  const resumable = task.publicProjection.resumable ? "\n\n该任务可恢复继续。" : "";
-  return `${name} 发起的编程任务${status}。\n\n${summary}${resumable}`;
+  return `@${name}${/^(?:>|#|[-*] |\d+\. |`|\|)/u.test(body) ? "\n\n" : " "}${body}`;
 }
 
-function directCompletionBody(task: CodingTaskRecord): string {
-  const integration = {
-    pending: "尚未集成",
-    integrating: "正在集成",
-    completed: "已完成",
-    conflict: "存在冲突，需要处理",
-  }[task.integrationState];
-  const summary = task.publicProjection.summary.trim().slice(0, 6_000);
-  if (task.status === "waiting") {
-    return summary === ""
-      ? "你发起的编程任务已暂停，当前需要关注；该任务可恢复继续。"
-      : `你发起的编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
-  }
-  if (task.status === "completed") {
-    const closure = task.authoritySnapshot.requiresWrite ? "Commit" : "Comments";
-    return summary === ""
-      ? `你发起的编程任务已完成。\n\n闭环：${closure}\n集成状态：${integration}`
-      : `你发起的编程任务已完成。\n\n${summary}\n\n闭环：${closure}\n集成状态：${integration}`;
-  }
-  if (task.status === "cancelled") {
-    return "你发起的编程任务已取消。";
-  }
-  return summary === ""
-    ? `你发起的编程任务没有顺利完成。\n\n集成状态：${integration}`
-    : `你发起的编程任务没有顺利完成。\n\n${summary}\n\n集成状态：${integration}`;
+function recordOutcome(task: CodingTaskRecord): TaskOutcome {
+  if (task.status === "waiting" || task.status === "completed" || task.status === "cancelled") return task.status;
+  return task.integrationState === "conflict" ? "conflict" : "failed";
+}
+
+function completionBody(task: CodingTaskRecord): string {
+  const outcome = task.status === "completed" && task.integrationState === "conflict" ? "conflict" : recordOutcome(task);
+  return taskOutcomeText({ outcome, answer: task.publicProjection.summary });
+}
+
+function groupCompletionBody(task: CodingTaskRecord): string {
+  return addressed(task.actorDisplayName, completionBody(task));
 }
 
 // `task.status === "completed"` is not sufficient here. The coordinator's
@@ -1427,9 +1404,24 @@ function groupCompletionContent(task: CodingTaskRecord): string {
 }
 
 function directCompletionContent(task: CodingTaskRecord): string {
-  return `${directCompletionBody(task)}${
+  return `${completionBody(task)}${
     delegateSignature(task.delegate, delegateAnswered(task))
   }`;
+}
+
+function durableCompletionBody(input: {
+  result: CodingTaskResult | null;
+  terminalStatus: "completed" | "failed" | "cancelled";
+  fallbackSummary?: string;
+}): string {
+  if (input.terminalStatus !== "completed" || input.result === null) {
+    return taskOutcomeText({
+      outcome: input.terminalStatus === "cancelled" ? "cancelled" : "failed",
+      answer: input.result?.summary.trim() || input.fallbackSummary || "",
+    });
+  }
+  return taskOutcomeText({ outcome: "completed", answer: input.result.summary,
+    gaps: input.result.gaps.length > 0 || input.result.quality === "with_gaps" ? input.result.gaps : null });
 }
 
 function durableGroupCompletionContent(input: {
@@ -1439,75 +1431,9 @@ function durableGroupCompletionContent(input: {
   fallbackSummary?: string;
   delegate: CodingTaskDelegate | null;
 }): string {
-  const name = input.task.actorDisplayName
-    .replace(/[\u0000-\u001f\u007f@]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim() || "任务发起人";
-  const status = input.terminalStatus === "completed"
-    ? input.result?.quality === "with_gaps" ? "已完成，但有已知缺口" : "已完成"
-    : input.terminalStatus === "cancelled"
-    ? "已取消"
-    : "未顺利完成";
-  const summary = input.result?.summary.trim() || input.fallbackSummary?.trim() ||
-    "请查看单聊中的详细结果。";
-  return `${name} 发起的编程任务${status}。\n\n${summary.slice(0, 500)}${
+  return `${addressed(input.task.actorDisplayName, durableCompletionBody(input))}${
     delegateSignature(input.delegate, input.terminalStatus === "completed")
   }`;
-}
-
-function durableDirectCompletionBody(input: {
-  permission: CodingPermissionSnapshot;
-  result: CodingTaskResult | null;
-  terminalStatus: "completed" | "failed" | "cancelled";
-  fallbackSummary?: string;
-}): string {
-  if (input.terminalStatus === "cancelled") {
-    return "你发起的编程任务已取消。";
-  }
-  if (input.terminalStatus === "failed" || input.result === null) {
-    const detail = input.fallbackSummary?.trim();
-    return detail === undefined || detail === ""
-      ? "你发起的编程任务没有顺利完成。"
-      : `你发起的编程任务没有顺利完成。\n\n${detail}`;
-  }
-  const closure = input.permission.accessMode === "controlled_write"
-    ? "Commit 或 PR"
-    : "Comments";
-  const quality = input.result.quality === "complete"
-    ? "完整"
-    : "有已知缺口";
-  const evidence = input.result.evidence.length === 0
-    ? []
-    : [
-        "",
-        "证据：",
-        ...input.result.evidence.map((item) =>
-          `- ${item.label}（${item.kind}）：${item.locator}`
-        ),
-      ];
-  const artifacts = input.result.artifacts.length === 0
-    ? []
-    : [
-        "",
-        "交付物：",
-        ...input.result.artifacts.map((item) =>
-          `- ${item.label}（${item.kind}）：${item.reference}`
-        ),
-      ];
-  const gaps = input.result.gaps.length === 0
-    ? []
-    : ["", "已知缺口：", ...input.result.gaps.map((item) => `- ${item}`)];
-  return [
-    "你发起的编程任务已完成。",
-    "",
-    input.result.summary,
-    "",
-    `结果质量：${quality}`,
-    `闭环：${closure}`,
-    ...evidence,
-    ...artifacts,
-    ...gaps,
-  ].join("\n");
 }
 
 function durableDirectCompletionContent(input: {
@@ -1517,7 +1443,7 @@ function durableDirectCompletionContent(input: {
   fallbackSummary?: string;
   delegate: CodingTaskDelegate | null;
 }): string {
-  return `${durableDirectCompletionBody(input)}${
+  return `${durableCompletionBody(input)}${
     delegateSignature(input.delegate, input.terminalStatus === "completed")
   }`;
 }
@@ -1583,30 +1509,7 @@ function legacyNotificationMessage(
       text: `@${name} 你发起的编程任务已经结束，请查看单聊或联系管理员获取详情。`,
     };
   }
-  const summary = task.publicProjection.summary.trim().slice(0, 2_000);
-  if (task.status === "waiting") {
-    return {
-      format: "text",
-      text: summary === ""
-        ? "你发起的编程任务已暂停，当前需要关注；该任务可恢复继续。"
-        : `你发起的编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`,
-    };
-  }
-  if (task.status === "completed") {
-    return {
-      format: "markdown",
-      text: summary === ""
-        ? "你发起的编程任务已完成。"
-        : `你发起的编程任务已完成。\n\n${summary}`,
-    };
-  }
-  if (task.status === "cancelled") {
-    return { format: "text", text: "你发起的编程任务已取消。" };
-  }
-  return {
-    format: "text",
-    text: "你发起的编程任务没有顺利完成，需要留意；群内对话仍可继续使用。",
-  };
+  return { format: task.status === "waiting" ? "text" : "markdown", text: completionBody(task) };
 }
 
 function safeError(value: string): string {

@@ -494,7 +494,7 @@ test("signs both completion families with the delegate", async () => {
   // Appending a signature must not move the first line, which
   // tests/coding-task.test.ts:859 pins for the local case.
   expect(legacyGroup?.content.split("\n")[0]).toBe(
-    "User qca-group-attribution 发起的编程任务已完成。",
+    "@User qca-group-attribution 远端答案：链路贯通。",
   );
   // A group conversation also gets a legacy direct effect; without this the
   // signature could be dropped from directCompletionContent unnoticed.

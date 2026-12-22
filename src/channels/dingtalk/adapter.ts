@@ -1746,9 +1746,10 @@ function sampleOutbound(presentation: FinalizedPresentation): OutboundMessage {
   if (presentation.kind === "text") {
     return { format: presentation.format, text: presentation.text };
   }
+  // The neutral reply title is a card header, never a heading inside the answer.
   return {
     format: "markdown",
-    text: `## ${presentation.title}\n\n${presentation.body}`,
+    text: presentation.title === "任务回复" ? presentation.body : `## ${presentation.title}\n\n${presentation.body}`,
   };
 }
 

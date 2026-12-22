@@ -408,6 +408,11 @@ export class AnnouncementStore {
            AND (s.target_kind='conversation' OR r.robot_id IS NULL OR (
              r.enabled=1 AND r.health<>'suspended' AND r.blocked_until<=?1 AND
              (SELECT COUNT(*) FROM notify_robot_sends w WHERE w.robot_id=r.robot_id AND w.sent_at>?2) < r.rate_per_minute))
+           AND NOT (s.announcement_id GLOB '*~[0-9][0-9][0-9]' AND EXISTS (
+             SELECT 1 FROM agent_announcement_delivery_schedule p WHERE p.target_kind=s.target_kind AND p.status<>'delivered'
+               AND p.announcement_id = substr(s.announcement_id,1,length(s.announcement_id)-4) || CASE
+                 WHEN substr(s.announcement_id,-3)='002' THEN ''
+                 ELSE printf('~%03d', CAST(substr(s.announcement_id,-3) AS INTEGER)-1) END))
          ORDER BY s.created_at,s.announcement_id,s.ordinal LIMIT 1`,
       ).get(now, now - ROBOT_SEND_WINDOW_MS) as TargetRow | null;
       if (row === null) return null;

@@ -3377,7 +3377,7 @@ async function handleReportRequest(url: URL, dataRoot: string): Promise<Response
 const ARTIFACT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
 
-async function handleArtifactRequest(url: URL, dataRoot: string): Promise<Response | null> {
+export async function handleArtifactRequest(url: URL, dataRoot: string): Promise<Response | null> {
   if (!url.pathname.startsWith("/artifacts/")) return null;
   const match = /^\/artifacts\/([^/]+)\/([^/]+)$/u.exec(url.pathname);
   if (match === null) return new Response("Not found", { status: 404 });
@@ -3405,6 +3405,10 @@ async function handleArtifactRequest(url: URL, dataRoot: string): Promise<Respon
   };
   if (url.searchParams.get("raw") === "1") {
     return new Response(text, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  }
+  // A page the Agent wrote as HTML is shown as written, in an opaque origin: no script, no form, no network.
+  if (/^\uFEFF?\s*(?:<!--[\s\S]*?-->\s*)*<(?:!doctype\s+html|html)[\s>]/iu.test(text)) {
+    return new Response(text, { headers: { ...headers, "content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:", "content-type": "text/html; charset=utf-8" } });
   }
   const rawUrl = `/artifacts/${encodeURIComponent(userId)}/${encodeURIComponent(revisionId)}?key=${encodeURIComponent(given)}&raw=1`;
   return new Response(renderReportPage(text, `产物报告 ${revisionId.slice(0, 8)}`, rawUrl), { headers: { ...headers, "content-type": "text/html; charset=utf-8" } });
