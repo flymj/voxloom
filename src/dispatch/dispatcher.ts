@@ -1938,6 +1938,11 @@ export class Dispatcher {
             try { await this.#runtime.releaseExternalKnowledge?.(mcpMountServerName(sharedRun.grant)); } catch { /* retired on runtime close */ }
           }
         }
+        // The Runtime still owes the checked answer: a later attempt follows the same Run and delivers it. Once the attempts are
+        // spent, the result's own text says it was not delivered.
+        if (result.answerDelivery === "verbatim_delivery_pending" && inbox.attemptCount < this.#maxAttempts) {
+          throw new RuntimeHostError(result.answerDelivery, result.resultText, true);
+        }
         run = this.#registry.recordRun({
           inboxId: inbox.inboxId,
           installationId: installation.installationId,

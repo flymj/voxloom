@@ -5696,7 +5696,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
       // `partial` is how the Runtime reports a run cut short, most often by the wall-clock limit of the Agent definition.
-      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopePinnedBeforeUpgrade === true ? "park_scope_pinned_before_upgrade" : tracked.scopeRevoked === true ? "park_scope_revoked" : `runtime_${status}`;
+      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopePinnedBeforeUpgrade === true ? "park_scope_pinned_before_upgrade" : tracked.scopeRevoked === true ? "park_scope_revoked" : status.startsWith("verbatim_delivery_") ? status : `runtime_${status}`;
       if (final !== "completed" && tracked.deliveryInterrupt !== undefined && tracked.runtimeClosureProven && !this.#revoked(tracked)) {
         final = "cancelled"; reason = "reply_interrupted";
       }

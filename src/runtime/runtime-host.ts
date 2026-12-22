@@ -487,7 +487,28 @@ export interface RuntimeRunResult {
   questionInteraction?: RuntimeQuestionInteraction;
   /** Set with `waitingStatus: "waiting_personal_authority"`. */
   personalAuthority?: PersonalAuthorityWait;
+  /** The task completed but the Runtime has not written its checked answer; `resultText` says so instead. */
+  answerDelivery?: AnswerDeliveryState;
 }
+
+/**
+ * `verbatim_v1` only. A pending answer is retried by the Runtime when a Run is next claimed in the session or when it restarts,
+ * and running the same request again then delivers it. A failed one is never retried.
+ */
+export type AnswerDeliveryState = "verbatim_delivery_pending" | "verbatim_delivery_failed";
+
+export const ANSWER_DELIVERY_TEXT: Record<AnswerDeliveryState, string> = {
+  verbatim_delivery_pending: "任务已完成并通过检查，但答复暂时无法保存，尚未送达。Runtime 会在本会话下一次运行开始时或重启后重试。",
+  verbatim_delivery_failed: "任务已完成并通过检查，但答复无法送达，且不会再重试。",
+};
+
+function answerDeliveryState(run: unknown): AnswerDeliveryState | undefined {
+  const { status, reconciliation_reason: reason } = optionalRecord(run);
+  return status === "reconciliation_required" && (reason === "verbatim_delivery_pending" || reason === "verbatim_delivery_failed") ? reason : undefined;
+}
+
+/** How long a followed stream is quiet before the host checks whether its answer is stuck. */
+const ANSWER_DELIVERY_QUIET_MS = 2_000;
 
 export interface KnowledgeAnalysisInput {
   correlationId: string;
@@ -1707,6 +1728,10 @@ export class RuntimeHost implements CodingRuntimePort {
       correlationId: input.correlationId, runtimeSessionId: session.runtimeSessionId, runtimeRunId, status: "partial",
       waitingForInput: true, waitingStatus: "waiting_personal_authority", resultText: "", errorText: "", personalAuthority: wait,
     });
+    const undelivered = (state: AnswerDeliveryState): RuntimeRunResult => ({
+      correlationId: input.correlationId, runtimeSessionId: session.runtimeSessionId, runtimeRunId, status: "partial",
+      resultText: ANSWER_DELIVERY_TEXT[state], errorText: "", answerDelivery: state,
+    });
     const suspended = async (status: string, state: Record<string, unknown>): Promise<RuntimeRunResult> => {
       if (status === "waiting_user") await this.#bindSuspendedQuestions(input, session.runtimeSessionId, runtimeRunId);
       return suspendedResult(status, state);
@@ -1728,6 +1753,8 @@ export class RuntimeHost implements CodingRuntimePort {
       pluginResourceDigest=scope.resource_digest;
     }
     await options.onStarted?.({ runtimeSessionId: session.runtimeSessionId, runtimeRunId, ...(pluginResourceDigest===undefined?{}:{pluginResourceDigest}) });
+    const owed = answerDeliveryState(initial.run);
+    if (owed !== undefined) return undelivered(owed);
     if (this.capabilities.personalAuthorityResume === true && initialTask.status === "waiting_personal_authority") {
       const wait = await this.#personalAuthorityParked(session.runtimeSessionId, runtimeRunId);
       if (wait !== null) return suspendedPersonal(wait);
@@ -1754,7 +1781,20 @@ export class RuntimeHost implements CodingRuntimePort {
     let finalDeliveryInterrupted = false;
     let partialSnapshot: PartialResultSnapshot | null = null;
     let lastSequence = afterSequence;
-    for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence)) {
+    // A Run that owes its answer is not terminal, so the tail would stay open for as long as no retry happens.
+    const stalled = new AbortController();
+    let lastEventAt = Date.now();
+    let checking = false;
+    const answerOwed = async () => answerDeliveryState((await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId })).run) !== undefined;
+    // The pending row is best effort, so a quiet stream is checked too.
+    const watch = this.#finalDelivery?.policy !== "verbatim_v1" || options.onOutput === undefined ? undefined : setInterval(() => {
+      if (checking || Date.now() - lastEventAt < ANSWER_DELIVERY_QUIET_MS) return;
+      checking = true;
+      void answerOwed().then(stuck => { if (stuck) stalled.abort(); }, () => {}).finally(() => { checking = false; });
+    }, ANSWER_DELIVERY_QUIET_MS);
+    try {
+    for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence, stalled.signal)) {
+      lastEventAt = Date.now();
       const envelope = record(event, "run event");
       const sequence = requiredInteger(envelope.sequence, "run event sequence");
       if (sequence <= lastSequence) {
@@ -1784,6 +1824,8 @@ export class RuntimeHost implements CodingRuntimePort {
         }
         continue;
       }
+      // Replaying a delivered Run passes this row too; only a Run that still owes the answer stops here.
+      if (envelope.type === "run.suspended" && deliveryData.reason === "verbatim_delivery_pending" && await answerOwed()) break;
       if (envelope.type === "run.suspended") {
         const data = record(envelope.data, "suspension data");
         if (isHostInputWait(data.status)) {
@@ -1822,12 +1864,17 @@ export class RuntimeHost implements CodingRuntimePort {
         await options.onOutput(output);
       }
     }
+    } finally {
+      clearInterval(watch);
+    }
 
     const result = await this.#dispatchResult("runtime.coding.get_run", {
       run_id: runtimeRunId,
     });
     const task = record(result.task, "get_run task");
     assertScope(result.run ?? {});
+    const stillOwed = answerDeliveryState(result.run);
+    if (stillOwed !== undefined) return undelivered(stillOwed);
     const runtimeStatus = String(task.status ?? "failed");
     const deliveredText = String(task.message ?? "");
     const deliveryInterrupted = finalDeliveryInterrupted || String(optionalRecord(result.run).terminal_reason ?? "").startsWith("final_delivery_");
@@ -2464,7 +2511,7 @@ export class RuntimeHost implements CodingRuntimePort {
   /** Authoritative Runtime task status of a run (RuntimeRunResult maps cancelled to failed). */
   async runStatus(runtimeRunId: string): Promise<string> {
     const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
-    return String(record(result.task, "get_run task").status ?? "unknown");
+    return answerDeliveryState(result.run) ?? String(record(result.task, "get_run task").status ?? "unknown");
   }
 
   get conversationFollowupsSupported(): boolean { return this.#conversationFollowupsSupported; }

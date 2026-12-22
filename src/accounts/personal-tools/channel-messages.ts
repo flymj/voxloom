@@ -114,6 +114,8 @@ const REASONS: Record<string, Reason> = {
   personal_boundary_unverified: { sentence: "隔离边界尚未通过验证，任务没有开始。", resumable: true },
   personal_request_unknown: { sentence: "任务记录异常，无法继续。", resumable: false },
   unexpected_error: { sentence: "任务遇到未预期的错误。", resumable: true },
+  verbatim_delivery_pending: { sentence: "任务已完成并通过检查，但答复暂时无法保存，尚未送达。", resumable: false },
+  verbatim_delivery_failed: { sentence: "任务已完成并通过检查，但答复无法送达，且不会再重试。", resumable: false },
 };
 
 export function failureText(reason: string, taskShortId: string): string {

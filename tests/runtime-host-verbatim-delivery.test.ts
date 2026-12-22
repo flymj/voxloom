@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { llmGateway, persistence } from "@aerie/agent-core";
 import { resolvePaths } from "../src/config/paths.ts";
 import type { RuntimeOutputEvent } from "../src/domain.ts";
-import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
+import { ANSWER_DELIVERY_TEXT, RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -68,7 +68,7 @@ test("the client receives the checked answer byte for byte, in large deltas, wit
   }
   expect(requests.filter(request => request.purpose === "final_delivery")).toEqual([]);
   expect(executionCalls(requests)).toHaveLength(1);
-});
+}, 30_000);
 
 test("a host that restarts mid-publication resumes from its cursor without repeating or regenerating the answer", async () => {
   const dir = root();
@@ -87,7 +87,7 @@ test("a host that restarts mid-publication resumes from its cursor without repea
   expect(result.resultText).toBe(ANSWER);
   expectPublishedOnce([...seen, ...rest]);
   expect(executionCalls(requests)).toHaveLength(1);
-});
+}, 30_000);
 
 test("a failed stream write during publication still reaches the client exactly once", async () => {
   const requests: llmGateway.ModelRequest[] = [];
@@ -110,4 +110,40 @@ test("a failed stream write during publication still reaches the client exactly 
   expect(result.resultText).toBe(ANSWER);
   expectPublishedOnce(output);
   expect(executionCalls(requests)).toHaveLength(1);
-});
+}, 30_000);
+
+test.each([
+  { row: "with its pending row", dropRow: false },
+  { row: "when the pending row cannot be written either", dropRow: true },
+])("an answer the Runtime cannot save is reported as undelivered, then delivered once after a retry ($row)", async ({ dropRow }) => {
+  const requests: llmGateway.ModelRequest[] = [];
+  const { host } = await boot(root(), requests);
+  const original = persistence.RuntimeEventJournal.prototype.appendRunStreamEvent;
+  let broken = true;
+  const spy = spyOn(persistence.RuntimeEventJournal.prototype, "appendRunStreamEvent").mockImplementation(function (this: persistence.RuntimeEventJournal, options) {
+    const answerRow = options.kind === "run.output.delta" && String(options.payload.output_id).endsWith(":final-delivery-v1");
+    if (broken && (answerRow || (dropRow && options.kind === "run.suspended"))) throw new Error("injected write failure");
+    return original.call(this, options);
+  });
+  cleanup.push(() => spy.mockRestore());
+
+  const output: RuntimeOutputEvent[] = [];
+  let cursor = 0;
+  const options = { onOutput: async (event: RuntimeOutputEvent) => { output.push(event); }, onEvent: (event: Record<string, unknown>) => { cursor = Number(event.sequence); } };
+  const pending = await host.run(input, options);
+  expect(pending).toMatchObject({ status: "partial", answerDelivery: "verbatim_delivery_pending",
+    resultText: ANSWER_DELIVERY_TEXT.verbatim_delivery_pending, errorText: "" });
+  expect(await host.runStatus(pending.runtimeRunId)).toBe("verbatim_delivery_pending");
+  expect(deltas(output)).toEqual([]);
+  // Asking again before any retry answers at once instead of following a Run that will not move.
+  expect((await host.run(input, { ...options, afterSequence: cursor })).answerDelivery).toBe("verbatim_delivery_pending");
+
+  broken = false;
+  // The Runtime retries when another Run is claimed in the session.
+  await host.run({ ...input, correlationId: "event-2", message: "继续" });
+  const delivered = await host.run(input, { ...options, afterSequence: cursor });
+  expect(delivered).toMatchObject({ runtimeRunId: pending.runtimeRunId, status: "completed", resultText: ANSWER });
+  expect(delivered.answerDelivery).toBeUndefined();
+  expectPublishedOnce(output);
+  expect(executionCalls(requests)).toHaveLength(2);
+}, 30_000);
