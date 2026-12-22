@@ -4,6 +4,7 @@ import type {
   CodingEvidence,
   CodingTaskResultDraft,
 } from "./task-attempt-model.ts";
+import { clipResultText } from "../presentation/task-outcome-text.ts";
 
 export type CodingTerminalDecision =
   | { lifecycle: "completed"; result: CodingTaskResultDraft }
@@ -77,7 +78,7 @@ export function mapAerieCodingResult(
       quality: gaps.length === 0 && result.proposedQuality === "complete"
         ? "complete"
         : "with_gaps",
-      summary: details.slice(0, 6_000),
+      summary: clipResultText(details, 6_000),
       facts: [...new Set(result.facts.map((item) => item.trim()).filter(Boolean))],
       evidence,
       artifacts,

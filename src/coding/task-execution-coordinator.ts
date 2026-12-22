@@ -34,6 +34,7 @@ import {
   type CodingTerminalDecision,
 } from "./aerie-result-mapper.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
+import { clipResultText } from "../presentation/task-outcome-text.ts";
 
 const MAX_EXECUTION_ATTEMPTS = 5;
 
@@ -915,9 +916,9 @@ function persistDurableAttemptOutcome(input: {
     discloseCodePaths: input.legacyTask.agentSnapshot.discloseCodePaths,
     allowedPathLiterals: [],
   });
-  const resultText = policy.sanitize(
+  const resultText = clipResultText(policy.sanitize(
     input.outcome.publicSummary?.trim() || input.outcome.resultText,
-  ).trim().slice(0, 6_000);
+  ).trim(), 6_000);
   const errorText = policy.sanitize(input.outcome.errorText).trim().slice(0, 2_000);
   const reduction = reduceCodingExecutorObservation({
     executorStatus: input.outcome.status,

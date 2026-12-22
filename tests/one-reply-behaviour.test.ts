@@ -236,3 +236,15 @@ test("a page opens only where the reply links it, only for the replying task's o
   expect(rendered.headers.get("content-security-policy")).toStartWith("sandbox; default-src 'none'");
   expect(await rendered.text()).toContain("<h1>报告</h1>");
 });
+
+test("a stored bound on a coding result says it cut the text", async () => {
+  const { clipResultText, CUT_RESULT_NOTICE } = await import("../src/presentation/task-outcome-text.ts");
+  expect(clipResultText("short", 6_000)).toBe("short");
+  const clipped = clipResultText("结果".repeat(5_000), 6_000);
+  expect(clipped.length).toBeLessThanOrEqual(6_000);
+  expect(clipped.endsWith(CUT_RESULT_NOTICE)).toBe(true);
+  expect(clipResultText(clipped, 6_000)).toBe(clipped);
+  const again = clipResultText(clipped, 3_000);
+  expect(again.length).toBeLessThanOrEqual(3_000);
+  expect(again.split(CUT_RESULT_NOTICE)).toHaveLength(2);
+});

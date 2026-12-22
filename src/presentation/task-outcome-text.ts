@@ -22,3 +22,14 @@ export function taskOutcomeText(input: { outcome: TaskOutcome; answer: string; g
   const lead = input.outcome === "completed" ? (answer === "" ? "任务已完成。" : "") : LEADS[input.outcome];
   return [lead, input.outcome === "cancelled" ? "" : answer, gapsNote(input.gaps ?? null)].filter(part => part !== "").join("\n\n");
 }
+
+/** Said where a coding result is stored shorter than the Agent wrote it. */
+export const CUT_RESULT_NOTICE = "（结果太长，到这里被截断了；后面的部分没有保存在任务结果里，可以回复让我分段发出来。）";
+
+/** A stored bound must never cut silently. Safe to apply again to its own output. */
+export function clipResultText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const body = text.endsWith(CUT_RESULT_NOTICE) ? text.slice(0, -CUT_RESULT_NOTICE.length) : text;
+  const kept = body.slice(0, max - CUT_RESULT_NOTICE.length - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd();
+  return `${kept}\n${CUT_RESULT_NOTICE}`;
+}

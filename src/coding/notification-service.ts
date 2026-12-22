@@ -48,7 +48,8 @@ import {
   delegateAttributionName,
   delegateSignature,
 } from "../presentation/delegate-attribution.ts";
-import { taskOutcomeText, type TaskOutcome } from "../presentation/task-outcome-text.ts";
+import { clipResultText, taskOutcomeText, type TaskOutcome } from "../presentation/task-outcome-text.ts";
+import { CARD_BODY_MAX_CHARS } from "../channels/delivery-limits.ts";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -71,7 +72,7 @@ export function buildCodingAttemptCompletionDeliveries(input: {
     const raw = kind === "completion_group"
       ? durableGroupCompletionContent(input)
       : durableDirectCompletionContent(input);
-    const content = policy.sanitize(raw).trim().slice(0, 12_000);
+    const content = clipResultText(policy.sanitize(raw).trim(), CARD_BODY_MAX_CHARS);
     policy.assertSafe(content);
     return {
       deliveryId: `${input.attempt.attemptId}:delivery:${kind}`,

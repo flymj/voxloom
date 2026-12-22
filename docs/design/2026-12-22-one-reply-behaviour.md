@@ -91,7 +91,10 @@ links keep opening.
 
 ## Limits
 
-- A coding task's stored summary is still capped at 6,000 characters by the task runner and its delivery content at
-  12,000; the coding delivery path is not split into follow-up messages.
+- Coding results are the one place a bound remains: the task record keeps 6,000 characters of the Agent's result and a
+  completion message fits one card (10,000). Both cuts now end with a plain sentence saying the text was cut, that the
+  rest was not kept with the task result, and that the person can ask for it in parts. The full text is not stored, so
+  there is nothing to continue from; lifting this means widening the coding result contract and splitting the coding
+  delivery, which is left as follow-up work.
 - The twin draft path is approval-bound and is not split.
 - A robot part that dead-letters holds the later parts until it is retried.

@@ -56,6 +56,7 @@ export type {
   CodingRuntimePort,
   CodingRuntimeTaskInput,
 } from "../runtime/coding-task-runtime.ts";
+import { clipResultText } from "../presentation/task-outcome-text.ts";
 
 export class TaskRunner implements CodingTaskExecutor {
   readonly #registry: Registry;
@@ -615,11 +616,11 @@ export class TaskRunner implements CodingTaskExecutor {
       discloseCodePaths: task.agentSnapshot.discloseCodePaths,
       allowedPathLiterals: [],
     });
-    const publicSummary = publicPolicy.sanitize(
+    const publicSummary = clipResultText(publicPolicy.sanitize(
       (resultStatus === "cancelled"
         ? result.errorText || result.resultText
         : result.resultText || result.errorText),
-    ).trim().slice(0, 6_000);
+    ).trim(), 6_000);
     if (result.correlationId !== runtimeCorrelationId) {
       throw new Error("Runtime returned a foreign coding task correlation");
     }
@@ -1141,10 +1142,9 @@ function appendIntegrationArtifacts(
     const branch = String(child.receipt["branch"] ?? "").trim();
     if (isSafeGitRef(branch)) lines.add(`集成分支: ${policy.sanitize(branch)}`);
   }
-  if (lines.size === 0) return Array.from(summary).slice(0, 6_000).join("");
+  if (lines.size === 0) return clipResultText(summary, 6_000);
   const artifacts = [...lines].join("\n");
-  const baseLimit = Math.max(0, 6_000 - Array.from(artifacts).length - 1);
-  const base = Array.from(summary).slice(0, baseLimit).join("").trimEnd();
+  const base = clipResultText(summary, Math.max(0, 6_000 - artifacts.length - 1)).trimEnd();
   return base === "" ? artifacts : `${base}\n${artifacts}`;
 }
 

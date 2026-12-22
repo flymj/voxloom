@@ -56,6 +56,7 @@ import type {
   CodingDeliveryRequestV1,
   CodingTaskAdmittedV1,
 } from "./coding-events.ts";
+import { clipResultText } from "../presentation/task-outcome-text.ts";
 
 const EXPLICIT_PRIOR_RESULT_REFERENCE =
   /(?:刚才|前面|前序|之前(?:的)?(?:结果|分析|任务|代码)|上一个(?:结果|任务)|上述(?:结果|分析)|基于(?:刚才|前面|前序|之前|上述)|\b(?:previous|prior|earlier|above|last)\s+(?:result|analysis|task|answer)\b)/iu;
@@ -1682,10 +1683,10 @@ export class CodingTaskService {
     if (codingWorkspace === null || codingWorkspace === undefined) {
       throw new Error("coding task workspace is unavailable for public repair");
     }
-    const summary = this.#pathPolicy(
+    const summary = clipResultText(this.#pathPolicy(
       codingWorkspace,
       current.agentSnapshot.discloseCodePaths,
-    ).sanitize(input.summary).trim().slice(0, 6_000);
+    ).sanitize(input.summary).trim(), 6_000);
     if (summary === "") throw new Error("coding task public repair summary is required");
     const publicProjection = {
       ...current.publicProjection,
