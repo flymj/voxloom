@@ -241,6 +241,17 @@ authored by `agent` (`remote`: an imported A2A / Qoder Agent), before the asked 
 
 `draftPublicReply({ agent, message }, { signal })` drafts text for a public audience with an owned local Agent's model, effort, public service profile and visible skills. Only a management credential can call it. The draft has no tools, history, memory or delivery. Skill authors can put public instructions of up to 2,048 characters in the string field `metadata.voxloom-public-guidance` of a bound SKILL.md. The host verifies the selected package digest before reading that excerpt. A caller with permission to publish must validate the returned text and recheck that permission before sending.
 
+## Progress prose filter (1.5.5)
+
+What an Agent says while working is filtered before it is shown, by one implementation shared by VoxLoom and its clients
+(pure, no server call). `acceptMonologueLine(text, { redact? })` returns one line of 1 to 3 sentences clipped to 140 code
+points, or `null` for a draft or plumbing: code fences, tables, headings, URLs, host paths, several list items, internal
+tool identifiers or secrets (pass `redact` to apply your own redaction first). `rollingMonologue(lines)` keeps the newest
+4; `sanitizeWireMonologue(raw)` bounds lines that crossed a process boundary; `monologueFromActivityItems(items)` reads
+the titles and notes of a run's plan from `runActivity` items (`thinking` items only with `includeThinking`);
+`selectA2aMonologueStages(stages)` hides generic stage markers once a remote Agent has said something concrete.
+These lines are live status: do not store them as conversation history.
+
 ## Versioning
 
 The version is `<apiMajor>.<revision>.<patch>`. The major is the `v1` in the path; every additive server change bumps the

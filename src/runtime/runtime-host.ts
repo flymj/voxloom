@@ -164,7 +164,7 @@ const UNIFIED_INTAKE_INSTRUCTIONS_HEAD = `你是 VoxLoom 的入站任务判断�
 - 未指定读者时，默认输出适合产品和研发共同阅读的简洁版本。
 
 brief 约束：
-- intention 是对用户说的一句短复述，像人口语，不要写成调查提纲。
+- intention 是对用户说的一句话：接下来要查什么或做什么，像人口语，不要复述请求原文，不要写成调查提纲。
 - spoken 可选，更口语，不超过 240 字；有则用于对用户说话，没有则用 intention。
 - steps、assumptions、deliverables 只给后台执行用，用户默认看不到，不要写成“定位/沿链路检查/输出结论”这种 SOP。
 - userVisibleScope 是内部执行边界，不用于向用户暴露路径、权限细节或系统标识。

@@ -1,3 +1,4 @@
+import { agentRun } from "@aerie/agent-core";
 import type {
   ConversationInstallation,
   RuntimeOutputEvent,
@@ -150,7 +151,7 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
       // as soon as next() is called, so this ordering is deterministic.
       const stream = this.#client.streamTurnEvents(sessionId);
       const first = stream.next();
-      await this.#client.sendUserMessage(sessionId, `${task.request}\n\n${commonAgentAwareness({ mode: "external", message: task.request })}`);
+      await this.#client.sendUserMessage(sessionId, `${task.request}\n\n${commonAgentAwareness({ mode: "external", message: task.request })}\n\n${agentRun.AGENT_VOICE_INSTRUCTIONS}`);
       let streamTimedOut = false;
       try {
         let step = await first;

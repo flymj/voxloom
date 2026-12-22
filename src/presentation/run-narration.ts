@@ -2,12 +2,16 @@
  * Run narration: one presenter that turns a run's activity into a single, human progress sentence.
  *
  * Pure and I/O free. Surfaces (cards, Workbench) feed it normalized inputs through the two adapters below and only
- * decide layout and throttling. The model writes the sentence (see NARRATION_RULE); when it did not, or wrote
- * something unusable, a deterministic sentence derived from the tool category stands in.
+ * decide layout and throttling. The model writes the sentence (its voice comes from the Runtime); when it did not, or
+ * wrote something unusable, a deterministic sentence derived from the tool category stands in. The public text filter for
+ * progress prose is the Agent client's (`sdk/agent-client/src/narration.ts`); this module adds the host's redaction.
  */
 import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type { TraceStep } from "../trace/run-trace.ts";
 import type { LoggedEvent } from "../accounts/personal-tools/run-events/model.ts";
+import {
+  acceptMonologueLine, acceptPlanThought as acceptPublicPlanThought, clipMonologue, MONOLOGUE_WINDOW,
+} from "../../sdk/agent-client/src/narration.ts";
 
 export type NarrationLocale = "zh" | "en";
 export type ToolCategory = "search" | "web" | "read_file" | "edit_file" | "command" | "tool_result" | "tool";
@@ -25,14 +29,9 @@ export interface NarrationView {
   toolSteps: number;
 }
 
-/** Prompt rule (zh) added to the runtime awareness block. */
-export const NARRATION_RULE = "进展旁白：处理需要多步查证的任务时，像靠谱同事边干活边自言自语一样同步进展——开局用一两句自然中文说明打算先确认什么目标，有关键阶段发现、排除某条可能或换方向排查时再补一句（刚确认了什么、接下来打算看什么）；只谈目标与发现，绝不提工具名、技能名、脚本命令、参数、文件路径或答案草稿，不寒暄不列清单；最终回复直接给结论。";
-
 const MAX_SUBJECT = 40;
 const MAX_NOTE_CHARS = 80;
-const MAX_MONOLOGUE_CHARS = 140;
-const MAX_MONOLOGUE_INPUT_CHARS = 240;
-export const MONOLOGUE_WINDOW_LINES = 4;
+export const MONOLOGUE_WINDOW_LINES = MONOLOGUE_WINDOW;
 export const MONOLOGUE_FALLBACK_ZH = "先理一下这个问题，看看相关上下文…";
 export const MONOLOGUE_REPLYING_ZH = "思路理清了，正在整理最终答复…";
 const MIN_RECAP_MS = 10_000;
@@ -446,78 +445,17 @@ export function narrationFromRunEvents(
 
 // ------------------------------------------------------------------ human intent monologue
 
-const MONOLOGUE_ABSOLUTE_PATH = [
-  /(?:^|[\s(（"'`：:])\/(?:Users|home|private|var|tmp|etc|opt|usr|Library|root)\/[\w.~@-]+(?:\/[\w.~@-]*)*/u,
-  /(?:^|[\s(（"'`：:])~\/[\w.~@-]+/u,
-  /[A-Za-z]:\\[\w.~@-]+/u,
-];
-const INTERNAL_PLUMBING_TOKEN = /\b(?:mcp_[a-z0-9_-]{8,}|skill\.(?:search|activate|list_resources|read_resource)|control\.(?:submit_plan|update_plan_item)|agent_artifacts\.[a-z_]+)\b/iu;
 const CLI_LIKE_PURPOSE = /(?:--[a-z0-9-]+|\b(?:bash|python3?|curl|grep|cat|ls|mkdir|jq|awk|sed)\b)/iu;
+const PUBLIC_TEXT = { redact: (text: string) => redactSensitiveText(text, []) };
 
-function stripMonologuePrefix(line: string): string {
-  return line
-    .replace(/^(?:[\s\-•·*▶►→]|\p{Extended_Pictographic}|️|‍)+/u, "")
-    .replace(/[：:]\s*$/u, "")
-    .trim();
-}
-
-function clipMonologue(text: string, max = MAX_MONOLOGUE_CHARS): string {
-  const chars = Array.from(text);
-  if (chars.length <= max) return text;
-  // Back off to a natural sentence boundary within the last 36 code points when possible.
-  for (let i = max - 1; i >= Math.max(20, max - 36); i -= 1) {
-    const ch = chars[i];
-    if (ch !== undefined && "。！？；".includes(ch)) return chars.slice(0, i + 1).join("").trim();
-  }
-  return `${chars.slice(0, max - 1).join("").trim()}…`;
-}
-
-function joinMonologueSentences(sentences: readonly string[]): string {
-  let out = "";
-  for (const sentence of sentences) {
-    if (out === "") {
-      out = sentence;
-    } else if (/[。！？；，：]$/u.test(out)) {
-      out += sentence;
-    } else {
-      out += ` ${sentence}`;
-    }
-  }
-  return out;
-}
-
-/**
- * Validates and cleans a natural-language human monologue thought (1–3 sentences, <= 140 chars).
- * Keeps BOTH the finding and the next-step intent (unlike `acceptNote`, which dropped earlier sentences),
- * while still rejecting code blocks, headings, tables, URLs, host filesystem paths, multi-bullet drafts,
- * raw tool/skill identifiers, and secrets.
- */
+/** The public progress-prose filter with the host's secret redaction. */
 export function acceptMonologue(text: string): string | null {
-  if (typeof text !== "string" || text.trim() === "") return null;
-  if (FENCE.test(text) || HEADING.test(text) || TABLE_ROW.test(text) || URL_LIKE.test(text)) return null;
-  if (MONOLOGUE_ABSOLUTE_PATH.some(pattern => pattern.test(text))) return null;
-  if ((text.match(LIST_ITEM) ?? []).length >= 2) return null;
-  if (INTERNAL_PLUMBING_TOKEN.test(text)) return null;
-  const redacted = redactSensitiveText(text, []);
-  const sentences = splitSentences(redacted)
-    .map(s => stripMonologuePrefix(s.replace(/\s+/gu, " ").trim()))
-    .filter(s => s !== "");
-  if (sentences.length === 0 || sentences.length > 3) return null;
-  const combined = joinMonologueSentences(sentences);
-  const totalLen = Array.from(combined).length;
-  if (totalLen === 0 || totalLen > MAX_MONOLOGUE_INPUT_CHARS) return null;
-  return clipMonologue(combined, MAX_MONOLOGUE_CHARS);
+  return acceptMonologueLine(text, PUBLIC_TEXT);
 }
 
-/** Extracts a concise human thought from a plan title or plan-update note (never exposing control tool names). */
+/** A human thought from a plan title or plan-update note (never exposing control tool names). */
 function acceptPlanThought(raw: unknown): string | null {
-  if (typeof raw !== "string" || raw.trim() === "") return null;
-  const cleaned = raw.replace(/\s+/gu, " ").trim();
-  if (cleaned === "" || FENCE.test(cleaned) || URL_LIKE.test(cleaned) || MONOLOGUE_ABSOLUTE_PATH.some(p => p.test(cleaned))) return null;
-  if (INTERNAL_PLUMBING_TOKEN.test(cleaned)) return null;
-  const redacted = redactSensitiveText(cleaned, []).trim();
-  if (redacted === "") return null;
-  return clipMonologue(stripMonologuePrefix(redacted), MAX_MONOLOGUE_CHARS);
+  return acceptPublicPlanThought(raw, PUBLIC_TEXT);
 }
 
 /** Extracts a pure natural-language question from knowledge/search tool arguments when the model stayed silent. */
@@ -529,7 +467,7 @@ function acceptIntentQuestion(name: string, args: Record<string, unknown> | null
   const question = typeof args.question === "string" ? args.question.trim() : "";
   if (question.length >= 6 && !CLI_LIKE_PURPOSE.test(question)) {
     const cleanQ = acceptPlanThought(question);
-    if (cleanQ !== null) return clipMonologue(`先查一下：${cleanQ}`, MAX_MONOLOGUE_CHARS);
+    if (cleanQ !== null) return clipMonologue(`先查一下：${cleanQ}`);
   }
   const purpose = typeof args.purpose === "string" ? args.purpose.trim() : "";
   if (purpose.length >= 4 && !CLI_LIKE_PURPOSE.test(purpose) && !/\b(?:help|usage|--)\b/iu.test(purpose)) {
@@ -606,7 +544,7 @@ export function monologueFromTrace(
             }
           }
           if (!emittedFromModelText && !turnEmitted && activeTitle !== null) {
-            pushMonologueLine(allLines, clipMonologue(`先着手：${activeTitle}`, MAX_MONOLOGUE_CHARS));
+            pushMonologueLine(allLines, clipMonologue(`先着手：${activeTitle}`));
             hasModelThoughts = true;
             turnEmitted = true;
           }
@@ -631,7 +569,7 @@ export function monologueFromTrace(
               const id = typeof change.id === "string" ? change.id : "";
               const title = acceptPlanThought(change.title) ?? (id !== "" ? planTitles.get(id) ?? null : null);
               if (title !== null) {
-                pushMonologueLine(allLines, clipMonologue(`接着核查：${title}`, MAX_MONOLOGUE_CHARS));
+                pushMonologueLine(allLines, clipMonologue(`接着核查：${title}`));
                 hasModelThoughts = true;
                 turnEmitted = true;
                 emittedNextStep = true;

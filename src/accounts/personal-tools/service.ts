@@ -4615,10 +4615,6 @@ export class PersonalToolsService implements PersonalHttpService {
           input = { ...input, instructions: [...input.instructions, "当用户明确要求为本账号全部自有 Agent 设置长期共享指令或管理规程时，用 voxloom_admin.search 查找 shared instructions。先读取现有指令与版本，再提出一项账号级变更，等待所有者批准。"] };
         }
       }
-      if (apiConversationOf(request.source, userId) !== null) {
-        input = { ...input, instructions: [...input.instructions,
-          "In a chat, keep the user informed in ordinary language. For substantial work, briefly say what you plan to do before the first action. Give short public updates only when you have a concrete finding, a blocker, or a meaningful change of approach. Use the user's language. Do not narrate tool calls or private reasoning, repeat the same update, or claim work you have not done. In the final reply give the result, what is still open if anything, and a practical next step when one would help. For a simple question just answer."] };
-      }
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -6356,7 +6352,7 @@ export class PersonalToolsService implements PersonalHttpService {
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked),
           { knowledgeBases: tracked.knowledge?.grant.kbIds.length ?? 0, mcpServers: tracked.mcp?.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId) ?? [] }) + (delegation === null ? "" : this.#consultNote(tracked, delegation)), { hostEnv: hostEnvRun }),
-        "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。长时间排查时，每隔几步（大约三到五个工具批次）至少给一句方向说明：现在在核对什么、为什么值得核对、还差什么结论；即使暂时没有结论，也要说清还在查什么、下一步要拿到什么，不能连续只做工具调用不发声。这类说明讲的是问题和剩余工作，不是工具有没有跑完。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；同一阶段没有新的方向变化就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
+        "只描述本轮获准向当前会话公开的信息。"
       ];
       let plugins: PluginDispatch | undefined;
 

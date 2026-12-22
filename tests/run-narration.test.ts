@@ -12,7 +12,6 @@ import {
   narrationFromRunEvents,
   narrationFromTrace,
   narrationRecap,
-  NARRATION_RULE,
   type NarrationInput,
 } from "../src/presentation/run-narration.ts";
 import { RunTraceProjector, type TraceStep } from "../src/trace/run-trace.ts";
@@ -20,11 +19,6 @@ import type { LoggedEvent, UserRunEvent } from "../src/accounts/personal-tools/r
 
 const tool = (name?: string, args?: Record<string, unknown>): NarrationInput => ({ kind: "tool", ...(name === undefined ? {} : { name }), ...(args === undefined ? {} : { args }) });
 const note = (text: string): NarrationInput => ({ kind: "note", text });
-
-test("rule text asks for one short sentence and is a single line", () => {
-  expect(NARRATION_RULE.startsWith("进展旁白：")).toBe(true);
-  expect(NARRATION_RULE).not.toContain("\n");
-});
 
 test("acceptNote accepts one or two short sentences and keeps the last", () => {
   expect(acceptNote("我先查一下最新的资料。")).toBe("我先查一下最新的资料。");

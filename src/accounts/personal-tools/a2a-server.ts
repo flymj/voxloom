@@ -993,7 +993,6 @@ class Projector implements AgentExecutor {
       after: 0,
       steps: [] as TraceStep[],
       emitted: new Set<string>(),
-      emittedReal: false,
     };
     if (c.adopted === true) {
       const existing = store.get(c.taskId);
@@ -1001,10 +1000,7 @@ class Projector implements AgentExecutor {
         for (const item of taskOf(existing).history ?? []) {
           if (item.role !== Role.ROLE_AGENT) continue;
           const said = textOf(item).trim();
-          if (said !== "") {
-            traceState.emitted.add(said);
-            if (said !== MONOLOGUE_FALLBACK_ZH) traceState.emittedReal = true;
-          }
+          if (said !== "") traceState.emitted.add(said);
         }
       }
     }
@@ -1063,7 +1059,7 @@ class Projector implements AgentExecutor {
   /** Streams sanitized human-intent and plan-procedure thoughts from PersonalTraceStore onto A2A WORKING updates. */
   async #syncTraceMonologue(
     c: FollowContext,
-    state: { after: number; steps: TraceStep[]; emitted: Set<string>; emittedReal: boolean },
+    state: { after: number; steps: TraceStep[]; emitted: Set<string> },
   ): Promise<void> {
     if (typeof this.server.service.trace !== "function") return;
     try {
@@ -1082,11 +1078,11 @@ class Projector implements AgentExecutor {
     if (!view.active || view.lines.length === 0) return;
     const sanitize = (text: string) => replyPathPolicy().sanitize(text).trim();
     for (const rawLine of view.lines) {
-      if (rawLine === MONOLOGUE_FALLBACK_ZH && state.emittedReal) continue;
+      // A status message is kept in the A2A task's history: generic derived wording is live status only, so it is not sent.
+      if (rawLine === MONOLOGUE_FALLBACK_ZH) continue;
       const clean = sanitize(rawLine);
       if (clean === "" || state.emitted.has(clean)) continue;
       state.emitted.add(clean);
-      if (rawLine !== MONOLOGUE_FALLBACK_ZH) state.emittedReal = true;
       c.lastState = TaskState.TASK_STATE_WORKING;
       this.#status(
         c.sink,
@@ -1103,7 +1099,7 @@ class Projector implements AgentExecutor {
     c: FollowContext,
     logged: LoggedEvent,
     committed: Set<string>,
-    traceState: { emitted: Set<string>; emittedReal: boolean },
+    traceState: { emitted: Set<string> },
   ): Outcome {
     const event = logged.event;
     switch (event.kind) {
@@ -1122,7 +1118,6 @@ class Projector implements AgentExecutor {
           const accepted = acceptMonologue(replyPathPolicy().sanitize(event.text));
           if (accepted !== null && !traceState.emitted.has(accepted)) {
             traceState.emitted.add(accepted);
-            traceState.emittedReal = true;
             c.lastState = TaskState.TASK_STATE_WORKING;
             this.#status(
               c.sink,

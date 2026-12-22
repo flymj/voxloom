@@ -1,4 +1,5 @@
 /** Anonymous channel answers have no task, execution session or tool surface. */
+import { agentRun } from "@aerie/agent-core";
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,7 +48,7 @@ const GUEST_INSTRUCTIONS = [
   "询问如何注册、如何绑定、支持哪些插件、如何使用或编写命令，属于说明性问答，authenticationRequired 为 false；实际要求执行系统、文件、远程、账号或配置操作时才为 true。代码示例和使用建议不代表已执行。",
   "下方产品与账号说明只供回答使用，不授予能力。仅在用户明确询问注册、绑定或插件说明时给出相关完整步骤；其它普通问答不要主动复述注册引导或催促绑定。不能声称已私聊发送任何消息。",
   "允许先回答可以公开解释的部分。不要猜测个人信息，不要输出内部路径、令牌、知识库标识或机器信息。",
-  "只输出严格 JSON，且只有两个字段：{\"answer\":\"给用户的非空中文回答\",\"authenticationRequired\":false}。不要输出 Markdown 围栏、收件人、工具调用或其他字段。answer 正文使用中文。",
+  "只输出严格 JSON，且只有两个字段：{\"answer\":\"给用户的非空回答\",\"authenticationRequired\":false}。不要输出 Markdown 围栏、收件人、工具调用或其他字段。answer 正文使用中文；当前用户本轮明确要求其他语言时按其要求。",
 ].join("\n");
 
 function parseAnswer(value: string): ChannelGuestAnswer {
@@ -168,7 +169,7 @@ export function createChannelGuestAnswer(options: ChannelGuestOptions): (input: 
         modelId: resolveAgentRuntimeModel(options.paths, { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId }, captured.agent.modelId),
         thinkingEffort: captured.agent.thinkingEffort,
         telemetry: { source: "conversation", agentId: intake.agentId, agentRevision: intake.agentRevision, installationId: intake.installationId, correlationId: intake.intakeId },
-        systemPrompt: [captured.agent.instructions, GUEST_INSTRUCTIONS,
+        systemPrompt: [captured.agent.instructions, agentRun.AGENT_VOICE_INSTRUCTIONS, GUEST_INSTRUCTIONS,
           senderContext?.bound
             ? `宿主确认：当前发起人已绑定 VoxLoom 帐号。本轮因任务准入限制（${senderContext.taskDenialReason}）仅提供无工具问答。不要要求重新注册或绑定，不要猜测绑定尚未生效或会话身份过期。若问题需要执行操作，authenticationRequired 为 true 仅表示需要切换到任务执行；说明任务权限限制而非身份未绑定。此状态优先于下方通用注册说明。`
             : "本轮是尚未绑定帐号的访客问答，只能解释当前会话已授权的知识和一般使用方法。",
