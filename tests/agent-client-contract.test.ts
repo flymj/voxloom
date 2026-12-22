@@ -72,7 +72,7 @@ function reachable(entry: string): string[] {
 test("index.ts, a2a.ts and everything they import use no Node or Bun API and import nothing from the repository", () => {
   const sdkSrc = join(root, "sdk/agent-client/src");
   const a2a = reachable(join(sdkSrc, "a2a.ts"));
-  expect(a2a.map(file => file.slice(sdkSrc.length + 1)).sort()).toEqual(["a2a-wire.ts", "a2a.ts", "context-render.ts", "errors.ts", "constants.ts", "sse.ts", "types.ts", "util.ts"].sort());
+  expect(a2a.map(file => file.slice(sdkSrc.length + 1)).sort()).toEqual(["a2a-files.ts", "a2a-wire.ts", "a2a.ts", "context-render.ts", "errors.ts", "constants.ts", "sse.ts", "types.ts", "util.ts"].sort());
   const files = [...new Set([...reachable(join(sdkSrc, "index.ts")), ...a2a])];
   expect(files.length).toBeGreaterThan(4);
   expect(files).not.toContain(join(sdkSrc, "node.ts"));

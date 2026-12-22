@@ -193,7 +193,7 @@ test("Registry initialization sets a five-second busy timeout before WAL and mig
   const exec = spyOn(Database.prototype, "exec");
   try {
     worker("alice");
-    const statements = exec.mock.calls.map(([sql]) => sql);
+    const statements = exec.mock.calls.map(([sql]) => sql.replace(/\s*=\s*/g, "="));
     const timeout = statements.indexOf("PRAGMA busy_timeout=5000");
     expect(timeout).toBeGreaterThanOrEqual(0);
     expect(timeout).toBeLessThan(statements.indexOf("PRAGMA journal_mode=WAL"));

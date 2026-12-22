@@ -69,13 +69,15 @@ test("root operator retains canonical external resource paths", () => {
 function copiedProgram(root: string) {
   const app = join(root, "shared-program");
   for (const relative of ["src/accounts/tenant-layout.ts", "src/accounts/shared-skill-roots.ts", "src/build-info.ts",
-    "src/config/paths.ts", "src/config/account-integrations.ts", "src/config/skill-roots.ts", "src/config/git-hosts.ts", "src/config/settings.ts", "src/web/platform-web-access.ts"]) {
+    "src/storage/sqlite-mode.ts", "src/config/paths.ts", "src/config/account-integrations.ts", "src/config/skill-roots.ts", "src/config/git-hosts.ts", "src/config/settings.ts", "src/web/platform-web-access.ts"]) {
     const target = join(app, relative);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(join(import.meta.dir, "..", relative), target);
   }
   // Shared-root settings must resolve inside the independent copied program too.
   cpSync(join(import.meta.dir, "../node_modules/zod"), join(app, "node_modules/zod"), { recursive: true, dereference: true });
+  mkdirSync(join(app, "node_modules/@aerie"));
+  symlinkSync(realpathSync(join(import.meta.dir, "../node_modules/@aerie/agent-core")), join(app, "node_modules/@aerie/agent-core"));
   const executable = join(root, "shared-bin", "bun");
   mkdirSync(dirname(executable));
   copyFileSync(process.execPath, executable);
