@@ -1,3 +1,4 @@
+import { ANSWER_MESSAGE_CHARS, CARD_BODY_MAX_CHARS, continuationText, splitFirstPart, splitMarkdown } from "../../channels/delivery-limits.ts";
 import { replyPathPolicy } from "../../presentation/public-path-policy.ts";
 import { configureSqliteJournalMode } from "../../storage/sqlite-mode.ts";
 import type { ScheduleOrigin } from "./schedule-conversation.ts";
@@ -39,6 +40,10 @@ export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 export const PARKED_PER_IDENTITY = 5;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
 export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
+/** A result longer than one channel message is stored as several rows; this bounds the whole of it. */
+const CHANNEL_ANSWER_MAX_CHARS = 1_048_576;
+/** Continuation rows of one split delivery are keyed `<dedupeKey>~<part>`, part 2 onwards. */
+const CONTINUATION_KEY = /~\d+$/u;
 
 export type ChannelProvider = "dingtalk" | "workbench";
 export type ConversationKind = "direct" | "group";
@@ -1154,7 +1159,7 @@ export class ChannelTaskLedger {
     const dedupeKey = ident(i.dedupeKey);
     const kind = oneOf(i.kind, ["ack", "status", "question", "approval_needed", "account_needed", "result", "failure", "notice"] as const);
     const audience = oneOf(i.audience, ["initiator", "conversation", "public"] as const);
-    const body = text(i.text, undefined, CHANNEL_OUTBOX_BODY_MAX_CHARS);
+    const full = text(i.text, undefined, CHANNEL_ANSWER_MAX_CHARS);
     const targetKind = i.targetKind === undefined ? "conversation" : oneOf(i.targetKind, ["conversation", "direct", "robot"] as const);
     const host = i.hostAccountId === undefined ? undefined : uuid(i.hostAccountId);
     const connection = i.connectionId === undefined ? undefined : ident(i.connectionId);
@@ -1170,7 +1175,8 @@ export class ChannelTaskLedger {
     if (targetKind === "robot" ? robotId === undefined : robotId !== undefined) fail("INVALID_INPUT");
     const nextAt = i.nextAttemptAt === undefined ? undefined : int(i.nextAttemptAt);
     const card = i.cardJson === undefined ? null : cardText(i.cardJson);
-    const bodyDigest = digest(card === null ? body : `${body}\u0000${card}`);
+    // The digest covers the whole text, so a replay of a split result is recognised by its first row.
+    const bodyDigest = digest(card === null ? full : `${full}\u0000${card}`);
     return this.#tx((now) => {
       const intake = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE intake_id=?`).get(intakeId);
       if (!intake) fail("NOT_FOUND");
@@ -1180,14 +1186,23 @@ export class ChannelTaskLedger {
         return { deliveryId: existing.delivery_id, created: false };
       }
       const to = targetKind === "direct" ? recipient ?? { subjectKind: intake.subject_kind, subjectId: intake.subject_id } : undefined;
+      // Over one message, the answer continues in the next ones, complete and in order (claims already wait for earlier
+      // rows). A workbench account renders any length, a card is one document and the robot path splits for itself.
+      const splits = (kind === "result" || kind === "failure" || kind === "question") && card === null && targetKind !== "robot" && intake.subject_kind !== "account" && full.length > CARD_BODY_MAX_CHARS;
+      const { head, tail } = splits ? splitFirstPart(full, CARD_BODY_MAX_CHARS) : { head: full, tail: "" };
+      const rest = tail === "" ? [] : splitMarkdown(tail, ANSWER_MESSAGE_CHARS);
+      const parts = [head, ...rest.map((part, index) => continuationText(part, index + 1, rest.length))];
+      if (parts.some(part => part.length > CHANNEL_OUTBOX_BODY_MAX_CHARS)) fail("INVALID_INPUT");
       const seq = (this.#db.query<{ m: number | null }, [string]>("SELECT MAX(seq) AS m FROM outbox WHERE intake_id=?").get(intakeId)?.m ?? 0) + 1;
       const deliveryId = randomUUID();
-      this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
-        conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
-        next_attempt_at,created_at,card_json,correlation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?,?,?)`).run(
-        deliveryId, intakeId, requestId, seq, dedupeKey, kind, targetKind, host ?? intake.host_account_id,
-        connection ?? intake.connection_id, conversation ?? intake.conversation_id, convKind ?? intake.conversation_kind,
-        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now, card, intake.correlation_id ?? intake.intake_id);
+      parts.forEach((body, index) => {
+        this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
+          conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
+          next_attempt_at,created_at,card_json,correlation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?,?,?)`).run(
+          index === 0 ? deliveryId : randomUUID(), intakeId, requestId, seq + index, index === 0 ? dedupeKey : `${dedupeKey}~${index + 1}`, kind, targetKind, host ?? intake.host_account_id,
+          connection ?? intake.connection_id, conversation ?? intake.conversation_id, convKind ?? intake.conversation_kind,
+          to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now, card, intake.correlation_id ?? intake.intake_id);
+      });
       return { deliveryId, created: true };
     });
   }
@@ -1278,12 +1293,18 @@ export class ChannelTaskLedger {
       if (row.state !== "sending") fail("CONFLICT");
       if (token !== undefined && row.attempts !== token) fail("CONFLICT");
       if (status === "sent") {
-        if (row.kind === "result" && row.target_kind === "conversation" && row.conversation_kind === "group" && row.audience === "conversation" && row.body) {
+        if (row.kind === "result" && row.target_kind === "conversation" && row.conversation_kind === "group" && row.audience === "conversation" && row.body && !CONTINUATION_KEY.test(row.dedupe_key)) {
           this.#db.query("INSERT OR REPLACE INTO public_replies(intake_id,body,sent_at) VALUES(?,?,?)").run(row.intake_id, publicReplyPrefix(row.body), now);
         }
         this.#db.query("UPDATE outbox SET state='sent',body=NULL,card_json=NULL,error_code=NULL,sent_at=? WHERE delivery_id=?").run(now, id);
       }
-      else if (status === "failed") this.#db.query("UPDATE outbox SET state='failed',body=NULL,card_json=NULL,error_code=?,resent_after_unknown=resent_after_unknown+? WHERE delivery_id=?").run(errorCode, unknown, id);
+      else if (status === "failed") {
+        this.#db.query("UPDATE outbox SET state='failed',body=NULL,card_json=NULL,error_code=?,resent_after_unknown=resent_after_unknown+? WHERE delivery_id=?").run(errorCode, unknown, id);
+        // Later parts of the same answer would arrive with a hole in front of them.
+        const series = `${row.dedupe_key.replace(CONTINUATION_KEY, "")}~`;
+        this.#db.query("UPDATE outbox SET state='failed',body=NULL,error_code=? WHERE intake_id=? AND state='queued' AND seq>? AND substr(dedupe_key,1,?)=?")
+          .run(errorCode, row.intake_id, row.seq, series.length, series);
+      }
       else this.#db.query("UPDATE outbox SET state='queued',error_code=?,next_attempt_at=?,resent_after_unknown=resent_after_unknown+? WHERE delivery_id=?").run(errorCode, nextAt, unknown, id);
     });
   }

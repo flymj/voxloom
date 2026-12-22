@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { ANSWER_MESSAGE_CHARS, CARD_BODY_MAX_CHARS, continuationText, splitFirstPart, splitMarkdown } from "../channels/delivery-limits.ts";
+
 import {
   ChannelReactionError,
   type ChannelAdapter,
@@ -379,6 +381,8 @@ export class StreamDelivery {
       const effect = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
       const projectedRemainder = this.#projector.finish();
       if (effect.cardState === "finalized") {
+        // A restart between the card and its continuation: queue what is still missing.
+        this.#continueAfterCard(run.resultText.trim() === "" ? "" : this.#pathPolicy.sanitize(run.resultText));
         await this.#removeReaction(true);
         result = { presented: true };
         return;
@@ -398,7 +402,8 @@ export class StreamDelivery {
             // final flag — DingTalk renders an empty bubble when the update
             // carries the error flag. A failed Runtime turn is recoverable
             // conversation, not a transport crash.
-            await this.#sendUpdate(publicReplyText(run), true, false, "", "failed");
+            await this.#sendUpdate(this.#cardHead(publicReplyText(run)), true, false, "", "failed");
+            this.#continueAfterCard(publicReplyText(run));
             result = { presented: true };
           }
         } finally {
@@ -422,8 +427,9 @@ export class StreamDelivery {
         run.resultText.trim() === ""
           ? `${effect.content}${projectedRemainder}`
           : this.#pathPolicy.sanitize(run.resultText);
+      const head = this.#cardHead(finalText);
       if (!isCardVisible(effect.cardState)) {
-        await this.#ensureCard(finalText);
+        await this.#ensureCard(head);
       }
       // The reaction marks "thinking"; drop it before the answer finalizes
       // so the lifecycle reads reaction → card → reaction removed → final.
@@ -436,11 +442,40 @@ export class StreamDelivery {
         content: finalText,
         ...(this.#timeZone === undefined ? {} : { timeZone: this.#timeZone }),
       });
-      await this.#sendUpdate(finalText, true, false, generationMeta);
+      await this.#sendUpdate(head, true, false, generationMeta);
+      this.#continueAfterCard(finalText);
       await this.#removeReaction(true);
       result = { presented: true };
     });
     return result;
+  }
+
+  /** The channel renders a bounded card; other channels show any length in place. */
+  #cardParts(content: string): { head: string; tail: string } {
+    const provider = this.#inbox.event.provider;
+    if (provider !== "dingtalk" && provider !== "feishu") return { head: content, tail: "" };
+    const around = this.#withQuote("").length;
+    return splitFirstPart(content, CARD_BODY_MAX_CHARS - around);
+  }
+
+  #cardHead(content: string): string {
+    return this.#cardParts(content).head;
+  }
+
+  #continueAfterCard(content: string): void {
+    const { tail } = this.#cardParts(this.#pathPolicy.sanitize(content));
+    if (tail === "") return;
+    // Already queued by an earlier attempt: the first stored copy stands.
+    if (this.#registry.getOutboundByInbox(`${this.#inbox.inboxId}~002`) !== null) return;
+    const parts = splitMarkdown(tail, ANSWER_MESSAGE_CHARS);
+    this.#registry.enqueueReplyParts({
+      inboxId: this.#inbox.inboxId,
+      connectionId: this.#target.connectionId,
+      conversationId: this.#target.conversationId,
+      inboundTransportEventId: this.#target.inboundTransportEventId,
+      body: { text: "", format: "text" },
+      availableAt: this.#now(),
+    }, parts.map((part, index) => ({ text: continuationText(part, index + 1, parts.length), format: "text" as const })), 2);
   }
 
   async idle(): Promise<void> {
@@ -523,7 +558,7 @@ export class StreamDelivery {
     generationMeta = "",
     terminalStatus?: "failed",
   ): Promise<void> {
-    content = this.#withQuote(this.#pathPolicy.sanitize(content));
+    content = this.#withQuote(this.#cardHead(this.#pathPolicy.sanitize(content)));
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     const providerSequence = current.providerSequence + 1;
     try {

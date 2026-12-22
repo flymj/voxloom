@@ -7015,8 +7015,9 @@ export class Registry {
   redactPromptCopies(inboxIds: readonly string[]): { outbound: number; cards: number } {
     if (inboxIds.length === 0) return { outbound: 0, cards: 0 };
     const placeholders = inboxIds.map(() => "?").join(",");
-    const outbound = this.db.query(`UPDATE outbound SET body_json=? WHERE inbox_id IN (${placeholders})`)
-      .run(JSON.stringify({ text: FORGOTTEN_PLACEHOLDER, format: "text" }), ...inboxIds);
+    const outbound = this.db.query(`UPDATE outbound SET body_json=? WHERE inbox_id IN (${placeholders})
+        OR (reply_inbox_id IN (${placeholders}) AND inbox_id GLOB '*~[0-9][0-9][0-9]')`)
+      .run(JSON.stringify({ text: FORGOTTEN_PLACEHOLDER, format: "text" }), ...inboxIds, ...inboxIds);
     const cards = this.db.query(`UPDATE message_effects SET content=?,content_digest=? WHERE card_state='finalized' AND inbox_id IN (${placeholders})`)
       .run(FORGOTTEN_PLACEHOLDER, createHash("sha256").update(FORGOTTEN_PLACEHOLDER).digest("hex"), ...inboxIds);
     return { outbound: Number(outbound.changes), cards: Number(cards.changes) };
@@ -8745,6 +8746,20 @@ export class Registry {
     }).immediate();
   }
 
+  /**
+   * The messages of one reply that do not fit the first. `parts[0]` is message `firstPart` (1 when no card holds the
+   * head). Rows are keyed `<inboxId>`, `<inboxId>~002`, … and are claimed strictly in that order.
+   */
+  enqueueReplyParts(input: OutboundCreate, parts: readonly OutboundCreate["body"][], firstPart = 1): void {
+    this.db.transaction(() => {
+      parts.forEach((body, index) => {
+        const part = firstPart + index;
+        const key = part === 1 ? input.inboxId : `${input.inboxId}~${String(part).padStart(3, "0")}`;
+        this.enqueueOutbound({ ...input, inboxId: key, body, ...(part === 1 ? {} : { replyToInboxId: input.replyToInboxId ?? input.inboxId }) });
+      });
+    }).immediate();
+  }
+
   enqueueOutbound(input: OutboundCreate): OutboundRecord {
     return this.db.transaction(() => {
       const existing = this.getOutboundByInbox(input.inboxId);
@@ -8822,6 +8837,10 @@ export class Registry {
            WHERE ((status IN ('pending','retry') AND available_at<=? AND lease_until IS NULL)
               OR (status='processing' AND lease_until<?))
              AND connection_id NOT IN (SELECT value FROM json_each(?))
+             AND NOT (inbox_id GLOB '*~[0-9][0-9][0-9]' AND EXISTS (
+               SELECT 1 FROM outbound p WHERE p.status<>'completed' AND p.inbox_id =
+                 substr(outbound.inbox_id,1,length(outbound.inbox_id)-4) || CASE WHEN substr(outbound.inbox_id,-3)='002' THEN ''
+                   ELSE printf('~%03d', CAST(substr(outbound.inbox_id,-3) AS INTEGER)-1) END))
            ORDER BY created_at,outbound_id LIMIT 1`,
         )
         .get(now, now, JSON.stringify(unavailableConnections)) as { outbound_id: string } | null;
@@ -8855,7 +8874,18 @@ export class Registry {
   }
 
   deadLetterOutbound(outboundId: string, lease: RowLease, error: string, options: { outcomeUnknown?: boolean } = {}): boolean {
-    return this.#fencedOutboundWrite(outboundId, lease, `status='dead',last_error=?${options.outcomeUnknown === true ? ",resent_after_unknown=resent_after_unknown+1" : ""}`, [error.slice(0, 2_000)]);
+    return this.db.transaction(() => {
+      const row = this.getOutbound(outboundId);
+      const written = this.#fencedOutboundWrite(outboundId, lease, `status='dead',last_error=?${options.outcomeUnknown === true ? ",resent_after_unknown=resent_after_unknown+1" : ""}`, [error.slice(0, 2_000)]);
+      if (written && row !== null) {
+        // Later messages of the same reply would arrive with a hole in front of them.
+        const series = `${row.inboxId.replace(/~\d{3}$/u, "")}~`;
+        const part = Number(/~(\d{3})$/u.exec(row.inboxId)?.[1] ?? 1);
+        this.db.query("UPDATE outbound SET status='dead',last_error=?,updated_at=? WHERE status IN ('pending','retry') AND substr(inbox_id,1,?)=? AND CAST(substr(inbox_id,?) AS INTEGER)>?")
+          .run(error.slice(0, 2_000), Date.now(), series.length, series, series.length + 1, part);
+      }
+      return written;
+    }).immediate();
   }
 
   /**

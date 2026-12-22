@@ -331,7 +331,7 @@ for (const tainted of [false, true]) {
     for (let i = 0; i < 4; i++) { led.advance(1000); await Promise.resolve(); }
     const final = port.calls.at(-1)!;
     expect(final.op).toBe("final");
-    expect(final.content).toContain("查看完整执行过程");
+    expect(final.content).not.toContain("查看完整执行过程");
     if (tainted) {
       expect(final.content).not.toContain("AUTHORITATIVE FINAL");
       expect(final.content).toContain("结果仅向发起人提供");
@@ -340,7 +340,7 @@ for (const tainted of [false, true]) {
   });
 }
 
-test("group terminal card carries the question quote, @ chip and execution link from the intake sender", async () => {
+test("a completed group card carries the question quote and @ chip from the intake sender, and no execution link", async () => {
   const led = fakeStreamLedger();
   led.facts = { ...led.facts, conversationKind: "group" };
   const record = led.streamRecord.bind(led);
@@ -367,7 +367,7 @@ test("group terminal card carries the question quote, @ chip and execution link 
   expect(final.content).toContain("> 周楠树: 你有哪些知识库？");
   expect(final.content).toContain('<a atId="527926">周楠树</a>');
   expect(final.content).toContain("AUTHORITATIVE FINAL");
-  expect(final.content).toContain("[查看完整执行过程](http://console.example#tasks/t1)");
+  expect(final.content).not.toContain("查看完整执行过程");
   expect(targets.at(-1)?.senderId).toBe("527926");
   expect(targets.at(-1)?.senderDisplayName).toBe("周楠树");
   pump.stop();
@@ -455,7 +455,7 @@ for (const tainted of [false, true]) {
     expect(port.finalizedCount).toBe(1);
     const final = port.calls.filter(c => c.op === "final" && c.streamId === undefined).at(-1)!;
     expect(final.content).not.toContain("HIDDENINTERIM");
-    expect(final.content).toContain("查看完整执行过程");
+    expect(final.content).not.toContain("查看完整执行过程");
     if (tainted) expect(final.content).not.toContain("PUBLICFINALBODY");
     else expect(final.content).toContain("PUBLICFINALBODY");
     pump.stop();
@@ -561,7 +561,7 @@ test.each(['active', 'resumed', 'terminal', 'private-group'] as const)('question
   pump.stop();
 });
 
-test("an oversized private answer uses its complete task page without truncating or failing the card", async () => {
+test("an oversized private answer is never replaced by a pointer, even on a channel that cannot continue it", async () => {
   const led = fakeStreamLedger(), port = fakeStreamPort({ isolatesStaleUpdates: true });
   const capabilities = port.capabilities.bind(port);
   port.capabilities = id => ({ ...capabilities(id), streamingMaxChars: 3000 });
@@ -573,11 +573,8 @@ test("an oversized private answer uses its complete task page without truncating
   for (let i=0;i<12;i++) await Promise.resolve();
   pump.stop();
   expect(port.calls.length).toBeGreaterThan(0);
-  for (const call of port.calls) {
-    expect(call.content?.length ?? 0).toBeLessThanOrEqual(3000);
-    expect(call.content).toContain('https://console.example/#tasks/t1');
-    expect(call.content).not.toContain('完整日报正文');
-  }
+  expect(port.calls.at(-1)?.content).toContain(full);
+  for (const call of port.calls) expect(call.content).not.toContain('https://console.example/#tasks/t1');
   expect(led.log.finalBody('t1')).toBe(full);
   expect(led.record('s1').quarantined).toBe(false);
   expect(port.finalizedCount).toBe(0);
@@ -603,11 +600,16 @@ test('private send awaits the actual owner budget instead of a same-id root conn
   const capabilities=port.capabilities.bind(port);
   const send={...port,capabilities:(id:string)=>({...capabilities(id),streamingMaxChars:5000}),streamingMaxChars:async()=>3000};
   const full='owner report '.repeat(320);led.publish({version:1,body:full});led.publishTerminal(2);
-  const pump=new StreamDeliveryPump({ledger:led,log:led.log,send,visibility:()=>led.facts,now:led.now,consoleUrl:'https://console.example/'});
+  const tail: string[] = [];
+  const settle = led.settleStreamSend.bind(led);
+  const ledger = { ...led, claimStreamTailChunk: () => ({ status: 'done' as const }), settleStreamTailChunk: () => {}, abandonStreamTail: () => 0, streamTailState: () => null,
+    settleStreamSend: (...args: Parameters<typeof settle>) => { tail.push(...(args[3].tail ?? [])); settle(...args); } };
+  const pump=new StreamDeliveryPump({ledger,log:led.log,send:{ ...send, sendPlain: async () => {} },visibility:()=>led.facts,now:led.now,consoleUrl:'https://console.example/'});
   pump.start();led.advance(2000);for(let i=0;i<20;i++)await Promise.resolve();pump.stop();
   expect(port.calls.length).toBeGreaterThan(0);
   expect(port.calls.every(c=>(c.content?.length??0)<=3000)).toBe(true);
-  expect(port.calls.some(c=>c.content?.includes('内容超过卡片显示长度'))).toBe(true);
+  expect(port.calls.some(c=>c.content?.includes('内容超过卡片显示长度'))).toBe(false);
+  expect(tail.length).toBeGreaterThan(0);
   expect(led.log.finalBody('t1')).toBe(full);
 });
 

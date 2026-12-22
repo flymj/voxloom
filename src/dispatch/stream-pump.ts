@@ -35,7 +35,7 @@ import {
 import type { TraceStep } from "../trace/run-trace.ts";
 import { channelDeliveryCode, isRetryableSendError, isUnknownOutcomeSendError } from "./private-task-delivery.ts";
 import { CHANNEL_OUTBOX_BODY_MAX_CHARS, type StreamTailClaim, type StreamTailState, type TailKind } from "../accounts/personal-tools/channel-ledger.ts";
-import { ANSWER_MESSAGE_CHARS, GROUP_CARD_BODY_MAX_CHARS, GROUP_CARD_KEY_ANSWER_CHARS, resolveLongReplyThreshold, splitAnswerMessages, splitCardBody } from "../channels/delivery-limits.ts";
+import { ANSWER_MESSAGE_CHARS, CARD_BODY_MAX_CHARS, continuationText, splitFirstPart, splitMarkdown } from "../channels/delivery-limits.ts";
 
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
 
@@ -82,8 +82,6 @@ export function cardSafeMarkdown(text: string): string {
 }
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
-// Slack over the summary port's own deadline so a slow digest is not stale-timed-out mid-resolution.
-const SUMMARY_WAIT_MS = 20_000;
 /**
  * Grace window before settling a non-terminal scheduled stream whose run log is absent/expired.
  * Avoids racing a freshly admitted run before its first event is appended while still reaping abandoned zombies.
@@ -148,17 +146,11 @@ export interface StreamDeliveryPumpPorts {
   createTimeoutMs?: number;
   consoleUrl?: string;
   taskUrl?: (streamId: string) => string;
-  /** Signed, directly openable report page for a task's full answer. */
-  reportUrl?: (taskId: string) => string | null;
-  /** Signed artifact reports referenced by the final answer. */
-  artifactLinks?: (streamId: string, body: string) => Array<{ label: string; url: string; report?: boolean }>;
-  /** A short plain-language digest of a long final answer; null when it cannot be produced. */
-  summarizeAnswer?: (input: { streamId: string; taskId: string; body: string }) => Promise<string | null>;
+  /** Turns the Agent's own page references in its answer into links this audience can open; adds nothing. */
+  resolveLinks?: (streamId: string, text: string) => string;
   taskId?: (streamId: string) => string | null;
   /** Live run trace steps for real tool-level pre-answer narration; absent falls back to run-events. */
   traceSteps?: (streamId: string) => readonly TraceStep[] | null;
-  /** Character threshold above which a conversation card collapses to an unslop digest + report link. */
-  longReplyThresholdChars?: (conversationKind: "direct" | "group") => number;
   trace?: (step: StreamTraceStep) => void;
   /**
    * True for a stream that is only a live preview of the answer text (a workbench conversation). Such a stream sends the current
@@ -237,12 +229,9 @@ export class StreamDeliveryPump {
   readonly #createTimeoutMs: number;
   readonly #consoleUrl: string;
   readonly #taskUrl: ((streamId: string) => string) | undefined;
-  readonly #reportUrl: ((taskId: string) => string | null) | undefined;
-  readonly #artifactLinks: StreamDeliveryPumpPorts["artifactLinks"];
-  readonly #summarizeAnswer: StreamDeliveryPumpPorts["summarizeAnswer"];
+  readonly #resolveLinks: StreamDeliveryPumpPorts["resolveLinks"];
   readonly #taskId: StreamDeliveryPumpPorts["taskId"];
   readonly #traceSteps: StreamDeliveryPumpPorts["traceSteps"];
-  readonly #longReplyThresholdChars: StreamDeliveryPumpPorts["longReplyThresholdChars"];
   readonly #tracePort: ((step: StreamTraceStep) => void) | undefined;
   readonly #preview: ((record: StreamRecordView) => boolean) | undefined;
   readonly #previewThrottleMs: number;
@@ -267,9 +256,6 @@ export class StreamDeliveryPump {
   readonly #tailInflight = new Set<string>();
   readonly #tailSettled = new Set<string>();
   readonly #paceUntil = new Map<string, number>();
-  readonly #summaryCache = new Map<string, { body: string; summary: string | null }>();
-  readonly #summaryFailures = new Map<string, number>();
-  readonly #summaryInflight = new Map<string, Promise<string | null>>();
   readonly #bodyHeld = new Set<string>();
   readonly #known = new Set<string>();
   #unsubscribe: (() => void) | null = null;
@@ -289,12 +275,9 @@ export class StreamDeliveryPump {
     this.#createTimeoutMs = ports.createTimeoutMs ?? ports.updateTimeoutMs ?? DEFAULT_CREATE_TIMEOUT_MS;
     this.#consoleUrl = ports.consoleUrl ?? "/";
     this.#taskUrl = ports.taskUrl;
-    this.#reportUrl = ports.reportUrl;
-    this.#artifactLinks = ports.artifactLinks;
-    this.#summarizeAnswer = ports.summarizeAnswer;
+    this.#resolveLinks = ports.resolveLinks;
     this.#taskId = ports.taskId;
     this.#traceSteps = ports.traceSteps;
-    this.#longReplyThresholdChars = ports.longReplyThresholdChars;
     this.#tracePort = ports.trace;
     this.#preview = ports.preview;
     this.#replyStarted = ports.replyStarted;
@@ -425,37 +408,24 @@ export class StreamDeliveryPump {
       this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "updated" });
       return;
     }
-    const summaryInput = !preview && claim.terminal ? this.#summaryInput(record, facts, blocked) : null;
     const gen = (this.#generation.get(streamId) ?? 0) + 1;
     this.#generation.set(streamId, gen);
     this.#lastAttempt.set(streamId, now);
     const baseTimeoutMs = created ? this.#updateTimeoutMs : this.#createTimeoutMs;
-    this.#inflight.set(streamId, { version: claim.version, startedAt: now, timeoutMs: baseTimeoutMs + (summaryInput !== null ? SUMMARY_WAIT_MS : 0), terminal: claim.terminal });
+    this.#inflight.set(streamId, { version: claim.version, startedAt: now, timeoutMs: baseTimeoutMs, terminal: claim.terminal });
     const resolveMaxChars = !preview && record.conversationKind === "direct" && record.targetKind !== "robot" && this.#send.streamingMaxChars !== undefined;
-    if (summaryInput !== null || resolveMaxChars) {
+    if (resolveMaxChars) {
       void (async () => {
-        const summary = summaryInput === null ? undefined : await this.#resolveSummary(summaryInput);
+        const maxChars = await this.#send.streamingMaxChars!(streamId, record.connectionId);
         if (this.#generation.get(streamId) !== gen || !this.#inflight.has(streamId)) return;
-        const maxChars = resolveMaxChars
-          ? await this.#send.streamingMaxChars!(streamId, record.connectionId)
-          : this.#send.capabilities(record.connectionId).streamingMaxChars;
-        if (this.#generation.get(streamId) !== gen || !this.#inflight.has(streamId)) return;
-        // Summary and capability resolution cross an await: refresh visibility, then fence the actual send.
+        // Capability resolution crosses an await: refresh visibility, then fence the actual send.
         const currentFacts = this.#visibility(streamId), held = this.#bodyBlocked(streamId, currentFacts);
         this.#facts.set(streamId, currentFacts);
-        this.#sendClaim(record, claim, gen, created, now, false, null, currentFacts, held, maxChars, summary);
+        this.#sendClaim(record, claim, gen, created, now, false, null, currentFacts, held, maxChars);
       })().catch(error => { void this.#deliver(streamId, claim, gen, Promise.reject(error), created ? "updated" : "created", false, record); });
       return;
     }
     this.#sendClaim(record, claim, gen, created, now, preview, content, facts, blocked, preview ? undefined : this.#send.capabilities(record.connectionId).streamingMaxChars);
-  }
-
-  #longReplyThreshold(conversationKind: "direct" | "group"): number {
-    try {
-      const custom = this.#longReplyThresholdChars?.(conversationKind);
-      if (custom !== undefined && Number.isSafeInteger(custom) && custom >= 1) return custom;
-    } catch { /* fall back to default threshold */ }
-    return resolveLongReplyThreshold(conversationKind);
   }
 
   #monologueView(record: StreamRecordView, page: ReadPage): MonologueView {
@@ -487,56 +457,10 @@ export class StreamDeliveryPump {
     return eventView;
   }
 
-  /** A long terminal answer with a signed link earns a model digest; everything else keeps the mechanical head. */
-  #summaryInput(record: StreamRecordView, facts: VisibilityFacts, blocked: boolean): { streamId: string; taskId: string; body: string } | null {
-    if (this.#summarizeAnswer === undefined || record.targetKind === "robot") return null;
-    if (!this.#committedAllowed(record, facts, blocked, true)) return null;
-    const rawFinal = this.#cardFinalBody(record);
-    if (rawFinal === null || rawFinal.trim() === "") return null;
-    const final = replyPathPolicy().sanitize(rawFinal);
-    const threshold = this.#longReplyThreshold(record.conversationKind);
-    const artifactThreshold = Math.min(threshold, GROUP_CARD_KEY_ANSWER_CHARS);
-    if (final.length <= artifactThreshold) return null;
-    const taskId = this.#taskId?.(record.streamId) ?? record.intakeId;
-    let linked = false;
-    if (final.length > threshold) {
-      try { linked = (this.#reportUrl?.(taskId) ?? null) !== null; } catch { linked = false; }
-    }
-    if (!linked) {
-      try { linked = (this.#artifactLinks?.(record.streamId, rawFinal) ?? []).some(link => link.report === true); } catch { linked = false; }
-    }
-    if (!linked) return null;
-    return { streamId: record.streamId, taskId, body: final };
-  }
-
-  async #resolveSummary(input: { streamId: string; taskId: string; body: string }): Promise<string | null> {
-    const cached = this.#summaryCache.get(input.streamId);
-    if (cached !== undefined && cached.body === input.body) return cached.summary;
-    const pending = this.#summaryInflight.get(input.streamId);
-    if (pending !== undefined) return pending;
-    const task = (async () => {
-      let summary: string | null = null;
-      try { summary = await this.#summarizeAnswer!(input); } catch { summary = null; }
-      if (summary !== null && summary.trim() !== "") {
-        this.#summaryCache.set(input.streamId, { body: input.body, summary });
-      } else {
-        summary = null;
-        const failures = (this.#summaryFailures.get(input.streamId) ?? 0) + 1;
-        this.#summaryFailures.set(input.streamId, failures);
-        // Two strikes: stop paying for a model that cannot summarize this answer.
-        if (failures >= 2) this.#summaryCache.set(input.streamId, { body: input.body, summary: null });
-      }
-      this.#summaryInflight.delete(input.streamId);
-      return summary;
-    })();
-    this.#summaryInflight.set(input.streamId, task);
-    return task;
-  }
-
   #sendClaim(record: StreamRecordView, claim: StreamClaimView, gen: number, created: boolean, now: number, preview: boolean,
-    content: string | null, facts: VisibilityFacts, blocked: boolean, maxChars?: number, summary?: string | null): void {
+    content: string | null, facts: VisibilityFacts, blocked: boolean, maxChars?: number): void {
     const streamId = record.streamId;
-    const card = content === null ? this.#cardContent(record, claim, facts, blocked, maxChars, summary) : null;
+    const card = content === null ? this.#cardContent(record, claim, facts, blocked, maxChars) : null;
     const text = content ?? card!.text;
     const inflight = this.#inflight.get(streamId);
     if (inflight && !preview && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 1 && text.length > maxChars) {
@@ -855,10 +779,11 @@ export class StreamDeliveryPump {
     this.#quarantine(streamId, { streamId, version: record.terminalVersion ?? inflight.version, mode: record.mode, degraded: true, terminal: record.terminalVersion !== null });
   }
 
-  #historyLink(record: StreamRecordView): string {
+  /** The process page, offered only beside a failure, an interruption or something the person must act on. */
+  #historyLink(record: StreamRecordView, shown: string): string {
     const url = this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`;
     // A relative link works in Console but cannot be opened from a channel card.
-    if (!/^https?:\/\//u.test(url)) return "\n\n查看完整执行过程：请打开 Console「我的任务」。";
+    if (!/^https?:\/\//u.test(url)) return shown.includes("Console「我的任务」") ? "" : "\n\n查看完整执行过程：请打开 Console「我的任务」。";
     return `\n\n[查看完整执行过程](${url})`;
   }
 
@@ -900,9 +825,8 @@ export class StreamDeliveryPump {
         const claimed = ledger.claimStreamTailChunk(OWNER, streamId, "tail", now);
         if (claimed.status === "done") { this.#tailSettled.add(streamId); return; }
         if (claimed.status === "wait") return;
-        const prefix = claimed.total === 1 ? "（接上文）\n\n" : `（接上文 ${claimed.idx + 1}/${claimed.total}）\n\n`;
         try {
-          const receipt = await sendPlain.call(this.#send, streamId, this.#target(record), prefix + claimed.text);
+          const receipt = await sendPlain.call(this.#send, streamId, this.#target(record), continuationText(claimed.text, claimed.idx + 1, claimed.total));
           ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "sent", ...(typeof receipt === "object" && receipt !== null ? { receipt: receipt.providerMessageId } : {}) });
         } catch (error) {
           const errorCode = channelDeliveryCode(error) ?? "send_rejected";
@@ -951,15 +875,15 @@ export class StreamDeliveryPump {
     }
     const finalBody = this.#cardFinalBody(record);
     const safeFinalBody = record.conversationKind === "group" && finalBody !== null ? cardSafeMarkdown(finalBody) : finalBody;
-    const summaryLead = this.#fallbackSummaryLead(record, finalBody, bodyAllowed);
-    const body = [bodyAllowed ? (safeFinalBody === null ? null : summaryLead + safeFinalBody) : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
+    const body = [bodyAllowed ? (safeFinalBody === null ? null : this.#withLinks(record, replyPathPolicy().sanitize(safeFinalBody))) : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
     const completed = this.#terminalCode(record) === "completed";
     const fallbackBody = body === null || body.trim() === ""
       ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT
       : body;
     const quote = this.#questionQuote(record);
-    const history = record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "";
     const inner = completed ? fallbackBody : `${this.#terminalText(record)}\n${fallbackBody}`;
+    const code = this.#terminalCode(record);
+    const history = record.terminalVersion !== null && code !== null && code !== "completed" ? this.#historyLink(record, inner) : "";
     const clean = replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${inner}`) + history;
     const text = clean;
     // The finalized card carries the in-card @ chip after the quote; the plain-message
@@ -972,19 +896,18 @@ export class StreamDeliveryPump {
     // here would be a second card for the same task; deliver plain messages
     // instead and keep the original card as the task's only card.
     const cardExists = record.createState === "created" || this.#created.has(streamId);
-    if (cardExists && this.#send.sendPlain !== undefined && text.trim() !== "") {
+    if ((cardExists || finalizedText.length > CARD_BODY_MAX_CHARS) && this.#send.sendPlain !== undefined && text.trim() !== "") {
       try {
-        const chunks = splitAnswerMessages(text, ANSWER_MESSAGE_CHARS);
+        const chunks = splitMarkdown(text, ANSWER_MESSAGE_CHARS);
         const ledger = this.#ledger;
         if (ledger.syncStreamTail === undefined || ledger.claimStreamTailChunk === undefined || ledger.settleStreamTailChunk === undefined || ledger.streamTailState === undefined) {
           // A ledger without durable chunks cannot say what was accepted; keep the old whole-answer behaviour.
           let providerMessageId = `${streamId}:plain`;
           for (let index = 0; index < chunks.length; index += 1) {
-            const prefix = chunks.length === 1 ? "（完整回答）\n\n" : `（完整回答 ${index + 1}/${chunks.length}）\n\n`;
-            const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + chunks[index]!);
+            const receipt = await this.#send.sendPlain(streamId, this.#target(record), continuationText(chunks[index]!, index + 1, chunks.length));
             if (index === 0 && typeof receipt === "object" && receipt !== null) providerMessageId = receipt.providerMessageId;
           }
-          void this.#settleAbandonedCard(record);
+          if (cardExists) void this.#settleAbandonedCard(record);
           return { status: "sent", receipt: { providerMessageId, mode: "proactive", ...publicReply } };
         }
         // Chunks the channel already accepted stay accepted: a retry continues after them instead of sending them again.
@@ -998,9 +921,8 @@ export class StreamDeliveryPump {
           const claimed = ledger.claimStreamTailChunk(OWNER, streamId, "fallback", now);
           if (claimed.status === "done") break;
           if (claimed.status === "wait") return { status: "wait" };
-          const prefix = claimed.total === 1 ? "（完整回答）\n\n" : `（完整回答 ${claimed.idx + 1}/${claimed.total}）\n\n`;
           try {
-            const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + claimed.text);
+            const receipt = await this.#send.sendPlain(streamId, this.#target(record), continuationText(claimed.text, claimed.idx + 1, claimed.total));
             ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "sent", ...(typeof receipt === "object" && receipt !== null ? { receipt: receipt.providerMessageId } : {}) });
           } catch (error) {
             const errorCode = channelDeliveryCode(error) ?? "send_rejected";
@@ -1026,7 +948,7 @@ export class StreamDeliveryPump {
         if (finalTail !== null && finalTail.failed > 0) {
           return { status: "failed", errorCode: "tail_failed" };
         }
-        void this.#settleAbandonedCard(record);
+        if (cardExists) void this.#settleAbandonedCard(record);
         return { status: "sent", receipt: { providerMessageId: finalTail?.firstReceipt ?? `${streamId}:plain`, mode: "proactive", ...publicReply } };
       } catch (error) {
         const errorCode = channelDeliveryCode(error) ?? "unknown";
@@ -1091,18 +1013,8 @@ export class StreamDeliveryPump {
     }
   }
 
-  /** The fallback stays lossless; a digest already computed for the card only leads the full text, never replaces it. */
-  #fallbackSummaryLead(record: StreamRecordView, finalBody: string | null, bodyAllowed: boolean): string {
-    if (!bodyAllowed || finalBody === null) return "";
-    const cached = this.#summaryCache.get(record.streamId);
-    if (cached === undefined || cached.summary === null) return "";
-    const threshold = this.#longReplyThreshold(record.conversationKind);
-    if (finalBody.length <= Math.min(threshold, GROUP_CARD_KEY_ANSWER_CHARS)) return "";
-    const taskId = this.#taskId?.(record.streamId) ?? record.intakeId;
-    let report: string | null = null;
-    try { report = this.#reportUrl?.(taskId) ?? null; } catch { report = null; }
-    const link = report === null ? "" : `\n\n**[打开完整报告](${report})**`;
-    return `【要点】${replyPathPolicy().sanitize(cached.summary)}${link}\n\n`;
+  #withLinks(record: StreamRecordView, text: string): string {
+    try { return this.#resolveLinks?.(record.streamId, text) ?? text; } catch { return text; }
   }
 
   #markTerminal(streamId: string, version: number): void {
@@ -1296,7 +1208,7 @@ export class StreamDeliveryPump {
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number, summary?: string | null): { text: string; hasReply: boolean; publicReply?: string; tail?: string[]; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[]; generationMeta?: string } {
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number): { text: string; hasReply: boolean; publicReply?: string; tail?: string[]; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[]; generationMeta?: string } {
     const loop = this.#ledger.loopStreamState?.(record.streamId);
     if (loop && ((!claim.terminal && ["waiting", "paused", "pausing", "stopping", "blocked"].includes(loop.status)) || (claim.terminal && loop.status === "stopped"))) {
       const labels: Record<string,string> = {waiting:"等待下次检查",paused:"持续任务已暂停",pausing:"正在暂停",stopping:"正在停止",stopped:"持续任务已停止",blocked:"持续任务需要处理，请查看 Console"};
@@ -1308,12 +1220,14 @@ export class StreamDeliveryPump {
       const mention = this.#mention(record);
       const loopBody = `${labels[loop.status]}${wake}${summary}`;
       const loopHead = mention.lead === "" ? loopBody : `${mention.lead} ${stripLeadingMentionAddress(loopBody, mention.name)}`;
-      return {text:replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${loopHead}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
+      const loopText = replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${loopHead}`);
+      return {text:loopText + (claim.terminal || loop.status === "blocked" ? this.#historyLink(record, loopText) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
     }
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
     let tailChunks: string[] = [];
+    let answer: string | null = null;
     const committed: string[] = [];
     let candidate: string | null = null;
     let status: StatusCode | null = null;
@@ -1330,48 +1244,10 @@ export class StreamDeliveryPump {
       if (rawFinal !== null && rawFinal.trim() !== "") {
         // Sanitize before splitting: a credential label can end in the card
         // while its value starts the continuation and loses its redaction context.
-        const final = replyPathPolicy().sanitize(rawFinal);
-        // Long answers above the configured threshold collapse into an unslop digest + signed
-        // report link; answers below the threshold render inline in the card.
-        const taskId = this.#taskId?.(record.streamId) ?? record.intakeId;
-        const threshold = this.#longReplyThreshold(record.conversationKind);
-        let report: string | null = null;
-        if (record.targetKind !== "robot" && final.length > threshold) {
-          try { report = this.#reportUrl?.(taskId) ?? null; } catch { report = null; }
-        }
-        // Artifact reports (for example a generated .md) are stored outside
-        // the answer body; link them so they open in the browser, not a download.
-        let links: Array<{ label: string; url: string; report?: boolean }> = [];
-        try { links = this.#artifactLinks?.(record.streamId, rawFinal) ?? []; } catch { links = []; }
-        const reportArtifact = links.some(link => link.report === true);
-        const artifactThreshold = Math.min(threshold, GROUP_CARD_KEY_ANSWER_CHARS);
-        const keyAnswer = summary !== undefined && summary !== null && summary.trim() !== ""
-          ? replyPathPolicy().sanitize(summary)
-          : splitCardBody(final, GROUP_CARD_KEY_ANSWER_CHARS).head;
-        let display: string;
-        if (report !== null) {
-          display = `${keyAnswer}\n\n…（全文 ${final.length} 字，以上为重点结论）\n\n**[打开完整报告](${report})**`;
-        } else if (reportArtifact && final.length > artifactThreshold) {
-          // A detailed report is linked, so the card only needs the key answer.
-          display = `${keyAnswer}\n\n…（重点摘要，完整报告见下方产物）`;
-        } else {
-          const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
-          display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
-          if (tail !== "" && allowsCommitted) tailChunks = splitAnswerMessages(tail, ANSWER_MESSAGE_CHARS);
-        }
-        // Resolve the model's artifact references in place instead of adding a
-        // second report section. Only host-verified revision links may replace them.
-        const linked = new Set<string>();
-        display = display.replace(/\[([^\]\n]+)\]\((artifact:\/\/[^\s)]+|https?:\/\/[^\s)]+)\)/gu, (original, label: string, target: string) => {
-          const revision = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu.exec(target)?.[0]?.toLowerCase();
-          const link = links.find(item => item.url === target || (target.startsWith("artifact://") && revision !== undefined && item.url.toLowerCase().includes(revision)));
-          if (link === undefined) return original;
-          linked.add(link.url);
-          return `[${label}](${link.url})`;
-        });
-        const missingLinks = links.filter(link => !linked.has(link.url));
-        if (missingLinks.length > 0) display += `\n\n**产物报告：**\n${missingLinks.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
-        committed.push(record.conversationKind === "group" ? cardSafeMarkdown(display) : display);
+        // The answer is the Agent's text; no length changes what it says.
+        const final = this.#withLinks(record, replyPathPolicy().sanitize(rawFinal));
+        answer = record.conversationKind === "group" ? cardSafeMarkdown(final) : final;
+        committed.push(answer);
       }
     } else {
       for (const logged of page.events) {
@@ -1437,20 +1313,29 @@ export class StreamDeliveryPump {
       statusText,
       question: allowsQuestion ? question : null,
     };
-    const payload = buildCardPayload({ ...payloadInput, mention: mention.lead, mentionName: mention.name });
-    const history = record.conversationKind === "group" && (claim.terminal || (suspended && !allowsQuestion)) ? this.#historyLink(record) : "";
-    const body = replyPathPolicy().sanitize(payload);
+    const render = (input: typeof payloadInput): string => replyPathPolicy().sanitize(buildCardPayload({ ...input, mention: mention.lead, mentionName: mention.name }));
+    const body = render(payloadInput);
+    const code = this.#terminalCode(record);
+    const needsProcess = claim.terminal ? code !== null && code !== "completed" : suspended && !allowsQuestion;
+    const history = needsProcess ? this.#historyLink(record, body) : "";
     let clean = body + history;
     // Keep completed answers purely conversational: no tool-count or elapsed-time footer.
-    const publicClean = mention.lead === "" ? clean : replyPathPolicy().sanitize(buildCardPayload(payloadInput)) + history;
-    // Private task pages enforce the owner's access. Keep the full durable answer there,
-    // and update this same card with its entry point instead of exceeding a verified limit.
-    // Group answers retain their existing audience/delivery behavior.
-    if (record.conversationKind === "direct" && record.targetKind !== "robot" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0 && clean.length > maxChars) {
-      const head = claim.terminal ? (completedTerminal ? "" : `${this.#terminalText(record)}\n\n`) : "任务正在执行\n\n";
-      const entry = `${head}内容超过卡片显示长度，请在任务页查看全文。${this.#historyLink(record)}`;
-      if (entry.length <= maxChars) {
-        clean = entry;
+    const publicClean = replyPathPolicy().sanitize(buildCardPayload(payloadInput)) + history;
+    // Over the channel limit the card holds the first part and the rest follows as messages, from a durable tail.
+    const limit = record.conversationKind === "direct" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0
+      ? Math.min(CARD_BODY_MAX_CHARS, maxChars) : CARD_BODY_MAX_CHARS;
+    if (clean.length > limit) {
+      const canContinue = this.#ledger.claimStreamTailChunk !== undefined && (this.#send.sendPlain !== undefined || record.targetKind === "conversation");
+      if (claim.terminal && canContinue && answer !== null && allowsCommitted) {
+        const around = clean.length - answer.length;
+        const { head, tail } = splitFirstPart(answer, Math.max(limit - around, Math.floor(limit / 2)));
+        if (tail !== "") {
+          tailChunks = splitMarkdown(tail, ANSWER_MESSAGE_CHARS);
+          clean = render({ ...payloadInput, committed: [head] }) + history;
+        }
+      } else if (!claim.terminal) {
+        // A draft or a waiting card only previews; the whole text arrives with the result.
+        clean = splitFirstPart(body, Math.max(limit - history.length, Math.floor(limit / 2))).head + history;
       }
     }
     // The progress window is bounded above; the answer is never a lossy tail preview.

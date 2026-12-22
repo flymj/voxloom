@@ -6,7 +6,6 @@ import * as app from "../src/app.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { publishConsoleOrigin, trustedConsoleOrigin } from "../src/admin/console-origin.ts";
-import { reportSigningKey, verifyReportSignature } from "../src/admin/report-link.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { PrivateTaskSendRejected } from "../src/dispatch/private-task-delivery.ts";
@@ -93,7 +92,7 @@ test("production pump persists failed card delivery on the owner's task trace wi
   expect(log.finalBody(TASK)).toBe("Durable task result");
 });
 
-test.each([undefined, "https://console.example/personal"])("production full group result links to the actual owner task route with console base %s", async (consoleUrl) => {
+test.each([undefined, "https://console.example/personal"])("production failed group result links to the actual owner task route with console base %s", async (consoleUrl) => {
   const dir = root();
   const ledger = ChannelTaskLedger.open(dir);
   cleanups.push(() => ledger.close());
@@ -106,7 +105,7 @@ test.each([undefined, "https://console.example/personal"])("production full grou
   const log = new RunEventLog(dir);
   log.appendBatch(TASK, USER, true, [
     { source: { taskId: TASK, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "long", text: "L".repeat(4000) + "RESULT-TAIL" } },
-    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "completed", resultOutputId: "long" } },
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "failed", resultOutputId: "long" } },
   ]);
   const listeners = new Set<() => void>();
   const now = Object.assign(() => 1000, { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; } });
@@ -127,14 +126,8 @@ test.each([undefined, "https://console.example/personal"])("production full grou
     expect(contents[0]).not.toContain("/#tasks/");
     expect(contents[0]).toContain("Console「我的任务」");
   }
-  if (consoleUrl) {
-    const card = contents[0] ?? "";
-    const key = card.match(new RegExp(`${consoleUrl}/reports/${TASK}\\?key=([0-9a-f]{32})`))?.[1];
-    if (key === undefined) throw new Error("missing signed report link");
-    expect(verifyReportSignature(reportSigningKey(dir), TASK, key)).toBe(true);
-    expect(card).toContain("全文 4011 字");
-  } else expect(contents[0]).toContain("L".repeat(4000) + "RESULT-TAIL");
-  expect(contents[0]).not.toContain(`#tasks/${intakeId}`);
+  expect(contents[0]).toContain("RESULT-TAIL");
+  expect(contents[0]).not.toContain("/reports/");
 });
 
 
@@ -202,24 +195,23 @@ test("production pump discovers a console origin published after it already star
   for (const listener of listeners) listener();
   await Bun.sleep(10);
   expect(contents.length).toBeGreaterThan(0);
-  expect(contents.every(content => !content.includes("/reports/"))).toBe(true);
+  expect(contents.every(content => !content.includes("#tasks/"))).toBe(true);
   publishConsoleOrigin(dir, "https://console.example", process.pid);
   log.appendBatch(TASK, USER, true, [
     { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "long", text: "L".repeat(4000) + "RESULT-TAIL" } },
-    { source: { taskId: TASK, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "long" } },
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "failed", resultOutputId: "long" } },
   ]);
   ledger.publishStreamVersion(intakeId, 2, "final");
   ledger.markStreamTerminal(intakeId, 2);
   for (const listener of listeners) listener();
   await Bun.sleep(10);
   const card = contents.at(-1) ?? "";
-  const key = card.match(new RegExp(`https://console\\.example/reports/${TASK}\\?key=([0-9a-f]{32})`))?.[1];
-  if (key === undefined) throw new Error("missing signed report link after lazy origin discovery");
-  expect(verifyReportSignature(reportSigningKey(dir), TASK, key)).toBe(true);
-  expect(card).toContain("全文 4011 字");
+  expect(card).toContain("RESULT-TAIL");
+  expect(card).toContain(`https://console.example#tasks/${TASK}`);
+  expect(card).not.toContain("/reports/");
 });
 
-test("production pump reads PersonalTraceStore for live tool trace and honors settings.json longReply thresholds", async () => {
+test("production pump reads PersonalTraceStore for live tool trace and ignores retired settings.json longReply thresholds", async () => {
   const dir = root();
   writeSettings(resolvePaths(dir), { longReply: { groupChars: 1500, directChars: 3500 } });
   const ledger = ChannelTaskLedger.open(dir);
@@ -273,7 +265,7 @@ test("production pump reads PersonalTraceStore for live tool trace and honors se
   expect(updates.at(-1)?.content).not.toContain("思考与排查中");
   expect(updates.at(-1)?.content).not.toMatch(/skill|grep|正在使用工具|正在搜索/);
 
-  // 1800 chars > configured groupChars=1500 => folds to digest + signed report link (whereas default 2500 would inline).
+  // 1800 chars > the retired groupChars=1500: the answer is delivered as written.
   log.appendBatch(TASK, USER, true, [
     { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "ans", text: "A".repeat(1800) + "TAIL" } },
     { source: { taskId: TASK, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "ans" } },
@@ -283,6 +275,6 @@ test("production pump reads PersonalTraceStore for live tool trace and honors se
   clock += 2000; for (const listener of listeners) listener(); await Bun.sleep(15);
   const terminal = updates.at(-1)!;
   expect(terminal.progress).toEqual([]);
-  expect(terminal.content).toContain("全文 1804 字");
-  expect(terminal.content).toContain(`https://console.example/reports/${TASK}?key=`);
+  expect(terminal.content).toContain("A".repeat(1800) + "TAIL");
+  expect(terminal.content).not.toContain("/reports/");
 });

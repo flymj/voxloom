@@ -14,10 +14,6 @@ import { join } from "node:path";
 
 /** Safe margin below flyclaw-runtime's 20,000 UTF-16 code-unit controlled-coding message limit. */
 export const MAX_INLINE_CODING_INPUT_CHARS = 18_000;
-/** Inline preview ceiling for partial run summaries so long drafts never flood chat. */
-export const PARTIAL_INLINE_SUMMARY_MAX_CHARS = 2_600;
-/** Hard outer ceiling for the whole partial summary payload returned to chat. */
-export const PARTIAL_SUMMARY_TOTAL_MAX_CHARS = 5_000;
 /** Subdirectories inside the Agent's runtime workspace root. */
 export const VOXLOOM_INPUTS_SUBDIR = ".voxloom/inputs";
 export const VOXLOOM_SAVED_OUTPUTS_SUBDIR = ".voxloom/saved-outputs";
@@ -231,7 +227,7 @@ export function extractPartialEnvelope(data: Record<string, unknown>): PartialRe
 
 /**
  * Persists a partial run's full draft + unconfirmed gaps to `.voxloom/saved-outputs/`
- * and returns a clean, bounded summary for chat display and follow-up resumption.
+ * and returns that draft, complete, for chat display and follow-up resumption.
  */
 export function saveAndSummarizePartialResult(args: {
   workspaceDir?: string | null;
@@ -239,12 +235,10 @@ export function saveAndSummarizePartialResult(args: {
   reason: string | null;
   draft: string;
   gaps: readonly string[];
-  inlineMaxChars?: number;
 }): { savedPath: string | null; summaryText: string } {
   const draft = args.draft.trim();
   const gaps = args.gaps.map((g) => g.trim()).filter(Boolean);
   const reason = args.reason?.trim() || "runtime_partial";
-  const inlineMax = args.inlineMaxChars ?? PARTIAL_INLINE_SUMMARY_MAX_CHARS;
 
   let savedPath: string | null = null;
   if (draft !== "" || gaps.length > 0) {
@@ -275,32 +269,16 @@ export function saveAndSummarizePartialResult(args: {
     sections.push(`> 完整草稿已保存至工作区：\`${savedPath}\`${draft !== "" ? `（共 ${draft.length} 字）` : ""}`);
   }
   if (gaps.length > 0) {
-    const shownGaps = gaps.slice(0, 6).map((g, i) => `${i + 1}. ${sliceSafeHead(g, 260)}`);
-    if (gaps.length > 6) shownGaps.push(`- ……其余 ${gaps.length - 6} 项见已保存文件`);
-    sections.push(`**待核实 / 未完成项**\n${shownGaps.join("\n")}`);
+    sections.push(`**待核实 / 未完成项**\n${gaps.map((g, i) => `${i + 1}. ${g}`).join("\n")}`);
   }
-  if (draft !== "") {
-    if (draft.length <= inlineMax) {
-      sections.push(`**已生成草稿**\n\n${draft}`);
-    } else {
-      const summary = summarizeLongText(draft, inlineMax);
-      const pointer = savedPath !== null
-        ? `（全文共 ${draft.length} 字，以上为结构化摘要；完整正文请查看工作区文件 \`${savedPath}\`）`
-        : `（全文共 ${draft.length} 字，以上为结构化摘要）`;
-      sections.push(`**草稿摘要（已节选）**\n\n${summary}\n\n${pointer}`);
-    }
-  }
+  // The draft is what was written; length is left to the channel, which continues in further messages.
+  if (draft !== "") sections.push(`**已生成草稿**\n\n${draft}`);
+
   sections.push(savedPath !== null
     ? `可回复“继续”让 Agent 基于 \`${savedPath}\` 继续核实并补完剩余项。`
     : "可回复“继续”接着补完剩余未核实项。");
 
-  const combined = sections.join("\n\n");
-  return {
-    savedPath,
-    summaryText: combined.length <= PARTIAL_SUMMARY_TOTAL_MAX_CHARS
-      ? combined
-      : sliceSafeHead(combined, PARTIAL_SUMMARY_TOTAL_MAX_CHARS),
-  };
+  return { savedPath, summaryText: sections.join("\n\n") };
 }
 
 /**

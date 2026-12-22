@@ -1,3 +1,4 @@
+import { announcementParts } from "../channels/delivery-limits.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { ChannelSendError } from "../channels/contracts.ts";
 import type { AgentAnnouncement, AnnouncementTargetSnapshot } from "../announcements/model.ts";
@@ -9,22 +10,9 @@ import { routineConfirmationText } from "./routine-commands.ts";
 import { recordRoutineDelivery, type DeliveryDiagnostic } from "../telemetry/delivery.ts";
 
 const RESULT_PREFIX = "automation-result:";
-const SUMMARY_BYTES = 12_000;
 const PROMPT_RETRY_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
 const PROMPT_LEASE_MS = 60_000;
 const GRANT_RETENTION_MS = 14 * 24 * 60 * 60_000;
-
-function clipped(value: string, limit: number): string {
-  if (Buffer.byteLength(value, "utf8") <= limit) return value;
-  let result = "", bytes = 0;
-  for (const character of value) {
-    const size = Buffer.byteLength(character, "utf8");
-    if (bytes + size > limit) break;
-    result += character;
-    bytes += size;
-  }
-  return result;
-}
 
 /** Host-owned confirmation and result outbox work, never a grant to a timer Run. */
 export class RoutineEffects {
@@ -161,23 +149,25 @@ export class RoutineEffects {
     const agent = registry.getAgentRevision(job.agentId, job.agentRevision);
     if (agent === null) { registry.recordAutomationDelivery(job.jobId, job.attemptCount, "", "计划使用的 Agent 修订已不可用。"); return; }
     const policy = robotPublicPolicy(registry, { agentId: job.agentId, agentRevision: job.agentRevision }, this.#knownSecrets());
-    const output = policy.sanitize(job.status === "completed" ? job.resultText : `本次执行失败：${job.errorText || "未返回结果"}`);
-    const summary = clipped(output, SUMMARY_BYTES);
+    // The message is what the Agent wrote; the host adds words only for what the Agent cannot report.
+    const output = policy.sanitize(job.status === "completed" ? job.resultText : `定时任务「${routine.displayName}」本次执行失败：${job.errorText || "未返回结果"}`);
     const title = policy.sanitize(`定时任务 · ${routine.displayName}`).slice(0, 120).replace(/[\uD800-\uDBFF]$/u, "");
-    const body = `### ${title}\n\n${summary || "本次执行未返回正文。"}\n\n${summary !== output ? "（以上为摘要；完整结果保存在控制台的运行记录中。）\n\n" : ""}计划时间：${new Date(job.scheduledFor).toISOString()}\n运行记录：${job.jobId}`;
     const announcementId = `${RESULT_PREFIX}${job.jobId}:${job.attemptCount}`;
     const store = registry.announcements();
     // System-owned operator outbox work is authorized by the saved routine,
     // not by a manufactured human inbox or a robot_push intent anchor.
-    const created = store.createDraft({
-      commandId: `${announcementId}:draft`, announcementId,
-      agentId: job.agentId, agentRevision: job.agentRevision, agentDisplayName: agent.displayName,
-      prompt: `定时任务结果：${routine.displayName}`,
-      title, body, targets: [target], now,
-    });
-    if (created.status === "draft") store.confirm({ commandId: `${announcementId}:confirm`, announcementId, expectedRevision: created.revision, now });
+    const parts = announcementParts(announcementId, output.trim() === "" ? "本次执行未返回正文。" : output);
+    for (const part of parts) {
+      const created = store.createDraft({
+        commandId: `${part.id}:draft`, announcementId: part.id,
+        agentId: job.agentId, agentRevision: job.agentRevision, agentDisplayName: agent.displayName,
+        prompt: `定时任务结果：${routine.displayName}`,
+        title, body: part.body, targets: [target], now,
+      });
+      if (created.status === "draft") store.confirm({ commandId: `${part.id}:confirm`, announcementId: part.id, expectedRevision: created.revision, now });
+    }
     if (this.#dataRoot) recordRoutineDelivery(this.#dataRoot, {
-      jobId: job.jobId, jobAttempt: job.attemptCount, announcementId: created.announcementId, recordedAt: now,
+      jobId: job.jobId, jobAttempt: job.attemptCount, announcementId, recordedAt: now,
     }, this.#onTelemetryError);
     registry.recordAutomationDelivery(job.jobId, job.attemptCount, announcementId);
   }
@@ -185,7 +175,7 @@ export class RoutineEffects {
   /** Rechecked by the delivery scheduler, including explicit dead-letter retries. */
   validateDelivery(announcement: AgentAnnouncement): string | null {
     if (!announcement.announcementId.startsWith(RESULT_PREFIX)) return null;
-    const suffix = announcement.announcementId.slice(RESULT_PREFIX.length);
+    const suffix = announcement.announcementId.slice(RESULT_PREFIX.length).replace(/~\d{3}$/u, "");
     const separator = suffix.lastIndexOf(":");
     const job = this.#registry.getAutomationJob(suffix.slice(0, separator));
     const attempt = Number(suffix.slice(separator + 1));

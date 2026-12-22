@@ -71,13 +71,13 @@ test("the tail is recorded when the terminal card settles, then sent in order an
   let seen = null as { acked: number; rows: number } | null;
   f.state.plainHook = call => { if (call === 0) seen = { acked: f.ledger.streamRecord(f.id)!.ackedVersion, rows: f.tailRows().length }; };
   f.pump(); await finish(f);
-  expect(f.state.cards.at(-1)).toContain("后续内容见下方消息");
+  expect(f.state.cards.at(-1)!.length).toBeLessThanOrEqual(10_000);
   expect(f.state.plain.length).toBeGreaterThan(1);
   const total = f.state.plain.length;
   expect(seen).toEqual({ acked: 2, rows: total });
-  f.state.plain.forEach((text, i) => expect(text.startsWith(`（接上文 ${i + 1}/${total}）`)).toBe(true));
+  f.state.plain.forEach((text, i) => expect(text.startsWith(`（${i + 1}/${total}）`)).toBe(true));
   // Reassembled, head + tail is the whole answer, in order.
-  const body = f.state.plain.map(t => t.replace(/^（接上文 \d+\/\d+）\n\n/u, "")).join("\n");
+  const body = f.state.plain.map(t => t.replace(/^（\d+\/\d+）\n\n/u, "")).join("\n");
   const lines = [...body.matchAll(/L(\d{4})/g)].map(m => Number(m[1]));
   expect(lines).toEqual([...lines].sort((a, b) => a - b));
   expect(lines.at(-1)).toBe(Math.ceil(19_000 / 100) - 1);
@@ -97,7 +97,7 @@ test("a failed chunk is retried with backoff and chunks already sent are not sen
   while (f.time() < failedAt + 1999) await f.tick(Math.min(500, failedAt + 1999 - f.time()));
   expect(f.state.plain.length).toBe(2); // still inside the backoff
   await f.tick(2000);
-  const labels = f.state.plain.map(t => /^（接上文 (\d+)\//u.exec(t)![1]);
+  const labels = f.state.plain.map(t => /^（(\d+)\//u.exec(t)![1]);
   expect(labels.slice(0, 4)).toEqual(["1", "2", "2", "3"]);
   expect(labels.filter(l => l === "1")).toHaveLength(1);
   expect(f.tailRows().every(r => r.state === "sent")).toBe(true);
@@ -132,7 +132,7 @@ test("a new pump resumes at the first chunk that is not sent; a chunk left sendi
   const before = f.state.plain.length;
   f.state.plainHook = () => {};
   f.pump(); await f.tick();
-  const labels = f.state.plain.slice(before).map(t => /^（接上文 (\d+)\//u.exec(t)![1]);
+  const labels = f.state.plain.slice(before).map(t => /^（(\d+)\//u.exec(t)![1]);
   expect(labels[0]).toBe("2"); // duplicate of the unknown chunk, never chunk 1 again
   expect(labels).not.toContain("1");
   expect(f.tailRows().every(r => r.state === "sent")).toBe(true);
@@ -182,7 +182,7 @@ test("a retried plain-message fallback does not resend chunks the channel alread
   f.state.plainHook = call => { if (call === 1 && !failedOnce) { failedOnce = true; throw new Error("provider hiccup"); } };
   f.pump(); await finish(f);
   for (let i = 0; i < 4; i += 1) await f.tick(2000);
-  const labels = f.state.plain.map(t => /^（完整回答 (\d+)\//u.exec(t)?.[1]);
+  const labels = f.state.plain.map(t => /^（(\d+)\//u.exec(t)?.[1]);
   expect(labels.slice(0, 4)).toEqual(["1", "2", "2", "3"]);
   expect(labels.filter(l => l === "1")).toHaveLength(1);
   expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "sent" });
@@ -471,7 +471,7 @@ test("a quarantined card gets a best-effort finalize after the plain fallback", 
     if (final && !rejected) { rejected = true; throw new PrivateTaskSendRejected("card update rejected", "robot_content_rejected"); }
   };
   f.pump(); await finish(f);
-  expect(f.state.plain.some(text => text.startsWith("（完整回答）"))).toBe(true);
+  expect(f.state.plain.some(text => text.includes("L0000"))).toBe(true);
   expect(f.state.cards.at(-1)).toContain("本轮回复已改为消息送达");
   expect(f.state.traces.some(s => s.kind === "channel.stream_abandoned_finalize_failed")).toBe(false);
   expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "sent" });
@@ -481,7 +481,7 @@ test("a failed abandoned-card finalize only traces; the fallback stays accepted"
   const f = fixture(200);
   f.state.updateHook = final => { if (final) throw new PrivateTaskSendRejected("card gone", "robot_content_rejected"); };
   f.pump(); await finish(f);
-  expect(f.state.plain.some(text => text.startsWith("（完整回答）"))).toBe(true);
+  expect(f.state.plain.some(text => text.includes("L0000"))).toBe(true);
   expect(f.state.traces.some(s => s.kind === "channel.stream_abandoned_finalize_failed")).toBe(true);
   expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "sent" });
 });

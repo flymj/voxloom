@@ -42,7 +42,7 @@ test.each([0, 2000])("a shared group answer exceeding 3000 characters finishes t
     expect(api.updates.every(update => update.streamId === intakeId && update.content.length <= 3000)).toBe(true);
     const rendered = api.updates.reduce((body, update) => update.full ? update.content : body + update.content, "Starting answer");
     expect(rendered).toContain(cardSafeMarkdown(answer));
-    expect(rendered).toContain("https://console.example.test/#tasks/");
+    expect(rendered).not.toContain("https://console.example.test/#tasks/");
     expect(api.updates.at(-1)?.final).toBe(true);
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
     expect(ledger.pendingStreamIds()).toEqual([]);
@@ -90,19 +90,20 @@ test.each(["none", "suffix", "split-boundary"] as const)("a group answer above t
     const tail = api.plainMessages.map(message => message.text).join("\n");
     expect(tail.includes("abcdefghijklmnop")).toBe(false);
     expect(card).toContain("BEGIN");
-    if (credential !== "split-boundary") expect(card).toContain("后续内容见下方消息");
+    expect(card).not.toContain("后续内容见下方消息");
     expect(card).not.toContain("END");
-    expect(card.length).toBeLessThan(11_000);
-    expect(card).toContain("[查看完整执行过程]");
+    expect(card.length).toBeLessThanOrEqual(10_000);
+    expect(card).not.toContain("查看完整执行过程");
     expect(api.updates.at(-1)).toMatchObject({ full: true, final: true });
-    expect(tail).toContain("（接上文");
+    expect(tail).not.toContain("接上文");
+    if (api.plainMessages.length > 1) expect(api.plainMessages[0]!.text).toContain(`（1/${api.plainMessages.length}）`);
     expect(tail).toContain("END");
     expect(api.plainMessages.every(message => message.msgKey === "sampleMarkdown")).toBe(true);
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a long group answer keeps a key answer and one openable report link", async () => {
+test("a long group answer is delivered whole, with no report page or summary", async () => {
   const root = mkdtempSync(join(tmpdir(), "vox-long-group-report-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
@@ -117,7 +118,6 @@ test("a long group answer keeps a key answer and one openable report link", asyn
   ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
     connectionId: "c", conversationId: "group", conversationKind: "group", recipient: null, mode: "streaming" });
   const pump = new StreamDeliveryPump({ ledger, log, now, consoleUrl: "https://console.example.test/",
-    reportUrl: taskId => `https://console.example.test/reports/${taskId}?key=signed`,
     send: {
       capabilities: id => ({ ...adapter.capabilities(id), isolatesStaleUpdates: false }),
       startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input),
@@ -137,20 +137,20 @@ test("a long group answer keeps a key answer and one openable report link", asyn
     await tick(); await tick(); await Bun.sleep(20);
     expect(api.createdCards).toHaveLength(1);
     const card = String(api.terminalPatches.at(-1)?.content ?? "");
-    expect(card).toContain("BEGIN");
-    expect(card).toContain("打开完整报告");
-    expect(card).toContain(`https://console.example.test/reports/${intakeId}?key=signed`);
-    expect(card).toContain("以上为重点结论");
-    expect(card).not.toContain("END");
-    expect(card.length).toBeLessThan(1600);
+    expect(card).not.toContain("完整报告");
+    expect(card).not.toContain("/reports/");
+    expect(card).not.toContain("重点");
+    const whole = [card, ...api.plainMessages.map(message => message.text)].join("");
+    expect(whole).toContain("BEGIN");
+    expect(whole).toContain("END");
+    expect(whole.split("文").length - 1).toBe(16385 - "BEGIN\n".length - "END".length);
     expect(api.updates.at(-1)).toMatchObject({ full: true, final: true });
-    expect(api.plainMessages).toHaveLength(0);
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each([false, true])("an artifact answer keeps analysis and one openable report link (existing reference: %s)", async (existingReference) => {
-  const root = mkdtempSync(join(tmpdir(), "vox-group-artifact-"));
+test("a page appears where the answer links it, and nowhere else", async () => {
+  const root = mkdtempSync(join(tmpdir(), "vox-group-page-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
   const listeners = new Set<() => void>();
@@ -164,7 +164,7 @@ test.each([false, true])("an artifact answer keeps analysis and one openable rep
   ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
     connectionId: "c", conversationId: "group", conversationKind: "group", recipient: null, mode: "streaming" });
   const pump = new StreamDeliveryPump({ ledger, log, now, consoleUrl: "https://console.example.test/",
-    artifactLinks: () => [{ label: "打开产物 report_torch211_v4.md", url: "https://console.example.test/artifacts/u/8373918d-5819-4739-9c62-edd661706701?key=signed", report: !existingReference }],
+    resolveLinks: (_streamId, text) => text.replaceAll("artifact://8373918d-5819-4739-9c62-edd661706701", "https://console.example.test/artifacts/u/page?key=signed"),
     send: {
       capabilities: id => ({ ...adapter.capabilities(id), isolatesStaleUpdates: false }),
       startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input),
@@ -175,32 +175,16 @@ test.each([false, true])("an artifact answer keeps analysis and one openable rep
     log.appendBatch(intakeId, userId, false, [{ source: { taskId: intakeId, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "draft", text: "Starting answer" } }]);
     ledger.publishStreamVersion(intakeId, 1, "draft");
     pump.start(); await tick();
-    const reportSection = "## 产物报告\n\n[打开产物报告（8373918d）](artifact://8373918d-5819-4739-9c62-edd661706701)";
-    const answer = existingReference
-      ? "结论：需要修复 A。\n\n分析：保留完整证据与建议。\n\n相同事实。\n\n相同事实。\n\n" + reportSection
-      : "结论：需要修复 A。\n\n" + "详细证据。".repeat(300) + "\nTAIL-MARKER\n\n完整报告已登记为产物（revision `8373918d-5819-4739-9c62-edd661706701`）。见产物 `report_torch211_v4.md`。";
+    const answer = "结论：需要修复 A。详细证据见[证据页](artifact://8373918d-5819-4739-9c62-edd661706701)。\n\n另有产物 `report.md`（revision `9999918d-5819-4739-9c62-edd661706701`）。";
     log.appendBatch(intakeId, userId, true, [
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "result", text: answer } },
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
     ]);
     ledger.publishStreamVersion(intakeId, 2, "final"); ledger.markStreamTerminal(intakeId, 2);
     await tick(); await tick(); await Bun.sleep(20);
-    expect(api.createdCards).toHaveLength(1);
     const card = String(api.terminalPatches.at(-1)?.content ?? "");
-    expect(card).toContain("结论：需要修复 A。");
-    if (existingReference) {
-      expect(card.match(/https:\/\/console\.example\.test\/artifacts\//gu)).toHaveLength(1);
-      expect(card.match(/## 产物报告/gu)).toHaveLength(1);
-      expect(card).not.toContain("**产物报告：**");
-      expect(card).not.toContain("artifact://");
-      expect(card).toContain("分析：保留完整证据与建议。");
-      expect(card.match(/相同事实。/gu)).toHaveLength(2);
-    } else expect(card).toContain("重点摘要，完整报告见下方产物");
-    expect(card).toContain("产物报告");
-    if (!existingReference) expect(card).toContain("打开产物 report_torch211_v4.md");
-    expect(card).toContain("https://console.example.test/artifacts/u/8373918d-5819-4739-9c62-edd661706701?key=signed");
-    expect(card).not.toContain("TAIL-MARKER");
-    expect(card.length).toBeLessThan(1400);
+    expect(card).toEndWith(answer.replace("artifact://8373918d-5819-4739-9c62-edd661706701", "https://console.example.test/artifacts/u/page?key=signed"));
+    expect(card).not.toContain("产物报告");
     expect(api.plainMessages).toHaveLength(0);
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
@@ -246,7 +230,7 @@ test("a rejected terminal card keeps one card and delivers the answer as plain m
     const delivered = api.plainMessages.map(message => message.text).join("\n");
     expect(delivered).toContain("BEGIN");
     expect(delivered).toContain("END");
-    expect(delivered).toContain("（完整回答");
+    expect(delivered).not.toContain("完整回答");
     expect(ledger.streamRecord(intakeId)).toMatchObject({ fallbackState: "sent" });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
@@ -294,12 +278,12 @@ test.each([2169, 4096, 8192])("a %d-character group answer keeps its table and c
     expect(api.updates.at(-1)?.content).toContain(cardSafeMarkdown(answer));
     expect(api.updates.at(-1)).toMatchObject({ full: true, final: true });
     expect(api.terminalPatches.at(-1)?.content).toContain(cardSafeMarkdown(answer));
-    expect(api.terminalPatches.at(-1)?.content).toContain("[查看完整执行过程]");
+    expect(api.terminalPatches.at(-1)?.content).not.toContain("查看完整执行过程");
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 3, terminalVersion: 3, degraded: false, fallbackState: "none" });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each(["tainted", "approval-inactive", "epoch-changed", "revoked-during-summary", "visibility-failed-during-summary"] as const)("a restricted long group answer stays private when %s", async (restriction) => {
+test.each(["tainted", "approval-inactive", "epoch-changed", "revoked-during-final-update", "visibility-failed-during-final-update"] as const)("a restricted long group answer stays private when %s", async (restriction) => {
   const root = mkdtempSync(join(tmpdir(), "vox-private-long-group-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
@@ -309,8 +293,8 @@ test.each(["tainted", "approval-inactive", "epoch-changed", "revoked-during-summ
   let terminalPublished = false;
   let visibilityFailed = false;
   const { adapter, api } = dingtalkTaskCardAdapter({ now, beforeUpdate: () => {
-    if (terminalPublished && restriction === "revoked-during-summary") facts = { ...facts, approvalActive: false };
-    if (terminalPublished && restriction === "visibility-failed-during-summary") visibilityFailed = true;
+    if (terminalPublished && restriction === "revoked-during-final-update") facts = { ...facts, approvalActive: false };
+    if (terminalPublished && restriction === "visibility-failed-during-final-update") visibilityFailed = true;
   }, taskCardVerdict: { verifiedAt: 1, connectionId: "c", templateId: "tpl", createIdempotent: true, resumeUpdateByStreamId: true,
     terminalRetryOk: true, isolatesStaleUpdates: false, maxUpdateChars: 32768, minUpdateIntervalMs: 1000, notes: "synthetic" } });
   const userId = crypto.randomUUID();
