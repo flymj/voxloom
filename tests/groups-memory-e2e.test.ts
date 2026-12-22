@@ -207,11 +207,16 @@ test("pins on a real engine: an Agent proposes with memory_note pin, a person co
   const mark2 = log.requests.length;
   await e.client.postGroupMessage!(groupId, { eventId: "evt-g3-pin-0003", text: "再确认一次发布窗口" });
   await until(async () => await turns() >= 3, "the third turn ended");
-  // The conversation replays earlier turns' inputs; only the newest input (from its own head) says what is pinned now.
-  const newest = log.requests.slice(mark2).filter(request => /Answer message #\d+ as one message/u.test(request)).map(request => request.slice(request.lastIndexOf("a member of the group chat"))).at(-1)!;
-  expect(newest).toContain("再确认一次发布窗口");
-  expect(newest).not.toContain("pinned by the room");
-  expect(newest).not.toContain(PIN);
+  // This turn's input is the newest user message of each model request made for it. Elsewhere in a request, earlier turns
+  // are recalled with the pins they had then, and the Agent's own tool call quotes the text it proposed; neither is current.
+  const inputs = log.requests.slice(mark2).filter(request => /Answer message #\d+ as one message/u.test(request))
+    .map(request => JSON.stringify((JSON.parse(request) as Array<{ role: string }>).findLast(message => message.role === "user")));
+  expect(inputs.length).toBeGreaterThan(0);
+  for (const input of inputs) {
+    expect(input).toContain("再确认一次发布窗口");
+    expect(input).not.toContain("pinned by the room");
+    expect(input).not.toContain(PIN);
+  }
   // An unknown pin and a bad decision are refused with the closed codes.
   await expect(e.client.decideGroupPin!(groupId, "pin-does-not-exist", "confirm")).rejects.toMatchObject({ code: "not_found" });
   await expect(e.client.decideGroupPin!(groupId, pinId, "maybe" as never)).rejects.toMatchObject({ code: "invalid_request" });
