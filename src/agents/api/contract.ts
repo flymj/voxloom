@@ -63,6 +63,7 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/contacts/:id/peer-agents/:agentId/rpc", auth: true },
   { method: "POST", path: "/contacts/:id/group-invites", auth: true },
   { method: "POST", path: "/contacts/connect", auth: true },
+  { method: "POST", path: "/contacts/friend-code", auth: true },
   { method: "POST", path: "/contacts/preview", auth: true },
   { method: "POST", path: "/contacts/sync", auth: true },
   { method: "GET", path: "/contacts/invites", auth: true },

@@ -222,7 +222,7 @@ import { createGroupLinkHandler } from "../groups/link-server.ts";
 import { createContactLinkHandler } from "../contacts/link-server.ts";
 import { ContactService } from "../contacts/service.ts";
 import { ContactStore } from "../contacts/store.ts";
-import { P2pTransport, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
+import { P2pTransport, advertiseDirectOrigin, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
 import type { GroupGoneProbe } from "../memory/group-way-down.ts";
@@ -2535,7 +2535,7 @@ export async function startAdminConsole(options: {
       }
       // G5: the public A2A listener is where other people's engines reach this one (invitations, group links of a group with other people).
       let enginePublicLink: { origin: string; certPin?: string } | undefined;
-      if (options.a2aIngress !== undefined) {
+      if (options.a2aIngress !== undefined && advertiseDirectOrigin(options.a2aIngress.origin, engineRelayLink !== undefined)) {
         try { enginePublicLink = { origin: options.a2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.a2aIngress.tls.cert).raw) }; } catch { enginePublicLink = { origin: options.a2aIngress.origin }; }
       }
       const linkCredentials = CredentialStore.open(options.paths.credentialsFile);
@@ -2581,6 +2581,13 @@ export async function startAdminConsole(options: {
         return { ownerAccountId: view.ownerAccountId, agentId: view.agentId, name: view.name, description: publicCapabilitySummary(peer), view };
       };
       const contacts = new ContactService({
+        friends: {
+          owner: () => {
+            const users = registry.accounts().listUsers().filter(user => !registry.accounts().isLinkedHistoryAccount(user.userId));
+            return users.length === 1 && users[0]?.enabled ? users[0].userId : undefined;
+          },
+          query: (action, code) => p2p.friend(action, code),
+        },
         store: contactStore,
         engine: {
           identity: engineIdentity,
@@ -2628,8 +2635,10 @@ export async function startAdminConsole(options: {
       });
       contacts.start();
       contactLinkHandler = createContactLinkHandler(contacts);
-      p2p.setHandler(async request => (await groupLinkHandler?.(request)) ?? (await contactLinkHandler?.(request)) ?? null);
+      p2p.setHandler(async request => (await contacts.friendProfile(request)) ?? (await groupLinkHandler?.(request)) ?? (await contactLinkHandler?.(request)) ?? null);
       p2p.start();
+      // Preallocate on first connection. The owner API retries if the relay is unavailable at startup.
+      if (engineRelayLink) void p2p.friend("get").catch(() => undefined);
       stopAgentEvents.push(() => { p2p.close(); contacts.close(); contactStore.close(); });
       const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
       const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;

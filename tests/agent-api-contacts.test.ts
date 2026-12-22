@@ -118,7 +118,7 @@ describe("contacts routes", () => {
       "DELETE /contacts/:id", "DELETE /contacts/invites/:id", "GET /contacts", "GET /contacts/:id", "GET /contacts/:id/grants",
       "GET /contacts/:id/peer-agents", "GET /contacts/:id/peer-agents/:agentId/card", "GET /contacts/group-invites", "GET /contacts/invites",
       "POST /contacts/:id/accept", "POST /contacts/:id/chat", "POST /contacts/:id/decline", "POST /contacts/:id/group-invites",
-      "POST /contacts/:id/peer-agents/:agentId/rpc", "POST /contacts/connect", "POST /contacts/group-invites/:inviteId/accept",
+      "POST /contacts/:id/peer-agents/:agentId/rpc", "POST /contacts/connect", "POST /contacts/friend-code", "POST /contacts/group-invites/:inviteId/accept",
       "POST /contacts/group-invites/:inviteId/decline", "POST /contacts/invites", "POST /contacts/preview", "POST /contacts/sync",
       "PUT /contacts/:id/grants",
     ]);
