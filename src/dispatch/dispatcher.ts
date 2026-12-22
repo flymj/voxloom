@@ -1,3 +1,5 @@
+import { ANSWER_MESSAGE_CHARS, CARD_BODY_MAX_CHARS, continuationText, splitFirstPart, splitMarkdown } from "../channels/delivery-limits.ts";
+import { taskOutcomeText } from "../presentation/task-outcome-text.ts";
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION } from "../conversations/run-policy.ts";
 import { ModelFailureTracker } from "../runtime/model-failure-reason.ts";
 import { resolveAgentRuntimeModel, resolveAgentBackupModel } from "../accounts/personal-tools/agent-run.ts";
@@ -2755,14 +2757,18 @@ export class Dispatcher {
     pathPolicy?: PublicPathPolicy,
   ): void {
     const publicText = (pathPolicy ?? this.#pathPolicyForInbox(inbox)).sanitize(text);
-    this.#registry.enqueueOutbound({
+    const provider = inbox.event.provider;
+    const bounded = (provider === "dingtalk" || provider === "feishu") && publicText.length > CARD_BODY_MAX_CHARS;
+    const { head, tail } = bounded ? splitFirstPart(publicText, CARD_BODY_MAX_CHARS) : { head: publicText, tail: "" };
+    const rest = tail === "" ? [] : splitMarkdown(tail, ANSWER_MESSAGE_CHARS);
+    this.#registry.enqueueReplyParts({
       inboxId: inbox.inboxId,
       connectionId: inbox.event.connectionId,
       conversationId: inbox.event.conversationId,
       inboundTransportEventId: inbox.event.transportEventId,
       body: { text: publicText, format: "text" },
       availableAt: now,
-    });
+    }, [head, ...rest.map((part, index) => continuationText(part, index + 1, rest.length))].map(text => ({ text, format: "text" as const })));
   }
 
   /**
@@ -2954,23 +2960,8 @@ function foregroundCodingResult(
   task: CodingTaskRecord,
   quality: "complete" | "with_gaps" | null,
 ): string {
-  const summary = task.publicProjection.summary.trim().slice(0, 6_000);
-  if (task.status === "waiting") {
-    return summary === ""
-      ? "编程任务已暂停，当前需要关注；该任务可恢复继续。"
-      : `编程任务已暂停，当前需要关注。\n\n${summary}\n\n该任务可恢复继续。`;
-  }
-  if (task.status === "completed") {
-    if (quality === "with_gaps") {
-      return summary === ""
-        ? "编程任务已完成，但仍有已知缺口；结果已经冻结，可供后续任务引用。"
-        : `编程任务已完成，但仍有已知缺口。\n\n${summary}\n\n结果已经冻结，可供后续任务引用。`;
-    }
-    return summary === "" ? "编程任务已完成。" : `编程任务已完成。\n\n${summary}`;
-  }
-  if (task.status === "cancelled") return "编程任务已取消。";
-  const conflict = task.integrationState === "conflict"
-    ? "集成时发生冲突，需要处理。"
-    : "编程任务没有顺利完成。";
-  return summary === "" ? conflict : `${conflict}\n\n${summary}`;
+  const answer = task.publicProjection.summary;
+  const outcome = task.status === "waiting" || task.status === "cancelled" ? task.status
+    : task.integrationState === "conflict" ? "conflict" : task.status === "completed" ? "completed" : "failed";
+  return taskOutcomeText({ outcome, answer, gaps: outcome === "completed" && quality === "with_gaps" ? [] : null });
 }

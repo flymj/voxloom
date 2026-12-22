@@ -266,7 +266,7 @@ test("an unverified finalized card falls back to one readable text reply before 
   });
   expect(channel.sends[1]?.presentation.kind === "text"
     ? channel.sends[1].presentation.text
-    : "").toContain("代码分析完成");
+    : "").toStartWith("确认主 Agent 负责记忆，Aerie 只执行单个 TaskSpec。");
 });
 
 test.each([

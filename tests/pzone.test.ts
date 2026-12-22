@@ -1477,7 +1477,7 @@ test("originator-addressed streams land in the source conversation", async () =>
         templateId: "pzone-stream",
         contentKey: "content",
         content: "task result",
-        title: "编程任务结果",
+        title: "任务回复",
         feedbackEnabled: true,
       });
       await adapter.updateStream({

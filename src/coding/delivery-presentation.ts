@@ -4,6 +4,7 @@ import type {
 } from "../channels/contracts.ts";
 import type { CodingDeliveryRequestV1 } from "./coding-events.ts";
 import type { CodingTaskResult } from "./task-attempt-model.ts";
+import { taskOutcomeText } from "../presentation/task-outcome-text.ts";
 
 export function renderCodingDeliveryPresentation(input: {
   request: CodingDeliveryRequestV1;
@@ -22,7 +23,6 @@ export function renderCodingDeliveryPresentation(input: {
   }
 
   if (input.request.terminalStatus === "completed" && input.result !== null) {
-    const title = changedCode(input.result) ? "代码修改完成" : "代码分析完成";
     const body = resultBody(input.result);
     if (
       input.capabilities.finalizedResultCard &&
@@ -30,57 +30,31 @@ export function renderCodingDeliveryPresentation(input: {
     ) {
       return {
         kind: "result_card",
-        title,
+        title: "任务回复",
         body,
         responseId: input.responseId,
         feedback: ["positive", "negative"],
       };
     }
-    return { kind: "text", format: "markdown", text: `## ${title}\n\n${body}` };
+    return { kind: "text", format: "markdown", text: body };
   }
 
   const fallback = presentationText(input.request.presentation);
-  if (input.request.terminalStatus === "waiting_user") {
-    return {
-      kind: "text",
-      format: "markdown",
-      text: `## 需要你的确认\n\n${fallback || "请补充任务继续执行所需的信息。"}`,
-    };
-  }
-  if (input.request.terminalStatus === "cancelled") {
-    return {
-      kind: "text",
-      format: "markdown",
-      text: `## 代码任务已取消\n\n${fallback || "任务已经停止。"}`,
-    };
-  }
+  const outcome = input.request.terminalStatus === "waiting_user" ? "waiting"
+    : input.request.terminalStatus === "cancelled" ? "cancelled" : "failed";
   return {
     kind: "text",
     format: "markdown",
-    text: `## 代码任务未完成\n\n${fallback || "执行没有产出可发布结果；可以从这条消息重试。"}`,
+    // A cancelled task says only that; a waiting or failed one keeps what the run reported.
+    text: taskOutcomeText({ outcome, answer: fallback }),
   };
 }
 
-function changedCode(result: CodingTaskResult): boolean {
-  return result.artifacts.some((item) =>
-    item.kind === "patch" || item.kind === "commit" || item.kind === "pull_request"
-  );
-}
-
+/** The Agent's answer; structured facts stand in only when it wrote none, and files are named in the answer itself. */
 function resultBody(result: CodingTaskResult): string {
-  const sections = [result.summary.trim()];
-  if (result.facts.length > 0) {
-    sections.push(`**关键结论**\n${result.facts.map((fact) => `- ${fact}`).join("\n")}`);
-  }
-  if (result.artifacts.length > 0) {
-    sections.push(
-      `**交付物**\n${result.artifacts.map((item) => `- ${item.label}`).join("\n")}`,
-    );
-  }
-  if (result.gaps.length > 0) {
-    sections.push(`**已知缺口**\n${result.gaps.map((gap) => `- ${gap}`).join("\n")}`);
-  }
-  return sections.filter((section) => section !== "").join("\n\n");
+  const answer = result.summary.trim() || result.facts.map((fact) => `- ${fact}`).join("\n");
+  return taskOutcomeText({ outcome: "completed", answer,
+    gaps: result.gaps.length > 0 || result.quality === "with_gaps" ? result.gaps : null });
 }
 
 function presentationText(presentation: FinalizedPresentation): string {
