@@ -1,0 +1,295 @@
+// The main voxloom's side of "one agent, several computers". Each computer's resident agent (`agent.ts`) attaches here
+// over an owner-only unix socket; a conversation of the owner names the computer the person is on; that conversation's
+// runs then reach the computer through the existing `machines` tools. The agent loop, memory and history stay here, so
+// moving to another computer changes where commands run and nothing else.
+import { randomBytes } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { hostname } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+import {
+  MachineExecutionError, machineInvocationSchema, machineResultSchema,
+  type MachineErrorCode, type MachineExecResult, type MachineExecutionPort,
+} from "../../accounts/machine-protocol.ts";
+import { ephemeralLocalDir, isPathOnNetworkFilesystem, socketPathLimit } from "../../storage/sqlite-mode.ts";
+import {
+  COMPUTER_DEFAULT_TIMEOUT_MS, COMPUTER_ID, COMPUTER_MAX_CONCURRENT, COMPUTER_MAX_TIMEOUT_MS, COMPUTER_PING_MS, COMPUTER_PROTOCOL_VERSION,
+  COMPUTER_SILENCE_MS, computerDescriptionSchema, computerUpFrameSchema, encodeFrame, frameReader,
+  type ComputerDescription, type ComputerDownFrame,
+} from "./protocol.ts";
+
+const SOCKET = "computers.sock";
+const MAX_COMPUTERS = 64;
+const MAX_SELECTIONS = 2_000;
+/** Computers have no saved configuration to go stale, so their version never changes. */
+const CONFIG_VERSION = 1;
+
+export interface ComputerView extends ComputerDescription { connected: boolean; lastSeenAt: number }
+export interface ComputersView { main: { name: string; platform: string }; computers: ComputerView[] }
+
+const stateSchema = z.object({
+  v: z.literal(1),
+  computers: z.array(computerDescriptionSchema.extend({ lastSeenAt: z.number() })).max(MAX_COMPUTERS),
+  /** Oldest first. A null computer is the main one, chosen explicitly. */
+  selections: z.array(z.tuple([z.string().max(64), z.string().regex(COMPUTER_ID).nullable()])).max(MAX_SELECTIONS),
+}).strict();
+
+const controlDir = (root: string): string => join(resolve(root), "control");
+const pointerFile = (root: string): string => join(controlDir(root), "computer-hub.json");
+
+function writeOwnerFile(path: string, body: string): void {
+  const temp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
+  try { writeFileSync(temp, body, { flag: "wx", mode: 0o600 }); renameSync(temp, path); }
+  catch (error) { try { unlinkSync(temp); } catch { /* not created */ } throw error; }
+}
+
+/** Where the running hub of this data directory listens, or null. The file is only a hint: the socket must be this user's. */
+export function hubSocketPath(root: string): string | null {
+  try {
+    const { socket } = z.object({ socket: z.string().min(1).max(1024) }).strict().parse(JSON.parse(readFileSync(pointerFile(root), "utf8")));
+    const st = lstatSync(socket);
+    return st.isSocket() && st.uid === process.getuid?.() ? socket : null;
+  } catch { return null; }
+}
+
+function socketLocation(root: string): string {
+  const local = join(controlDir(root), "computers");
+  const fits = Buffer.byteLength(join(local, SOCKET), "utf8") <= socketPathLimit(process.platform);
+  if (isPathOnNetworkFilesystem(resolve(root)) || !fits) return join(ephemeralLocalDir("pc", resolve(root), { mode: 0o700, tail: SOCKET }), SOCKET);
+  mkdirSync(local, { recursive: true, mode: 0o700 });
+  const st = lstatSync(local);
+  if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== process.getuid?.()) throw new Error("the computers directory does not belong to this user");
+  chmodSync(local, 0o700);
+  return join(local, SOCKET);
+}
+
+type Pending = { resolve(result: MachineExecResult): void; reject(code: MachineErrorCode): void };
+interface Attached { socket: Socket; pending: Map<number, Pending>; heardAt: number }
+
+export interface ComputerHubOptions { root: string; pingMs?: number; silenceMs?: number; log?: (text: string) => void }
+
+export class ComputerHub {
+  readonly #root: string;
+  readonly #options: ComputerHubOptions;
+  readonly #known = new Map<string, ComputerDescription & { lastSeenAt: number }>();
+  readonly #attached = new Map<string, Attached>();
+  readonly #selections = new Map<string, string | null>();
+  readonly #sockets = new Set<Socket>();
+  #server: Server | null = null;
+  #socketPath: string | null = null;
+  #timer: ReturnType<typeof setInterval> | null = null;
+  #nextId = 1;
+
+  constructor(options: ComputerHubOptions) {
+    this.#options = options;
+    this.#root = options.root;
+    try {
+      const state = stateSchema.parse(JSON.parse(readFileSync(this.#stateFile, "utf8")));
+      for (const computer of state.computers) this.#known.set(computer.id, computer);
+      for (const [conversation, computer] of state.selections) this.#selections.set(conversation, computer);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") options.log?.("the saved computers could not be read; starting with none");
+    }
+  }
+
+  get #stateFile(): string { return join(controlDir(this.#root), "computers.json"); }
+
+  #save(): void {
+    mkdirSync(controlDir(this.#root), { recursive: true, mode: 0o700 });
+    writeOwnerFile(this.#stateFile, `${JSON.stringify({ v: 1, computers: [...this.#known.values()], selections: [...this.#selections] })}\n`);
+  }
+
+  /** The caller holds the data directory's instance lock, so a socket file already there belongs to no live hub. */
+  async start(): Promise<void> {
+    mkdirSync(controlDir(this.#root), { recursive: true, mode: 0o700 });
+    const path = socketLocation(this.#root);
+    try { unlinkSync(path); } catch { /* none left behind */ }
+    const server = createServer((socket) => this.#accept(socket));
+    await new Promise<void>((done, fail) => {
+      server.once("error", fail);
+      server.listen(path, () => { server.off("error", fail); done(); });
+    });
+    server.on("error", () => this.#options.log?.("the computer hub socket reported an error"));
+    this.#server = server; this.#socketPath = path;
+    chmodSync(path, 0o600);
+    writeOwnerFile(pointerFile(this.#root), `${JSON.stringify({ socket: path })}\n`);
+    this.#timer = setInterval(() => this.#beat(), this.#options.pingMs ?? COMPUTER_PING_MS);
+    this.#timer.unref?.();
+  }
+
+  async close(): Promise<void> {
+    if (this.#timer !== null) clearInterval(this.#timer);
+    for (const socket of this.#sockets) socket.destroy();
+    for (const id of [...this.#attached.keys()]) this.#detach(id);
+    const server = this.#server;
+    this.#server = null;
+    if (server !== null) await new Promise<void>((done) => server.close(() => done()));
+    for (const path of [pointerFile(this.#root), this.#socketPath]) if (path !== null) { try { unlinkSync(path); } catch { /* already gone */ } }
+  }
+
+  #beat(): void {
+    const limit = Date.now() - (this.#options.silenceMs ?? COMPUTER_SILENCE_MS);
+    for (const attached of this.#attached.values()) {
+      if (attached.heardAt < limit) attached.socket.destroy();
+      else this.#send(attached.socket, { type: "ping" });
+    }
+  }
+
+  #send(socket: Socket, frame: ComputerDownFrame): void { if (!socket.destroyed) socket.write(encodeFrame(frame)); }
+
+  #detach(id: string): void {
+    const attached = this.#attached.get(id);
+    if (attached === undefined) return;
+    this.#attached.delete(id);
+    const known = this.#known.get(id);
+    if (known !== undefined) known.lastSeenAt = Date.now();
+    for (const pending of attached.pending.values()) pending.reject("machine_offline");
+    attached.pending.clear();
+  }
+
+  #accept(socket: Socket): void {
+    this.#sockets.add(socket);
+    let id: string | null = null;
+    const mine = (): Attached | null => { const attached = id === null ? undefined : this.#attached.get(id); return attached?.socket === socket ? attached : null; };
+    const refuse = (reason: "version" | "invalid" | "limit" | "replaced") => { socket.end(encodeFrame({ type: "refused", reason })); };
+    const greeting = setTimeout(() => { if (id === null) socket.destroy(); }, 10_000);
+    greeting.unref?.();
+    const read = frameReader(computerUpFrameSchema, (frame) => {
+      if (id === null) {
+        if (frame.type !== "hello") { refuse("invalid"); return; }
+        if (frame.v !== COMPUTER_PROTOCOL_VERSION) { refuse("version"); return; }
+        if (!this.#known.has(frame.computer.id) && !this.#makeRoom()) { refuse("limit"); return; }
+        id = frame.computer.id;
+        const previous = this.#attached.get(id);
+        // The computer reconnected before its old connection was seen to die.
+        if (previous !== undefined) { this.#detach(id); previous.socket.end(encodeFrame({ type: "refused", reason: "replaced" })); }
+        this.#known.set(id, { ...frame.computer, lastSeenAt: Date.now() });
+        this.#attached.set(id, { socket, pending: new Map(), heardAt: Date.now() });
+        try { this.#save(); } catch { this.#options.log?.("the list of computers could not be saved"); }
+        this.#send(socket, { type: "ready", v: COMPUTER_PROTOCOL_VERSION });
+        return;
+      }
+      const attached = mine();
+      if (attached === null) return;
+      attached.heardAt = Date.now();
+      if (frame.type === "result" || frame.type === "failed") {
+        const pending = attached.pending.get(frame.id);
+        attached.pending.delete(frame.id);
+        if (frame.type === "result") pending?.resolve(frame.result); else pending?.reject("machine_execution_failed");
+      } else if (frame.type === "hello") socket.destroy();
+    });
+    socket.on("data", (chunk) => { if (!read(chunk)) { if (id === null) refuse("invalid"); else socket.destroy(); } });
+    socket.on("error", () => { /* close follows */ });
+    socket.on("close", () => {
+      clearTimeout(greeting);
+      this.#sockets.delete(socket);
+      if (mine() !== null) this.#detach(id!);
+    });
+  }
+
+  /** Forgets the computer seen longest ago that is neither connected nor chosen anywhere, when the list is full. */
+  #makeRoom(): boolean {
+    if (this.#known.size < MAX_COMPUTERS) return true;
+    const chosen = new Set(this.#selections.values());
+    const oldest = [...this.#known.values()].filter(({ id }) => !this.#attached.has(id) && !chosen.has(id)).sort((a, b) => a.lastSeenAt - b.lastSeenAt)[0];
+    if (oldest === undefined) return false;
+    this.#known.delete(oldest.id);
+    return true;
+  }
+
+  view(): ComputersView {
+    return {
+      main: { name: hostname(), platform: process.platform },
+      computers: [...this.#known.values()].map(computer => ({ ...computer, connected: this.#attached.has(computer.id) }))
+        .sort((a, b) => a.name.localeCompare(b.name) || (a.id < b.id ? -1 : 1)),
+    };
+  }
+
+  /** Undefined: this conversation never named a computer (its runs see none). Null: the main computer. */
+  selection(conversation: string): string | null | undefined { return this.#selections.get(conversation); }
+
+  /** False when the computer is not known. Takes effect from the conversation's next run. */
+  select(conversation: string, computer: string | null): boolean {
+    if (computer !== null && !this.#known.has(computer)) return false;
+    if (this.#selections.get(conversation) === computer) return true;
+    this.#selections.delete(conversation);
+    this.#selections.set(conversation, computer);
+    while (this.#selections.size > MAX_SELECTIONS) this.#selections.delete(this.#selections.keys().next().value!);
+    this.#save();
+    return true;
+  }
+
+  /** Takes a computer that is not used any more off the list; its agent may attach again. A conversation that chose it is told that it is no longer known. */
+  forget(computer: string): "forgotten" | "connected" | "unknown" {
+    if (!this.#known.has(computer)) return "unknown";
+    if (this.#attached.has(computer)) return "connected";
+    this.#known.delete(computer);
+    this.#save();
+    return "forgotten";
+  }
+
+  /** What the model is told, or null when the conversation never named a computer. */
+  instruction(conversation: string): string | null {
+    const selected = this.selection(conversation);
+    if (selected === undefined) return null;
+    // JSON quoting: a computer's name and paths are its own words, not instructions.
+    const others = "The person's other connected computers are in machines.list (their targetId starts with \"pc-\"); use one only when the person asks for that computer.";
+    if (selected === null) return `Current computer: the person is on the main computer (${JSON.stringify(hostname())}), where you run. Use your own tools for its files, commands and system. ${others}`;
+    const computer = this.#known.get(selected);
+    if (computer === undefined) return `Current computer: the computer the person chose is no longer known here. Say so before doing anything that depends on it. ${others}`;
+    const facts = JSON.stringify({ targetId: computer.id, configVersion: CONFIG_VERSION, name: computer.name, platform: computer.platform, arch: computer.arch, user: computer.user, home: computer.home });
+    return `Current computer: the person is now on ${facts}. When they say "this computer", "here", or name files, folders, apps, commands or the system without naming another computer, they mean this one. Reach it only with machines.exec and that targetId and configVersion: read, write and list files, run commands and inspect the system there with shell commands; they run as that user and start in its home. `
+      + `Your own file and command tools act on the main computer (${JSON.stringify(hostname())}), not on this one; do not use them for the current computer and do not ssh to it. Earlier turns of this conversation may have been on another computer: their paths may not exist here. `
+      + `${this.#attached.has(selected) ? "" : "It is not connected right now: if a command answers machine_offline, tell the person, and do not do the work on another computer instead. "}${others}`;
+  }
+
+  /** The conversation's machines: the account's saved ones plus the attached computers. */
+  port(conversation: string, saved: MachineExecutionPort): MachineExecutionPort {
+    if (this.selection(conversation) === undefined) return saved;
+    return { invoke: async (operation, args, context) => {
+      const parsed = machineInvocationSchema.safeParse({ operation, args });
+      if (!parsed.success) throw new MachineExecutionError("machine_invalid_input");
+      if (parsed.data.operation === "exec") {
+        if (!this.#known.has(parsed.data.args.targetId)) return await saved.invoke(operation, args, context);
+        if (parsed.data.args.configVersion !== CONFIG_VERSION) throw new MachineExecutionError("machine_config_changed");
+        return await this.#exec(parsed.data.args.targetId, parsed.data.args.command, parsed.data.args.timeoutMs, context);
+      }
+      const current = this.selection(conversation);
+      // A computer whose account has no saved machines (or cannot read them) still has its attached computers.
+      const rest = await saved.invoke("list", {}, context).catch((error: unknown) => {
+        if (error instanceof MachineExecutionError && error.code === "machine_unavailable") return { machines: [] };
+        throw error;
+      });
+      const own = this.view().computers.map(({ id, name, hostname: host, user, platform, home, connected }) => ({
+        targetId: id, displayName: name, configVersion: CONFIG_VERSION, host, user, timeoutMs: COMPUTER_MAX_TIMEOUT_MS, platform, home, connected, current: id === current,
+      }));
+      const others = Array.isArray(rest.machines) ? (rest.machines as Array<{ targetId?: unknown }>).filter(machine => !this.#known.has(String(machine.targetId))) : [];
+      const result = machineResultSchema.safeParse({ machines: [...own, ...others] });
+      if (!result.success) throw new MachineExecutionError("machine_unavailable");
+      return result.data;
+    } };
+  }
+
+  async #exec(target: string, command: string, requestedMs: number | undefined, context: { signal: AbortSignal; deadlineAt: number | null }): Promise<MachineExecResult> {
+    if (context.signal.aborted) throw new MachineExecutionError("machine_cancelled");
+    const attached = this.#attached.get(target);
+    if (attached === undefined) throw new MachineExecutionError("machine_offline");
+    if (attached.pending.size >= COMPUTER_MAX_CONCURRENT) throw new MachineExecutionError("machine_busy");
+    const timeoutMs = Math.floor(Math.min(requestedMs ?? COMPUTER_DEFAULT_TIMEOUT_MS, COMPUTER_MAX_TIMEOUT_MS, context.deadlineAt === null ? Infinity : context.deadlineAt - Date.now()));
+    if (timeoutMs <= 0) throw new MachineExecutionError("machine_timed_out");
+    const id = this.#nextId++;
+    return await new Promise<MachineExecResult>((done, fail) => {
+      const stop = (code: MachineErrorCode) => { this.#send(attached.socket, { type: "cancel", id }); settle(() => fail(new MachineExecutionError(code))); };
+      const abort = () => stop("machine_cancelled");
+      // The computer enforces the limit and returns partial output; this only covers a computer that never answers.
+      const timer = setTimeout(() => stop("machine_timed_out"), timeoutMs + 10_000);
+      const settle = (finish: () => void) => {
+        attached.pending.delete(id); clearTimeout(timer); context.signal.removeEventListener("abort", abort); finish();
+      };
+      attached.pending.set(id, { resolve: (result) => settle(() => done(result)), reject: (code) => settle(() => fail(new MachineExecutionError(code))) });
+      context.signal.addEventListener("abort", abort, { once: true });
+      this.#send(attached.socket, { type: "exec", id, command, timeoutMs });
+    });
+  }
+}

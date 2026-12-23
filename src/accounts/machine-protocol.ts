@@ -9,7 +9,7 @@ export interface MachineExecutionPort {
 }
 
 export const MACHINE_ERROR_CODES = [
-  "machine_invalid_input", "machine_target_unknown", "machine_unavailable", "machine_config_changed", "machine_credentials_unavailable",
+  "machine_invalid_input", "machine_target_unknown", "machine_offline", "machine_unavailable", "machine_config_changed", "machine_credentials_unavailable",
   "machine_busy", "machine_cancelled", "machine_timed_out", "machine_execution_failed",
 ] as const;
 export type MachineErrorCode = (typeof MACHINE_ERROR_CODES)[number];
@@ -35,8 +35,11 @@ export const machineInvocationSchema = z.discriminatedUnion("operation", [
 
 const machineSummarySchema = z.object({
   targetId: targetIdSchema, displayName: z.string().min(1).max(120), configVersion: targetRevisionSchema,
-  host: z.string().min(1).max(253), user: z.string().min(1).max(65), port: z.number().int().min(1).max(65_535),
+  host: z.string().min(1).max(253), user: z.string().min(1).max(65), port: z.number().int().min(1).max(65_535).optional(),
   timeoutMs: z.number().int().min(1).max(3_600_000),
+  /** One of the person's own computers, attached through its resident agent (personal mode): no port, and its state instead. */
+  platform: z.string().min(1).max(20).optional(), home: z.string().min(1).max(1024).optional(),
+  connected: z.boolean().optional(), current: z.boolean().optional(),
 }).strict();
 const machineListResultSchema = z.object({ machines: z.array(machineSummarySchema).max(1024) }).strict();
 export const machineExecResultSchema = z.object({

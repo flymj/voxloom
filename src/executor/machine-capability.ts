@@ -11,6 +11,7 @@ export const HOST_ENV_MACHINE_INSTRUCTION = "In host-env mode, you may directly 
 const messages: Record<MachineErrorCode, string> = {
   machine_invalid_input: "The machine operation has invalid arguments.",
   machine_target_unknown: "The targetId was not found. Call machines.list and use its exact targetId and configVersion, not the display name. No SSH connection was attempted.",
+  machine_offline: "That computer is not connected to the main computer right now, so nothing ran on it. Tell the person; it can be used again once Flybots is open and online there.",
   machine_unavailable: "Configured remote machines are unavailable for this run.",
   machine_config_changed: "The saved machine configuration changed. Use machines.list again before executing.",
   machine_credentials_unavailable: "The saved passwordless machine connection is unavailable.",

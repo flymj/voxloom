@@ -22,6 +22,7 @@ import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutor
 import { rotateLocalKey } from "./local-key.ts";
 import { personalA2aIngress, personalSshA2aIngress } from "./a2a-ingress.ts";
 import { p2pRelayConfigFromEnv } from "../p2p/transport.ts";
+import { ComputerHub } from "./computers/hub.ts";
 import { OwnerRefused, resolveOwner, type PersonalOwner } from "./owner.ts";
 
 export const UP_EXIT = Object.freeze({ ok: 0, failed: 1, refused: 2, alreadyRunning: 7 } as const);
@@ -184,6 +185,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
 
   let host: AdminConsoleHost | null = null;
   let supervisor: ExecutorSupervisor | null = null;
+  let computers: ComputerHub | null = null;
   let watcher: ReturnType<typeof setInterval> | null = null;
   const stdinLifeline = options.exitWithParent === true ? watchStdinEof() : null;
   const shutdown = stdinLifeline !== null ? Promise.race([options.shutdown(), stdinLifeline.promise]) : options.shutdown();
@@ -221,12 +223,20 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const p2pRelay = p2pRelayConfigFromEnv(env);
     // What the supervised executor has read of the model configuration; the host feeds it, gates run admission on it and reports it.
     const modelSync = new ExecutorModelSync();
+    // The owner's other computers attach here. Without the socket the Agent still works on this computer.
+    computers = new ComputerHub({ root: paths.root, log: text => err(`voxloom up: ${text}\n`) });
+    try { await computers.start(); } catch (error) {
+      err(`voxloom up: other computers cannot attach: ${error instanceof Error ? error.message : String(error)}\n`);
+      await computers.close().catch(() => undefined);
+      computers = null;
+    }
     // 2. Console on loopback only, registration closed while we run.
     host = await startAdminConsole({
       paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment, serveWebUi,
       // Personal mode has no `serve`: the nightly Dream and hourly memory hygiene run here (feature `personal-memory`).
       memoryUpkeep: true,
       ...(nativeDws ? { nativeDws } : {}),
+      ...(computers === null ? {} : { computers: { ownerId: owner.accountId, hub: computers } }),
       ...(hostEnv ? { dwsGateHostEnv: resolvedEnv } : {}),
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),
@@ -309,6 +319,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     if (watcher !== null) clearInterval(watcher);
     try { await supervisor?.stop(); } catch { /* best effort */ }
     try { await host?.stop(); } catch (error) { err(`voxloom up: console stop reported ${error instanceof Error ? error.message : String(error)}\n`); }
+    try { await computers?.close(); } catch { /* best effort */ }
     lock.release();
     // Release the stdin reader so startup errors exit immediately instead of waiting for parent stdin EOF.
     await stdinLifeline?.cancel();

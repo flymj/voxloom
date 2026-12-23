@@ -45,6 +45,8 @@ interface FixtureOptions {
   executor?: NonNullable<Parameters<typeof startAdminConsole>[0]["executor"]>;
   a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]>;
   sshA2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["sshA2aIngress"]>;
+  /** Personal mode's computers of alice; the fixture never starts the hub's socket. */
+  computers?: (root: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["computers"]>["hub"];
   port?: number;
   codingModels?: Array<Record<string, unknown>>;
   /** The fixture's model declares image input (`image_input`), so a run may carry images. */
@@ -158,6 +160,7 @@ async function startFixture(options: FixtureOptions, cleanups: Cleanup[]) {
     // The Agent API's /models reads effort profiles through the platform admin's runtime port, not the leaves'.
     ...(options.codingModels === undefined ? {} : { runtimeConfig: async (method: string) => method === "runtime.config.coding_models" ? { models: options.codingModels } : { ok: true } }),
     ...(options.executor === undefined ? {} : { executor: options.executor }),
+    ...(options.computers === undefined ? {} : { computers: { ownerId: aliceId, hub: options.computers(paths.root) } }),
     ...(options.a2aIngress === undefined ? {} : { a2aIngress: options.a2aIngress(root, aliceId) }),
     ...(options.sshA2aIngress === undefined ? {} : { sshA2aIngress: options.sshA2aIngress(root, aliceId) }),
     personalInProcessFactory: async (host: PersonalHostOptions): Promise<PersonalRuntimePort> => {
