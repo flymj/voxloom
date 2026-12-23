@@ -1,5 +1,6 @@
 // `voxloom account-server`: makes the voxloom of this data directory one that other computers sign in to, and manages who can.
 import { existsSync, readFileSync } from "node:fs";
+import { get } from "node:http";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { CliResult } from "../cli-support.ts";
@@ -11,7 +12,7 @@ import { accountServerOrigin, readAccountServer, writeAccountServer, type Accoun
 import { createInvite } from "./invites.ts";
 
 export const ACCOUNT_SERVER_HELP = `account-server [status] [--json]  # whether other computers can sign in to this voxloom with an account, and where
-  voxloom [--data-dir PATH] account-server open --origin https://HOST [--port N] [--name TEXT] [--registration closed|code]  # listens on 127.0.0.1:47822 (or N) for the HTTPS proxy or tunnel of HOST, from the next start of up, console or serve; only sign-in and the Agent API are served there (docs/account-server.md)
+  voxloom [--data-dir PATH] account-server open --origin https://HOST [--port N] [--name TEXT] [--registration closed|code]  # listens on 127.0.0.1:47825 (or N) for the HTTPS proxy or tunnel of HOST, from the next start of up, console or serve; only sign-in and the Agent API are served there (docs/account-server.md)
   voxloom [--data-dir PATH] account-server close  # nobody signs in from other computers any more, from the next start
   voxloom [--data-dir PATH] account-server password [--username USER] [--password-stdin]  # sets an account's password; computers signed in with the old one are signed out. Personal mode's only account needs no --username
   voxloom [--data-dir PATH] account-server invite [--days N]  # one code for one new account (registration: code), valid for 7 days unless N says otherwise`;
@@ -35,6 +36,18 @@ function localKeyId(root: string, accountId: string): string | undefined {
   } catch { return undefined; }
 }
 
+/** Whether the running voxloom answers on the port: it goes on without the account server when another program holds the port. */
+const listening = ({ port, serverId }: AccountServerConfig): Promise<boolean> => new Promise((resolve) => {
+  const request = get({ host: "127.0.0.1", port, path: "/api/auth/v1/server", timeout: 3_000, agent: false }, (response) => {
+    let text = "";
+    response.setEncoding("utf8").on("data", (chunk: string) => { text = (text + chunk).slice(0, 4_096); });
+    response.on("error", () => resolve(false)).on("end", () => {
+      try { resolve((JSON.parse(text) as { serverId?: unknown }).serverId === serverId); } catch { resolve(false); }
+    });
+  });
+  request.on("timeout", () => request.destroy()).on("error", () => resolve(false)).on("close", () => resolve(false));
+});
+
 export async function runAccountServer(args: readonly string[], context: { paths: VoxLoomPaths; json: boolean; stdin?: () => Promise<string>; prompt?: (label: string) => Promise<string | null> }): Promise<CliResult> {
   const { root } = context.paths;
   const [verb = "status", ...rest] = args;
@@ -54,13 +67,18 @@ export async function runAccountServer(args: readonly string[], context: { paths
   const answer = (value: Record<string, unknown>, text: string): CliResult => ({ code: 0, stdout: `${context.json ? JSON.stringify(value) : text}\n`, stderr: "" });
   const restart = readEndpointFile(root) === null ? "" : "\nVoxLoom is running; the change applies when it starts again.";
   const username = verb === "password" || verb === "invite" ? undefined : onlyUsername(context.paths), signInAs = username === undefined ? {} : { username };
-  const describe = (config: AccountServerConfig | null, note = ""): CliResult => answer(
-    config === null ? { open: false, ...signInAs } : { open: config.publicOrigin !== null, ...config, ...signInAs },
+  const describe = (config: AccountServerConfig | null, note = "", state: { listening?: boolean } = {}): CliResult => answer(
+    config === null ? { open: false, ...signInAs } : { open: config.publicOrigin !== null, ...config, ...signInAs, ...state },
     config === null || config.publicOrigin === null ? `Other computers cannot sign in to this voxloom.${note}`
       : `Other computers sign in at ${config.publicOrigin}${username === undefined ? "" : `\n  username:     ${username}`}\n  name:         ${config.name}\n  proxy target: http://127.0.0.1:${config.port}\n  new accounts: ${config.registration === "code" ? "with an invitation code" : "no"}\n  server id:    ${config.serverId}${note}`,
   );
 
-  if (verb === "status") return describe(readAccountServer(root));
+  if (verb === "status") {
+    const config = readAccountServer(root);
+    if (config === null || config.publicOrigin === null || readEndpointFile(root) === null) return describe(config);
+    const up = await listening(config);
+    return describe(config, up ? "" : `\n  NOT RUNNING:  nothing of this voxloom answers on port ${config.port}. Start voxloom again; if another program uses the port, choose one with: account-server open --port N`, { listening: up });
+  }
   if (verb === "close") return describe(readAccountServer(root) === null ? null : writeAccountServer(root, { publicOrigin: null }), restart);
   if (verb === "open") {
     const current = readAccountServer(root);

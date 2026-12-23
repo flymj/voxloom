@@ -7,7 +7,8 @@ import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 
-export const DEFAULT_ACCOUNT_SERVER_PORT = 47_822;
+// Not 47822: Flybots listens there to share Agents.
+export const DEFAULT_ACCOUNT_SERVER_PORT = 47_825;
 const configSchema = z.object({
   v: z.literal(1),
   serverId: z.string().uuid(),
