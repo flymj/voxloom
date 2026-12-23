@@ -3,13 +3,17 @@
  *
  * Strategy:
  *   1. Direct pinned TLS (`https://...` + `certPin`) first when the target has a direct origin.
- *      Never falls back on a certificate pin mismatch or TLS error (`A2aTlsError`).
+ *      Never falls back on a certificate pin mismatch or TLS error (`A2aTlsError`), except another certificate at a private
+ *      address: `192.168.1.2` is one machine at home and another at a friend's, so that says nothing about the peer. The relay
+ *      checks the peer's own key, so the fallback cannot reach anybody else.
  *   2. End-to-end encrypted key-dialed relay fallback when direct reachability fails (NAT / firewall / offline LAN)
  *      or immediately when the target origin is key-dialed (`vxp2p://<engineId>`).
  *   3. Maintains the engine's primary relay connection (so others can dial THIS engine by key) plus pooled
  *      on-demand clients for any peer-advertised external relay URL.
  */
+import { isIP } from "node:net";
 import { A2aTlsError, createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { isPrivateAddress } from "../accounts/personal-tools/net-policy.ts";
 import { isEngineId, isPublicKey, type EngineIdentity } from "../groups/identity.ts";
 import { isP2pOrigin, normalizeRelayCertPin, normalizeRelayUrl, p2pOriginOf } from "./crypto.ts";
 import { P2pRelayClient, type P2pHttpHandler } from "./relay-client.ts";
@@ -168,7 +172,7 @@ export class P2pTransport {
   /**
    * Builds a `typeof fetch` for one peer target:
    *  - Direct pinned TLS first when `origin` is a direct `https://` address with a valid `certPin`.
-   *  - Automatic fallback to E2E-encrypted key-dialed relay on network errors (never on `A2aTlsError`),
+   *  - Automatic fallback to E2E-encrypted key-dialed relay on network errors (on `A2aTlsError` only as said above),
    *    or immediate key-dialed relay when `origin` is `vxp2p://<engineId>` (or absent).
    */
   fetchFor(target: P2pDialTarget): typeof fetch {
@@ -194,6 +198,8 @@ export class P2pTransport {
       return Object.assign(async () => { throw new Error("p2p_no_route"); }, { preconnect: () => {} }) as typeof fetch;
     }
 
+    const host = new URL(origin!).hostname.replace(/^\[|\]$/gu, "");
+    const privateOrigin = isIP(host) !== 0 && isPrivateAddress(host);
     // Both direct and relay exist: attempt direct pinned TLS first, fall back to E2E relay on reachability failures.
     const direct = this.#directFetch !== undefined
       ? this.#directFetch({ origin: origin!, certPin: directPin!, ...(target.resolvedAddress === undefined ? {} : { resolvedAddress: target.resolvedAddress }) })
@@ -206,8 +212,8 @@ export class P2pTransport {
       try {
         return await direct(input, { ...init, signal: directSignal });
       } catch (error) {
-        // Security invariant: never fall back past a TLS pin mismatch, expired cert, or origin/redirect refusal.
-        if (error instanceof A2aTlsError) throw error;
+        // Security invariant: never fall back past a TLS pin mismatch, expired cert, or origin/redirect refusal of an address that is the peer's alone.
+        if (error instanceof A2aTlsError && !(error.code === "pin_mismatch" && privateOrigin)) throw error;
         if (init?.signal?.aborted) throw error;
         return await relay(input, init);
       }

@@ -1,6 +1,7 @@
 // Friends end to end: one person's `up` with an open account server, and two other people with an `up` of their own that has no address.
 // Run alone (it spawns three executors): bun test tests/personal-up-friends-e2e.test.ts
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { createAgentClient, supportsFriendLink, supportsFriends, type AgentBackend } from "../sdk/agent-client/src/index.ts";
@@ -24,7 +25,10 @@ async function computer(prepare?: (command: (...args: string[]) => Promise<any>)
   const command = async (...args: string[]) => JSON.parse((await runAccountServer(args, { paths, json: true })).stdout);
   await prepare?.(command);
   const stop = Promise.withResolvers<void>(), ready = Promise.withResolvers<UpReady>(), err: string[] = [];
-  const finished = runUp({ paths, port: 0, json: true, shutdown: () => stop.promise, out: () => {}, err: text => err.push(text), onReady: value => ready.resolve(value) });
+  // As Flybots starts it: with A2A sharing on, at an address the others cannot use.
+  execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=voxloom", "-keyout", `${root}/a2a.key`, "-out", `${root}/a2a.crt`], { stdio: "ignore" });
+  const env = { ...process.env, VOXLOOM_PERSONAL_A2A_ORIGIN: `https://192.0.2.2:${await freePort()}`, VOXLOOM_PERSONAL_A2A_CERT: `${root}/a2a.crt`, VOXLOOM_PERSONAL_A2A_KEY: `${root}/a2a.key` };
+  const finished = runUp({ paths, env, port: 0, json: true, shutdown: () => stop.promise, out: () => {}, err: text => err.push(text), onReady: value => ready.resolve(value) });
   void finished.then(result => { if (result.code !== 0) ready.reject(new Error(`up exited ${result.code}: ${err.join("")}`)); });
   cleanups.push(async () => { stop.resolve(); await finished; });
   const value = await ready.promise;

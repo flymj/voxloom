@@ -77,7 +77,7 @@ async function route(context: ContactsRouteContext): Promise<Response> {
   const readCard = async (allowed: readonly string[]) => {
     const body = await context.body(allowed);
     if (body.allowPrivate !== undefined && typeof body.allowPrivate !== "boolean") throw new AgentApiError("invalid_request", "allowPrivate must be a boolean.");
-    const preview = service.preview(accountId, body.code);
+    const preview = service.preview(accountId, body.code, body.friend === true);
     return { body, preview, address: await classify(preview.address.origin, preview.address.relayUrl) };
   };
   const forbidden = (): never => { throw new AgentApiError("invalid_request", "This engine may not call the address on that card.", "invalid_link"); };

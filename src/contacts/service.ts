@@ -92,6 +92,16 @@ const invitePattern = new RegExp(CONTACT_LIMITS.inviteIdPattern, "u");
 const groupInvitePattern = new RegExp(CONTACT_LIMITS.groupInviteIdPattern, "u");
 const accountPattern = new RegExp(CONTACT_LIMITS.accountIdPattern, "u");
 
+/**
+ * Friends reach each other through the relay of the server that introduced them, and never by a direct address: those are private ones,
+ * which on somebody else's network lead nowhere, or to another machine. A card that still names one loses it here.
+ */
+function readContactCode(raw: unknown, friend: boolean): ContactCodeBody {
+  const { certPin, ...code } = decodeContactCode(raw);
+  if (friend && code.relayUrl !== undefined) return { ...code, origin: p2pOriginOf(code.engineId) };
+  return { ...code, ...(certPin === undefined ? {} : { certPin }) };
+}
+
 /** The direct and/or relay address a peer engine offered, when valid. Null otherwise. */
 function offeredLinkOf(value: unknown, peerEngineId: string): { origin: string; certPin: string | null; relayUrl: string | null; relayCertPin: string | null } | null {
   if (!isRecord(value)) return null;
@@ -268,12 +278,14 @@ export class ContactService {
     if (this.#store.openInviteCount(accountId, now) >= CONTACT_LIMITS.openInvitesMax) {
       throw new ContactError("not_granted", "invites_full", `You already have ${CONTACT_LIMITS.openInvitesMax} open contact cards. Revoke some, or wait until they are used or expire.`);
     }
+    const friend = input.friend === true;
+    const direct = hasPublic && !(friend && relay !== undefined);
     const inviteId = newInviteId();
     const secret = newContactSecret();
-    this.#store.insertInvite({ inviteId, accountId, secretDigest: digestContactSecret(secret), note: note ?? null, createdAt: now, expiresAt, friend: input.friend === true });
+    this.#store.insertInvite({ inviteId, accountId, secretDigest: digestContactSecret(secret), note: note ?? null, createdAt: now, expiresAt, friend });
     const code = encodeContactCode({
-      origin: hasPublic ? link!.origin : p2pOriginOf(identity.id),
-      ...(hasPublic ? { certPin: certPin! } : {}),
+      origin: direct ? link!.origin : p2pOriginOf(identity.id),
+      ...(direct ? { certPin: certPin! } : {}),
       ...(relay === undefined ? {} : { relayUrl: relay.url, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) }),
       engineId: identity.id, publicKey: identity.publicKey, accountId, displayName: this.#label(accountId), inviteId, secret,
       ...(note === undefined ? {} : { note }),
@@ -299,8 +311,8 @@ export class ContactService {
   }
 
   /** `POST /contacts/preview`: what a card says, read locally. Nothing is sent and nothing is stored. */
-  preview(accountId: string, rawCode: unknown): Omit<ContactCodePreview, "privateAddress"> & { address: ContactPeerAddress } {
-    const code = decodeContactCode(rawCode);
+  preview(accountId: string, rawCode: unknown, friend = false): Omit<ContactCodePreview, "privateAddress"> & { address: ContactPeerAddress } {
+    const code = readContactCode(rawCode, friend);
     const live = this.#store.live(accountId, code.engineId, code.accountId);
     return {
       peer: { displayName: code.displayName, engineFingerprint: fingerprintOf(code.publicKey) },
@@ -329,7 +341,7 @@ export class ContactService {
    */
   async connect(accountId: string, rawCode: unknown, friend = false): Promise<ContactView> {
     const identity = this.#engine();
-    const code = decodeContactCode(rawCode);
+    const code = readContactCode(rawCode, friend);
     if (code.engineId === identity.id && code.accountId === accountId) throw new ContactError("invalid_request", "own_code", "This is your own contact card. Give it to the person you want to add.");
     const known = this.#store.knownKey(code.engineId);
     if (known !== null && known !== code.publicKey) {
@@ -364,7 +376,7 @@ export class ContactService {
       }, code.engineId, "POST", "/requests", code.inviteId, {
         inviteId: code.inviteId, secret: code.secret, contactId, to: code.accountId,
         from: { accountId, displayName: this.#label(accountId), publicKey: identity.publicKey },
-        ...this.#ownLinkField(),
+        ...this.#ownLinkField(friend),
       });
     } catch (error) {
       this.#store.deleteContact(contactId);
@@ -418,11 +430,11 @@ export class ContactService {
     return this.view(this.#store.contact(row.contactId) ?? updated);
   }
 
-  #ownLinkField(): { link?: { origin?: string; certPin?: string; relayUrl?: string; relayCertPin?: string } } {
+  #ownLinkField(friend: boolean): { link?: { origin?: string; certPin?: string; relayUrl?: string; relayCertPin?: string } } {
     const link = this.#options.engine?.publicLink;
     const certPin = link?.certPin === undefined ? null : normalizeCertPin(link.certPin);
     const relay = this.#options.engine?.relayLink;
-    if (link !== undefined && certPin !== null) {
+    if (link !== undefined && certPin !== null && !(friend && relay !== undefined)) {
       return { link: { origin: link.origin, certPin, ...(relay === undefined ? {} : { relayUrl: relay.url, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) }) } };
     }
     if (relay !== undefined) {
@@ -1118,7 +1130,7 @@ export class ContactService {
           peerRelayCertPin = offered.relayCertPin;
         }
       }
-      if (!isP2pOrigin(offered.origin) && offered.certPin !== null) {
+      if (!(presented.friend && peerRelayUrl !== null) && !isP2pOrigin(offered.origin) && offered.certPin !== null) {
         if (await this.#peerLinkUsable({ origin: offered.origin, certPin: offered.certPin }) !== null) {
           peerOrigin = offered.origin;
           peerCertPin = offered.certPin;
