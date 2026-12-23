@@ -12,6 +12,8 @@ import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { COMPUTERS_HELP } from "./personal/computers/cli.ts";
+import { MIGRATE_HELP, MOVED_EXIT } from "./migrate/cli.ts";
+import { migrationRefusal } from "./migrate/state.ts";
 import { installProcessLogMirror } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
 import { DEFAULT_GIT_HOSTS, MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
@@ -240,6 +242,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] console [--port N] [--host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] up [--port N] [--exit-with-parent] [--json] [--host-env|--isolated-cli] [--native-dws-profiles] [--no-web-ui]  # personal mode: one owner on this machine. Starts the console on 127.0.0.1 (--port 0 = any free port), creates or reuses the single owner account, mints a local key for voxloom ask/endpoint, starts and supervises a same-user executor and creates a default Agent; prints endpoint, executor/model/agent state. Host environment sharing (--host-env) is on by default so shell/CLIs inherit your user env directly; pass --isolated-cli for legacy isolated plugin shims (multi-account servers always use the isolated executor). --no-web-ui (or VOXLOOM_NO_WEB_UI=1) disables the built-in browser Console UI while keeping /api/agent/v1/* and /api/mcp/v1 active. Registration is closed while it runs; one instance per data directory (exit 7 if running). --exit-with-parent stops when stdin closes (for apps that spawn it); --json prints one {"event":"ready",...} line
   voxloom [--data-dir PATH] ${COMPUTERS_HELP}
+  voxloom [--data-dir PATH] ${MIGRATE_HELP}
   voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
@@ -3104,6 +3107,14 @@ export async function runCli(
         invocation.json,
       );
     }
+    if (command === "migrate") {
+      const { runMigrate } = await import("./migrate/cli.ts");
+      // Like computer-agent, it owns the process: an open pipe to the other server must not keep it alive.
+      process.exit(await runMigrate(invocation.paths.root, [...args, ...(invocation.json ? ["--json"] : [])]));
+    }
+    // Two servers on copies of the same data would both answer for the same accounts. The computer agent only keeps its id here.
+    const moved = command === "computer-agent" ? null : migrationRefusal(invocation.paths.root);
+    if (moved !== null) return { code: MOVED_EXIT, stdout: "", stderr: `voxloom ${command}: ${moved}` };
     const gatedFeature = cliCommandFeatures(command, args).find((feature) => !featureEnabled(feature));
     if (gatedFeature !== undefined) {
       return { code: 2, stdout: "", stderr: FEATURE_DISABLED_MESSAGE };

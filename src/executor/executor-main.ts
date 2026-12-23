@@ -1,5 +1,6 @@
 import { isSystemdLinkCredential } from "./systemd-credential.ts";
 import { inProcess } from "@aerie/agent-core";
+import { identityPath } from "@aerie/agent-core/storage";
 import { createTaskConnectorCapabilityProvider, taskConnectorBindingForDispatch, type TaskConnectorCapabilityRun } from "./task-connector-capability.ts";
 import { a2aInboxBindingForDispatch, createA2aInboxCapabilityProvider, type A2aInboxCapabilityRun } from "./a2a-inbox-capability.ts";
 import { A2A_INBOX_INSTRUCTION } from "../accounts/personal-tools/a2a-inbox.ts";
@@ -896,7 +897,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       let canonicalLegacyReadRoot = legacyReadRoot;
       try { canonicalLegacyReadRoot = realpathSync(legacyReadRoot); } catch { /* Missing proven legacy state must fail closed in resolve. */ }
       const legacyReadOnly = priorSession !== null && priorSession.requestedCapabilitiesDigest === digest(JSON.stringify(["read"])) &&
-        [legacyReadRoot, canonicalLegacyReadRoot].some(root => priorSession.repositoryRootDigest === digest(root));
+        [legacyReadRoot, canonicalLegacyReadRoot].some(root => priorSession.repositoryRootDigest === digest(identityPath(root)));
       const binding = record.workspace === null ? null : workspaceBindings!.resolve(record.workspace, record.sessionKey, { legacyReadOnly });
       const dir = binding?.path ?? join(paths.workspacesDir, record.kind, leaf);
       mkdirSync(dir, { recursive: true, mode: 0o700 });

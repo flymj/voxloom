@@ -10,6 +10,8 @@ import { preflightPluginSkillScope } from "../skills/plugin-skill-projection.ts"
 import type { PreparedPluginRunResources } from "../executor/plugin-resources.ts";
 import { Database } from "bun:sqlite";
 import { configureSqliteJournalMode } from "../storage/sqlite-mode.ts";
+import { identityPath } from "@aerie/agent-core/storage";
+import { registerDataOrigin } from "../migrate/state.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -1094,6 +1096,7 @@ export class RuntimeHost implements CodingRuntimePort {
 
   static async start(options: RuntimeHostOptions): Promise<RuntimeHost> {
     if (activeHost) throw new Error("VoxLoom already has an active in-process Runtime");
+    registerDataOrigin(options.paths.root);
 
     materializeRuntimePack(options.paths.runtimePackDir);
     mkdirSync(options.paths.runtimeDataDir, { recursive: true });
@@ -2756,8 +2759,9 @@ export class RuntimeHost implements CodingRuntimePort {
         runtimeRoot = realpathSync(assistantRoot);
       }
     }
-    const rootDigest = input.repositories === undefined ? digest(runtimeRoot) : digest(JSON.stringify({
-      root: runtimeRoot, default: input.defaultRepositoryId,
+    const identityRoot = identityPath(runtimeRoot);
+    const rootDigest = input.repositories === undefined ? digest(identityRoot) : digest(JSON.stringify({
+      root: identityRoot, default: input.defaultRepositoryId,
       repositories: [...repositoryMembers!].sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
     }));
     const maxParallelRuns = input.sessionConcurrency ?? null;

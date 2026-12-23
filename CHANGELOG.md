@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- `voxloom migrate copy|undo|status`: move a whole server (accounts, Agents, history, memory, artifacts, model contexts) to another
+  computer over any command that runs voxloom there, usually ssh. Every file is checked by checksum before the new server switches, an
+  interrupted transfer continues, the old server keeps its data but refuses to run (exit 8), and `undo` goes back. See
+  `docs/operators/migrate-server.md`. Needs a FlyClaw Runtime release that exports `registerRelocatedRoot`; move the release pin with this change.
 - One Agent on several computers (personal mode, SDK 1.5.6). `voxloom computer-agent -- ssh -T MAIN voxloom computer-link` attaches a computer
   to the `voxloom up` on the main one, over the person's own ssh (no port, no key of its own). A private conversation names the computer the
   person is on (`GET /computers`, `DELETE /computers/:id`, `GET|PUT /conversations/:id/computer`, capability `computers`, management key); from its next run the Agent
