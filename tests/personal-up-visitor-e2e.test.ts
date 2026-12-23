@@ -92,12 +92,19 @@ test("a visitor signs in with an invitation, uses an opened Agent in chat only, 
   // `agent_self` operations are named in the list; the host refuses every one a chat-only run may not use (`chat-only-runs.test.ts`).
   expect(offered.flat().filter((name) => !name.startsWith("agent_self_") && /file|exec_|command|bash|shell|machines|mcp/iu.test(name))).toEqual([]);
 
+  // The team code alone is enough for somebody new: it makes the account and puts it in the team.
+  const register = async (username: string, code: string) => await fetch(`${origin}/api/auth/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+    username, password: "Visitor-password-2", register: { code }, computer: { id: "pc-bbbbbbbbbbbbbbbb", name: "Studio", platform: "darwin", arch: "arm64", hostname: "studio.local", user: "dave", home: "/Users/dave" } }) });
+  expect((await register("dave", `vxt1_${"x".repeat(32)}`)).status).toBe(403);
+  expect((await register("dave", teamCode)).status).toBe(201);
+  expect((await owner.listTeams!())[0]!.members.map(({ name }) => name).sort()).toEqual([host.value.owner.username, "carol", "dave"].sort());
+
   // A visitor does not stop the owner's voxloom from starting again, and is gone at once when removed.
   await host.end();
   host = await up();
   expect(host.value.owner.accountId).toBe(ref.ownerAccountId);
   expect((await call("GET", "/teams")).status).toBe(200);
-  expect(await command("visitors")).toEqual({ visitors: [{ username: "carol", displayName: "carol" }] });
+  expect(await command("visitors")).toEqual({ visitors: ["carol", "dave"].map((username) => ({ username, displayName: username })) });
   await command("remove-visitor", "--username", "carol");
   expect((await call("GET", "/teams")).status).toBe(401);
 });

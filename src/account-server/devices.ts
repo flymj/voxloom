@@ -39,6 +39,8 @@ export interface DeviceAuthOptions {
   /** Personal mode has one full account: every new one is a visitor. */
   onlyVisitors: boolean;
   visitors: Visitors;
+  /** Teams on this server: where new accounts are visitors, a team code also makes one, already in that team. */
+  teams?: { codeWorks(code: unknown): boolean; join(accountId: string, code: unknown): unknown };
   afterRegister?: (userId: string) => Promise<void> | void;
 }
 
@@ -110,7 +112,7 @@ export class DeviceAuth {
   #issue(userId: string) { return this.#options.accounts.issueAccessToken(userId, this.#options.config.publicOrigin, Date.now(), { scope: "mcp", preset: "management" }); }
 
   async #signIn(input: z.output<typeof signInSchema>, address: string): Promise<Response> {
-    const { accounts, hubs, root, visitors, onlyVisitors } = this.#options;
+    const { accounts, hubs, root, visitors, onlyVisitors, teams } = this.#options;
     const name = input.username.toLowerCase(), pair = `pair:${address}:${name}`;
     // One address may not try many names, and one name may not be tried from many addresses.
     if (this.#checking >= MAX_CHECKING || !this.#attempts.take([[pair, 10], [`address:${address}`, 40], [`name:${name}`, 60]])) {
@@ -125,7 +127,9 @@ export class DeviceAuth {
         user = session.user;
       } else {
         if (this.#registration === "closed") throw new AccountHttpError(403, "registration_closed", "This server does not take new accounts.");
-        const invite = claimInvite(root, input.register.code ?? "");
+        const { code = "" } = input.register;
+        const byTeam = onlyVisitors && teams?.codeWorks(code) === true;
+        const invite = byTeam ? { spent: () => undefined, giveBack: () => undefined } : claimInvite(root, code);
         if (invite === null) throw new AccountHttpError(403, "invite_invalid", "The invitation code is wrong, used or too old.");
         const visitor = onlyVisitors && accounts.userByUsername(name) === null && !visitors.has(name);
         try {
@@ -135,6 +139,8 @@ export class DeviceAuth {
           user = session.user;
         } catch (error) { invite.giveBack(); if (visitor && accounts.userByUsername(name) === null) visitors.remove(name); throw error; }
         invite.spent();
+        // The team may have filled up meanwhile: then the account is there and the code can be tried again.
+        if (byTeam) { try { teams!.join(user.userId, code); } catch { /* the person sees no team yet */ } }
         if (!visitors.has(user.username)) try { void Promise.resolve(this.#options.afterRegister?.(user.userId)).catch(() => undefined); } catch { /* prepared again when it is used */ }
       }
       this.#attempts.clear(pair);

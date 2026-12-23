@@ -193,6 +193,12 @@ export class TeamService {
     return { teamId: team.teamId, name: team.name, description: team.description, ownerName: this.#name(members.find(member => member.role === "owner")?.accountId ?? ""), memberCount: members.length, joined };
   }
 
+  /** Whether somebody could join with this code now. For the sign-in door, which limits attempts itself. */
+  codeWorks(code: unknown): boolean {
+    const row = typeof code === "string" && CODE.test(code) ? this.#store.codeByDigest(digestTeamCode(code)) : null;
+    return row !== null && this.#state(row) === "open" && this.#store.members(row.teamId).length < TEAM_LIMITS.membersMax;
+  }
+
   /** Nobody approves: having the code is enough. Joining opens none of the person's own Agents. */
   join(accountId: string, code: unknown): TeamView {
     const row = this.#codeRow(accountId, code);

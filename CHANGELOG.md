@@ -8,7 +8,7 @@ when `--notes` is omitted.
 
 ## Unreleased
 
-- New: visitor accounts. On somebody's own voxloom (`voxloom up`), an invitation code (`account-server invite`) now makes a visitor: other people sign in
+- New: visitor accounts. On somebody's own voxloom (`voxloom up`), an invitation code (`account-server invite`) or a team code now makes a visitor: other people sign in
   and use the Agents that were opened to their teams. A visitor owns and runs nothing, and only reaches `/teams…`, `/events` and a short `/meta`.
   `account-server visitors` lists them and `remove-visitor` ends one at once.
 - New: teams (`capabilities.teams`, SDK 1.5.8). People with an account on one server form a team; a team code (`vxt1_…`, 7 days and 20 people by

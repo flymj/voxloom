@@ -809,6 +809,7 @@ export async function startAdminConsole(options: {
     : persistentConsoleToken(options.paths.root));
   if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
+  let teamService: TeamService | null = null;
   const isVisitor = (userId: string): boolean => { const user = registry.accounts().getUser(userId); return user !== null && visitors.has(user.username); };
   // R7: legacy `channelTaskUsers` become task-permission rows once, then the key is dropped (idempotent).
   try { migrateLegacyChannelTaskUsers(options.paths, registry.accounts()); } catch (error) { console.warn("VoxLoom channel_task_users_migration_failed", error instanceof Error ? error.message : error); }
@@ -2658,7 +2659,7 @@ export async function startAdminConsole(options: {
         publish: (accountId, contactId) => agentEvents.publish(accountId, { type: "contact.changed", contactId }),
       });
       const teamStore = TeamStore.open(join(options.paths.root, "teams", "teams.db"));
-      const teams = new TeamService({
+      const teams = teamService = new TeamService({
         store: teamStore,
         directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
         secrets: { get: id => linkCredentials.getTeamCode(id), put: (id, code) => { linkCredentials.putTeamCode(id, code); }, delete: id => { linkCredentials.deleteTeamCode(id); } },
@@ -3066,7 +3067,7 @@ export async function startAdminConsole(options: {
     if (accountServer !== null && accountServerOrigin !== null && computers !== null && accountContext.agentApi != null) {
       const config = { ...accountServer, publicOrigin: accountServerOrigin };
       const devices = new DeviceAuth({
-        accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, onlyVisitors: options.registration === "closed", visitors,
+        accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, onlyVisitors: options.registration === "closed", visitors, ...(teamService === null ? {} : { teams: teamService }),
         afterRegister: userId => { if (closed) return; prepareAccountTenant(options.paths, userId); return knowledge?.reconcile(); },
       });
       // The console keeps working when the port is taken, for example by another process of this data directory.
