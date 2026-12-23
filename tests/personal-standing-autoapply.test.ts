@@ -111,9 +111,9 @@ function fixture(beforeApply?: () => void) {
     return { id, self: held.self!, admin: held.admin! };
   };
   /** A turn the group chat granted: the same admission as `POST /runs` with the group marker (src/groups). It never holds the account-management port. */
-  const startGroupTurn = async () => {
+  const startGroupTurn = async (ownerOnly = false) => {
     const id = (await service.createTask(A, { agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: "Group turn", idempotencyKey: randomUUID() }, "mcp",
-      { conversation: `group.${"G".repeat(26)}.abcdef01`, groupChat: { groupId: "G".repeat(26) } })).request.requestId;
+      { conversation: `group.${"G".repeat(26)}.abcdef01`, groupChat: { groupId: "G".repeat(26), ...(ownerOnly ? { ownerOnly: true as const } : {}) } })).request.requestId;
     await until(() => held.self !== null);
     return { id, self: held.self!, admin: held.admin };
   };
@@ -238,9 +238,9 @@ describe("a group chat turn never takes a standing approval", () => {
     expect(await createGroupTurnPort({ service: f.service, agents: { list: () => [], get: () => null } }).poll(A, id, 0)).toMatchObject({ state: "running" });
   });
 
-  test("the same grant still applies in the owner's own private run (the guard is the group marker, nothing else)", async () => {
+  for (const where of ["private run", "group without anybody else"]) test(`the same grant still applies in the owner's own ${where}`, async () => {
     const f = fixture();
-    const { self } = await f.start();
+    const { self } = where === "private run" ? await f.start() : await f.startGroupTurn(true);
     f.service.setStandingApproval(A, { agentId: f.agent.agentId, tool: "update_config" });
     const result = await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
     expect(result).toEqual({ agent_revision: 2, effective: "future_run", changed: ["modelId"] });

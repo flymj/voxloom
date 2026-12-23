@@ -130,9 +130,11 @@ export interface PersonalRequestSource {
   /**
    * Set by the server at admission, only for a turn the group chat (Agent API `groups`) granted to an Agent: the run is group-sourced
    * (no personal memory read or learned, see `isGroupSourced`). Never taken from a caller or model. `groupId` is the group the
-   * transcript belongs to; the conversation id is `group.<groupId>.<agent digest>` (an Agent API conversation belongs to one Agent).
+   * transcript belongs to; the conversation id is `group.<groupId>.<agent digest>` (an Agent API conversation belongs to one Agent), with
+   * `.own` behind it for an `ownerOnly` turn.
    */
-  groupChat?: { groupId: string; /** The `turn.granted` this run answers: where the memory of the run reads its provenance from the log. */ grantSeq?: number } | undefined;
+  groupChat?: { groupId: string; /** The `turn.granted` this run answers: where the memory of the run reads its provenance from the log. */ grantSeq?: number;
+    /** Nobody but the Agent's owner, with Agents of their own, had ever been in the group when the turn was granted: the run is not limited to talk. */ ownerOnly?: true } | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider (or `mcp`, the Agent API door, which the service marks the same way). The source

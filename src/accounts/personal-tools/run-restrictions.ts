@@ -56,7 +56,7 @@ export function consultPolicyOf(delegation: TaskDelegation | null | undefined): 
  * The decision reads the immutable admitted source alone: it holds for the first round, a continuation and a rehydrated park alike.
  */
 export function chatOnlySource(source: Pick<PersonalRequestSource, "provider" | "groupChat">): boolean {
-  return source.provider === "a2a" || source.groupChat !== undefined;
+  return source.provider === "a2a" || (source.groupChat !== undefined && source.groupChat.ownerOnly !== true);
 }
 
 /** agent_self operations of a chat-only run: its own isolated notebook, and `group_share`, which waits for the owner's approval of each file. */

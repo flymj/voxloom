@@ -814,8 +814,11 @@ export function renderTurnWindow(input: TranscriptInput): { text: string; shown:
   return { text: [head, ...(pinned === "" ? [] : [pinned]), marker, ...(omitted > 0 ? [`[${omitted} earlier message${omitted === 1 ? "" : "s"} not shown]`] : []), ...lines, tail].join("\n"), shown };
 }
 
-/** The Agent API conversation of one Agent's turns in a group (a conversation belongs to one Agent, so the id carries a digest of it). */
-export function groupConversationId(groupId: string, agent: AgentRef): string {
+/**
+ * The Agent API conversation of one Agent's turns in a group (a conversation belongs to one Agent, so the id carries a digest of it). The turns of a group
+ * that has only its owner (`ownerOnly`) have one of their own: what they read with all of the Agent's tools is not there once somebody else is in the group.
+ */
+export function groupConversationId(groupId: string, agent: AgentRef, ownerOnly = false): string {
   const digest = new Bun.CryptoHasher("sha256").update(JSON.stringify([agent.ownerAccountId, agent.agentId])).digest("hex").slice(0, 8);
-  return `group.${groupId}.${digest}`;
+  return `group.${groupId}.${digest}${ownerOnly ? ".own" : ""}`;
 }

@@ -91,7 +91,7 @@ export interface SubmitTaskInput {
    */
   management?: boolean;
   /** Set only by the group chat (src/groups): the turn is group-sourced. Requires `conversation`; never together with `management`. */
-  groupChat?: { groupId: string; grantSeq?: number };
+  groupChat?: { groupId: string; grantSeq?: number; ownerOnly?: true };
   uploads: Array<{ filename: string; mime: string; bytes: Uint8Array }>;
   /** Vision input for the run (the Agent API's `images`, a group turn's images); the caller has checked the Agent's model takes images. Only for an Agent the caller owns or was granted. */
   images?: readonly RuntimeImageAttachment[];

@@ -17,7 +17,7 @@ import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 const OWNER = "22222222-2222-4222-8222-222222222222";
 const GROUP = "abcdefghijklmnopqrstuvwxyz";
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
-type Door = "owner" | "contact" | "a2a_key" | "group";
+type Door = "owner" | "contact" | "a2a_key" | "group" | "own_group";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const c of cleanups.splice(0).reverse()) { try { await c(); } catch { /* best effort */ } } });
 const until = async (check: () => boolean) => { for (let i = 0; i < 400; i += 1) { if (check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
@@ -60,6 +60,7 @@ function world(options: { modelId?: string; mounts?: boolean } = {}) {
     const messageId = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
     const view = door === "owner" ? await service.createTask(OWNER, base, "mcp", { conversation: "conv-1" })
       : door === "group" ? await service.createTask(OWNER, base, "mcp", { conversation: `group.${GROUP}.x`, groupChat: { groupId: GROUP, grantSeq: 1 } })
+      : door === "own_group" ? await service.createTask(OWNER, base, "mcp", { conversation: `group.${GROUP}.x.own`, groupChat: { groupId: GROUP, grantSeq: 1, ownerOnly: true } })
         : await service.admitA2aTask(OWNER, { ...base, source: { provider: "a2a", connectionScope: door === "contact" ? "a2a:contact:ct_1" : "a2a:token-1", conversationId: "conversation-1", messageId } });
     return view.request.requestId;
   };
@@ -72,9 +73,9 @@ function world(options: { modelId?: string; mounts?: boolean } = {}) {
 }
 const inputOf = (dispatch: Dispatch) => dispatch.input as unknown as { requestedCapabilities: string[]; knowloomKbs?: string[]; webAccessEnabled?: boolean; instructions: string[] };
 
-test("the owner's own conversation is unchanged", async () => {
+for (const door of ["owner", "own_group"] as const) test(`${door}: the run keeps what the Agent can do`, async () => {
   const w = world({ mounts: false });
-  const dispatch = await w.run("owner");
+  const dispatch = await w.run(door);
   expect(dispatch.chatOnly).toBeUndefined();
   expect(dispatch.machines).toBeDefined();
   expect(dispatch.nativeCliGuidance).toBeDefined();

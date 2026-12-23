@@ -2061,6 +2061,7 @@
       "conversation_busy",
       "draft_rejected",
       "engine_offline",
+      "members_changed",
       "muted",
       "owner_offline",
       "executor_unavailable",

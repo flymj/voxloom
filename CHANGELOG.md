@@ -8,6 +8,9 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Changed: in a group that only ever had you and your own Agents (also those of your other computers), an Agent keeps all it can do in its own chat: files, commands, web,
+  plugins, knowledge bases, MCP. Once another person or an imported A2A Agent is in the group, its Agents may only talk, also after that member left again. A turn that is
+  running when they join is stopped (`turn.ended`, reason `members_changed`), and what earlier turns read is not in the conversation of the later ones.
 - New: friends by username on an account server (`capabilities.friends`, SDK 1.5.10; routes `/friends…`, event `friend.changed`, data in `<data>/friends/friends.db`).
   Once a request is accepted the two people's own voxlooms are contacts, and the account server carries their end-to-end encrypted calls (`/relay/v1/connect`), so
   neither needs an address. A voxloom of `up` takes that relay and its owner's name there with `PUT /friends/link` (`capabilities.friendLink`), without a restart.

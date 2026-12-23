@@ -2634,7 +2634,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
    * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
    */
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number }; /** Vision input of the run (the Agent API's `images`, a group turn's images); only a plain "mcp" admission carries it. */ images?: readonly RuntimeImageAttachment[] }): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number; ownerOnly?: true }; /** Vision input of the run (the Agent API's `images`, a group turn's images); only a plain "mcp" admission carries it. */ images?: readonly RuntimeImageAttachment[] }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
@@ -8989,8 +8989,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const userId = this.#requesterUserId(tracked);
     const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
     // The decider must be the owner (a shared run never auto-applies), the scope concrete, and the shape low-risk; anything else parks.
-    // A group chat turn never takes a standing approval: other members' text steers it, and no standing grant is scoped to a group yet.
-    if (!this.#isGroupChatRun(tracked) && userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
+    // A group chat turn takes a standing approval only when nobody but the owner was ever in the group: other members' text would steer it.
+    if ((!this.#isGroupChatRun(tracked) || !this.#chatOnly(tracked)) && userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
       const applied = await this.#applyStandingChange(tracked, operation, change, agentId, ownerAccountId);
       if (applied !== null) {
         return { standingApplied: true, status: "applied", ...("agent_revision" in applied ? { revision: applied.agent_revision } : {}), fields: [] };
