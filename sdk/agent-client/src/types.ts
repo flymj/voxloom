@@ -699,10 +699,20 @@ export type TeamRole = "owner" | "admin" | "member";
 /** `codeId`: the team code this person joined with; only owners and admins get it. */
 export interface TeamMemberView { accountId: string; name: string; role: TeamRole; joinedAt: number; you: boolean; codeId?: string }
 /** `dailyRuns` and `usedToday` count everyone's requests but the owner's. */
-export interface TeamBotView { ownerAccountId: string; ownerName: string; agentId: string; name: string; description: string; dailyRuns: number; usedToday: number; yours: boolean }
+export interface TeamBotView { ownerAccountId: string; ownerName: string; agentId: string; name: string; description: string; dailyRuns: number; usedToday: number; yours: boolean; /** SDK 1.5.9: it runs on its owner's own computer, connected now or not. Ask it with single requests (a card without `streaming`). */ remote?: "online" | "offline" }
 export interface TeamView { teamId: string; name: string; description: string; createdAt: number; role: TeamRole; members: TeamMemberView[]; bots: TeamBotView[] }
 /** `code` lets anyone with an account on this server join: treat it like a password. */
 export interface TeamCodeView { codeId: string; code: string; createdAt: number; expiresAt: number; maxUses: number; uses: number; state: "open" | "expired" | "full" }
+/** SDK 1.5.9 (`capabilities.teamRemoteBots`): an own Agent of this server that is open to a team on another one. */
+export interface AwayTeamBotRef { serverId: string; teamId: string; agentId: string }
+export interface AwayTeamBot extends AwayTeamBotRef { dailyRuns: number; openedAt: number }
+/** Who asks, as the team's server says. */
+export interface TeamRelayCaller { accountId: string; name: string; teamName: string }
+/** What comes down `teamRelay`: a request to run with `awayTeamBotRpc` and answer with `answerTeamRelay`, or access that ended (`accountId` null: for everybody). */
+export type TeamRelayMessage =
+  | { type: "ready" }
+  | { type: "request"; requestId: string; teamId: string; agentId: string; caller: TeamRelayCaller; request: Record<string, unknown> }
+  | { type: "cancel"; teamId: string; agentId: string; accountId: string | null };
 export interface TeamPreview { teamId: string; name: string; description: string; ownerName: string; memberCount: number; joined: boolean }
 export type ContactGroupInviteKind = "dm" | "group";
 export type ContactGroupInviteState = "pending" | "accepted" | "declined" | "revoked" | "expired";
@@ -1195,9 +1205,21 @@ export interface AgentBackend {
   removeTeamMembersByCode?(teamId: string, codeId: string): Promise<{ removed: number; team: TeamView }>;
   setTeamRole?(teamId: string, accountId: string, role: "admin" | "member"): Promise<TeamView>;
   /** Opens the caller's own Agent to the team, or changes its daily limit. */
-  openTeamBot?(teamId: string, agent: AgentRef, input?: { dailyRuns?: number }): Promise<TeamView>;
+  openTeamBot?(teamId: string, agent: AgentRef, input?: { dailyRuns?: number; /** SDK 1.5.9: the Agent is on the member's own computer. `agent.ownerAccountId` is still the member's account here. */ remote?: { name: string; description?: string } }): Promise<TeamView>;
   closeTeamBot?(teamId: string, agent: AgentRef): Promise<TeamView>;
   teamBotRpc?(teamId: string, agent: AgentRef, body: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<Response>;
+  /**
+   * Agents of a member's own computer (`capabilities.teamRemoteBots`; see supportsTeamRemoteBots), SDK 1.5.9. The member's client opens the Agent on
+   * its own server (`openAwayTeamBot`) and on the team's (`openTeamBot` with `remote`), then carries requests from `teamRelay` of the team's server to
+   * `awayTeamBotRpc` of its own. The stream ends when the connection does: the caller connects again. An Agent without a stream shows as offline.
+   */
+  teamRelay?(agentIds: readonly string[], options?: { signal?: AbortSignal }): AsyncIterable<TeamRelayMessage>;
+  answerTeamRelay?(requestId: string, answer: { status: number; body: string }): Promise<void>;
+  awayTeamBots?(): Promise<AwayTeamBot[]>;
+  openAwayTeamBot?(ref: AwayTeamBotRef, input?: { dailyRuns?: number }): Promise<{ bot: AwayTeamBot; name: string; description: string }>;
+  closeAwayTeamBot?(ref: AwayTeamBotRef): Promise<void>;
+  cancelAwayTeamBot?(ref: AwayTeamBotRef, accountId: string | null): Promise<void>;
+  awayTeamBotRpc?(ref: AwayTeamBotRef, input: { caller: TeamRelayCaller; request: Record<string, unknown> }, options?: { signal?: AbortSignal }): Promise<Response>;
   /** Admin, on the home. The group always keeps at least one admin (`last_admin`). */
   setGroupRole?(groupId: string, accountId: string, role: "admin" | "member"): Promise<GroupView>;
   /** Admin, on the home: removes the person and their Agents, revokes their link; what their engine already copied cannot be recalled (`removed.note`). */

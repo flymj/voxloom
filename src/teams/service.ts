@@ -4,6 +4,7 @@ import {
   digestTeamCode, newCodeId, newTeamCode, newTeamId, TEAM_LIMITS, TeamError,
   type TeamBotView, type TeamCodeView, type TeamPreview, type TeamRole, type TeamView,
 } from "./model.ts";
+import { TEAM_RELAY, type TeamRelay } from "./relay.ts";
 import type { CodeRow, MemberRow, TeamRow, TeamStore } from "./store.ts";
 
 export interface TeamAgentPort {
@@ -21,6 +22,8 @@ export interface TeamServiceOptions {
   /** Keeps the text of each team's current code. */
   secrets: { get(teamId: string): string | null; put(teamId: string, code: string): void; delete(teamId: string): void };
   agents?: TeamAgentPort;
+  /** To members' own computers; absent: only Agents of this server can be opened. */
+  relay?: TeamRelay;
   /** Told for every account whose view of a team changed. */
   publish?(accountId: string, teamId: string): void;
   audit?(event: string, accountId: string, detail: Record<string, unknown>): void;
@@ -54,7 +57,11 @@ export class TeamService {
   readonly #store: TeamStore;
   readonly #failures = new Map<string, { count: number; until: number }>();
 
-  constructor(options: TeamServiceOptions) { this.#o = options; this.#store = options.store; }
+  constructor(options: TeamServiceOptions) {
+    this.#o = options;
+    this.#store = options.store;
+    if (options.relay !== undefined) options.relay.onChange = ownerId => { for (const teamId of this.#store.remoteTeamsOf(ownerId)) this.#changed(teamId); };
+  }
 
   get #now(): number { return (this.#o.now ?? Date.now)(); }
   get #day(): string { return new Date(this.#now).toISOString().slice(0, 10); }
@@ -84,6 +91,8 @@ export class TeamService {
 
   #bots(teamId: string, viewer: string): TeamBotView[] {
     return this.#store.bots(teamId).flatMap(row => {
+      if (row.remoteName !== null) return !this.#o.directory.accountEnabled(row.ownerId) ? [] : [{ ownerAccountId: row.ownerId, ownerName: this.#name(row.ownerId), agentId: row.agentId, name: row.remoteName, description: row.remoteDescription ?? "",
+        dailyRuns: row.dailyRuns, usedToday: this.#store.usage(teamId, row.ownerId, row.agentId, this.#day), yours: row.ownerId === viewer, remote: this.#o.relay?.online(row.ownerId, row.agentId) === true ? "online" as const : "offline" as const }];
       const info = this.#o.directory.accountEnabled(row.ownerId) ? this.#o.agents?.getOwnedLocal(row.ownerId, row.agentId) ?? null : null;
       return info === null ? [] : [{ ownerAccountId: row.ownerId, ownerName: this.#name(row.ownerId), agentId: row.agentId, name: info.name, description: info.description,
         dailyRuns: row.dailyRuns, usedToday: this.#store.usage(teamId, row.ownerId, row.agentId, this.#day), yours: row.ownerId === viewer }];
@@ -133,6 +142,7 @@ export class TeamService {
   async delete(accountId: string, teamId: unknown): Promise<void> {
     const { team } = this.#owned(accountId, teamId);
     const members = this.#store.members(team.teamId).map(row => row.accountId);
+    for (const bot of this.#store.bots(team.teamId)) if (bot.remoteName !== null) this.#o.relay?.cancel(bot.ownerId, { teamId: team.teamId, agentId: bot.agentId }, null);
     this.#store.deleteTeam(team.teamId);
     this.#o.secrets.delete(team.teamId);
     this.#audit("team.deleted", accountId, { teamId: team.teamId });
@@ -256,7 +266,8 @@ export class TeamService {
   async #remove(teamId: string, accountIds: readonly string[], by: string): Promise<void> {
     if (accountIds.length === 0) return;
     const others = this.#store.members(teamId).map(row => row.accountId).filter(id => !accountIds.includes(id));
-    const bots = this.#store.bots(teamId).filter(row => accountIds.includes(row.ownerId));
+    const opened = this.#store.bots(teamId), bots = opened.filter(row => accountIds.includes(row.ownerId));
+    for (const bot of opened) if (bot.remoteName !== null) for (const id of accountIds.includes(bot.ownerId) ? [null] : accountIds) this.#o.relay?.cancel(bot.ownerId, { teamId, agentId: bot.agentId }, id);
     this.#store.transaction(() => { for (const id of accountIds) this.#store.removeMember(teamId, id); });
     for (const id of accountIds) this.#audit(id === by ? "team.left" : "team.member_removed", by, { teamId, memberId: id });
     this.#changed(teamId, accountIds);
@@ -270,15 +281,22 @@ export class TeamService {
 
   // ---- team bots
 
-  /** Only an Agent's owner opens it. The team can chat with it and nothing else. */
-  openBot(accountId: string, teamId: unknown, agentId: string, input: { dailyRuns?: unknown }): TeamView {
+  /**
+   * Only an Agent's owner opens it. The team can chat with it and nothing else. With `remote`, the Agent is on the member's own computer
+   * (`relay.ts`), which allows it there first and is asked for every request.
+   */
+  openBot(accountId: string, teamId: unknown, agentId: string, input: { dailyRuns?: unknown; remote?: unknown }): TeamView {
     const { team } = this.#team(accountId, teamId);
-    if (!AGENT_ID.test(agentId) || (this.#o.agents?.getOwnedLocal(accountId, agentId) ?? null) === null) throw new TeamError("not_found", "agent_not_found", "You have no Agent of your own with this id that a team can use.");
+    const here = AGENT_ID.test(agentId) ? this.#o.agents?.getOwnedLocal(accountId, agentId) ?? null : null;
+    const remote = input.remote === undefined ? null : isRecord(input.remote) && this.#o.relay !== undefined && AGENT_ID.test(agentId) ? input.remote : undefined;
+    if (remote === undefined || (remote !== null && here !== null)) throw invalid("remote must be {name, description} of an Agent that is not on this server.");
+    if (remote === null && here === null) throw new TeamError("not_found", "agent_not_found", "You have no Agent of your own with this id that a team can use.");
     const current = this.#store.bot(team.teamId, accountId, agentId);
     const dailyRuns = integer(input.dailyRuns, TEAM_LIMITS.dailyRunsMax, current?.dailyRuns ?? TEAM_LIMITS.dailyRunsDefault, "dailyRuns");
     if (current === null && this.#store.bots(team.teamId).filter(row => row.ownerId === accountId).length >= TEAM_LIMITS.botsPerMemberMax) throw new TeamError("invalid_request", "bots_full", `A member can open at most ${TEAM_LIMITS.botsPerMemberMax} Agents to one team.`);
-    this.#store.putBot(team.teamId, { ownerId: accountId, agentId, dailyRuns, openedAt: this.#now });
-    this.#audit("team.bot_opened", accountId, { teamId: team.teamId, agentId, dailyRuns });
+    this.#store.putBot(team.teamId, { ownerId: accountId, agentId, dailyRuns, openedAt: this.#now,
+      remoteName: remote === null ? null : text(remote.name, TEAM_LIMITS.nameMaxChars, "remote.name", true), remoteDescription: remote === null ? null : text(remote.description ?? "", 400, "remote.description", false) });
+    this.#audit("team.bot_opened", accountId, { teamId: team.teamId, agentId, dailyRuns, ...(remote === null ? {} : { remote: true }) });
     this.#changed(team.teamId);
     return this.get(accountId, team.teamId);
   }
@@ -286,7 +304,9 @@ export class TeamService {
   /** The owner closes their Agent; an admin may take anyone's Agent down. */
   async closeBot(accountId: string, teamId: unknown, ownerId: string, agentId: string): Promise<TeamView> {
     const { team } = ownerId === accountId ? this.#team(accountId, teamId) : this.#managed(accountId, teamId);
-    if (this.#store.bot(team.teamId, ownerId, agentId) === null) throw new TeamError("not_found", "agent_not_open", "This Agent is not open to the team.");
+    const bot = this.#store.bot(team.teamId, ownerId, agentId);
+    if (bot === null) throw new TeamError("not_found", "agent_not_open", "This Agent is not open to the team.");
+    if (bot.remoteName !== null) this.#o.relay?.cancel(ownerId, { teamId: team.teamId, agentId }, null);
     this.#store.removeBot(team.teamId, ownerId, agentId);
     this.#audit("team.bot_closed", accountId, { teamId: team.teamId, ownerId, agentId });
     this.#changed(team.teamId);
@@ -302,9 +322,14 @@ export class TeamService {
     const grant = this.#store.member(team.teamId, accountId) === null ? null : this.#store.bot(team.teamId, ownerId, agentId);
     if (grant === null) throw new TeamError("not_granted", "agent_not_open", "This Agent is not open to the team.");
     const info = this.#o.directory.accountEnabled(ownerId) ? this.#o.agents?.getOwnedLocal(ownerId, agentId) ?? null : null;
-    if (info === null || this.#o.agents === undefined) throw new TeamError("unavailable", "team_bot_unavailable", "This Agent is not available now.");
+    const remote = grant.remoteName !== null;
+    if (remote ? !this.#o.directory.accountEnabled(ownerId) : info === null || this.#o.agents === undefined) throw new TeamError("unavailable", "team_bot_unavailable", "This Agent is not available now.");
     let parsed: unknown;
     try { parsed = JSON.parse(body); } catch { parsed = undefined; }
+    if (remote) {
+      if (!isRecord(parsed) || !(TEAM_RELAY.methods as readonly unknown[]).includes(parsed.method)) throw invalid(`An Agent on a member's computer takes ${TEAM_RELAY.methods.join(", ")}.`);
+      if (this.#o.relay?.online(ownerId, agentId) !== true) throw new TeamError("unavailable", "team_bot_offline", "The computer this Agent runs on is not connected now.");
+    }
     const message = isRecord(parsed) && (parsed.method === "SendMessage" || parsed.method === "SendStreamingMessage") && isRecord(parsed.params) && isRecord(parsed.params.message) ? parsed.params.message : null;
     const counted = message !== null && !(typeof message.taskId === "string" && message.taskId !== "") && ownerId !== accountId;
     const day = this.#day;
@@ -312,11 +337,24 @@ export class TeamService {
       if (this.#store.usage(team.teamId, ownerId, agentId, day) >= grant.dailyRuns) throw new TeamError("not_granted", "budget_exceeded", "The team used up this Agent's requests for today. They start again at 00:00 UTC.");
       this.#store.addUsage(team.teamId, ownerId, agentId, day, 1);
     }
+    let used = false;
+    if (remote) {
+      try {
+        const answer = await this.#o.relay!.ask(ownerId, { teamId: team.teamId, agentId }, { accountId, name: this.#name(accountId), teamName: team.name }, parsed);
+        if (answer === null) throw new TeamError("unavailable", "team_bot_offline", "The computer this Agent runs on is not connected now.");
+        // Its own limit is the stricter of the two, or it closed the Agent: said like a refusal of this server.
+        if (answer.status !== 200) throw answer.body === "budget_exceeded" ? new TeamError("not_granted", "budget_exceeded", "The team used up this Agent's requests for today. They start again at 00:00 UTC.")
+          : answer.body === "agent_not_open" ? new TeamError("not_granted", "agent_not_open", "This Agent is not open to the team.") : new TeamError("unavailable", "team_bot_unavailable", "This Agent is not available now.");
+        let result: unknown;
+        try { result = JSON.parse(answer.body); } catch { throw new TeamError("unavailable", "team_bot_unavailable", "This Agent is not available now."); }
+        used = isRecord(result) && result.error === undefined;
+        return Response.json(result, { headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+      } finally { if (counted && !used) this.#store.addUsage(team.teamId, ownerId, agentId, day, -1); }
+    }
     const headers = new Headers(request.headers);
     if (!headers.has("a2a-version")) headers.set("a2a-version", "1.0");
-    let used = false;
     try {
-      const { response, isNewTask } = await this.#o.agents.rpc(new Request(request.url, { method: "POST", headers, body, signal: request.signal }), { caller: teamCaller(team.teamId, accountId), ownerAccountId: ownerId, view: info.view });
+      const { response, isNewTask } = await this.#o.agents!.rpc(new Request(request.url, { method: "POST", headers, body, signal: request.signal }), { caller: teamCaller(team.teamId, accountId), ownerAccountId: ownerId, view: info!.view });
       used = isNewTask && response.ok;
       return response;
     } finally { if (counted && !used) this.#store.addUsage(team.teamId, ownerId, agentId, day, -1); }

@@ -8,6 +8,9 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: a team can use Agents that run on its members' own computers (`capabilities.teamRemoteBots`, SDK 1.5.9), also those of visitors. The member's client keeps
+  a stream to the team's server (`GET /teams/relay`) and carries each request to its own engine (`/teams/away/…`), so the computer needs no address. That
+  engine keeps the list of what is open and a daily limit of its own, and runs requests as chat only. While the computer is not connected the Agent shows as offline.
 - New: visitor accounts. On somebody's own voxloom (`voxloom up`), an invitation code (`account-server invite`) or a team code now makes a visitor: other people sign in
   and use the Agents that were opened to their teams. A visitor owns and runs nothing, and only reaches `/teams…`, `/events` and a short `/meta`.
   `account-server visitors` lists them and `remove-visitor` ends one at once.

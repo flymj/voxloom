@@ -3054,6 +3054,31 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/teams/away",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/teams/away/:serverId/:teamId/:agentId",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/teams/away/:serverId/:teamId/:agentId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/away/:serverId/:teamId/:agentId/cancel",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/away/:serverId/:teamId/:agentId/rpc",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/teams/join",
       "auth": true
@@ -3061,6 +3086,16 @@
     {
       "method": "POST",
       "path": "/teams/preview",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/teams/relay",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/relay/:requestId",
       "auth": true
     },
     {
@@ -3244,8 +3279,26 @@
     ]
   },
   "teams": {
-    "botFields": [
+    "awayCancelFields": [
+      "accountId"
+    ],
+    "awayFields": [
       "dailyRuns"
+    ],
+    "awayKeys": [
+      "agentId",
+      "dailyRuns",
+      "openedAt",
+      "serverId",
+      "teamId"
+    ],
+    "awayRpcFields": [
+      "caller",
+      "request"
+    ],
+    "botFields": [
+      "dailyRuns",
+      "remote"
     ],
     "botKeys": [
       "agentId",
@@ -3256,6 +3309,9 @@
       "ownerName",
       "usedToday",
       "yours"
+    ],
+    "botOptionalKeys": [
+      "remote"
     ],
     "capability": "teams",
     "codeFields": [
@@ -3326,9 +3382,33 @@
       "not_team_admin",
       "not_team_owner",
       "owner_cannot_leave",
+      "team_bot_offline",
       "team_bot_unavailable",
       "team_not_found",
       "teams_full"
+    ],
+    "relayAnswerFields": [
+      "body",
+      "status"
+    ],
+    "relayEvents": [
+      "cancel",
+      "ready",
+      "request"
+    ],
+    "remoteCapability": "teamRemoteBots",
+    "remoteFields": [
+      "description",
+      "name"
+    ],
+    "remoteMethods": [
+      "CancelTask",
+      "GetTask",
+      "SendMessage"
+    ],
+    "remoteStates": [
+      "offline",
+      "online"
     ],
     "removeFields": [
       "codeId"

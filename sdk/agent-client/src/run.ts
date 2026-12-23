@@ -203,6 +203,11 @@ export function supportsTeams(meta: Meta): boolean {
   return meta?.capabilities?.teams === true;
 }
 
+/** True when a team can use Agents of its members' own computers (`teamRemoteBots`, SDK 1.5.9). Both the team's server and the member's own need it. */
+export function supportsTeamRemoteBots(meta: Meta): boolean {
+  return meta?.capabilities?.teamRemoteBots === true;
+}
+
 /** True when the server holds contacts with people on other engines (`contacts`, SDK 1.5.1): contact cards, requests, accept, decline, remove. */
 export function supportsContacts(meta: Meta): boolean {
   return meta?.capabilities?.contacts === true;

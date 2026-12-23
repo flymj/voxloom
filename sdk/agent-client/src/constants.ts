@@ -74,7 +74,7 @@ export const TEAM_CODE_PREFIX = "vxt1_";
 export const TEAM_ROLES = ["admin", "member", "owner"] as const;
 export const TEAM_REASONS = [
   "agent_not_found", "agent_not_open", "bots_full", "budget_exceeded", "code_attempts", "code_expired", "code_full", "code_invalid", "invalid_team",
-  "member_not_found", "members_full", "not_team_admin", "not_team_owner", "owner_cannot_leave", "team_bot_unavailable", "team_not_found", "teams_full",
+  "member_not_found", "members_full", "not_team_admin", "not_team_owner", "owner_cannot_leave", "team_bot_offline", "team_bot_unavailable", "team_not_found", "teams_full",
 ] as const;
 /** Frames that exist only on the wire (no id, never replayed). */
 export const GROUP_LIVE_FRAME_TYPES = ["link.closed", "message.delta", "presence.changed", "term.changed", "turn.typing"] as const;

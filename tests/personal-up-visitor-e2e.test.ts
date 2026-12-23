@@ -67,7 +67,7 @@ test("a visitor signs in with an invitation, uses an opened Agent in chat only, 
 
   const call = async (method: string, path: string, body?: unknown) => (await fetch(`${origin}/api/agent/v1${path}`, { method, headers: { authorization: `Bearer ${signIn.token}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
   const meta = await (await call("GET", "/meta")).json() as { capabilities: Record<string, unknown> };
-  expect(meta.capabilities).toEqual({ accountEvents: true, teams: true, visitor: true });
+  expect(meta.capabilities).toEqual({ accountEvents: true, teams: true, teamRemoteBots: true, visitor: true });
   expect(meta).not.toHaveProperty("hostEnvironment");
   expect(await (await call("GET", "/agents")).json()).toEqual({ agents: [] });
   for (const [method, path] of [["POST", "/runs"], ["GET", "/models"], ["GET", "/groups"], ["POST", "/groups"], ["GET", "/computers"], ["GET", "/mcp-servers"], ["GET", "/providers"], ["GET", "/changes"], ["GET", "/contacts"], [

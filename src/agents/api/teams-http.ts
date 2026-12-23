@@ -12,8 +12,18 @@
  *   PUT    /teams/:id/bots/:ownerAccountId/:agentId         {dailyRuns?}   opens the caller's own Agent
  *   DELETE /teams/:id/bots/:ownerAccountId/:agentId
  *   POST   /teams/:id/bots/:ownerAccountId/:agentId/rpc     A2A 1.0 JSON-RPC / SSE
+ *
+ * An Agent on the member's own computer (`capabilities.teamRemoteBots`): the team's server is asked with `remote: {name, description}` in the
+ * PUT above, and that computer's client carries the requests between the two servers.
+ *   GET    /teams/relay?agents=id,id                        SSE of the team's server: `ready`, `request`, `cancel`
+ *   POST   /teams/relay/:requestId                          {status, body}
+ *   GET    /teams/away                                      own server: the own Agents opened to teams on other servers
+ *   PUT    /teams/away/:serverId/:teamId/:agentId           {dailyRuns?} · DELETE
+ *   POST   …/rpc                                            {caller, request} · POST …/cancel {accountId?}
  */
+import type { AwayTeams } from "../../teams/away.ts";
 import { TeamError } from "../../teams/model.ts";
+import { TEAM_RELAY, type TeamRelay } from "../../teams/relay.ts";
 import type { TeamService } from "../../teams/service.ts";
 import { AGENT_API_TEAMS, AgentApiError } from "./contract.ts";
 
@@ -27,7 +37,9 @@ export interface TeamsRouteContext {
   rest: string[];
   accountId: string;
   service: TeamService;
-  body(allowed: readonly string[]): Promise<Record<string, unknown>>;
+  relay?: TeamRelay | undefined;
+  away?: AwayTeams | undefined;
+  body(allowed: readonly string[], maxBytes?: number): Promise<Record<string, unknown>>;
 }
 
 export async function handleTeamsRoute(context: TeamsRouteContext): Promise<Response> {
@@ -37,8 +49,8 @@ export async function handleTeamsRoute(context: TeamsRouteContext): Promise<Resp
   }
 }
 
-async function route({ request, url, rest, accountId, service, body }: TeamsRouteContext): Promise<Response> {
-  if (url.search !== "") throw new AgentApiError("invalid_request", "This route takes no query parameters.");
+async function route({ request, url, rest, accountId, service, relay, away, body }: TeamsRouteContext): Promise<Response> {
+  if (url.search !== "" && rest[1] !== "relay") throw new AgentApiError("invalid_request", "This route takes no query parameters.");
   const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
   const [, id, part, first, second, third] = rest;
   const fields = AGENT_API_TEAMS;
@@ -50,6 +62,41 @@ async function route({ request, url, rest, accountId, service, body }: TeamsRout
   }
   if (rest.length === 2 && id === "preview") { only("POST"); return json({ preview: service.preview(accountId, (await body(fields.codeFields)).code) }); }
   if (rest.length === 2 && id === "join") { only("POST"); return json({ team: service.join(accountId, (await body(fields.codeFields)).code) }); }
+  if (id === "relay" && relay !== undefined && rest.length <= 3) {
+    if (part !== undefined) {
+      only("POST");
+      const answer = await body(fields.relayAnswerFields, TEAM_RELAY.answerMaxBytes);
+      if (typeof answer.body !== "string" || !Number.isInteger(answer.status)) throw new AgentApiError("invalid_request", "status and body are required.");
+      return json({ delivered: relay.answer(accountId, part, { status: answer.status as number, body: answer.body }) });
+    }
+    only("GET");
+    const agents = url.searchParams.get("agents")?.split(",") ?? [];
+    if ([...url.searchParams.keys()].join() !== "agents" || agents.length > TEAM_RELAY.agentsMax || agents.some(agent => !/^[A-Za-z0-9._-]{1,128}$/u.test(agent))) throw new AgentApiError("invalid_request", `agents must list 1 to ${TEAM_RELAY.agentsMax} Agent ids.`);
+    const stream = relay.open(accountId, agents, request.signal);
+    if (stream === null) throw new AgentApiError("unavailable", "Too many computers of this account are connected; close one and retry.");
+    return new Response(stream, { headers: { ...SECURITY_HEADERS, "content-type": "text/event-stream; charset=utf-8", "x-accel-buffering": "no" } });
+  }
+  if (id === "away" && away !== undefined) {
+    if (rest.length === 2) { only("GET"); return json({ bots: away.list(accountId) }); }
+    if (part !== undefined && first !== undefined && second !== undefined && rest.length <= 6) {
+      const ref = { serverId: part, teamId: first, agentId: second };
+      if (third === "rpc") { only("POST"); return await away.rpc(accountId, ref, await body(fields.awayRpcFields), request.signal); }
+      if (third === "cancel") {
+        only("POST");
+        const { accountId: member = null } = await body(fields.awayCancelFields);
+        if (member !== null && typeof member !== "string") throw new AgentApiError("invalid_request", "accountId must be a string.");
+        await away.cancel(accountId, ref, member);
+        return json({ cancelled: true });
+      }
+      if (third === undefined) {
+        only("PUT", "DELETE");
+        if (request.method === "PUT") return json(away.open(accountId, ref, await body(fields.awayFields)));
+        await away.close(accountId, ref);
+        return json({ closed: true });
+      }
+    }
+    throw new AgentApiError("not_found", "Not found.");
+  }
   if (rest.length === 2) {
     only("GET", "PATCH", "DELETE");
     if (request.method === "GET") return json({ team: service.get(accountId, id) });

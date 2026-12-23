@@ -49,6 +49,8 @@ console's own port (47821) behind the proxy.
 - With `voxloom up`, an invitation code, or the code of a team on this voxloom, makes a **visitor**. A visitor has no Agents here and runs nothing: they join a team with its code and
   chat with the Agents that were opened to it, in runs without files, commands or your accounts. They reach `/teams…`, `/events` and a short
   `/meta`, and nothing else; not the console either. `voxloom account-server visitors` lists them, `remove-visitor --username USER` ends one at once.
+- A visitor can open Agents of their own computer to a team. Their Flybots carries the requests there and has to be running. The computer that keeps the
+  account sees those messages, like all others of its teams, but can only ask the Agents that were opened, and only to chat.
 
 What this does not protect against: whoever has the password of an account can use every connected computer that allows the Agent, as its
 user. There is no second factor yet. Use a long password, and prefer the Tailscale front while the server is only for yourself.

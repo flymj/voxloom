@@ -4,7 +4,7 @@ import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
 import { decodeDutyResult } from "./dingtalk-duties.ts";
 import type { ComputersResult, ConversationComputer } from "./types.ts";
-import type { ContactAgentGrantInput, ContactCardPreview, ContactChatResult, ContactGrantsView, ContactGroupInviteAccepted, ContactGroupInviteView, ContactInviteCreated, ContactInviteView, ContactPeerAgentView, ContactView, GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryDreamResult, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, AgentSkillsDetail, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInboxExchange, A2aInboxListResult, A2aInboundPolicy, A2aInboundPolicyPatch, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, LibrarySkillDetail, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, McpServerListResult, McpServerTestResult, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, SkillSourceHostsResult, TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, TeamCodeView, TeamPreview, TeamView, UploadedFileRef } from "./types.ts";
+import type { ContactAgentGrantInput, ContactCardPreview, ContactChatResult, ContactGrantsView, ContactGroupInviteAccepted, ContactGroupInviteView, ContactInviteCreated, ContactInviteView, ContactPeerAgentView, ContactView, GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryDreamResult, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, AgentSkillsDetail, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInboxExchange, A2aInboxListResult, A2aInboundPolicy, A2aInboundPolicyPatch, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, LibrarySkillDetail, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, McpServerListResult, McpServerTestResult, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, SkillSourceHostsResult, TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, TeamCodeView, TeamPreview, TeamRelayMessage, TeamView, AwayTeamBot, AwayTeamBotRef, UploadedFileRef } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -207,6 +207,17 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     }
   }
 
+  const awayPath = (ref: AwayTeamBotRef): string => `/teams/away/${encodeURIComponent(ref.serverId)}/${encodeURIComponent(ref.teamId)}/${encodeURIComponent(ref.agentId)}`;
+  async function* teamRelay(agentIds: readonly string[], options?: { signal?: AbortSignal }): AsyncGenerator<TeamRelayMessage> {
+    const response = await send(`/teams/relay?agents=${agentIds.map(encodeURIComponent).join(",")}`, { headers: { accept: "text/event-stream" }, ...(options?.signal === undefined ? {} : { signal: options.signal }) });
+    if (response.body === null) throw lost("the response has no body");
+    for await (const message of readSse(response.body)) {
+      if (message.event !== "ready" && message.event !== "request" && message.event !== "cancel") continue;
+      let data: object;
+      try { data = JSON.parse(message.data) as object; } catch { continue; }
+      yield { type: message.event, ...data } as TeamRelayMessage;
+    }
+  }
   const teamPath = (id: string): string => `/teams/${encodeURIComponent(id)}`;
   const teamBotPath = (id: string, agent: AgentRef): string => `${teamPath(id)}/bots/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}`;
   /** One A2A 1.0 JSON-RPC request through this API; the answer (JSON or an event stream) is handed over as it is. */
@@ -447,6 +458,13 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     setTeamRole: async (id, accountId, role) => (await json<{ team: TeamView }>(`${teamPath(id)}/members/${encodeURIComponent(accountId)}/role`, { method: "PUT", body: { role } })).team,
     openTeamBot: async (id, agent, input) => (await json<{ team: TeamView }>(teamBotPath(id, agent), { method: "PUT", body: input ?? {} })).team,
     closeTeamBot: async (id, agent) => (await json<{ team: TeamView }>(teamBotPath(id, agent), { method: "DELETE" })).team,
+    teamRelay,
+    answerTeamRelay: async (requestId, answer) => { await json(`/teams/relay/${encodeURIComponent(requestId)}`, { method: "POST", body: answer }); },
+    awayTeamBots: async () => (await json<{ bots: AwayTeamBot[] }>("/teams/away")).bots,
+    openAwayTeamBot: async (ref, input) => await json<{ bot: AwayTeamBot; name: string; description: string }>(awayPath(ref), { method: "PUT", body: input ?? {} }),
+    closeAwayTeamBot: async ref => { await json(awayPath(ref), { method: "DELETE" }); },
+    cancelAwayTeamBot: async (ref, accountId) => { await json(`${awayPath(ref)}/cancel`, { method: "POST", body: { accountId } }); },
+    awayTeamBotRpc: (ref, input, options) => rpc(`${awayPath(ref)}/rpc`, { ...input }, options),
     teamBotRpc: (id, agent, body, options) => rpc(`${teamBotPath(id, agent)}/rpc`, body, options),
     inviteContactToGroup: async (id, input) => (await json<{ invite: ContactGroupInviteView }>(`/contacts/${encodeURIComponent(id)}/group-invites`, { method: "POST", body: input })).invite,
     contactGroupInvites: async () => (await json<{ invites: ContactGroupInviteView[] }>("/contacts/group-invites")).invites,

@@ -4,6 +4,7 @@
  */
 import { CONTACT_CODE_PREFIX, CONTACT_GROUP_INVITE_KINDS, CONTACT_GROUP_INVITE_STATES, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
 import { TEAM_CODE_PREFIX, TEAM_LIMITS, TEAM_REASONS, TEAM_ROLES } from "../../teams/model.ts";
+import { TEAM_RELAY } from "../../teams/relay.ts";
 
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
@@ -83,6 +84,13 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/teams", auth: true },
   { method: "POST", path: "/teams/preview", auth: true },
   { method: "POST", path: "/teams/join", auth: true },
+  { method: "GET", path: "/teams/relay", auth: true },
+  { method: "POST", path: "/teams/relay/:requestId", auth: true },
+  { method: "GET", path: "/teams/away", auth: true },
+  { method: "PUT", path: "/teams/away/:serverId/:teamId/:agentId", auth: true },
+  { method: "DELETE", path: "/teams/away/:serverId/:teamId/:agentId", auth: true },
+  { method: "POST", path: "/teams/away/:serverId/:teamId/:agentId/rpc", auth: true },
+  { method: "POST", path: "/teams/away/:serverId/:teamId/:agentId/cancel", auth: true },
   { method: "GET", path: "/teams/:id", auth: true },
   { method: "PATCH", path: "/teams/:id", auth: true },
   { method: "DELETE", path: "/teams/:id", auth: true },
@@ -713,11 +721,23 @@ export const AGENT_API_TEAMS = {
   resetCodeFields: ["expiresInDays", "maxUses"],
   removeFields: ["codeId"],
   roleFields: ["role"],
-  botFields: ["dailyRuns"],
+  botFields: ["dailyRuns", "remote"],
+  /** Agents on a member's own computer (`capabilities.teamRemoteBots`). */
+  remoteCapability: "teamRemoteBots",
+  remoteFields: ["description", "name"],
+  remoteStates: ["offline", "online"],
+  remoteMethods: [...TEAM_RELAY.methods],
+  relayEvents: ["cancel", "ready", "request"],
+  relayAnswerFields: ["body", "status"],
+  awayFields: ["dailyRuns"],
+  awayRpcFields: ["caller", "request"],
+  awayCancelFields: ["accountId"],
+  awayKeys: ["agentId", "dailyRuns", "openedAt", "serverId", "teamId"],
   teamKeys: ["bots", "createdAt", "description", "members", "name", "role", "teamId"],
   memberKeys: ["accountId", "joinedAt", "name", "role", "you"],
   memberOptionalKeys: ["codeId"],
   botKeys: ["agentId", "dailyRuns", "description", "name", "ownerAccountId", "ownerName", "usedToday", "yours"],
+  botOptionalKeys: ["remote"],
   codeKeys: ["code", "codeId", "createdAt", "expiresAt", "maxUses", "state", "uses"],
   codeStates: ["expired", "full", "open"],
   previewKeys: ["description", "joined", "memberCount", "name", "ownerName", "teamId"],

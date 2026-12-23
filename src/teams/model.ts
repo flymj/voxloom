@@ -24,7 +24,7 @@ export const TEAM_LIMITS = {
 /** The distinct reasons a team call is refused with (`details.toolCode`). */
 export const TEAM_REASONS = [
   "agent_not_found", "agent_not_open", "bots_full", "budget_exceeded", "code_attempts", "code_expired", "code_full", "code_invalid", "invalid_team",
-  "member_not_found", "members_full", "not_team_admin", "not_team_owner", "owner_cannot_leave", "team_bot_unavailable", "team_not_found", "teams_full",
+  "member_not_found", "members_full", "not_team_admin", "not_team_owner", "owner_cannot_leave", "team_bot_offline", "team_bot_unavailable", "team_not_found", "teams_full",
 ] as const;
 export type TeamReason = typeof TEAM_REASONS[number];
 
@@ -61,6 +61,8 @@ export interface TeamBotView {
   usedToday: number;
   /** The caller owns this Agent. */
   yours: boolean;
+  /** Set for an Agent that runs on its owner's own computer; `offline` while that computer is not connected. Send it single requests (`GetTask`), no streams. */
+  remote?: "online" | "offline";
 }
 export interface TeamView {
   teamId: string;

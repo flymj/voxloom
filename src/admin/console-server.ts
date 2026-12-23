@@ -225,7 +225,9 @@ import { createGroupLinkHandler } from "../groups/link-server.ts";
 import { createContactLinkHandler } from "../contacts/link-server.ts";
 import { ContactService } from "../contacts/service.ts";
 import { ContactStore } from "../contacts/store.ts";
-import { TeamService } from "../teams/service.ts";
+import { AWAY_CALLER_PREFIX, AwayTeams } from "../teams/away.ts";
+import { TeamRelay } from "../teams/relay.ts";
+import { type TeamAgentPort, TeamService } from "../teams/service.ts";
 import { TeamStore } from "../teams/store.ts";
 import { P2pTransport, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
@@ -2659,23 +2661,27 @@ export async function startAdminConsole(options: {
         publish: (accountId, contactId) => agentEvents.publish(accountId, { type: "contact.changed", contactId }),
       });
       const teamStore = TeamStore.open(join(options.paths.root, "teams", "teams.db"));
+      const teamAudit = (event: string, accountId: string, detail: Record<string, unknown>): void => { registry.accounts().recordAudit(event, accountId, detail); };
+      const teamAgents: TeamAgentPort | undefined = accountContext.a2a == null ? undefined : {
+        getOwnedLocal: ownedLocalAgent,
+        rpc: async (request, { caller, ...input }) => await accountContext.a2a!.handleContactRpc(request, { ...input, teamCaller: caller }),
+        cancel: async (caller, agent) => { await accountContext.a2a!.cancelCaller(`team:${caller}`, agent); },
+      };
+      const teamRelay = new TeamRelay();
+      const awayTeams = new AwayTeams({ store: teamStore, ...(teamAgents === undefined ? {} : { agents: teamAgents }), audit: teamAudit });
       const teams = teamService = new TeamService({
         store: teamStore,
+        relay: teamRelay,
         directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
         secrets: { get: id => linkCredentials.getTeamCode(id), put: (id, code) => { linkCredentials.putTeamCode(id, code); }, delete: id => { linkCredentials.deleteTeamCode(id); } },
-        ...(accountContext.a2a == null ? {} : {
-          agents: {
-            getOwnedLocal: ownedLocalAgent,
-            rpc: async (request, { caller, ...input }) => await accountContext.a2a!.handleContactRpc(request, { ...input, teamCaller: caller }),
-            cancel: async (caller, agent) => { await accountContext.a2a!.cancelCaller(`team:${caller}`, agent); },
-          },
-        }),
+        ...(teamAgents === undefined ? {} : { agents: teamAgents }),
         publish: (accountId, teamId) => agentEvents.publish(accountId, { type: "team.changed", teamId }),
-        audit: (event, accountId, detail) => { registry.accounts().recordAudit(event, accountId, detail); },
+        audit: teamAudit,
       });
-      stopAgentEvents.push(() => { teamStore.close(); });
+      stopAgentEvents.push(() => { teamRelay.close(); teamStore.close(); });
       // L0 inbox caller labels also resolve C2 contact-link callers (`contact:<contactId>` -> peer display name).
       service.setA2aInviteLabelResolver((userId, tokenId) => {
+        if (tokenId.startsWith(`team:${AWAY_CALLER_PREFIX}`)) return awayTeams.labelForCaller(tokenId.slice("team:".length));
         if (tokenId.startsWith("team:")) return teams.labelForCaller(tokenId.slice("team:".length));
         if (tokenId.startsWith("contact:")) return contacts.labelForContact(userId, tokenId.slice("contact:".length));
         return registry.accounts().getA2aInviteMetadata(userId, tokenId)?.label ?? null;
@@ -2896,6 +2902,7 @@ export async function startAdminConsole(options: {
         groups,
         contacts,
         teams,
+        ...(teamAgents === undefined ? {} : { teamRemote: { relay: teamRelay, away: awayTeams } }),
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),
         ...(watchHost === null ? {} : {
           watches: {
