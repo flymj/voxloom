@@ -22,7 +22,7 @@ Choose the front:
 | A server with a public address and a name | Caddy with [`deploy/account-server/Caddyfile`](../deploy/account-server/Caddyfile) | Ports 443 and 80 of Caddy |
 | No public address | Cloudflare Tunnel to `http://127.0.0.1:47822` | The tunnel's name; Cloudflare sees the traffic |
 
-`voxloom account-server` shows the current state. `close` turns it off. Changes apply when voxloom starts again.
+`voxloom account-server` shows the current state and the username. `close` turns it off. Changes apply when voxloom starts again.
 [`deploy/account-server/voxloom.service`](../deploy/account-server/voxloom.service) keeps voxloom running on Linux.
 
 In Flybots, sign in with the address, username and password. A publisher can build the address into Flybots.

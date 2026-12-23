@@ -171,6 +171,7 @@ test("the command opens, describes and closes the server; its identity stays", a
   const own = accounts.issueAccessToken(user.userId, "http://127.0.0.1:1", Date.now(), { scope: "mcp" }), other = accounts.issueAccessToken(user.userId, "http://127.0.0.1:1", Date.now(), { scope: "mcp" });
   mkdirSync(join(root, "control"), { recursive: true });
   writeFileSync(join(root, "control", "local-key.json"), JSON.stringify({ tokenId: own.tokenId, accountId: user.userId, origin: "http://127.0.0.1:1" }));
+  expect(await run()).toMatchObject({ open: false, username: "owner" });
   expect(await run("password", "--password-stdin")).toEqual({ userId: user.userId, username: "owner" });
   expect((await accounts.login({ username: "owner", password })).user.userId).toBe(user.userId);
   // The running voxloom's own key survives; everything else signed in with the old password does not.

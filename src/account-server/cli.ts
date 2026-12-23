@@ -1,10 +1,11 @@
 // `voxloom account-server`: makes the voxloom of this data directory one that other computers sign in to, and manages who can.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { CliResult } from "../cli-support.ts";
 import { readMaskedSecret } from "../cli/prompt.ts";
 import { readEndpointFile } from "../admin/endpoint-file.ts";
+import type { AccountStore } from "../accounts/store.ts";
 import { Registry } from "../storage/registry.ts";
 import { accountServerOrigin, readAccountServer, writeAccountServer, type AccountServerConfig } from "./config.ts";
 import { createInvite } from "./invites.ts";
@@ -16,6 +17,15 @@ export const ACCOUNT_SERVER_HELP = `account-server [status] [--json]  # whether 
   voxloom [--data-dir PATH] account-server invite [--days N]  # one code for one new account (registration: code), valid for 7 days unless N says otherwise`;
 
 const HOURS = 3_600_000;
+
+const openAccounts = (accounts: AccountStore) => accounts.listUsers().filter((user) => user.enabled && !accounts.isLinkedHistoryAccount(user.userId));
+
+/** Personal mode's only account: the name to sign in with. */
+function onlyUsername(paths: VoxLoomPaths): string | undefined {
+  if (!existsSync(paths.registryDb)) return undefined;
+  const registry = Registry.open(paths.registryDb);
+  try { const users = openAccounts(registry.accounts()); return users.length === 1 ? users[0]!.username : undefined; } finally { registry.close(); }
+}
 
 /** The key of this computer itself, which a new password does not end: the running voxloom and its Flybots use it. */
 function localKeyId(root: string, accountId: string): string | undefined {
@@ -43,10 +53,11 @@ export async function runAccountServer(args: readonly string[], context: { paths
   }
   const answer = (value: Record<string, unknown>, text: string): CliResult => ({ code: 0, stdout: `${context.json ? JSON.stringify(value) : text}\n`, stderr: "" });
   const restart = readEndpointFile(root) === null ? "" : "\nVoxLoom is running; the change applies when it starts again.";
+  const username = verb === "password" || verb === "invite" ? undefined : onlyUsername(context.paths), signInAs = username === undefined ? {} : { username };
   const describe = (config: AccountServerConfig | null, note = ""): CliResult => answer(
-    config === null ? { open: false } : { open: config.publicOrigin !== null, ...config },
+    config === null ? { open: false, ...signInAs } : { open: config.publicOrigin !== null, ...config, ...signInAs },
     config === null || config.publicOrigin === null ? `Other computers cannot sign in to this voxloom.${note}`
-      : `Other computers sign in at ${config.publicOrigin}\n  name:         ${config.name}\n  proxy target: http://127.0.0.1:${config.port}\n  new accounts: ${config.registration === "code" ? "with an invitation code" : "no"}\n  server id:    ${config.serverId}${note}`,
+      : `Other computers sign in at ${config.publicOrigin}${username === undefined ? "" : `\n  username:     ${username}`}\n  name:         ${config.name}\n  proxy target: http://127.0.0.1:${config.port}\n  new accounts: ${config.registration === "code" ? "with an invitation code" : "no"}\n  server id:    ${config.serverId}${note}`,
   );
 
   if (verb === "status") return describe(readAccountServer(root));
@@ -73,7 +84,7 @@ export async function runAccountServer(args: readonly string[], context: { paths
   const registry = Registry.open(context.paths.registryDb);
   try {
     const accounts = registry.accounts();
-    const users = accounts.listUsers().filter((user) => user.enabled && !accounts.isLinkedHistoryAccount(user.userId));
+    const users = openAccounts(accounts);
     const username = values.get("--username")?.toLowerCase();
     const user = username === undefined ? users.length === 1 ? users[0]! : null : users.find((candidate) => candidate.username.toLowerCase() === username) ?? null;
     if (user === null) throw new Error(username === undefined ? users.length === 0 ? "there is no account yet; start voxloom up once" : "there are several accounts; name one with --username" : `there is no enabled account ${username}`);
