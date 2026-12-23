@@ -162,6 +162,8 @@ export const linkSchemas = {
     workspace: executorWorkspaceScopeSchema.optional(),
     /** Parent-gated native CLI guidance; null while the bridge is unavailable so the executor injects nothing. */
     nativeCliGuidance: z.string().max(8192).nullable().optional(),
+    /** The run may only talk: no local workspace, no file or command tool, no local coding CLI. An executor that does not know the key refuses the dispatch. */
+    chatOnly: z.literal(true).optional(),
     /** Presence grants account machine tools; the parent retains the actual account port. */
     machines: z.boolean().optional(),
     /** Presence grants agent_self; the parent retains the actual port. */
@@ -613,6 +615,8 @@ export interface ExecutorLinkServer {
      * The executor retries the same seq when this rejects.
      */
     events?: (batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void;
+    /** Somebody other than the owner can cause this run: the executor gives it no local workspace. */
+    chatOnly?: true;
     /** Host-only port bound to the task caller's account. Never serialized to the executor. */
     machines?: MachineExecutionPort;
     /** Host-only agent_self port bound to the tracked task. Never serialized to the executor. */
@@ -1558,7 +1562,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, selfMemory, selfBackground, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, a2aInbox, imagegen, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
+      const { chatOnly, plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, selfMemory, selfBackground, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, a2aInbox, imagegen, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
       if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined || taskConnector !== undefined || a2aInbox !== undefined || imagegen !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1619,6 +1623,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           runRef: ref, input,
           ...(workspace === undefined ? {} : { workspace: executorWorkspaceScopeSchema.parse(workspace) }),
           ...(nativeCliGuidance === undefined || nativeCliGuidance === null ? {} : { nativeCliGuidance }),
+          ...(chatOnly === true ? { chatOnly: true } : {}),
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),
           ...(self === undefined || selfMemory !== true ? {} : { selfMemory: true }),

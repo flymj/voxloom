@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Security: a run that someone other than the owner can cause (a contact, an A2A key, or a group chat) is now chat-only. It has no workspace,
+  commands, saved machines, MCP servers, web access, plugins, knowledge bases or calls to other Agents. Before, it had the owner's own permissions,
+  so a contact or a group member could make an Agent read files and run commands on the owner's computer. This covers every group chat, also
+  one whose only person is the owner. Small text attachments can still be read. An Agent on a local coding CLI model cannot answer these requests.
 - One voice and one language rule (needs a FlyClaw Runtime release that exports `AGENT_VOICE_INSTRUCTIONS`; move the release pin
   with this change). VoxLoom no longer adds its own narration or cadence rules: Runtime runs get the voice from the Runtime;
   answers VoxLoom assembles itself (answer lane, tool-free chat, ACP and Qoder executors, channel guest, public draft) include it once.
