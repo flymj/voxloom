@@ -1,14 +1,15 @@
 // One Agent, several computers: the hub of the main voxloom, the resident agent of another computer and the tools
 // between them, over a real unix socket and real child processes. ssh is replaced by running `computer-link` directly.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import type { MachineExecutionPort } from "../src/accounts/machine-protocol.ts";
-import { ComputerAgent, commandEnvironment, runCommand, type ComputerAgentStatus } from "../src/personal/computers/agent.ts";
+import { ComputerAgent, commandEnvironment, commandTransport, runCommand, type ComputerAgentStatus } from "../src/personal/computers/agent.ts";
 import { computerId } from "../src/personal/computers/cli.ts";
 import { ComputerHub, hubSocketPath, type ComputerHubOptions } from "../src/personal/computers/hub.ts";
-import { COMPUTER_LINE_MAX_BYTES, computerDownFrameSchema, frameReader, type ComputerDescription } from "../src/personal/computers/protocol.ts";
+import { COMPUTER_FILE_CHUNK_BYTES, COMPUTER_LINE_MAX_BYTES, COMPUTER_PROTOCOL_VERSION, computerDownFrameSchema, frameReader, type ComputerDescription } from "../src/personal/computers/protocol.ts";
 import { makeShortTempDir } from "./support/temp.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -30,8 +31,9 @@ async function hubAt(root: string, options: Partial<ComputerHubOptions> = {}) {
 }
 function attach(root: string, computer: ComputerDescription, extra: { env?: Record<string, string>; transport?: string[] } = {}) {
   const statuses: ComputerAgentStatus[] = [];
-  const agent = new ComputerAgent({ computer, env: { ...commandEnvironment(process.env), SHELL: "/bin/sh", ...extra.env },
-    transport: extra.transport ?? [process.execPath, main, "--data-dir", root, "computer-link"], onStatus: status => statuses.push(status), retryMs: { first: 50, max: 200 } });
+  const env = { ...commandEnvironment(process.env), SHELL: "/bin/sh", ...extra.env };
+  const agent = new ComputerAgent({ computer, env,
+    transport: commandTransport(extra.transport ?? [process.execPath, main, "--data-dir", root, "computer-link"], env), onStatus: status => statuses.push(status), retryMs: { first: 50, max: 200 } });
   agent.start();
   cleanup.push(() => agent.stop());
   return { agent, statuses };
@@ -98,11 +100,11 @@ test("only a computer that is not connected can be forgotten; conversations that
   const { agent } = attach(root, laptop);
   await until(() => connected(hub, laptop.id));
   hub.select("c1", laptop.id);
-  expect(hub.forget(laptop.id)).toBe("connected");
+  expect(hub.forget(laptop.id).outcome).toBe("connected");
   agent.stop();
   await until(() => !connected(hub, laptop.id));
-  expect(hub.forget(laptop.id)).toBe("forgotten");
-  expect(hub.forget(laptop.id)).toBe("unknown");
+  expect(hub.forget(laptop.id).outcome).toBe("forgotten");
+  expect(hub.forget(laptop.id).outcome).toBe("unknown");
   expect(hub.view().computers).toEqual([]);
   expect(hub.instruction("c1")).toContain("no longer known");
   expect(new ComputerHub({ root }).view().computers).toEqual([]);
@@ -132,6 +134,60 @@ test("time limits, cancellation and a lost connection end the command on the com
   expect([existsSync(mark("a-late")), existsSync(mark("b-late"))]).toEqual([false, false]);
 }, 30_000);
 
+test("a file goes straight from one computer to another, whole or not at all", async () => {
+  const root = makeShortTempDir("vxpc-"), hub = await hubAt(root);
+  const home = (name: string) => { const path = join(root, name); mkdirSync(path); return path; };
+  const a = home("a"), b = home("b");
+  attach(root, { ...laptop, home: a });
+  const other = attach(root, { ...studio, home: b });
+  await until(() => connected(hub, laptop.id) && connected(hub, studio.id));
+  hub.select("c1", laptop.id);
+  const port = hub.port("c1", noSaved);
+  const copy = (fromPath: string, toPath: string, extra: Record<string, unknown> = {}, ctx = context()) => port.invoke("copy", { fromTargetId: laptop.id, fromPath, toTargetId: studio.id, toPath, ...extra }, ctx);
+  const leftovers = () => readdirSync(b).filter(name => name.endsWith(".part"));
+
+  // More than a window of pieces, not a multiple of one, with every byte value.
+  const content = randomBytes(COMPUTER_FILE_CHUNK_BYTES * 11 + 7);
+  writeFileSync(join(a, "照片 1.bin"), content);
+  chmodSync(join(a, "照片 1.bin"), 0o750);
+  expect(await copy("~/照片 1.bin", "~/")).toEqual({ path: join(b, "照片 1.bin"), bytes: content.length, sha256: new Bun.CryptoHasher("sha256").update(content).digest("hex") });
+  expect(readFileSync(join(b, "照片 1.bin")).equals(content)).toBe(true);
+  expect(statSync(join(b, "照片 1.bin")).mode & 0o777).toBe(0o750);
+  writeFileSync(join(a, "empty"), "");
+  expect(await copy(join(a, "empty"), "copy-of-empty")).toMatchObject({ path: join(b, "copy-of-empty"), bytes: 0 });
+  // To and from the computer the main voxloom runs on.
+  expect(await port.invoke("copy", { fromTargetId: studio.id, fromPath: "~/照片 1.bin", toTargetId: "main", toPath: join(root, "back") }, context())).toMatchObject({ bytes: content.length });
+  expect(readFileSync(join(root, "back")).equals(content)).toBe(true);
+
+  writeFileSync(join(a, "note"), "new"); writeFileSync(join(b, "note"), "old"); chmodSync(join(b, "note"), 0o600);
+  await expect(copy("~/note", "~/note")).rejects.toMatchObject({ code: "machine_file_exists" });
+  expect(readFileSync(join(b, "note"), "utf8")).toBe("old");
+  symlinkSync(join(b, "note"), join(b, "link"));
+  expect(await copy("~/note", "~/link", { overwrite: true })).toMatchObject({ path: join(b, "note") });
+  expect([readFileSync(join(b, "link"), "utf8"), statSync(join(b, "note")).mode & 0o777]).toEqual(["new", 0o600]);
+
+  await expect(copy("~/missing", "~/x")).rejects.toMatchObject({ code: "machine_file_not_found" });
+  await expect(copy("~/note", "~/no/such/folder/x")).rejects.toMatchObject({ code: "machine_file_not_found" });
+  await expect(copy("~/", "~/x")).rejects.toMatchObject({ code: "machine_file_unusable" });
+  await expect(port.invoke("copy", { fromTargetId: "gpu", fromPath: "x", toTargetId: "main", toPath: "x" }, context())).rejects.toMatchObject({ code: "machine_target_unknown" });
+
+  // Cancelled half way, and a computer that goes away half way: nothing at the destination, nothing left beside it.
+  writeFileSync(join(a, "big"), Buffer.alloc(200 * 1024 * 1024));
+  const control = new AbortController();
+  const cancelled = copy("~/big", "~/big", {}, context(null, control.signal));
+  await until(() => leftovers().length === 1);
+  control.abort();
+  await expect(cancelled).rejects.toMatchObject({ code: "machine_cancelled" });
+  await until(() => leftovers().length === 0);
+  const lost = copy("~/big", "~/big");
+  await until(() => leftovers().length === 1);
+  other.agent.stop();
+  await expect(lost).rejects.toMatchObject({ code: "machine_offline" });
+  await until(() => leftovers().length === 0);
+  expect(existsSync(join(b, "big"))).toBe(false);
+  await expect(copy("~/note", "~/y")).rejects.toMatchObject({ code: "machine_offline" });
+}, 60_000);
+
 test("the same computer attaching again replaces its old connection", async () => {
   const root = makeShortTempDir("vxpc-"), hub = await hubAt(root);
   const old = attach(root, laptop, { env: { WHO: "old" } });
@@ -149,14 +205,14 @@ test("a silent computer is dropped, and a stream that is not the protocol is ref
   const path = hubSocketPath(root)!;
   expect(statSync(path).mode & 0o777).toBe(0o600);
   const talk = (text: string) => { let said = "", closed = false; const socket = connect(path); socket.on("data", chunk => { said += chunk; }); socket.on("error", () => {}); socket.on("close", () => { closed = true; }); socket.write(text); cleanup.push(() => { socket.destroy(); }); return { said: () => said, closed: () => closed }; };
-  const mute = talk(`${JSON.stringify({ type: "hello", v: 1, computer: laptop })}\n`);
+  const mute = talk(`${JSON.stringify({ type: "hello", v: COMPUTER_PROTOCOL_VERSION, computer: laptop })}\n`);
   await until(() => mute.said().includes("ready"));
   await until(() => mute.closed());
   expect(connected(hub, laptop.id)).toBe(false);
-  const newer = talk(`${JSON.stringify({ type: "hello", v: 2, computer: laptop })}\n`);
+  const newer = talk(`${JSON.stringify({ type: "hello", v: COMPUTER_PROTOCOL_VERSION + 1, computer: laptop })}\n`);
   await until(() => newer.closed());
   expect(newer.said()).toContain('"reason":"version"');
-  for (const bad of ["GET / HTTP/1.1\n", `${JSON.stringify({ type: "hello", v: 1, computer: { ...laptop, id: "../x" } })}\n`, `${JSON.stringify({ type: "pong" })}\n`]) {
+  for (const bad of ["GET / HTTP/1.1\n", `${JSON.stringify({ type: "hello", v: COMPUTER_PROTOCOL_VERSION, computer: { ...laptop, id: "../x" } })}\n`, `${JSON.stringify({ type: "pong" })}\n`]) {
     const peer = talk(bad);
     await until(() => peer.closed());
     expect(peer.said()).toContain('"reason":"invalid"');

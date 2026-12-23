@@ -1,12 +1,13 @@
 // The resident agent of one computer (`voxloom computer-agent`): keeps one connection to the main voxloom's computer hub
-// open through a command the caller supplies (the person's ssh running `voxloom computer-link` there), and runs the
-// commands the hub asks for as this user. It holds no account, model, memory or history.
-import { spawn, type ChildProcess } from "node:child_process";
+// open, through a command the caller supplies (the person's ssh running `voxloom computer-link` there) or a WebSocket to an
+// account server this computer is signed in to, and runs the commands and copies the files the hub asks for as this user. It holds no account, model, memory or history.
+import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { boundMachineResult } from "../../accounts/machine-execution.ts";
+import { ComputerFileFailure, LocalFiles } from "./files.ts";
 import {
   COMPUTER_MAX_CONCURRENT, COMPUTER_OUTPUT_MAX_BYTES, COMPUTER_PROTOCOL_VERSION, COMPUTER_SILENCE_MS, computerDescriptionSchema,
-  computerDownFrameSchema, encodeFrame, frameReader, type ComputerDescription, type ComputerUpFrame,
+  computerDownFrameSchema, encodeFrame, frameReader, type ComputerDescription, type ComputerFileError, type ComputerUpFrame,
 } from "./protocol.ts";
 import type { MachineExecResult } from "../../accounts/machine-protocol.ts";
 
@@ -60,14 +61,52 @@ export function runCommand(command: string, options: { timeoutMs: number; signal
 
 export type ComputerAgentStatus =
   | { event: "connected" }
-  | { event: "disconnected"; reason: "unreachable" | "version" | "invalid" | "limit" | "replaced"; detail?: string };
+  | { event: "disconnected"; reason: LinkEnd; detail?: string };
+export type LinkEnd = "unreachable" | "version" | "invalid" | "limit" | "replaced" | "signed_out";
+
+/** One connection to the hub: what carries the lines. `end` is called once, with why it could not be opened when that is known. */
+export interface AgentLink { send(text: string): void; close(): void }
+export type AgentTransport = (events: { data(chunk: Uint8Array): void; end(detail: string): void }) => AgentLink;
+
+/** The command whose stdin/stdout is the hub's line stream. */
+export function commandTransport([file, ...args]: readonly string[], env: Record<string, string>): AgentTransport {
+  if (file === undefined) throw new Error("computer-agent needs the command that reaches the main computer");
+  return (events) => {
+    const child = spawn(file, args, { stdio: ["pipe", "pipe", "pipe"], env });
+    let detail = "";
+    child.stdin.on("error", () => { /* the exit follows */ });
+    child.stdout.on("data", (chunk: Buffer) => events.data(chunk));
+    child.stderr.on("data", (chunk: Buffer) => { detail = (detail + chunk.toString("utf8")).slice(-500); });
+    child.once("error", () => events.end(detail));
+    child.once("close", () => events.end(detail));
+    return {
+      send: (text) => { if (child.stdin.writable) child.stdin.write(text); },
+      close: () => { child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 2_000).unref(); },
+    };
+  };
+}
+
+/** The account server's link. The sign-in is read at every connection, because it is renewed while the agent runs. */
+export function serverTransport(origin: string, token: () => string): AgentTransport {
+  const url = `${origin.replace(/^http/u, "ws")}/api/agent/v1/computers/link`;
+  return (events) => {
+    // Bun's WebSocket sends headers; the DOM type does not know them.
+    const socket = new WebSocket(url, { headers: { authorization: `Bearer ${token()}` } } as unknown as string[]);
+    socket.binaryType = "arraybuffer";
+    let opened = false;
+    const early: string[] = [];
+    socket.onopen = () => { opened = true; for (const text of early.splice(0)) socket.send(text); };
+    socket.onmessage = ({ data }) => events.data(typeof data === "string" ? Buffer.from(data, "utf8") : new Uint8Array(data as ArrayBuffer));
+    socket.onclose = () => events.end(opened ? "" : "the account server did not accept the connection");
+    socket.onerror = () => { /* close follows */ };
+    return { send: (text) => { if (opened) { if (socket.readyState === WebSocket.OPEN) socket.send(text); } else early.push(text); }, close: () => socket.close() };
+  };
+}
 
 export interface ComputerAgentOptions {
   computer: ComputerDescription;
-  /** The command whose stdin/stdout is the hub's line stream. */
-  transport: readonly string[];
+  transport: AgentTransport;
   env: Record<string, string>;
-  transportEnv?: Record<string, string>;
   onStatus?: (status: ComputerAgentStatus) => void;
   silenceMs?: number;
   retryMs?: { first: number; max: number };
@@ -75,14 +114,14 @@ export interface ComputerAgentOptions {
 
 export class ComputerAgent {
   readonly #options: ComputerAgentOptions;
-  #child: ChildProcess | null = null;
+  #link: AgentLink | null = null;
+  #files: LocalFiles | null = null;
   #stopped = false;
   #retry: ReturnType<typeof setTimeout> | null = null;
   #delay: number;
   #running = new Map<number, AbortController>();
 
   constructor(options: ComputerAgentOptions) {
-    if (options.transport.length === 0) throw new Error("computer-agent needs the command that reaches the main computer");
     this.#options = { ...options, computer: computerDescriptionSchema.parse(options.computer) };
     this.#delay = options.retryMs?.first ?? 1_000;
   }
@@ -93,28 +132,46 @@ export class ComputerAgent {
     this.#stopped = true;
     if (this.#retry !== null) clearTimeout(this.#retry);
     this.#abandon();
-    this.#child?.kill("SIGTERM");
+    this.#link?.close();
   }
 
-  /** Nobody can read the results any more, so the commands end too. */
-  #abandon(): void { for (const running of this.#running.values()) running.abort(); this.#running.clear(); }
+  /** Nobody can read the results any more, so the commands end too, and half-written files go. */
+  #abandon(): void {
+    for (const running of this.#running.values()) running.abort();
+    this.#running.clear();
+    void this.#files?.dropAll();
+    this.#files = null;
+  }
 
   #connect(): void {
-    const [file, ...args] = this.#options.transport;
-    const child = this.#child = spawn(file!, args, { stdio: ["pipe", "pipe", "pipe"], env: this.#options.transportEnv ?? this.#options.env });
     const running = this.#running = new Map<number, AbortController>();
-    let connected = false, ended = false, detail = "";
-    let reason: "unreachable" | "version" | "invalid" | "limit" | "replaced" = "unreachable";
+    const files = this.#files = new LocalFiles(this.#options.computer.home);
+    let connected = false, ended = false;
+    let reason: LinkEnd = "unreachable";
     let heardAt = Date.now();
-    const send = (frame: ComputerUpFrame) => { if (!ended && child.stdin.writable) child.stdin.write(encodeFrame(frame)); };
     const silence = this.#options.silenceMs ?? COMPUTER_SILENCE_MS;
-    const watchdog = setInterval(() => { if (Date.now() - heardAt > silence) child.kill("SIGKILL"); }, Math.max(50, silence / 3));
+    const watchdog = setInterval(() => { if (Date.now() - heardAt > silence) link.close(); }, Math.max(50, silence / 3));
+    const refused = (error: unknown): { code?: ComputerFileError } => error instanceof ComputerFileFailure ? { code: error.code } : {};
     const read = frameReader(computerDownFrameSchema, (frame) => {
       heardAt = Date.now();
-      if (frame.type === "refused") { reason = frame.reason; child.kill("SIGTERM"); return; }
-      if (frame.type === "ready") { connected = true; this.#delay = this.#options.retryMs?.first ?? 1_000; this.#options.onStatus?.({ event: "connected" }); return; }
-      if (frame.type === "ping") { send({ type: "pong" }); return; }
-      if (frame.type === "cancel") { running.get(frame.id)?.abort(); return; }
+      switch (frame.type) {
+        case "refused": reason = frame.reason; link.close(); return;
+        case "ready": connected = true; this.#delay = this.#options.retryMs?.first ?? 1_000; this.#options.onStatus?.({ event: "connected" }); return;
+        case "ping": send({ type: "pong" }); return;
+        case "cancel": running.get(frame.id)?.abort(); return;
+        case "drop": files.drop(frame.transfer); return;
+        case "read": {
+          const { id } = frame;
+          files.read(frame.path, frame.offset).then(({ data, ...piece }) => send({ type: "piece", id, ...piece, data: data.toString("base64") }), (error: unknown) => send({ type: "failed", id, ...refused(error) }));
+          return;
+        }
+        case "write": {
+          const { id, type: _type, data, end: last, ...piece } = frame;
+          files.write({ ...piece, data: Buffer.from(data, "base64"), ...(last === undefined ? {} : { end: last }) }).then((path) => send({ type: "wrote", id, path }), (error: unknown) => send({ type: "failed", id, ...refused(error) }));
+          return;
+        }
+        case "exec": break;
+      }
       if (running.has(frame.id) || running.size >= COMPUTER_MAX_CONCURRENT) { send({ type: "failed", id: frame.id }); return; }
       const control = new AbortController();
       running.set(frame.id, control);
@@ -122,10 +179,7 @@ export class ComputerAgent {
         .then((result) => send({ type: "result", id: frame.id, result }), () => send({ type: "failed", id: frame.id }))
         .finally(() => running.delete(frame.id));
     });
-    child.stdin.on("error", () => { /* the exit follows */ });
-    child.stdout.on("data", (chunk: Buffer) => { if (!read(chunk)) { reason = "invalid"; child.kill("SIGTERM"); } });
-    child.stderr.on("data", (chunk: Buffer) => { detail = (detail + chunk.toString("utf8")).slice(-500); });
-    const end = () => {
+    const end = (detail: string) => {
       if (ended) return;
       ended = true;
       clearInterval(watchdog);
@@ -133,13 +187,16 @@ export class ComputerAgent {
       if (this.#stopped) return;
       const said = detail.replace(/[\u0000-\u001f\u007f]+/gu, " ").trim();
       this.#options.onStatus?.({ event: "disconnected", reason, ...(said === "" || connected ? {} : { detail: said }) });
-      // Another process of this computer took over: two of them must not keep replacing each other.
-      const wait = reason === "replaced" ? this.#options.retryMs?.max ?? 30_000 : this.#delay;
+      // Another process of this computer took over, or its sign-in ended: trying often changes neither.
+      const wait = reason === "replaced" || reason === "signed_out" ? this.#options.retryMs?.max ?? 30_000 : this.#delay;
       this.#delay = Math.min(this.#delay * 2, this.#options.retryMs?.max ?? 30_000);
       this.#retry = setTimeout(() => { this.#retry = null; if (!this.#stopped) this.#connect(); }, wait);
     };
-    child.once("error", end);
-    child.once("close", end);
+    const link: AgentLink = this.#link = this.#options.transport({
+      data: (chunk) => { if (!ended && !read(chunk)) { if (reason === "unreachable") reason = "invalid"; link.close(); } },
+      end,
+    });
+    const send = (frame: ComputerUpFrame) => { if (!ended) link.send(encodeFrame(frame)); };
     send({ type: "hello", v: COMPUTER_PROTOCOL_VERSION, computer: this.#options.computer });
   }
 }

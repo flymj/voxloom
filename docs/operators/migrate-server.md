@@ -24,7 +24,8 @@ or, on the new one, `voxloom migrate copy --from "ssh old-host voxloom" --stop-s
 `--data-dir PATH` before `migrate`, and inside the quotes for the other server.
 
 1. The old server stops. Runs that are in progress end. Without `--stop-server`, a running server is refused. If something
-   restarts voxloom by itself (Flybots, launchd, systemd), quit that first.
+   restarts voxloom by itself (Flybots, launchd, systemd), quit that first. `--stop-server` stops `voxloom up`; stop
+   `voxloom console` or `serve` yourself.
 2. Its databases are checked, and every file gets a checksum.
 3. The files go to `<data directory>.incoming` on the new computer. Every file is compared with its checksum; a damaged one
    is sent again.
@@ -62,8 +63,9 @@ Delete the old copy only when you no longer want a way back. It still holds keys
 
 - Folders outside the data directory that an Agent was allowed to work in. The command lists those that the new computer lacks.
 - Sign-ins of command line tools on the old computer (`gh`, `dws`, ssh keys) and `~/.flyclaw`.
-- Links to the server's address. If the address changes, each attached computer has to connect, or log in, again once. Running
-  the new server under the old host name avoids that.
+- The server's address. An account server keeps its id and name, so people's computers recognise it, but its public address
+  (`voxloom account-server`) and the proxy or tunnel in front of it have to be set up for the new computer.
+  If the address changes, each computer has to sign in, or connect, again once. Keeping the old host name avoids that.
 - Tasks in Git worktrees that were still open: they are tied to the disk they were made on. The files arrive, but such a task
   has to be started anew. Commit before moving.
 - A separately run executor (`serve` with an external executor) and its own state directory.

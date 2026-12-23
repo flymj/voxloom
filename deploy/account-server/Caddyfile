@@ -1,0 +1,10 @@
+# The HTTPS front of a voxloom account server (docs/account-server.md). Put the real name in place of bots.example.com,
+# the same one as in `voxloom account-server open --origin https://bots.example.com`. Caddy gets and renews the certificate.
+bots.example.com {
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy 127.0.0.1:47822 {
+		# Answers of Agents arrive piece by piece.
+		flush_interval -1
+	}
+}

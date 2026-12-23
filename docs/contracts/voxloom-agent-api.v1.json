@@ -499,6 +499,7 @@
       "main"
     ],
     "rowKeys": [
+      "access",
       "arch",
       "connected",
       "home",
@@ -507,6 +508,7 @@
       "lastSeenAt",
       "name",
       "platform",
+      "signedIn",
       "user"
     ],
     "scope": "management",

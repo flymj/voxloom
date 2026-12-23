@@ -70,7 +70,7 @@ import { twinContextArgsSchema, memorySearchArgsSchema, memoryGetArgsSchema, mem
 import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
-import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
+import { MACHINE_ERROR_CODES, MachineExecutionError, machineCopyArgsSchema, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
 import { readSkillPackagePage, skillFetchParamsSchema, skillFetchResultSchema, skillScopeWireSchema, skillSourceKey, SkillFetchError } from "./skill-fetch.ts";
 import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
@@ -240,6 +240,7 @@ export const linkSchemas = {
   machineParams: z.discriminatedUnion("operation", [
     z.object({ runRef, operation: z.literal("list"), args: machineListArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("exec"), args: machineExecArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("copy"), args: machineCopyArgsSchema }).strict(),
   ]),
   machineResult: machineResultSchema,
   selfParams: z.discriminatedUnion("operation", [

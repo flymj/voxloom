@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { readAccountServer, writeAccountServer } from "../src/account-server/config.ts";
 import { checkManifest, describeTree, type Manifest } from "../src/migrate/snapshot.ts";
 import { readDataOrigin, readIncoming, readOutgoing } from "../src/migrate/state.ts";
 import { acquireInstanceLock } from "../src/personal/instance-lock.ts";
@@ -34,6 +35,8 @@ function server(root: string): string {
   writeFileSync(join(root, "artifacts/u1/r1/big.bin"), BIG);
   writeFileSync(join(root, "artifacts/u1/r1/报告 1.md"), "report\n");
   writeFileSync(join(root, "control/instance-key"), "test-key", { mode: 0o600 });
+  writeAccountServer(root, { name: "Test" });
+  mkdirSync(join(root, "control/computers")); writeFileSync(join(root, "control/computers/u1.json"), '{"computers":["c1"]}');
   writeFileSync(join(root, "workspaces/w1/run.sh"), "#!/bin/sh\n"); chmodSync(join(root, "workspaces/w1/run.sh"), 0o755);
   writeFileSync(join(root, "workspaces/w1/own.sqlite"), "the Agent's own file, not a database");
   symlinkSync(join(root, "artifacts"), join(root, "workspaces/w1/results"));
@@ -78,6 +81,8 @@ test("everything arrives, paths into the data directory follow it, and the old s
   expect(readlinkSync(join(b, "workspaces/w1/results"))).toBe(join(b, "artifacts"));
   expect(readlinkSync(join(b, "workspaces/w1/relative"))).toBe("run.sh");
   expect(statSync(join(b, "control/instance-key")).mode & 0o777).toBe(0o600);
+  expect(readAccountServer(b)).toEqual(readAccountServer(a)); // the same serverId
+  expect(readFileSync(join(b, "control/computers/u1.json"), "utf8")).toBe('{"computers":["c1"]}');
   expect(readDataOrigin(b)).toBe(a);
   expect(existsSync(`${b}.incoming`)).toBe(false);
   expect(readOutgoing(a)?.state).toBe("moved");

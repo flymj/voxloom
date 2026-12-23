@@ -1,0 +1,197 @@
+// Signing computers in to an account server: the real console with its second listener, and real resident agents over it.
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { join, resolve } from "node:path";
+import { createAgentClient } from "../sdk/agent-client/src/index.ts";
+import { runAccountServer } from "../src/account-server/cli.ts";
+import { accountServerOrigin, readAccountServer, writeAccountServer } from "../src/account-server/config.ts";
+import { Attempts } from "../src/account-server/devices.ts";
+import { claimInvite, createInvite } from "../src/account-server/invites.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { ComputerAgent, serverTransport, type ComputerAgentStatus } from "../src/personal/computers/agent.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
+import { makeShortTempDir } from "./support/temp.ts";
+
+const stops: Array<() => void> = [];
+afterEach(async () => { for (const stop of stops.splice(0)) stop(); await runFixtureCleanups(); });
+const main = resolve(import.meta.dir, "../src/main.ts");
+const password = "Account-password-123";
+const laptop = { id: "pc-aaaaaaaaaaaaaaaa", name: "Laptop", platform: "darwin" as const, arch: "arm64", hostname: "laptop.local", user: "ann", home: "/Users/ann" };
+const studio = { ...laptop, id: "pc-bbbbbbbbbbbbbbbb", name: "Studio", hostname: "studio.local" };
+
+async function until(done: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await done())) { if (Date.now() > end) throw new Error("timed out waiting"); await Bun.sleep(20); }
+}
+const freePort = () => new Promise<number>((done) => { const server = createServer(); server.listen(0, "127.0.0.1", () => { const { port } = server.address() as { port: number }; server.close(() => done(port)); }); });
+
+async function accountServer(registration: "closed" | "code" = "closed") {
+  const port = await freePort(), origin = `http://127.0.0.1:${port}`;
+  const f = await setup({ prepare: (root) => { writeAccountServer(root, { publicOrigin: origin, port, name: "Home", registration }); } });
+  const call = async (method: string, path: string, body?: unknown, token?: string, headers: Record<string, string> = {}) => {
+    const response = await fetch(origin + path, { method, headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const text = await response.text();
+    return { status: response.status, body: text.startsWith("{") ? JSON.parse(text) : null };
+  };
+  const signIn = async (username: string, computer: object, more: object = {}, headers?: Record<string, string>) => await call("POST", "/api/auth/v1/devices", { username, password, computer, ...more }, undefined, headers);
+  const attach = (computer: typeof laptop, token: () => string) => {
+    const statuses: ComputerAgentStatus[] = [];
+    const agent = new ComputerAgent({ computer, env: { PATH: process.env.PATH!, SHELL: "/bin/sh" }, transport: serverTransport(origin, token), onStatus: status => statuses.push(status), retryMs: { first: 50, max: 200 } });
+    agent.start();
+    stops.push(() => agent.stop());
+    return { agent, statuses };
+  };
+  return { ...f, port, origin, publicCall: call, signIn, attach, root: f.paths.root };
+}
+
+test("two computers signed in to one account see the same Agents, and each other", async () => {
+  const s = await accountServer();
+  expect((await s.publicCall("GET", "/api/auth/v1/server")).body).toEqual({ serverId: readAccountServer(s.root)!.serverId, name: "Home", registration: "closed" });
+  const [a, b] = [await s.signIn("alice", laptop), await s.signIn("alice", studio)];
+  expect(a).toMatchObject({ status: 200, body: { user: { username: "alice" }, computerId: laptop.id } });
+  const [onA, onB] = [a, b].map(({ body }) => createAgentClient({ origin: s.origin, token: body.token }));
+  const names = async (client: typeof onA) => (await client!.agents()).map((agent) => agent.name);
+  expect(await names(onA)).toContain("接口助手");
+  expect(await names(onB)).toEqual(await names(onA));
+  // Signed in is not the same as letting the Agent in.
+  const row = async (id: string) => (await onB!.computers!()).computers.find((computer) => computer.id === id);
+  expect(await row(laptop.id)).toMatchObject({ connected: false, access: false, signedIn: true });
+  let tokenA: string = a.body.token;
+  const { agent, statuses } = s.attach(laptop, () => tokenA);
+  await until(async () => (await row(laptop.id))?.connected === true);
+  expect(await row(laptop.id)).toMatchObject({ access: true });
+  expect((await onB!.setConversationComputer!("c1", laptop.id))).toEqual({ computer: laptop.id, chosen: true });
+  agent.stop();
+  await until(async () => (await row(laptop.id))?.connected === false);
+  // Off the list and signed out, also while connected.
+  s.attach(laptop, () => tokenA);
+  await until(async () => (await row(laptop.id))?.connected === true);
+  expect((await onB!.forgetComputer!(laptop.id)).computers.map(({ id }) => id)).toEqual([studio.id]);
+  await expect(onA!.agents()).rejects.toMatchObject({ code: "unauthorized" });
+  expect(statuses.length).toBeGreaterThan(0);
+  // The other account has its own list.
+  const bob = await s.signIn("bobby", { ...laptop, name: "Bob's" });
+  expect((await createAgentClient({ origin: s.origin, token: bob.body.token }).computers!()).computers.map(({ name }) => name)).toEqual(["Bob's"]);
+  expect((await onB!.computers!()).computers.map(({ name }) => name)).toEqual(["Studio"]);
+  expect(statSync(join(s.root, "control", "computers", `${s.alice.user.userId}.json`)).mode & 0o777).toBe(0o600);
+}, 60_000);
+
+test("a sign-in opens the link of its own computer only, renews without a gap, and ends", async () => {
+  const s = await accountServer();
+  const first = (await s.signIn("alice", laptop)).body.token as string;
+  const impostor = s.attach(studio, () => first);
+  await until(() => impostor.statuses.some((status) => status.event === "disconnected" && status.reason === "invalid"));
+  impostor.agent.stop();
+  const works = async (token: string) => (await s.publicCall("GET", "/api/agent/v1/agents", undefined, token)).status === 200;
+  const second = (await s.publicCall("POST", "/api/auth/v1/devices/renew", undefined, first)).body.token as string;
+  expect([await works(first), await works(second)]).toEqual([true, true]);
+  const third = (await s.publicCall("POST", "/api/auth/v1/devices/renew", undefined, second)).body.token as string;
+  expect([await works(first), await works(second), await works(third)]).toEqual([false, true, true]);
+  // Taking the Agent's access back ends the connection; the sign-in stays.
+  const link = s.attach(laptop, () => third);
+  await until(() => link.statuses.some((status) => status.event === "connected"));
+  expect((await s.publicCall("PATCH", "/api/auth/v1/devices/current", { access: false }, third)).body).toEqual({ computerId: laptop.id, access: false });
+  await until(() => link.statuses.some((status) => status.event === "disconnected" && status.reason === "signed_out"));
+  link.agent.stop();
+  expect(await works(third)).toBe(true);
+  // Signing in again on the same computer ends its old sign-ins and keeps its one row.
+  const again = (await s.signIn("alice", laptop)).body.token as string;
+  expect([await works(second), await works(third), await works(again)]).toEqual([false, false, true]);
+  expect((await s.publicCall("DELETE", "/api/auth/v1/devices/current", undefined, again)).status).toBe(204);
+  expect(await works(again)).toBe(false);
+  const other = (await s.signIn("alice", studio)).body.token as string;
+  expect((await s.publicCall("GET", "/api/agent/v1/computers", undefined, other)).body.computers).toMatchObject([{ id: laptop.id, connected: false, signedIn: false }, { id: studio.id, signedIn: true }]);
+}, 60_000);
+
+test("the public door has sign-in and the Agent API, and nothing else", async () => {
+  const s = await accountServer();
+  const token = (await s.signIn("alice", laptop)).body.token as string;
+  for (const path of ["/", "/workbench", "/assets/console.js", "/api/admin/v1/users", "/api/auth/v1/me", "/api/auth/v1/tokens", "/api/auth/v1/login", "/api/mcp/v1", "/api/personal/v1/tasks", "/login/link/x", "/.well-known/agent-card.json"]) {
+    expect([path, (await s.publicCall("GET", path, undefined, token)).status]).toEqual([path, 404]);
+  }
+  for (const bearer of [undefined, "platform-console-token", s.token]) expect((await s.publicCall("GET", "/api/agent/v1/meta", undefined, bearer)).status).toBe(401);
+  expect((await s.publicCall("GET", "/api/agent/v1/meta", undefined, token)).status).toBe(200);
+  expect((await s.publicCall("GET", "/api/agent/v1/computers/link", undefined, token)).status).toBe(426);
+  expect((await s.publicCall("GET", "/api/agent/v1/computers/link", undefined, s.token)).status).toBe(401);
+  expect((await s.publicCall("GET", "/api/auth/v1/server", undefined, undefined, { origin: "https://evil.example" })).status).toBe(403);
+  // A computer's sign-in is no key to the console, and the console has no sign-in route.
+  expect((await fetch(`${s.parent.origin}/api/admin/v1/users`, { headers: { authorization: `Bearer ${token}` } })).status).not.toBe(200);
+  expect((await fetch(`${s.parent.origin}/api/auth/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status).toBe(404);
+}, 60_000);
+
+test("wrong passwords are limited per name and address, and say nothing about which part was wrong", async () => {
+  const s = await accountServer();
+  const attempt = async (username: string, address: string) => await s.signIn(username, laptop, { password: "Wrong-password-1" }, { "x-forwarded-for": `9.9.9.9, ${address}` });
+  const wrong = await attempt("alice", "1.1.1.1");
+  expect(wrong.status).toBe(401);
+  expect((await attempt("nobody-here", "1.1.1.1")).body).toEqual(wrong.body);
+  for (let index = 0; index < 9; index += 1) expect((await attempt("alice", "1.1.1.1")).status).toBe(401);
+  expect((await attempt("alice", "1.1.1.1")).status).toBe(429);
+  // Somebody else's guessing does not lock the person out.
+  expect((await s.signIn("alice", laptop, {}, { "x-forwarded-for": "2.2.2.2" })).status).toBe(200);
+  expect((await s.signIn("alice", { ...laptop, id: "../../x" })).status).toBe(400);
+  expect((await s.signIn("alice", laptop, { register: {} })).body.code).toBe("registration_closed");
+  const attempts = new Attempts();
+  for (let index = 0; index < 60; index += 1) expect(attempts.take([["name:a", 60]], 1)).toBe(true);
+  expect([attempts.take([["name:a", 60]], 2), attempts.take([["name:a", 60]], 16 * 60_000)]).toEqual([false, true]);
+}, 60_000);
+
+test("an invitation makes one account", async () => {
+  const s = await accountServer("code");
+  const { code } = createInvite(s.root, 60_000);
+  expect((await s.signIn("carol", laptop, { register: { code: "vli_000000000000000000000000" } })).body.code).toBe("invite_invalid");
+  // A name that is taken does not cost the code.
+  expect((await s.signIn("alice", laptop, { register: { code } })).status).toBe(409);
+  const made = await s.signIn("carol", laptop, { register: { code, displayName: "Carol" } });
+  expect(made).toMatchObject({ status: 201, body: { user: { username: "carol", displayName: "Carol" } } });
+  expect((await s.publicCall("GET", "/api/agent/v1/agents", undefined, made.body.token)).status).toBe(200);
+  expect((await s.signIn("dave", studio, { register: { code } })).body.code).toBe("invite_invalid");
+  const old = createInvite(s.root, 1_000, 1);
+  expect(claimInvite(s.root, old.code)).toBeNull();
+}, 60_000);
+
+test("the command opens, describes and closes the server; its identity stays", async () => {
+  const root = makeShortTempDir("vxas-"), paths = resolvePaths(root);
+  const run = async (...args: string[]) => JSON.parse((await runAccountServer(args, { paths, json: true, stdin: async () => `${password}\n` })).stdout);
+  expect(await run()).toEqual({ open: false });
+  const opened = await run("open", "--origin", "https://bots.example.com", "--registration", "code", "--name", "办公室");
+  expect(opened).toMatchObject({ open: true, publicOrigin: "https://bots.example.com", port: 47_822, registration: "code", name: "办公室" });
+  expect(statSync(join(root, "control", "server.json")).mode & 0o777).toBe(0o600);
+  expect(await run("open", "--origin", "https://new.example.com/")).toMatchObject({ serverId: opened.serverId, publicOrigin: "https://new.example.com", registration: "code" });
+  expect((await run("invite")).code).toMatch(/^vli_/u);
+  expect(await run("close")).toMatchObject({ open: false, serverId: opened.serverId });
+  for (const bad of ["http://bots.example.com", "https://bots.example.com/path", "https://u:p@bots.example.com", "bots.example.com"]) expect(accountServerOrigin(bad)).toBeNull();
+  for (const args of [["open", "--origin", "http://bots.example.com"], ["open"], ["open", "--origin", "https://a.example", "--registration", "open"], ["password", `--password=${password}`], ["nope"]]) await expect(run(...args)).rejects.toThrow();
+  await expect(run("password", `--password=${password}`)).rejects.not.toThrow(password);
+
+  const registry = Registry.open(paths.registryDb), accounts = registry.accounts();
+  const { user } = await accounts.register({ username: "owner", password: "Forgotten-password" });
+  const own = accounts.issueAccessToken(user.userId, "http://127.0.0.1:1", Date.now(), { scope: "mcp" }), other = accounts.issueAccessToken(user.userId, "http://127.0.0.1:1", Date.now(), { scope: "mcp" });
+  mkdirSync(join(root, "control"), { recursive: true });
+  writeFileSync(join(root, "control", "local-key.json"), JSON.stringify({ tokenId: own.tokenId, accountId: user.userId, origin: "http://127.0.0.1:1" }));
+  expect(await run("password", "--password-stdin")).toEqual({ userId: user.userId, username: "owner" });
+  expect((await accounts.login({ username: "owner", password })).user.userId).toBe(user.userId);
+  // The running voxloom's own key survives; everything else signed in with the old password does not.
+  expect([accounts.getMcpAccessToken(own.token, "http://127.0.0.1:1") !== null, accounts.getMcpAccessToken(other.token, "http://127.0.0.1:1") !== null]).toEqual([true, false]);
+  registry.close();
+  writeFileSync(join(root, "control", "server.json"), "{}");
+  expect(() => readAccountServer(root)).toThrow("backup");
+  expect(existsSync(join(root, "control", "server.json"))).toBe(true);
+}, 30_000);
+
+test("`computer-agent --server` takes its sign-in from standard input", async () => {
+  const s = await accountServer();
+  const data = makeShortTempDir("vxas-");
+  const { body } = await s.signIn("alice", laptop);
+  const child = Bun.spawn([process.execPath, main, "--data-dir", data, "computer-agent", "--server", s.origin, "--id", laptop.id, "--name", "Laptop", "--exit-with-parent"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  stops.push(() => { child.kill(); });
+  child.stdin.write(`${body.token}\n`); child.stdin.flush();
+  await until(async () => (await s.publicCall("GET", "/api/agent/v1/computers", undefined, body.token)).body.computers[0].connected === true);
+  expect(Bun.spawnSync(["ps", "-ww", "-o", "args=", "-p", String(child.pid)]).stdout.toString()).not.toContain(body.token);
+  child.stdin.end();
+  expect(await child.exited).toBe(0);
+  const refused = Bun.spawn([process.execPath, main, "--data-dir", data, "computer-agent", "--server", "http://example.com"], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  expect(await refused.exited).toBe(2);
+}, 60_000);
