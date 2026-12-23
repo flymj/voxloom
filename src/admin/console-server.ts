@@ -226,9 +226,12 @@ import { createContactLinkHandler } from "../contacts/link-server.ts";
 import { ContactService } from "../contacts/service.ts";
 import { ContactStore } from "../contacts/store.ts";
 import { AWAY_CALLER_PREFIX, AwayTeams } from "../teams/away.ts";
+import { FriendDirectory } from "../friends/directory.ts";
+import { FriendLink } from "../friends/link.ts";
 import { TeamRelay } from "../teams/relay.ts";
 import { type TeamAgentPort, TeamService } from "../teams/service.ts";
 import { TeamStore } from "../teams/store.ts";
+import { createP2pRelay, type P2pRelayCore } from "../p2p/relay-server.ts";
 import { P2pTransport, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
@@ -763,6 +766,8 @@ export async function startAdminConsole(options: {
   memoryUpkeep?: true | MemoryUpkeepSeams;
   a2aIngress?: ConsoleA2aIngress;
   sshA2aIngress?: PersonalA2aIngress & { ownerId: string };
+  /** `voxloom up` only: the one person this voxloom belongs to, who may connect it to an account server's friends (`friendLink`). */
+  personalOwnerId?: string;
   /** C3: optional self-hosted P2P relay configuration (defaults to VOXLOOM_P2P_RELAY_URL env). */
   p2pRelay?: P2pRelayConfig;
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
@@ -812,6 +817,7 @@ export async function startAdminConsole(options: {
   if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
   let teamService: TeamService | null = null;
+  let friendRelay: P2pRelayCore | null = null;
   const isVisitor = (userId: string): boolean => { const user = registry.accounts().getUser(userId); return user !== null && visitors.has(user.username); };
   // R7: legacy `channelTaskUsers` become task-permission rows once, then the key is dropped (idempotent).
   try { migrateLegacyChannelTaskUsers(options.paths, registry.accounts()); } catch (error) { console.warn("VoxLoom channel_task_users_migration_failed", error instanceof Error ? error.message : error); }
@@ -2566,8 +2572,29 @@ export async function startAdminConsole(options: {
       const groupAgents = { list: (id: string) => agentResolver!.list(id), get: (id: string, ref: AgentRef) => agentResolver!.get(id, ref) };
       const engineIdentity = loadEngineIdentity(join(options.paths.root, "control", "instance-key"));
       const relayConfig = options.p2pRelay ?? p2pRelayConfigFromEnv(process.env);
-      const p2p = new P2pTransport({ identity: engineIdentity, ...(relayConfig === undefined ? {} : { relay: relayConfig }) });
-      const engineRelayLink = p2p.relayLink();
+      // The relay other people's engines reach this one through: a configured one, else this account server's own, else that of the account
+      // server the owner is signed in to (`friendLink`), which changes while we run.
+      const ownRelay = accountServer === null || accountServerOrigin === null || computers === null ? undefined : { url: accountServerOrigin, dialUrl: `http://127.0.0.1:${accountServer.port}` };
+      const fixedRelay = relayConfig ?? ownRelay;
+      const friendLink = options.personalOwnerId === undefined ? undefined : new FriendLink({
+        file: join(options.paths.root, "control", "friend-link.json"), ownerId: options.personalOwnerId, identity: engineIdentity,
+        onChange: state => { if (fixedRelay === undefined) p2p.setRelay(state === null ? null : { url: state.relayUrl }); },
+      });
+      const firstRelay = fixedRelay ?? (friendLink?.state == null ? undefined : { url: friendLink.state.relayUrl });
+      const p2p = new P2pTransport({ identity: engineIdentity, ...(firstRelay === undefined ? {} : { relay: firstRelay }) });
+      const friends = ownRelay === undefined ? undefined : new FriendDirectory({
+        file: join(options.paths.root, "friends", "friends.db"), relayUrl: ownRelay.url, engine: engineIdentity,
+        accounts: {
+          find: username => registry.accounts().userByUsername(username)?.userId ?? null, username: id => registry.accounts().getUser(id)?.username ?? null,
+          enabled: id => registry.accounts().getUser(id)?.enabled === true, visitor: isVisitor,
+        },
+        publish: accountId => agentEvents.publish(accountId, { type: "friend.changed" }),
+      });
+      if (friends !== undefined) {
+        const relay = friendRelay = createP2pRelay({ access: { keyOf: engineId => friends.keyOf(engineId), hostEngineId: engineIdentity.id } });
+        stopAgentEvents.push(() => { relay.shutdown(); friends.close(); });
+      }
+      const publicLabel = (id: string): string | null => (ownRelay === undefined ? friendLink?.nameOf(id) : null) ?? registry.accounts().getUser(id)?.username ?? null;
       let engineLink: { origin: string; certPin?: string } | undefined;
       if (options.sshA2aIngress !== undefined) {
         try { engineLink = { origin: options.sshA2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.sshA2aIngress.tls.cert).raw) }; } catch { engineLink = { origin: options.sshA2aIngress.origin }; }
@@ -2584,7 +2611,7 @@ export async function startAdminConsole(options: {
           identity: engineIdentity,
           ...(engineLink === undefined ? {} : { link: engineLink }),
           ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
-          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+          get relayLink() { return p2p.relayLink(); },
         },
         transport: link => p2p.fetchFor({
           engineId: link.homeEngineId,
@@ -2595,7 +2622,7 @@ export async function startAdminConsole(options: {
           ...(link.homeRelayCertPin ? { relayCertPin: link.homeRelayCertPin } : {}),
         }),
         secrets: { get: id => linkCredentials.getGroupLinkToken(id), put: (id, token) => { linkCredentials.putGroupLinkToken(id, token); }, delete: id => linkCredentials.deleteGroupLinkToken(id) },
-        directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
+        directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: publicLabel, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });
@@ -2628,10 +2655,10 @@ export async function startAdminConsole(options: {
         engine: {
           identity: engineIdentity,
           ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
-          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+          get relayLink() { return p2p.relayLink(); },
         },
         transport: peer => p2p.fetchFor(peer),
-        directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
+        directory: { accountLabel: publicLabel, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
         groups: {
           hasLiveGroup: (accountId, groupId) => {
             const link = groups.store().link(groupId);
@@ -2902,6 +2929,8 @@ export async function startAdminConsole(options: {
         groups,
         contacts,
         teams,
+        ...(friends === undefined ? {} : { friends }),
+        ...(friendLink === undefined ? {} : { friendLink }),
         ...(teamAgents === undefined ? {} : { teamRemote: { relay: teamRelay, away: awayTeams } }),
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),
         ...(watchHost === null ? {} : {
@@ -2914,7 +2943,7 @@ export async function startAdminConsole(options: {
           info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint },
           ...(engineLink === undefined ? {} : { link: engineLink }),
           ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
-          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+          get relayLink() { return p2p.relayLink(); },
           relayStatus: () => p2p.status(),
         },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
@@ -3071,7 +3100,7 @@ export async function startAdminConsole(options: {
       pumpTimer = setInterval(pumpTick, 5000);
       pumpTimer.unref?.();
     }
-    if (accountServer !== null && accountServerOrigin !== null && computers !== null && accountContext.agentApi != null) {
+    if (accountServer !== null && accountServerOrigin !== null && computers !== null && accountContext.agentApi != null && friendRelay !== null) {
       const config = { ...accountServer, publicOrigin: accountServerOrigin };
       const devices = new DeviceAuth({
         accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, onlyVisitors: options.registration === "closed", visitors, ...(teamService === null ? {} : { teams: teamService }),
@@ -3080,7 +3109,7 @@ export async function startAdminConsole(options: {
       // The console keeps working when the port is taken, for example by another process of this data directory.
       try {
         stopAccountServer = startAccountServer({
-          config, devices, hubs: computers, visitor: isVisitor, maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
+          config, devices, hubs: computers, visitor: isVisitor, relay: friendRelay, maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
           agentApi: async request => {
             const bounded = await boundRequest(request);
             return bounded instanceof Response ? bounded : await accountContext.agentApi!.handle(bounded) ?? jsonResponse(404, { code: "not_found", message: "Not found." });

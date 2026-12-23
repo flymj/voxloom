@@ -488,6 +488,8 @@ export type AccountEvent =
   | { type: "change.pending"; seq: number; at: number; changeId: string }
   | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> }
   /** SDK 1.5.1 (`capabilities.contacts`): a contact or contact request changed (a request arrived, was answered, or a contact ended); re-read `listContacts()`. */
+  /** SDK 1.5.10 (`capabilities.friends`): a friend request came, was answered or ended; re-read `friends()`. */
+  | { type: "friend.changed"; seq: number; at: number }
   /** SDK 1.5.8 (`capabilities.teams`): a team of this account changed, or the account is no longer in it; re-read `listTeams()`. */
   | { type: "team.changed"; seq: number; at: number; teamId: string }
   | { type: "contact.changed"; seq: number; at: number; contactId: string }
@@ -692,8 +694,17 @@ export interface ContactView {
 export interface ContactChatResult { groupId: string; created: boolean; pending: boolean }
 export interface ContactAgentGrantInput { ownerAccountId: string; agentId: string; dailyRuns?: number | null }
 export interface ContactAgentGrantView { agent: AgentRef; name: string; dailyRuns: number | null; usedToday: number }
-export interface ContactGrantsView { contactId: string; allowGroupInvites: boolean; agents: ContactAgentGrantView[]; updatedAt: number }
+export interface ContactGrantsView { contactId: string; allowGroupInvites: boolean; /** SDK 1.5.10: their group invitations are accepted at once, without any Agent (friends start with this on). */ joinGroups?: boolean; agents: ContactAgentGrantView[]; updatedAt: number }
 export interface ContactPeerAgentView { agentId: string; name: string; description: string; streaming: boolean; dailyRuns: number | null; usedToday: number }
+/**
+ * SDK 1.5.10 (`capabilities.friends`): requests by username on an account server. `name` of a request is the other person. `accepted`: agreed, the
+ * two engines are not connected yet. The friendship itself is a contact of the person's own engine.
+ */
+export interface FriendRequest { requestId: string; direction: "in" | "out"; name: string; state: "accepted" | "pending"; note?: string; createdAt: number; /** `out` only: the contact invite it used, to revoke with a withdrawal. */ inviteId?: string }
+export interface FriendsView { name: string; relayUrl: string; requests: FriendRequest[]; blocked: string[] }
+/** What the person's own engine shows an account server to use its relay. */
+export interface FriendEngine { engineId: string; publicKey: string; proof: string }
+export interface FriendLinkView { link: { relayUrl: string; name: string } | null; engine: FriendEngine | null }
 /** SDK 1.5.8 (`capabilities.teams`): people with an account on this server, and the Agents their owners opened to the team. */
 export type TeamRole = "owner" | "admin" | "member";
 /** `codeId`: the team code this person joined with; only owners and admins get it. */
@@ -1161,11 +1172,11 @@ export interface AgentBackend {
    */
   listContacts?(): Promise<ContactView[]>;
   getContact?(contactId: string): Promise<ContactView>;
-  createContactInvite?(input?: { note?: string; expiresInDays?: number }): Promise<ContactInviteCreated>;
+  createContactInvite?(input?: { note?: string; expiresInDays?: number; /** SDK 1.5.10: for a friend request: whoever connects with it is a contact at once. */ friend?: boolean }): Promise<ContactInviteCreated>;
   contactInvites?(): Promise<ContactInviteView[]>;
   revokeContactInvite?(inviteId: string): Promise<ContactInviteView>;
   previewContactCard?(code: string, options?: { allowPrivate?: boolean }): Promise<ContactCardPreview>;
-  connectContact?(code: string, options?: { allowPrivate?: boolean }): Promise<ContactView>;
+  connectContact?(code: string, options?: { allowPrivate?: boolean; /** SDK 1.5.10: the card came from a friend request. */ friend?: boolean }): Promise<ContactView>;
   acceptContact?(contactId: string): Promise<ContactView>;
   declineContact?(contactId: string): Promise<ContactView>;
   removeContact?(contactId: string): Promise<ContactView>;
@@ -1175,7 +1186,7 @@ export interface AgentBackend {
   openContactChat?(contactId: string): Promise<ContactChatResult>;
   /** SDK 1.5.4 (C2): read/update per-contact Agent grants and `allowGroupInvites`. */
   contactGrants?(contactId: string): Promise<ContactGrantsView>;
-  setContactGrants?(contactId: string, input: { allowGroupInvites?: boolean; agents?: ContactAgentGrantInput[] }): Promise<ContactGrantsView>;
+  setContactGrants?(contactId: string, input: { allowGroupInvites?: boolean; joinGroups?: boolean; agents?: ContactAgentGrantInput[] }): Promise<ContactGrantsView>;
   /** SDK 1.5.4 (C2): list and call a contact's shared Agents over the signed contact link (no 14-day key). */
   contactPeerAgents?(contactId: string): Promise<ContactPeerAgentView[]>;
   contactPeerAgentCard?(contactId: string, agentId: string): Promise<Record<string, unknown>>;
@@ -1185,6 +1196,24 @@ export interface AgentBackend {
   contactGroupInvites?(): Promise<ContactGroupInviteView[]>;
   acceptContactGroupInvite?(inviteId: string, input?: { agents?: AgentRef[]; asHumanOnly?: boolean }): Promise<ContactGroupInviteAccepted>;
   declineContactGroupInvite?(inviteId: string): Promise<ContactGroupInviteView>;
+  /**
+   * Friends by username (`capabilities.friends`; see supportsFriends), SDK 1.5.10. First the person's own engine takes the server's relay
+   * (`setFriendLink`), and what it answers goes to the server (`registerFriendEngine`). A request carries a card of the own engine
+   * (`createContactInvite({ friend: true })`); the person who accepts gets it, connects with it (`connectContact(card, { friend: true })`) and
+   * calls `finishFriend`. `crossed`: that person had already asked; accept their request instead, nothing was sent.
+   */
+  friends?(): Promise<FriendsView>;
+  registerFriendEngine?(engine: FriendEngine): Promise<FriendsView>;
+  requestFriend?(input: { username: string; card: string; note?: string }): Promise<FriendsView & { crossed: string | null }>;
+  acceptFriend?(requestId: string, engineId: string): Promise<{ card: string; name: string }>;
+  finishFriend?(requestId: string): Promise<FriendsView>;
+  /** Withdraws one's own request, or refuses the other person's (they are not told). */
+  removeFriendRequest?(requestId: string): Promise<FriendsView>;
+  blockFriend?(username: string): Promise<FriendsView>;
+  unblockFriend?(username: string): Promise<FriendsView>;
+  /** The person's own engine (`capabilities.friendLink`; see supportsFriendLink), SDK 1.5.10: how other people reach it. Null ends it. */
+  friendLink?(): Promise<FriendLinkView>;
+  setFriendLink?(link: { relayUrl: string; name: string } | null): Promise<FriendLinkView>;
   /**
    * Teams (`capabilities.teams`; see supportsTeams), SDK 1.5.8. A team code lets a person join without an approval. An Agent opened to a team only chats:
    * it cannot reach its owner's computer, files or accounts. `teamBotRpc` carries one A2A 1.0 JSON-RPC request (use it as the `fetch` of `createA2aBackend`).

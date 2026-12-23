@@ -23,6 +23,11 @@ export interface P2pRelayOptions {
   maxEngines?: number;
   maxMessageBytes?: number;
   now?: () => number;
+  /**
+   * Whose engines this relay carries. Absent: everybody's. `keyOf` gives the key of a member's engine, or null. An engine that is not a member
+   * can still connect, but reaches only `hostEngineId`: a friend who uses another server calls the engine of this one's owner that way.
+   */
+  access?: { keyOf(engineId: string): string | null; hostEngineId: string };
   /** Optional observer hook (tests) inspecting forwarded raw envelopes to prove the relay sees only ciphertext. */
   onForward?: (envelope: Record<string, unknown>) => void;
 }
@@ -34,7 +39,8 @@ export interface P2pRelayServer {
   close(): Promise<void>;
 }
 
-interface SocketData {
+export interface RelaySocketData {
+  kind: "relay";
   challenge: string;
   engineId: string | null;
   publicKey: string | null;
@@ -42,161 +48,187 @@ interface SocketData {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+/** The relay without a listener of its own: a host puts it behind one it already has (the account server). */
+export interface P2pRelayCore {
+  /** The upgrade data of a new connection. */
+  accept(remoteAddress: string): RelaySocketData;
+  open(ws: ServerWebSocket<RelaySocketData>): void;
+  message(ws: ServerWebSocket<RelaySocketData>, raw: string | Buffer): void;
+  close(ws: ServerWebSocket<RelaySocketData>): void;
+  connectedEngines(): string[];
+  shutdown(): void;
+}
+
+const GUESTS_MAX = 256;
 const DEFAULT_MAX_ENGINES = 4_096;
-const DEFAULT_MAX_MESSAGE_BYTES = P2P_MAX_FRAME_BYTES + 128 * 1024;
+export const P2P_RELAY_CONNECT_PATH = "/relay/v1/connect";
+export const P2P_RELAY_MESSAGE_MAX_BYTES = P2P_MAX_FRAME_BYTES + 128 * 1024;
 const AUTH_TIMEOUT_MS = 10_000;
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-function send(ws: ServerWebSocket<SocketData>, payload: Record<string, unknown>): void {
+function send(ws: ServerWebSocket<RelaySocketData>, payload: Record<string, unknown>): void {
   try { ws.send(JSON.stringify(payload)); } catch { /* socket closing */ }
+}
+
+export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | "tls"> = {}): P2pRelayCore {
+  const maxEngines = options.maxEngines ?? DEFAULT_MAX_ENGINES;
+  const maxMessageBytes = options.maxMessageBytes ?? P2P_RELAY_MESSAGE_MAX_BYTES;
+  const now = options.now ?? Date.now;
+
+  /** Active socket per registered engineId, plus pinned public key for the active session. */
+  const connected = new Map<string, { ws: ServerWebSocket<RelaySocketData>; publicKey: string }>();
+
+  const access = options.access;
+  const member = (engineId: string, publicKey: string): boolean => access === undefined || access.keyOf(engineId) === publicKey;
+  const mayExchange = (from: string, fromKey: string, to: string, toKey: string): boolean =>
+    access === undefined || from === access.hostEngineId || to === access.hostEngineId || (member(from, fromKey) && member(to, toKey));
+
+  return {
+    accept: remoteAddress => ({ kind: "relay", challenge: randomBytes(32).toString("base64url"), engineId: null, publicKey: null, remoteAddress, timer: null }),
+    open(ws) {
+      ws.data.timer = setTimeout(() => {
+        if (ws.data.engineId === null) {
+          send(ws, { type: "error", code: "auth_timeout", message: "Registration timed out." });
+          ws.close(4001, "auth_timeout");
+        }
+      }, AUTH_TIMEOUT_MS);
+      (ws.data.timer as { unref?: () => void }).unref?.();
+      send(ws, { type: "hello", challenge: ws.data.challenge, at: now() });
+    },
+    message(ws, raw) {
+      const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+      if (Buffer.byteLength(text, "utf8") > maxMessageBytes) {
+        send(ws, { type: "error", code: "frame_too_large", message: "Envelope exceeds relay limit." });
+        return;
+      }
+      let msg: unknown;
+      try { msg = JSON.parse(text); } catch {
+        send(ws, { type: "error", code: "invalid_json", message: "Message must be JSON." });
+        return;
+      }
+      if (!isRecord(msg) || typeof msg.type !== "string") return;
+
+      if (msg.type === "ping") {
+        send(ws, { type: "pong", at: now() });
+        return;
+      }
+
+      if (msg.type === "register") {
+        const { engineId, publicKey, at, signature } = msg;
+        if (!isEngineId(engineId) || !isPublicKey(publicKey) || typeof at !== "number" || !Number.isFinite(at) || typeof signature !== "string") {
+          send(ws, { type: "error", code: "invalid_register", message: "Malformed register frame." });
+          ws.close(4002, "invalid_register");
+          return;
+        }
+        if (Math.abs(now() - at) > P2P_AUTH_WINDOW_MS) {
+          send(ws, { type: "error", code: "clock_skew", message: "Registration timestamp outside allowed window." });
+          ws.close(4003, "clock_skew");
+          return;
+        }
+        if (!verifyRelayRegister(publicKey, { challenge: ws.data.challenge, engineId, at }, signature)) {
+          send(ws, { type: "error", code: "signature_refused", message: "Engine signature verification failed." });
+          ws.close(4004, "signature_refused");
+          return;
+        }
+        const existing = connected.get(engineId);
+        const known = access?.keyOf(engineId) ?? null;
+        if ((existing !== undefined && existing.publicKey !== publicKey) || (known !== null && known !== publicKey)) {
+          send(ws, { type: "error", code: "engine_key_conflict", message: "Another public key is already active for this engineId." });
+          ws.close(4005, "engine_key_conflict");
+          return;
+        }
+        if (existing === undefined && connected.size >= maxEngines) {
+          send(ws, { type: "error", code: "relay_full", message: "Relay capacity reached." });
+          ws.close(4006, "relay_full");
+          return;
+        }
+        if (existing === undefined && !member(engineId, publicKey) && [...connected].filter(([id, entry]) => !member(id, entry.publicKey)).length >= GUESTS_MAX) {
+          send(ws, { type: "error", code: "relay_full", message: "Relay capacity reached." });
+          ws.close(4006, "relay_full");
+          return;
+        }
+        if (ws.data.timer !== null) { clearTimeout(ws.data.timer); ws.data.timer = null; }
+        if (existing !== undefined && existing.ws !== ws) {
+          try { existing.ws.close(4000, "replaced"); } catch { /* already closed */ }
+        }
+        ws.data.engineId = engineId;
+        ws.data.publicKey = publicKey;
+        connected.set(engineId, { ws, publicKey });
+        send(ws, { type: "registered", engineId, observedAddress: ws.data.remoteAddress || undefined });
+        return;
+      }
+
+      const from = ws.data.engineId;
+      if (from === null) {
+        send(ws, { type: "error", code: "unauthenticated", message: "Register before forwarding." });
+        return;
+      }
+
+      if (msg.type === "open" || msg.type === "accept" || msg.type === "data" || msg.type === "close") {
+        const to = msg.to;
+        const streamId = msg.streamId;
+        if (!isEngineId(to) || typeof streamId !== "string" || !P2P_STREAM_ID_PATTERN.test(streamId)) {
+          send(ws, { type: "error", ...(typeof streamId === "string" ? { streamId } : {}), code: "invalid_envelope", message: "Invalid target or streamId." });
+          return;
+        }
+        const target = connected.get(to);
+        // An engine that may not be reached looks the same as one that is not there.
+        if (target === undefined || !mayExchange(from, ws.data.publicKey!, to, target.publicKey)) {
+          if (msg.type !== "close") send(ws, { type: "error", streamId, code: "peer_offline", message: "Target engine is not connected to this relay." });
+          return;
+        }
+        // Rebuild a strict allowlisted envelope so no unexpected fields cross.
+        let envelope: Record<string, unknown>;
+        if (msg.type === "open") {
+          envelope = { type: "open", from, to, streamId, fromPublicKey: ws.data.publicKey, ephPub: msg.ephPub, at: msg.at, signature: msg.signature };
+        } else if (msg.type === "accept") {
+          envelope = { type: "accept", from, to, streamId, toPublicKey: ws.data.publicKey, ephPub: msg.ephPub, signature: msg.signature };
+        } else if (msg.type === "data") {
+          envelope = { type: "data", from, to, streamId, seq: msg.seq, kind: msg.kind, box: msg.box };
+        } else {
+          envelope = { type: "close", from, to, streamId, ...(typeof msg.reason === "string" ? { reason: msg.reason.slice(0, 80) } : {}) };
+        }
+        try { options.onForward?.(envelope); } catch { /* observer only */ }
+        send(target.ws, envelope);
+      }
+    },
+    close(ws) {
+      if (ws.data.timer !== null) { clearTimeout(ws.data.timer); ws.data.timer = null; }
+      const id = ws.data.engineId;
+      if (id !== null && connected.get(id)?.ws === ws) connected.delete(id);
+    },
+    connectedEngines: () => [...connected.keys()].sort(),
+    shutdown() {
+      for (const entry of connected.values()) {
+        try { entry.ws.close(1001, "relay_shutdown"); } catch { /* closing */ }
+      }
+      connected.clear();
+    },
+  };
 }
 
 export function startP2pRelay(options: P2pRelayOptions = {}): P2pRelayServer {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 0;
-  const maxEngines = options.maxEngines ?? DEFAULT_MAX_ENGINES;
-  const maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
-  const now = options.now ?? Date.now;
-
-  /** Active socket per registered engineId, plus pinned public key for the active session. */
-  const connected = new Map<string, { ws: ServerWebSocket<SocketData>; publicKey: string }>();
-
-  const server = Bun.serve<SocketData>({
+  const relay = createP2pRelay(options);
+  const server = Bun.serve<RelaySocketData>({
     hostname: host,
     port,
     ...(options.tls === undefined ? {} : { tls: { cert: options.tls.cert, key: options.tls.key } }),
     fetch(request, srv) {
       const url = new URL(request.url);
       if (url.pathname === "/relay/v1/health" && request.method === "GET") {
-        return Response.json({ ok: true, version: 1, engines: connected.size }, { headers: SECURITY_HEADERS });
+        return Response.json({ ok: true, version: 1, engines: relay.connectedEngines().length }, { headers: SECURITY_HEADERS });
       }
-      if (url.pathname === "/relay/v1/connect" && request.method === "GET") {
-        const remoteAddress = srv.requestIP(request)?.address ?? "";
-        const upgraded = srv.upgrade(request, {
-          data: {
-            challenge: randomBytes(32).toString("base64url"),
-            engineId: null,
-            publicKey: null,
-            remoteAddress,
-            timer: null,
-          },
-        });
-        if (upgraded) return undefined as unknown as Response;
+      if (url.pathname === P2P_RELAY_CONNECT_PATH && request.method === "GET") {
+        if (srv.upgrade(request, { data: relay.accept(srv.requestIP(request)?.address ?? "") })) return undefined as unknown as Response;
         return Response.json({ code: "invalid_request", message: "WebSocket upgrade required." }, { status: 400, headers: SECURITY_HEADERS });
       }
       return Response.json({ code: "not_found", message: "Not found." }, { status: 404, headers: SECURITY_HEADERS });
     },
-    websocket: {
-      maxPayloadLength: maxMessageBytes,
-      idleTimeout: 120,
-      open(ws) {
-        ws.data.timer = setTimeout(() => {
-          if (ws.data.engineId === null) {
-            send(ws, { type: "error", code: "auth_timeout", message: "Registration timed out." });
-            ws.close(4001, "auth_timeout");
-          }
-        }, AUTH_TIMEOUT_MS);
-        (ws.data.timer as { unref?: () => void }).unref?.();
-        send(ws, { type: "hello", challenge: ws.data.challenge, at: now() });
-      },
-      message(ws, raw) {
-        const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
-        if (Buffer.byteLength(text, "utf8") > maxMessageBytes) {
-          send(ws, { type: "error", code: "frame_too_large", message: "Envelope exceeds relay limit." });
-          return;
-        }
-        let msg: unknown;
-        try { msg = JSON.parse(text); } catch {
-          send(ws, { type: "error", code: "invalid_json", message: "Message must be JSON." });
-          return;
-        }
-        if (!isRecord(msg) || typeof msg.type !== "string") return;
-
-        if (msg.type === "ping") {
-          send(ws, { type: "pong", at: now() });
-          return;
-        }
-
-        if (msg.type === "register") {
-          const { engineId, publicKey, at, signature } = msg;
-          if (!isEngineId(engineId) || !isPublicKey(publicKey) || typeof at !== "number" || !Number.isFinite(at) || typeof signature !== "string") {
-            send(ws, { type: "error", code: "invalid_register", message: "Malformed register frame." });
-            ws.close(4002, "invalid_register");
-            return;
-          }
-          if (Math.abs(now() - at) > P2P_AUTH_WINDOW_MS) {
-            send(ws, { type: "error", code: "clock_skew", message: "Registration timestamp outside allowed window." });
-            ws.close(4003, "clock_skew");
-            return;
-          }
-          if (!verifyRelayRegister(publicKey, { challenge: ws.data.challenge, engineId, at }, signature)) {
-            send(ws, { type: "error", code: "signature_refused", message: "Engine signature verification failed." });
-            ws.close(4004, "signature_refused");
-            return;
-          }
-          const existing = connected.get(engineId);
-          if (existing !== undefined && existing.publicKey !== publicKey) {
-            send(ws, { type: "error", code: "engine_key_conflict", message: "Another public key is already active for this engineId." });
-            ws.close(4005, "engine_key_conflict");
-            return;
-          }
-          if (existing === undefined && connected.size >= maxEngines) {
-            send(ws, { type: "error", code: "relay_full", message: "Relay capacity reached." });
-            ws.close(4006, "relay_full");
-            return;
-          }
-          if (ws.data.timer !== null) { clearTimeout(ws.data.timer); ws.data.timer = null; }
-          if (existing !== undefined && existing.ws !== ws) {
-            try { existing.ws.close(4000, "replaced"); } catch { /* already closed */ }
-          }
-          ws.data.engineId = engineId;
-          ws.data.publicKey = publicKey;
-          connected.set(engineId, { ws, publicKey });
-          send(ws, { type: "registered", engineId, observedAddress: ws.data.remoteAddress || undefined });
-          return;
-        }
-
-        const from = ws.data.engineId;
-        if (from === null) {
-          send(ws, { type: "error", code: "unauthenticated", message: "Register before forwarding." });
-          return;
-        }
-
-        if (msg.type === "open" || msg.type === "accept" || msg.type === "data" || msg.type === "close") {
-          const to = msg.to;
-          const streamId = msg.streamId;
-          if (!isEngineId(to) || typeof streamId !== "string" || !P2P_STREAM_ID_PATTERN.test(streamId)) {
-            send(ws, { type: "error", ...(typeof streamId === "string" ? { streamId } : {}), code: "invalid_envelope", message: "Invalid target or streamId." });
-            return;
-          }
-          const target = connected.get(to);
-          if (target === undefined) {
-            if (msg.type !== "close") send(ws, { type: "error", streamId, code: "peer_offline", message: "Target engine is not connected to this relay." });
-            return;
-          }
-          // Rebuild a strict allowlisted envelope so no unexpected fields cross.
-          let envelope: Record<string, unknown>;
-          if (msg.type === "open") {
-            envelope = { type: "open", from, to, streamId, fromPublicKey: ws.data.publicKey, ephPub: msg.ephPub, at: msg.at, signature: msg.signature };
-          } else if (msg.type === "accept") {
-            envelope = { type: "accept", from, to, streamId, toPublicKey: ws.data.publicKey, ephPub: msg.ephPub, signature: msg.signature };
-          } else if (msg.type === "data") {
-            envelope = { type: "data", from, to, streamId, seq: msg.seq, kind: msg.kind, box: msg.box };
-          } else {
-            envelope = { type: "close", from, to, streamId, ...(typeof msg.reason === "string" ? { reason: msg.reason.slice(0, 80) } : {}) };
-          }
-          try { options.onForward?.(envelope); } catch { /* observer only */ }
-          send(target.ws, envelope);
-        }
-      },
-      close(ws) {
-        if (ws.data.timer !== null) { clearTimeout(ws.data.timer); ws.data.timer = null; }
-        const id = ws.data.engineId;
-        if (id !== null && connected.get(id)?.ws === ws) connected.delete(id);
-      },
-    },
+    websocket: { maxPayloadLength: options.maxMessageBytes ?? P2P_RELAY_MESSAGE_MAX_BYTES, idleTimeout: 120, open: relay.open, message: relay.message, close: relay.close },
   });
 
   const protocol = options.tls === undefined ? "http" : "https";
@@ -207,12 +239,9 @@ export function startP2pRelay(options: P2pRelayOptions = {}): P2pRelayServer {
   return {
     origin,
     port: boundPort,
-    connectedEngines: () => [...connected.keys()].sort(),
+    connectedEngines: relay.connectedEngines,
     async close() {
-      for (const entry of connected.values()) {
-        try { entry.ws.close(1001, "relay_shutdown"); } catch { /* closing */ }
-      }
-      connected.clear();
+      relay.shutdown();
       server.stop(true);
     },
   };

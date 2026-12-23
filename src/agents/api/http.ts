@@ -37,6 +37,9 @@ import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./act
 import { handleGroupsRoute } from "./groups-http.ts";
 import { handleContactsRoute } from "./contacts-http.ts";
 import type { ContactService } from "../../contacts/service.ts";
+import { handleFriendsRoute } from "./friends-http.ts";
+import type { FriendDirectory } from "../../friends/directory.ts";
+import type { FriendLink } from "../../friends/link.ts";
 import { handleTeamsRoute } from "./teams-http.ts";
 import { VISITOR_REFUSAL, VISITOR_ROUTES } from "../../account-server/visitors.ts";
 import type { AwayTeams } from "../../teams/away.ts";
@@ -241,7 +244,7 @@ export interface AgentApiOptions {
     /** G5: the PUBLIC A2A listener, where engines of other people reach the group link. */
     publicLink?: { origin: string; certPin?: string };
     /** C3: end-to-end encrypted P2P relay address and live connection status. */
-    relayLink?: { url: string; certPin?: string };
+    relayLink?: { url: string; certPin?: string } | undefined;
     relayStatus?: () => { configured: boolean; connected: boolean; url?: string };
   };
   /**
@@ -251,6 +254,9 @@ export interface AgentApiOptions {
   events?: AccountEventHub;
   /** Contacts with people on other engines (`capabilities.contacts`, C1). Absent, or without an engine identity: the `/contacts` routes answer `unavailable`. */
   contacts?: ContactService;
+  /** Friends by username among the accounts of this server (`capabilities.friends`), and this engine's own way to a server (`friendLink`). */
+  friends?: FriendDirectory;
+  friendLink?: FriendLink;
   /** Teams of accounts on this server (`capabilities.teams`). Absent: the `/teams` routes answer `unavailable`. */
   teams?: TeamService;
   /** Agents of members' own computers (`capabilities.teamRemoteBots`): the way to them, and this server's own ones in teams elsewhere. */
@@ -503,13 +509,13 @@ export class AgentApiHttp {
         const caller = this.options.visitor === undefined ? null : this.options.authenticate(request);
         if (caller !== null && this.options.visitor?.(caller.userId) === true) {
           // What is installed on somebody else's computer is not a visitor's business, and neither are the features they cannot use.
-          return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION }, capabilities: { accountEvents: AGENT_API_CAPABILITIES.accountEvents, teams: this.options.teams !== undefined, ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }), visitor: true } });
+          return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION }, capabilities: { accountEvents: AGENT_API_CAPABILITIES.accountEvents, teams: this.options.teams !== undefined, ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }), ...(this.options.friends === undefined ? {} : { friends: true }), visitor: true } });
         }
         const hostEnvironment = typeof this.options.hostEnvironment === "function"
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.computers === undefined ? {} : { [AGENT_API_COMPUTERS.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }), ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.computers === undefined ? {} : { [AGENT_API_COMPUTERS.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }), ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }), ...(this.options.friends === undefined ? {} : { friends: true }), ...(this.options.friendLink === undefined ? {} : { friendLink: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined && this.options.engine.relayLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]),
@@ -813,6 +819,10 @@ export class AgentApiHttp {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "Contacts require a management-preset credential.");
         if (this.options.contacts === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer contacts.");
         return await handleContactsRoute({ request, url, rest, accountId: principal.userId, service: this.options.contacts, body: allowed => this.body(request, allowed) });
+      }
+      if (head === "friends") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Friends require a management-preset credential.");
+        return await handleFriendsRoute({ request, url, rest, accountId: principal.userId, directory: this.options.friends, link: this.options.friendLink, body: allowed => this.body(request, allowed) });
       }
       if (head === "teams") {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "Teams require a management-preset credential.");

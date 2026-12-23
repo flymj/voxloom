@@ -44,6 +44,8 @@ export interface InviteRow {
   failures: number;
   createdAt: number;
   expiresAt: number;
+  /** The card answers a request its maker already agreed to: using it makes the contact at once. */
+  friend: boolean;
   usedAt: number | null;
   usedByContact: string | null;
 }
@@ -86,6 +88,8 @@ export interface StoredAgentGrant {
 export interface ContactGrantRow {
   contactId: string;
   allowGroupInvites: boolean;
+  /** Their group invitations are accepted at once, without any Agent. Friends start with this on. */
+  joinGroups: boolean;
   agents: StoredAgentGrant[];
   updatedAt: number;
 }
@@ -113,7 +117,7 @@ type Raw = Record<string, string | number | null>;
 const inviteOf = (raw: Raw): InviteRow => ({
   inviteId: String(raw.invite_id), accountId: String(raw.account_id), secretDigest: String(raw.secret_digest), note: raw.note === null ? null : String(raw.note),
   state: String(raw.state) as InviteState, failures: Number(raw.failures), createdAt: Number(raw.created_at), expiresAt: Number(raw.expires_at),
-  usedAt: raw.used_at === null ? null : Number(raw.used_at), usedByContact: raw.used_by_contact === null ? null : String(raw.used_by_contact),
+  usedAt: raw.used_at === null ? null : Number(raw.used_at), usedByContact: raw.used_by_contact === null ? null : String(raw.used_by_contact), friend: Number(raw.friend) === 1,
 });
 
 const contactOf = (raw: Raw): ContactRow => ({
@@ -169,6 +173,8 @@ export class ContactStore {
     try { this.#db.exec("ALTER TABLE contacts ADD COLUMN peer_relay_url TEXT"); } catch { /* exists */ }
     try { this.#db.exec("ALTER TABLE contacts ADD COLUMN peer_relay_cert_pin TEXT"); } catch { /* exists */ }
     try { this.#db.exec("ALTER TABLE contacts ADD COLUMN dm_group_id TEXT"); } catch { /* exists */ }
+    try { this.#db.exec("ALTER TABLE contact_invites ADD COLUMN friend INTEGER NOT NULL DEFAULT 0"); } catch { /* exists */ }
+    try { this.#db.exec("ALTER TABLE contact_grants ADD COLUMN join_groups INTEGER NOT NULL DEFAULT 0"); } catch { /* exists */ }
   }
 
   static open(file: string): ContactStore {
@@ -183,8 +189,8 @@ export class ContactStore {
   // ---- invitations ---------------------------------------------------------------------------------------------------------
 
   insertInvite(row: Omit<InviteRow, "failures" | "usedAt" | "usedByContact" | "state">): void {
-    this.#db.query("INSERT INTO contact_invites(invite_id, account_id, secret_digest, note, state, failures, created_at, expires_at) VALUES (?, ?, ?, ?, 'open', 0, ?, ?)")
-      .run(row.inviteId, row.accountId, row.secretDigest, row.note, row.createdAt, row.expiresAt);
+    this.#db.query("INSERT INTO contact_invites(invite_id, account_id, secret_digest, note, state, failures, created_at, expires_at, friend) VALUES (?, ?, ?, ?, 'open', 0, ?, ?, ?)")
+      .run(row.inviteId, row.accountId, row.secretDigest, row.note, row.createdAt, row.expiresAt, row.friend ? 1 : 0);
   }
 
   invite(inviteId: string): InviteRow | null {
@@ -276,7 +282,7 @@ export class ContactStore {
 
   grants(contactId: string): ContactGrantRow {
     const raw = this.#db.query("SELECT * FROM contact_grants WHERE contact_id = ?").get(contactId) as Raw | null;
-    if (raw === null) return { contactId, allowGroupInvites: true, agents: [], updatedAt: 0 };
+    if (raw === null) return { contactId, allowGroupInvites: true, joinGroups: false, agents: [], updatedAt: 0 };
     let agents: StoredAgentGrant[] = [];
     try {
       const parsed = JSON.parse(String(raw.agents_json));
@@ -287,12 +293,12 @@ export class ContactStore {
         );
       }
     } catch { agents = []; }
-    return { contactId, allowGroupInvites: Number(raw.allow_group_invites) !== 0, agents, updatedAt: Number(raw.updated_at) };
+    return { contactId, allowGroupInvites: Number(raw.allow_group_invites) !== 0, joinGroups: Number(raw.join_groups) === 1, agents, updatedAt: Number(raw.updated_at) };
   }
 
   putGrants(row: ContactGrantRow): void {
-    this.#db.query("INSERT INTO contact_grants(contact_id, allow_group_invites, agents_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(contact_id) DO UPDATE SET allow_group_invites=excluded.allow_group_invites, agents_json=excluded.agents_json, updated_at=excluded.updated_at")
-      .run(row.contactId, row.allowGroupInvites ? 1 : 0, JSON.stringify(row.agents), row.updatedAt);
+    this.#db.query("INSERT INTO contact_grants(contact_id, allow_group_invites, join_groups, agents_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(contact_id) DO UPDATE SET allow_group_invites=excluded.allow_group_invites, join_groups=excluded.join_groups, agents_json=excluded.agents_json, updated_at=excluded.updated_at")
+      .run(row.contactId, row.allowGroupInvites ? 1 : 0, row.joinGroups ? 1 : 0, JSON.stringify(row.agents), row.updatedAt);
   }
 
   usageToday(contactId: string, ownerAccountId: string, agentId: string, day: string): number {

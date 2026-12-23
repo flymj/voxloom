@@ -67,6 +67,7 @@
       "contact.changed",
       "conversation.run_started",
       "dream.report",
+      "friend.changed",
       "group.activity",
       "group.changed",
       "models.changed",
@@ -121,6 +122,7 @@
         "ownerAccountId",
         "reportId"
       ],
+      "friend.changed": [],
       "group.activity": [
         "groupId",
         "groupSeq"
@@ -160,6 +162,7 @@
       "contact.changed",
       "conversation.run_started",
       "dream.report",
+      "friend.changed",
       "group.activity",
       "group.changed",
       "models.changed",
@@ -532,7 +535,8 @@
     "codePrefix": "vxc1_",
     "connectFields": [
       "allowPrivate",
-      "code"
+      "code",
+      "friend"
     ],
     "contactViewKeys": [
       "contactId",
@@ -550,6 +554,7 @@
     ],
     "createInviteFields": [
       "expiresInDays",
+      "friend",
       "note"
     ],
     "createdInviteKeys": [
@@ -683,7 +688,8 @@
     "relayCapability": "p2pRelay",
     "setGrantsFields": [
       "agents",
-      "allowGroupInvites"
+      "allowGroupInvites",
+      "joinGroups"
     ],
     "states": [
       "active",
@@ -851,6 +857,70 @@
     "maxFileBytes": 524288,
     "maxFiles": 8,
     "maxTotalBytes": 2097152
+  },
+  "friends": {
+    "acceptFields": [
+      "engineId"
+    ],
+    "capability": "friends",
+    "engineFields": [
+      "engineId",
+      "proof",
+      "publicKey"
+    ],
+    "limits": {
+      "blocksMax": 500,
+      "enginesPerAccountMax": 5,
+      "noteMaxChars": 280,
+      "openRequestsMax": 20,
+      "requestMs": 2592000000,
+      "triesMax": 30,
+      "triesWindowMs": 3600000,
+      "waitingMax": 50
+    },
+    "linkCapability": "friendLink",
+    "linkFields": [
+      "name",
+      "relayUrl"
+    ],
+    "reasons": [
+      "card_invalid",
+      "engine_refused",
+      "engine_unknown",
+      "friend_yourself",
+      "link_unavailable",
+      "request_not_found",
+      "requests_full",
+      "same_engine",
+      "tries_exceeded",
+      "user_not_found"
+    ],
+    "requestFields": [
+      "card",
+      "note",
+      "username"
+    ],
+    "requestKeys": [
+      "createdAt",
+      "direction",
+      "name",
+      "requestId",
+      "state"
+    ],
+    "requestOptionalKeys": [
+      "inviteId",
+      "note"
+    ],
+    "requestStates": [
+      "accepted",
+      "pending"
+    ],
+    "viewKeys": [
+      "blocked",
+      "name",
+      "relayUrl",
+      "requests"
+    ]
   },
   "groupFiles": {
     "agentShare": {
@@ -2566,6 +2636,56 @@
     {
       "method": "GET",
       "path": "/events",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/friends",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/friends/blocks/:username",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/friends/blocks/:username",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/friends/engine",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/friends/link",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/friends/link",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/friends/requests",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/friends/requests/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/friends/requests/:id/accept",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/friends/requests/:id/finish",
       "auth": true
     },
     {

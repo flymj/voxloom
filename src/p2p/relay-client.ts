@@ -23,6 +23,8 @@ export type P2pHttpHandler = (request: Request) => Promise<Response | null>;
 export interface P2pRelayClientOptions {
   identity: EngineIdentity;
   relayUrl: string;
+  /** Where to connect when that differs from the address others use: the relay in this very process. */
+  dialUrl?: string;
   certPin?: string;
   handler?: P2pHttpHandler;
   now?: () => number;
@@ -130,6 +132,7 @@ interface InboundStream {
 export class P2pRelayClient {
   readonly #identity: EngineIdentity;
   readonly #relayUrl: string;
+  readonly #dialUrl: string;
   readonly #certPin: string | undefined;
   readonly #now: () => number;
   readonly #connectTimeoutMs: number;
@@ -154,6 +157,7 @@ export class P2pRelayClient {
     if (normalized === null) throw new Error("Invalid P2P relay URL.");
     this.#identity = options.identity;
     this.#relayUrl = normalized;
+    this.#dialUrl = options.dialUrl ?? normalized;
     this.#certPin = normalizeRelayCertPin(options.certPin);
     this.#handler = options.handler ?? null;
     this.#now = options.now ?? Date.now;
@@ -221,7 +225,7 @@ export class P2pRelayClient {
     if (this.#closed) return;
     let ws: WebSocket;
     try {
-      const wsUrl = relayWsUrl(this.#relayUrl);
+      const wsUrl = relayWsUrl(this.#dialUrl);
       // Bun accepts a `tls` option on WebSocket for self-signed certs already verified by `verifyRelayTlsPin`.
       ws = this.#certPin !== undefined
         ? new (WebSocket as unknown as new (url: string, init: Record<string, unknown>) => WebSocket)(wsUrl, { tls: { rejectUnauthorized: false } })

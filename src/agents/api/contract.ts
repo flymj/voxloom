@@ -3,6 +3,7 @@
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
 import { CONTACT_CODE_PREFIX, CONTACT_GROUP_INVITE_KINDS, CONTACT_GROUP_INVITE_STATES, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
+import { FRIEND_LIMITS, FRIEND_REASONS } from "../../friends/model.ts";
 import { TEAM_CODE_PREFIX, TEAM_LIMITS, TEAM_REASONS, TEAM_ROLES } from "../../teams/model.ts";
 import { TEAM_RELAY } from "../../teams/relay.ts";
 
@@ -80,6 +81,16 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/contacts/group-invites", auth: true },
   { method: "POST", path: "/contacts/group-invites/:inviteId/accept", auth: true },
   { method: "POST", path: "/contacts/group-invites/:inviteId/decline", auth: true },
+  { method: "GET", path: "/friends", auth: true },
+  { method: "PUT", path: "/friends/engine", auth: true },
+  { method: "POST", path: "/friends/requests", auth: true },
+  { method: "DELETE", path: "/friends/requests/:id", auth: true },
+  { method: "POST", path: "/friends/requests/:id/accept", auth: true },
+  { method: "POST", path: "/friends/requests/:id/finish", auth: true },
+  { method: "PUT", path: "/friends/blocks/:username", auth: true },
+  { method: "DELETE", path: "/friends/blocks/:username", auth: true },
+  { method: "GET", path: "/friends/link", auth: true },
+  { method: "PUT", path: "/friends/link", auth: true },
   { method: "GET", path: "/teams", auth: true },
   { method: "POST", path: "/teams", auth: true },
   { method: "POST", path: "/teams/preview", auth: true },
@@ -397,10 +408,10 @@ export const AGENT_API_PEER_REPLIES = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
-  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "team.changed": ["teamId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
+  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "friend.changed": [], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "team.changed": ["teamId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],
@@ -706,6 +717,29 @@ export const AGENT_API_GROUP_PEOPLE = {
   qcaPresenceKeys: ["agent", "ownerReachable", "since", "state", "unit"],
   limits: { postsPerMinute: 20, blobDailyBytesPerEngine: 268_435_456 },
 } as const;
+/**
+ * Friends by username, on a server other computers sign in to (`capabilities.friends`). The server introduces two people; the friendship is a
+ * contact between their own engines, over this server's relay (`/relay/v1/connect`). `friendLink`: the person's own engine takes the relay and
+ * the name it is known by. Management preset only.
+ */
+export const AGENT_API_FRIENDS = {
+  capability: "friends",
+  linkCapability: "friendLink",
+  limits: {
+    noteMaxChars: FRIEND_LIMITS.noteMaxChars, openRequestsMax: FRIEND_LIMITS.openRequestsMax, waitingMax: FRIEND_LIMITS.waitingMax, blocksMax: FRIEND_LIMITS.blocksMax,
+    enginesPerAccountMax: FRIEND_LIMITS.enginesPerAccountMax, requestMs: FRIEND_LIMITS.requestMs, triesMax: FRIEND_LIMITS.triesMax, triesWindowMs: FRIEND_LIMITS.triesWindowMs,
+  },
+  engineFields: ["engineId", "proof", "publicKey"],
+  requestFields: ["card", "note", "username"],
+  acceptFields: ["engineId"],
+  linkFields: ["name", "relayUrl"],
+  viewKeys: ["blocked", "name", "relayUrl", "requests"],
+  requestKeys: ["createdAt", "direction", "name", "requestId", "state"],
+  requestOptionalKeys: ["inviteId", "note"],
+  requestStates: ["accepted", "pending"],
+  /** The distinct reasons a friends call is refused with (`details.toolCode`). */
+  reasons: [...FRIEND_REASONS],
+} as const;
 /** Teams of accounts on this server and the Agents opened to them (`capabilities.teams`). Management preset only. */
 export const AGENT_API_TEAMS = {
   capability: "teams",
@@ -763,7 +797,7 @@ export const AGENT_API_CONTACTS = {
     failuresMax: CONTACT_LIMITS.failuresMax, pendingInMax: CONTACT_LIMITS.pendingInMax, contactsMax: CONTACT_LIMITS.contactsMax, syncMs: CONTACT_LIMITS.syncMs,
     grantsAgentsMax: CONTACT_LIMITS.grantsAgentsMax, dailyRunsMax: CONTACT_LIMITS.dailyRunsMax,
   },
-  createInviteFields: ["expiresInDays", "note"],
+  createInviteFields: ["expiresInDays", "friend", "note"],
   createdInviteKeys: ["code", "expiresAt", "inviteId"],
   inviteViewKeys: ["createdAt", "expired", "expiresAt", "inviteId", "state"],
   inviteViewOptionalKeys: ["note"],
@@ -771,8 +805,8 @@ export const AGENT_API_CONTACTS = {
   previewFields: ["allowPrivate", "code"],
   previewKeys: ["existing", "peer", "privateAddress"],
   previewOptionalKeys: ["note"],
-  connectFields: ["allowPrivate", "code"],
-  setGrantsFields: ["agents", "allowGroupInvites"],
+  connectFields: ["allowPrivate", "code", "friend"],
+  setGrantsFields: ["agents", "allowGroupInvites", "joinGroups"],
   inviteToGroupFields: ["expiresInDays", "groupId", "note"],
   acceptGroupInviteFields: ["agents", "asHumanOnly"],
   contactViewKeys: ["contactId", "createdAt", "direction", "peer", "state", "updatedAt"],

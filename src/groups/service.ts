@@ -49,7 +49,7 @@ export interface GroupEngine {
   /** G5: where other people's engines reach this engine's group-link protocol: its PUBLIC A2A listener. */
   publicLink?: { origin: string; certPin?: string };
   /** C3: end-to-end encrypted key-dialed relay so this engine can invite and host groups behind NAT without a public IP. */
-  relayLink?: { url: string; certPin?: string };
+  relayLink?: { url: string; certPin?: string } | undefined;
 }
 /** Where a replica keeps the bearer token of its home (the credential store; the token is never in the group database). */
 export interface GroupLinkSecrets { get(groupId: string): string | null; put(groupId: string, token: string): void; delete(groupId: string): void }

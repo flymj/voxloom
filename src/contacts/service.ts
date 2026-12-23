@@ -64,7 +64,7 @@ export interface ContactAgentPort {
 export interface ContactServiceOptions {
   store: ContactStore;
   /** This engine's identity and, when present, its public A2A listener and/or C3 P2P relay. */
-  engine?: { identity: EngineIdentity; publicLink?: { origin: string; certPin?: string }; relayLink?: { url: string; certPin?: string } };
+  engine?: { identity: EngineIdentity; publicLink?: { origin: string; certPin?: string }; relayLink?: { url: string; certPin?: string } | undefined };
   directory: { accountLabel(accountId: string): string | null; accountEnabled(accountId: string): boolean };
   /** Optional groups port for 1-click Contact DM and C4 group invitations over the contact link. */
   groups?: ContactGroupPort;
@@ -137,6 +137,8 @@ export class ContactService {
 
   /** True when this engine can take part in contacts at all (it has an engine identity). */
   available(): boolean { return this.#options.engine !== undefined; }
+
+  get relayUrl(): string | null { return this.#options.engine?.relayLink?.url ?? null; }
 
   #engine(): EngineIdentity {
     const identity = this.#options.engine?.identity;
@@ -240,7 +242,8 @@ export class ContactService {
   // ---- the owner's side: cards ----------------------------------------------------------------------------------------------
 
   /** `POST /contacts/invites`: a new contact card of this account (uses public A2A address, C3 relay, or both). */
-  createInvite(accountId: string, input: { expiresInDays?: unknown; note?: unknown }): ContactInviteCreated {
+  createInvite(accountId: string, input: { expiresInDays?: unknown; note?: unknown; friend?: unknown }): ContactInviteCreated {
+    if (input.friend !== undefined && typeof input.friend !== "boolean") throw new ContactError("invalid_request", "invalid_request", "friend must be a boolean.");
     const identity = this.#engine();
     const link = this.#options.engine?.publicLink;
     const certPin = link?.certPin === undefined ? null : normalizeCertPin(link.certPin);
@@ -267,7 +270,7 @@ export class ContactService {
     }
     const inviteId = newInviteId();
     const secret = newContactSecret();
-    this.#store.insertInvite({ inviteId, accountId, secretDigest: digestContactSecret(secret), note: note ?? null, createdAt: now, expiresAt });
+    this.#store.insertInvite({ inviteId, accountId, secretDigest: digestContactSecret(secret), note: note ?? null, createdAt: now, expiresAt, friend: input.friend === true });
     const code = encodeContactCode({
       origin: hasPublic ? link!.origin : p2pOriginOf(identity.id),
       ...(hasPublic ? { certPin: certPin! } : {}),
@@ -322,9 +325,9 @@ export class ContactService {
 
   /**
    * `POST /contacts/connect`: use someone's card. This engine keeps a `pending_out` row and calls the inviter's engine; the inviter accepts or
-   * declines there. Using the card of someone whose own request is waiting here accepts that request instead (both people asked).
+   * declines there. A friend's card needs no answer: its maker asked for this. Using the card of someone whose own request is waiting here accepts that request instead (both people asked).
    */
-  async connect(accountId: string, rawCode: unknown): Promise<ContactView> {
+  async connect(accountId: string, rawCode: unknown, friend = false): Promise<ContactView> {
     const identity = this.#engine();
     const code = decodeContactCode(rawCode);
     if (code.engineId === identity.id && code.accountId === accountId) throw new ContactError("invalid_request", "own_code", "This is your own contact card. Give it to the person you want to add.");
@@ -375,6 +378,7 @@ export class ContactService {
     const row = this.#store.contact(contactId)!;
     const displayName = cleanText(peer.displayName, CONTACT_LIMITS.displayNameMaxChars) ?? row.peerDisplayName;
     const updated = this.#store.update(contactId, row.revision, { peerContactId: answer.contactId, peerDisplayName: displayName, ...(answer.state === "active" ? { state: "active" as const } : {}) }, this.#now()) ?? row;
+    if (friend) this.#store.putGrants({ ...this.#store.grants(contactId), joinGroups: true, updatedAt: this.#now() });
     this.#changed(accountId, contactId);
     return this.view(updated);
   }
@@ -589,10 +593,10 @@ export class ContactService {
         dailyRuns: g.dailyRuns,
         usedToday: this.#store.usageToday(row.contactId, g.ownerAccountId, g.agentId, day),
       }));
-    return { contactId: row.contactId, allowGroupInvites: stored.allowGroupInvites, agents, updatedAt: stored.updatedAt };
+    return { contactId: row.contactId, allowGroupInvites: stored.allowGroupInvites, joinGroups: stored.joinGroups, agents, updatedAt: stored.updatedAt };
   }
 
-  setGrants(accountId: string, contactId: unknown, input: { allowGroupInvites?: unknown; agents?: unknown }): ContactGrantsView {
+  setGrants(accountId: string, contactId: unknown, input: { allowGroupInvites?: unknown; joinGroups?: unknown; agents?: unknown }): ContactGrantsView {
     const row = this.#own(accountId, contactId);
     const current = this.#store.grants(row.contactId);
     let allowGroupInvites = current.allowGroupInvites;
@@ -600,6 +604,8 @@ export class ContactService {
       if (typeof input.allowGroupInvites !== "boolean") throw new ContactError("invalid_request", "invalid_request", "allowGroupInvites must be a boolean.");
       allowGroupInvites = input.allowGroupInvites;
     }
+    if (input.joinGroups !== undefined && typeof input.joinGroups !== "boolean") throw new ContactError("invalid_request", "invalid_request", "joinGroups must be a boolean.");
+    const joinGroups = input.joinGroups ?? current.joinGroups;
     let nextAgents: StoredAgentGrant[] = current.agents;
     if (input.agents !== undefined) {
       if (!Array.isArray(input.agents) || input.agents.length > CONTACT_LIMITS.grantsAgentsMax) {
@@ -632,7 +638,7 @@ export class ContactService {
       }
       nextAgents = parsed;
     }
-    this.#store.putGrants({ contactId: row.contactId, allowGroupInvites, agents: nextAgents, updatedAt: this.#now() });
+    this.#store.putGrants({ contactId: row.contactId, allowGroupInvites, joinGroups, agents: nextAgents, updatedAt: this.#now() });
     this.#changed(accountId, row.contactId);
     return this.getGrants(accountId, row.contactId);
   }
@@ -884,15 +890,16 @@ export class ContactService {
       ? body.inviteId
       : newContactGroupInviteId();
 
-    // Direct 1:1 DM from an active contact auto-joins as human-only (zero Agents attached, zero model cost).
-    if (kind === "dm" && this.#options.groups !== undefined) {
+    // A 1:1 DM from an active contact, and any group of a friend, auto-joins as human-only (zero Agents attached, zero model cost).
+    if ((kind === "dm" || grants.joinGroups) && this.#options.groups !== undefined) {
       try {
         const joined = await this.#acceptVerifiedCode(row.accountId, row, invitationCode, [], true);
         this.#store.insertGroupInvite({
-          inviteId, accountId: row.accountId, contactId: row.contactId, direction: "in", kind: "dm", groupId: joined.groupId, groupName,
+          inviteId, accountId: row.accountId, contactId: row.contactId, direction: "in", kind, groupId: joined.groupId, groupName,
           invitationId, invitationCode: null, note, state: "accepted", deliveryPending: false, createdAt: now, updatedAt: now, expiresAt,
         });
-        this.#linkDmGroup(row.contactId, joined.groupId);
+        if (kind === "dm") this.#linkDmGroup(row.contactId, joined.groupId);
+        else this.#changed(row.accountId, row.contactId);
         return { inviteId, state: "accepted", groupId: joined.groupId };
       } catch {
         // If auto-join couldn't finish yet (transient), keep it pending so the next open/sync joins cleanly.
@@ -1149,10 +1156,11 @@ export class ContactService {
       if (this.#store.count(to, ["pending_in", "pending_out", "active"]) >= CONTACT_LIMITS.contactsMax) throw new ContactError("not_granted", "contacts_full", "This person cannot take more contacts.");
       const contactId = newContactId();
       this.#store.insertContact({
-        contactId, accountId: to, direction: "in", state: "pending_in", peerEngineId: engineId, peerPublicKey: publicKey, peerAccountId: from.accountId as string,
+        contactId, accountId: to, direction: "in", state: invite.friend ? "active" : "pending_in", peerEngineId: engineId, peerPublicKey: publicKey, peerAccountId: from.accountId as string,
         peerDisplayName: displayName, peerOrigin, peerCertPin, peerRelayUrl, peerRelayCertPin, peerContactId, inviteId, note: invite.note,
         endedBy: null, noticePending: null, createdAt: now, updatedAt: now,
       });
+      if (invite.friend) this.#store.putGrants({ ...this.#store.grants(contactId), joinGroups: true, updatedAt: now });
       this.#store.setInviteState(inviteId, "used", now, contactId);
       return { row: this.#store.contact(contactId)!, fresh: true };
     });

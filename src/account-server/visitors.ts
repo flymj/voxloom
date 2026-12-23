@@ -1,5 +1,5 @@
 // Visitor accounts: other people's accounts on somebody's own voxloom (`voxloom up`). Its Agents run as the owner's own OS user, so
-// a visitor owns and runs nothing here: they use the Agents that the owner opened to a team, and those requests only chat.
+// a visitor owns and runs nothing here: they use the Agents that the owner opened to a team, and those requests only chat; and find friends.
 // The list holds usernames, which never change, and is written before the account exists: a crash in between cannot leave a full account.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { z } from "zod";
 const schema = z.object({ v: z.literal(1), usernames: z.array(z.string().regex(/^[a-z0-9][a-z0-9_.-]{2,63}$/u)).max(10_000) }).strict();
 
 /** The first path segments under the Agent API a visitor may call. Everything else, present and future, is refused. */
-export const VISITOR_ROUTES: ReadonlySet<string> = new Set(["events", "teams"]);
+export const VISITOR_ROUTES: ReadonlySet<string> = new Set(["events", "friends", "teams"]);
 export const VISITOR_REFUSAL = "This is a visitor account: it can use the Agents that were opened to its teams, and has none of its own here.";
 
 export class Visitors {

@@ -16,6 +16,8 @@ import { P2pRelayClient, type P2pHttpHandler } from "./relay-client.ts";
 
 export interface P2pRelayConfig {
   url: string;
+  /** Where this engine itself connects, when the relay runs in this very process. */
+  dialUrl?: string;
   certPin?: string;
 }
 
@@ -62,7 +64,8 @@ export function p2pRelayConfigFromEnv(env: Readonly<Record<string, string | unde
 
 export class P2pTransport {
   readonly #identity: EngineIdentity;
-  readonly #primary: P2pRelayClient | null;
+  #primary: P2pRelayClient | null;
+  #started = false;
   readonly #external = new Map<string, P2pRelayClient>();
   readonly #directFetch: P2pTransportOptions["directFetch"];
   readonly #now: (() => number) | undefined;
@@ -79,21 +82,33 @@ export class P2pTransport {
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs;
     this.#directFallbackTimeoutMs = options.directFallbackTimeoutMs ?? DEFAULT_DIRECT_FALLBACK_TIMEOUT_MS;
     this.#handler = options.handler ?? null;
-    if (options.relay !== undefined) {
-      const normalized = normalizeRelayUrl(options.relay.url);
-      if (normalized === null) throw new Error("Invalid P2P relay URL.");
-      this.#primary = new P2pRelayClient({
-        identity: this.#identity,
-        relayUrl: normalized,
-        ...(options.relay.certPin === undefined ? {} : { certPin: options.relay.certPin }),
-        ...(this.#handler === null ? {} : { handler: this.#handler }),
-        ...(this.#now === undefined ? {} : { now: this.#now }),
-        ...(this.#connectTimeoutMs === undefined ? {} : { connectTimeoutMs: this.#connectTimeoutMs }),
-        ...(this.#handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: this.#handshakeTimeoutMs }),
-      });
-    } else {
-      this.#primary = null;
-    }
+    this.#primary = options.relay === undefined ? null : this.#client(options.relay);
+  }
+
+  #client(relay: P2pRelayConfig): P2pRelayClient {
+    const normalized = normalizeRelayUrl(relay.url);
+    if (normalized === null) throw new Error("Invalid P2P relay URL.");
+    return new P2pRelayClient({
+      identity: this.#identity,
+      relayUrl: normalized,
+      ...(relay.dialUrl === undefined ? {} : { dialUrl: relay.dialUrl }),
+      ...(relay.certPin === undefined ? {} : { certPin: relay.certPin }),
+      ...(this.#handler === null ? {} : { handler: this.#handler }),
+      ...(this.#now === undefined ? {} : { now: this.#now }),
+      ...(this.#connectTimeoutMs === undefined ? {} : { connectTimeoutMs: this.#connectTimeoutMs }),
+      ...(this.#handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: this.#handshakeTimeoutMs }),
+    });
+  }
+
+  /** Changes the relay this engine is reached through. Calls in flight over the old one fail and are retried by their owners. */
+  setRelay(relay: P2pRelayConfig | null): void {
+    if (relay === null ? this.#primary === null : this.#primary?.relayUrl === normalizeRelayUrl(relay.url) && this.#primary.certPin === relay.certPin) return;
+    const next = relay === null ? null : this.#client(relay);
+    this.#primary?.close();
+    this.#primary = next;
+    // One engine has one connection to a relay: a pooled one to the same address would take turns with it.
+    for (const [key, client] of this.#external) if (client.relayUrl === next?.relayUrl) { client.close(); this.#external.delete(key); }
+    if (this.#started) next?.start();
   }
 
   get identity(): EngineIdentity { return this.#identity; }
@@ -114,7 +129,7 @@ export class P2pTransport {
     this.#primary?.setHandler(handler);
   }
 
-  start(): void { this.#primary?.start(); }
+  start(): void { this.#started = true; this.#primary?.start(); }
 
   async waitConnected(timeoutMs?: number): Promise<void> {
     if (this.#primary !== null) await this.#primary.waitConnected(timeoutMs);

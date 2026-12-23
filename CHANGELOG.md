@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: friends by username on an account server (`capabilities.friends`, SDK 1.5.10; routes `/friends…`, event `friend.changed`, data in `<data>/friends/friends.db`).
+  Once a request is accepted the two people's own voxlooms are contacts, and the account server carries their end-to-end encrypted calls (`/relay/v1/connect`), so
+  neither needs an address. A voxloom of `up` takes that relay and its owner's name there with `PUT /friends/link` (`capabilities.friendLink`), without a restart.
+  Friends join each other's groups at once, without Agents; `joinGroups` in the contact's grants turns that off. Old contacts keep waiting for an answer.
 - New: a team can use Agents that run on its members' own computers (`capabilities.teamRemoteBots`, SDK 1.5.9), also those of visitors. The member's client keeps
   a stream to the team's server (`GET /teams/relay`) and carries each request to its own engine (`/teams/away/…`), so the computer needs no address. That
   engine keeps the list of what is open and a daily limit of its own, and runs requests as chat only. While the computer is not connected the Agent shows as offline.

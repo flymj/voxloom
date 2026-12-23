@@ -198,6 +198,16 @@ export function supportsPeerReplies(meta: Meta): boolean {
   return meta?.capabilities?.peerReplies === true;
 }
 
+/** True when accounts on this server can find each other by username (`friends`, SDK 1.5.10). */
+export function supportsFriends(meta: Meta): boolean {
+  return meta?.capabilities?.friends === true;
+}
+
+/** True when this server, the person's own, can take the relay of an account server they are signed in to (`friendLink`, SDK 1.5.10). */
+export function supportsFriendLink(meta: Meta): boolean {
+  return meta?.capabilities?.friendLink === true;
+}
+
 /** True when accounts on this server can form teams and open their Agents to them (`teams`, SDK 1.5.8). */
 export function supportsTeams(meta: Meta): boolean {
   return meta?.capabilities?.teams === true;
