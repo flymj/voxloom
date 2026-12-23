@@ -3,6 +3,7 @@
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
 import { CONTACT_CODE_PREFIX, CONTACT_GROUP_INVITE_KINDS, CONTACT_GROUP_INVITE_STATES, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
+import { TEAM_CODE_PREFIX, TEAM_LIMITS, TEAM_REASONS, TEAM_ROLES } from "../../teams/model.ts";
 
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
@@ -71,6 +72,22 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/contacts/group-invites", auth: true },
   { method: "POST", path: "/contacts/group-invites/:inviteId/accept", auth: true },
   { method: "POST", path: "/contacts/group-invites/:inviteId/decline", auth: true },
+  { method: "GET", path: "/teams", auth: true },
+  { method: "POST", path: "/teams", auth: true },
+  { method: "POST", path: "/teams/preview", auth: true },
+  { method: "POST", path: "/teams/join", auth: true },
+  { method: "GET", path: "/teams/:id", auth: true },
+  { method: "PATCH", path: "/teams/:id", auth: true },
+  { method: "DELETE", path: "/teams/:id", auth: true },
+  { method: "GET", path: "/teams/:id/code", auth: true },
+  { method: "POST", path: "/teams/:id/code", auth: true },
+  { method: "POST", path: "/teams/:id/leave", auth: true },
+  { method: "POST", path: "/teams/:id/members/remove", auth: true },
+  { method: "DELETE", path: "/teams/:id/members/:accountId", auth: true },
+  { method: "PUT", path: "/teams/:id/members/:accountId/role", auth: true },
+  { method: "PUT", path: "/teams/:id/bots/:ownerAccountId/:agentId", auth: true },
+  { method: "DELETE", path: "/teams/:id/bots/:ownerAccountId/:agentId", auth: true },
+  { method: "POST", path: "/teams/:id/bots/:ownerAccountId/:agentId/rpc", auth: true },
   { method: "GET", path: "/presence", auth: true },
   { method: "PUT", path: "/presence", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/controls", auth: true },
@@ -361,10 +378,10 @@ export const AGENT_API_PEER_REPLIES = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
-  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
+  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "team.changed": ["teamId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],
@@ -670,6 +687,33 @@ export const AGENT_API_GROUP_PEOPLE = {
   qcaPresenceKeys: ["agent", "ownerReachable", "since", "state", "unit"],
   limits: { postsPerMinute: 20, blobDailyBytesPerEngine: 268_435_456 },
 } as const;
+/** Teams of accounts on this server and the Agents opened to them (`capabilities.teams`). Management preset only. */
+export const AGENT_API_TEAMS = {
+  capability: "teams",
+  codePrefix: TEAM_CODE_PREFIX,
+  limits: {
+    nameMaxChars: TEAM_LIMITS.nameMaxChars, descriptionMaxChars: TEAM_LIMITS.descriptionMaxChars, teamsPerAccountMax: TEAM_LIMITS.teamsPerAccountMax, membersMax: TEAM_LIMITS.membersMax,
+    botsPerMemberMax: TEAM_LIMITS.botsPerMemberMax, codeDefaultDays: TEAM_LIMITS.codeDefaultDays, codeMaxDays: TEAM_LIMITS.codeMaxDays, codeDefaultUses: TEAM_LIMITS.codeDefaultUses,
+    codeMaxUses: TEAM_LIMITS.codeMaxUses, dailyRunsDefault: TEAM_LIMITS.dailyRunsDefault, dailyRunsMax: TEAM_LIMITS.dailyRunsMax,
+  },
+  roles: [...TEAM_ROLES],
+  createFields: ["description", "name"],
+  codeFields: ["code"],
+  resetCodeFields: ["expiresInDays", "maxUses"],
+  removeFields: ["codeId"],
+  roleFields: ["role"],
+  botFields: ["dailyRuns"],
+  teamKeys: ["bots", "createdAt", "description", "members", "name", "role", "teamId"],
+  memberKeys: ["accountId", "joinedAt", "name", "role", "you"],
+  memberOptionalKeys: ["codeId"],
+  botKeys: ["agentId", "dailyRuns", "description", "name", "ownerAccountId", "ownerName", "usedToday", "yours"],
+  codeKeys: ["code", "codeId", "createdAt", "expiresAt", "maxUses", "state", "uses"],
+  codeStates: ["expired", "full", "open"],
+  previewKeys: ["description", "joined", "memberCount", "name", "ownerName", "teamId"],
+  /** The distinct reasons a team call is refused with (`details.toolCode`). */
+  reasons: [...TEAM_REASONS],
+} as const;
+
 /**
  * Contacts between people on different engines (`capabilities.contacts`, C1 of Flybots design 2026-12-10-p2p-contacts.md). A person's client asks
  * THEIR engine for a contact card (one copyable code with a one-time secret) and hands it to the other person out of band. The other person's

@@ -476,6 +476,8 @@ export type AccountEvent =
   | { type: "change.pending"; seq: number; at: number; changeId: string }
   | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> }
   /** SDK 1.5.1 (`capabilities.contacts`): a contact or contact request changed (a request arrived, was answered, or a contact ended); re-read `listContacts()`. */
+  /** SDK 1.5.8 (`capabilities.teams`): a team of this account changed, or the account is no longer in it; re-read `listTeams()`. */
+  | { type: "team.changed"; seq: number; at: number; teamId: string }
   | { type: "contact.changed"; seq: number; at: number; contactId: string }
   /** SDK 1.4.20: the Agent's Dream wrote a report with group sections; read it with `dreamReport(agent)`. */
   | { type: "dream.report"; seq: number; at: number; ownerAccountId: string; agentId: string; reportId: string }
@@ -680,6 +682,16 @@ export interface ContactAgentGrantInput { ownerAccountId: string; agentId: strin
 export interface ContactAgentGrantView { agent: AgentRef; name: string; dailyRuns: number | null; usedToday: number }
 export interface ContactGrantsView { contactId: string; allowGroupInvites: boolean; agents: ContactAgentGrantView[]; updatedAt: number }
 export interface ContactPeerAgentView { agentId: string; name: string; description: string; streaming: boolean; dailyRuns: number | null; usedToday: number }
+/** SDK 1.5.8 (`capabilities.teams`): people with an account on this server, and the Agents their owners opened to the team. */
+export type TeamRole = "owner" | "admin" | "member";
+/** `codeId`: the team code this person joined with; only owners and admins get it. */
+export interface TeamMemberView { accountId: string; name: string; role: TeamRole; joinedAt: number; you: boolean; codeId?: string }
+/** `dailyRuns` and `usedToday` count everyone's requests but the owner's. */
+export interface TeamBotView { ownerAccountId: string; ownerName: string; agentId: string; name: string; description: string; dailyRuns: number; usedToday: number; yours: boolean }
+export interface TeamView { teamId: string; name: string; description: string; createdAt: number; role: TeamRole; members: TeamMemberView[]; bots: TeamBotView[] }
+/** `code` lets anyone with an account on this server join: treat it like a password. */
+export interface TeamCodeView { codeId: string; code: string; createdAt: number; expiresAt: number; maxUses: number; uses: number; state: "open" | "expired" | "full" }
+export interface TeamPreview { teamId: string; name: string; description: string; ownerName: string; memberCount: number; joined: boolean }
 export type ContactGroupInviteKind = "dm" | "group";
 export type ContactGroupInviteState = "pending" | "accepted" | "declined" | "revoked" | "expired";
 export interface ContactGroupInviteView {
@@ -1144,6 +1156,29 @@ export interface AgentBackend {
   contactGroupInvites?(): Promise<ContactGroupInviteView[]>;
   acceptContactGroupInvite?(inviteId: string, input?: { agents?: AgentRef[]; asHumanOnly?: boolean }): Promise<ContactGroupInviteAccepted>;
   declineContactGroupInvite?(inviteId: string): Promise<ContactGroupInviteView>;
+  /**
+   * Teams (`capabilities.teams`; see supportsTeams), SDK 1.5.8. A team code lets a person join without an approval. An Agent opened to a team only chats:
+   * it cannot reach its owner's computer, files or accounts. `teamBotRpc` carries one A2A 1.0 JSON-RPC request (use it as the `fetch` of `createA2aBackend`).
+   */
+  listTeams?(): Promise<TeamView[]>;
+  createTeam?(input: { name: string; description?: string }): Promise<TeamView>;
+  updateTeam?(teamId: string, input: { name?: string; description?: string }): Promise<TeamView>;
+  deleteTeam?(teamId: string): Promise<void>;
+  previewTeam?(code: string): Promise<TeamPreview>;
+  joinTeam?(code: string): Promise<TeamView>;
+  leaveTeam?(teamId: string): Promise<void>;
+  /** Owner or admin. Null when there is no code to show: reset it. */
+  teamCode?(teamId: string): Promise<TeamCodeView | null>;
+  /** Makes a new code; the old one stops working at once and nobody is removed. */
+  resetTeamCode?(teamId: string, input?: { expiresInDays?: number; maxUses?: number }): Promise<TeamCodeView>;
+  removeTeamMember?(teamId: string, accountId: string): Promise<TeamView>;
+  /** Removes every ordinary member who joined with this code. */
+  removeTeamMembersByCode?(teamId: string, codeId: string): Promise<{ removed: number; team: TeamView }>;
+  setTeamRole?(teamId: string, accountId: string, role: "admin" | "member"): Promise<TeamView>;
+  /** Opens the caller's own Agent to the team, or changes its daily limit. */
+  openTeamBot?(teamId: string, agent: AgentRef, input?: { dailyRuns?: number }): Promise<TeamView>;
+  closeTeamBot?(teamId: string, agent: AgentRef): Promise<TeamView>;
+  teamBotRpc?(teamId: string, agent: AgentRef, body: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<Response>;
   /** Admin, on the home. The group always keeps at least one admin (`last_admin`). */
   setGroupRole?(groupId: string, accountId: string, role: "admin" | "member"): Promise<GroupView>;
   /** Admin, on the home: removes the person and their Agents, revokes their link; what their engine already copied cannot be recalled (`removed.note`). */

@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: teams (`capabilities.teams`, SDK 1.5.8). People with an account on one server form a team; a team code (`vxt1_…`, 7 days and 20 people by
+  default) lets a person join without an approval. A member can open their own Agents to the team; the team can only chat with them, 40 requests a day
+  by default, paid by the owner. A reset makes the old code useless at once, and everyone who joined with it can be removed in one step, which also
+  ends their running requests. Routes `/teams…`, account event `team.changed`, data in `<data>/teams/teams.db`.
 - Security: a run that someone other than the owner can cause (a contact, an A2A key, or a group chat) is now chat-only. It has no workspace,
   commands, saved machines, MCP servers, web access, plugins, knowledge bases or calls to other Agents. Before, it had the owner's own permissions,
   so a contact or a group member could make an Agent read files and run commands on the owner's computer. This covers every group chat, also

@@ -3,7 +3,7 @@ import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
 import { decodeDutyResult } from "./dingtalk-duties.ts";
-import type { ContactAgentGrantInput, ContactCardPreview, ContactChatResult, ContactGrantsView, ContactGroupInviteAccepted, ContactGroupInviteView, ContactInviteCreated, ContactInviteView, ContactPeerAgentView, ContactView, GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryDreamResult, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, AgentSkillsDetail, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInboxExchange, A2aInboxListResult, A2aInboundPolicy, A2aInboundPolicyPatch, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, LibrarySkillDetail, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, McpServerListResult, McpServerTestResult, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, SkillSourceHostsResult, TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, UploadedFileRef } from "./types.ts";
+import type { ContactAgentGrantInput, ContactCardPreview, ContactChatResult, ContactGrantsView, ContactGroupInviteAccepted, ContactGroupInviteView, ContactInviteCreated, ContactInviteView, ContactPeerAgentView, ContactView, GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryDreamResult, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, AgentSkillsDetail, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInboxExchange, A2aInboxListResult, A2aInboundPolicy, A2aInboundPolicyPatch, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, LibrarySkillDetail, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, McpServerListResult, McpServerTestResult, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, SkillSourceHostsResult, TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, TeamCodeView, TeamPreview, TeamView, UploadedFileRef } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -205,6 +205,25 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       await sleep(delayFor(failures), signal);
     }
   }
+
+  const teamPath = (id: string): string => `/teams/${encodeURIComponent(id)}`;
+  const teamBotPath = (id: string, agent: AgentRef): string => `${teamPath(id)}/bots/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}`;
+  /** One A2A 1.0 JSON-RPC request through this API; the answer (JSON or an event stream) is handed over as it is. */
+  const rpc = async (path: string, body: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<Response> => {
+    let response: Response;
+    try {
+      response = await doFetch(`${base}${path}`, {
+        method: "POST",
+        headers: { ...authorization, "content-type": "application/json", "a2a-version": "1.0" },
+        body: JSON.stringify(body),
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      });
+    } catch (error) {
+      throw new AgentApiError("unavailable", `The server could not be reached: ${error instanceof Error ? error.message : String(error)}`, 0);
+    }
+    if (!response.ok) throw await errorFromResponse(response);
+    return response;
+  };
 
   return {
     meta: async () => ({ backend: "agent-api", ...await json<Meta>("/meta", { auth: false }) }),
@@ -408,21 +427,22 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     setContactGrants: async (id, input: { allowGroupInvites?: boolean; agents?: ContactAgentGrantInput[] }) => (await json<{ grants: ContactGrantsView }>(`/contacts/${encodeURIComponent(id)}/grants`, { method: "PUT", body: input })).grants,
     contactPeerAgents: async id => (await json<{ agents: ContactPeerAgentView[] }>(`/contacts/${encodeURIComponent(id)}/peer-agents`)).agents,
     contactPeerAgentCard: async (id, agentId) => (await json<{ card: Record<string, unknown> }>(`/contacts/${encodeURIComponent(id)}/peer-agents/${encodeURIComponent(agentId)}/card`)).card,
-    contactPeerAgentRpc: async (id, agentId, body, options) => {
-      let response: Response;
-      try {
-        response = await doFetch(`${base}/contacts/${encodeURIComponent(id)}/peer-agents/${encodeURIComponent(agentId)}/rpc`, {
-          method: "POST",
-          headers: { ...authorization, "content-type": "application/json", "a2a-version": "1.0" },
-          body: JSON.stringify(body),
-          ...(options?.signal === undefined ? {} : { signal: options.signal }),
-        });
-      } catch (error) {
-        throw new AgentApiError("unavailable", `The server could not be reached: ${error instanceof Error ? error.message : String(error)}`, 0);
-      }
-      if (!response.ok) throw await errorFromResponse(response);
-      return response;
-    },
+    contactPeerAgentRpc: (id, agentId, body, options) => rpc(`/contacts/${encodeURIComponent(id)}/peer-agents/${encodeURIComponent(agentId)}/rpc`, body, options),
+    listTeams: async () => (await json<{ teams: TeamView[] }>("/teams")).teams,
+    createTeam: async input => (await json<{ team: TeamView }>("/teams", { method: "POST", body: input })).team,
+    updateTeam: async (id, input) => (await json<{ team: TeamView }>(teamPath(id), { method: "PATCH", body: input })).team,
+    deleteTeam: async id => { await json(teamPath(id), { method: "DELETE" }); },
+    previewTeam: async code => (await json<{ preview: TeamPreview }>("/teams/preview", { method: "POST", body: { code } })).preview,
+    joinTeam: async code => (await json<{ team: TeamView }>("/teams/join", { method: "POST", body: { code } })).team,
+    leaveTeam: async id => { await json(`${teamPath(id)}/leave`, { method: "POST" }); },
+    teamCode: async id => (await json<{ code: TeamCodeView | null }>(`${teamPath(id)}/code`)).code,
+    resetTeamCode: async (id, input) => (await json<{ code: TeamCodeView }>(`${teamPath(id)}/code`, { method: "POST", body: input ?? {} })).code,
+    removeTeamMember: async (id, accountId) => (await json<{ team: TeamView }>(`${teamPath(id)}/members/${encodeURIComponent(accountId)}`, { method: "DELETE" })).team,
+    removeTeamMembersByCode: async (id, codeId) => json<{ removed: number; team: TeamView }>(`${teamPath(id)}/members/remove`, { method: "POST", body: { codeId } }),
+    setTeamRole: async (id, accountId, role) => (await json<{ team: TeamView }>(`${teamPath(id)}/members/${encodeURIComponent(accountId)}/role`, { method: "PUT", body: { role } })).team,
+    openTeamBot: async (id, agent, input) => (await json<{ team: TeamView }>(teamBotPath(id, agent), { method: "PUT", body: input ?? {} })).team,
+    closeTeamBot: async (id, agent) => (await json<{ team: TeamView }>(teamBotPath(id, agent), { method: "DELETE" })).team,
+    teamBotRpc: (id, agent, body, options) => rpc(`${teamBotPath(id, agent)}/rpc`, body, options),
     inviteContactToGroup: async (id, input) => (await json<{ invite: ContactGroupInviteView }>(`/contacts/${encodeURIComponent(id)}/group-invites`, { method: "POST", body: input })).invite,
     contactGroupInvites: async () => (await json<{ invites: ContactGroupInviteView[] }>("/contacts/group-invites")).invites,
     acceptContactGroupInvite: async (inviteId, input) => (await json<{ joined: ContactGroupInviteAccepted }>(`/contacts/group-invites/${encodeURIComponent(inviteId)}/accept`, { method: "POST", body: input ?? {} })).joined,

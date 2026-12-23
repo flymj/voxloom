@@ -71,6 +71,7 @@
       "group.changed",
       "models.changed",
       "pin.changed",
+      "team.changed",
       "twin.draft",
       "watch.changed",
       "watch.triggered"
@@ -131,6 +132,9 @@
       "pin.changed": [
         "groupId"
       ],
+      "team.changed": [
+        "teamId"
+      ],
       "twin.draft": [
         "draftId",
         "status"
@@ -160,6 +164,7 @@
       "group.changed",
       "models.changed",
       "pin.changed",
+      "team.changed",
       "twin.draft",
       "watch.changed",
       "watch.triggered"
@@ -2930,6 +2935,86 @@
     },
     {
       "method": "GET",
+      "path": "/teams",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/teams/:id",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/teams/:id",
+      "auth": true
+    },
+    {
+      "method": "PATCH",
+      "path": "/teams/:id",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/teams/:id/bots/:ownerAccountId/:agentId",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/teams/:id/bots/:ownerAccountId/:agentId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/:id/bots/:ownerAccountId/:agentId/rpc",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/teams/:id/code",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/:id/code",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/:id/leave",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/teams/:id/members/:accountId",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/teams/:id/members/:accountId/role",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/:id/members/remove",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/join",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/teams/preview",
+      "auth": true
+    },
+    {
+      "method": "GET",
       "path": "/twin-drafts",
       "auth": true
     },
@@ -3106,6 +3191,118 @@
     "resume": [
       "Last-Event-ID",
       "after"
+    ]
+  },
+  "teams": {
+    "botFields": [
+      "dailyRuns"
+    ],
+    "botKeys": [
+      "agentId",
+      "dailyRuns",
+      "description",
+      "name",
+      "ownerAccountId",
+      "ownerName",
+      "usedToday",
+      "yours"
+    ],
+    "capability": "teams",
+    "codeFields": [
+      "code"
+    ],
+    "codeKeys": [
+      "code",
+      "codeId",
+      "createdAt",
+      "expiresAt",
+      "maxUses",
+      "state",
+      "uses"
+    ],
+    "codePrefix": "vxt1_",
+    "codeStates": [
+      "expired",
+      "full",
+      "open"
+    ],
+    "createFields": [
+      "description",
+      "name"
+    ],
+    "limits": {
+      "botsPerMemberMax": 32,
+      "codeDefaultDays": 7,
+      "codeDefaultUses": 20,
+      "codeMaxDays": 30,
+      "codeMaxUses": 200,
+      "dailyRunsDefault": 40,
+      "dailyRunsMax": 10000,
+      "descriptionMaxChars": 200,
+      "membersMax": 200,
+      "nameMaxChars": 80,
+      "teamsPerAccountMax": 50
+    },
+    "memberKeys": [
+      "accountId",
+      "joinedAt",
+      "name",
+      "role",
+      "you"
+    ],
+    "memberOptionalKeys": [
+      "codeId"
+    ],
+    "previewKeys": [
+      "description",
+      "joined",
+      "memberCount",
+      "name",
+      "ownerName",
+      "teamId"
+    ],
+    "reasons": [
+      "agent_not_found",
+      "agent_not_open",
+      "bots_full",
+      "budget_exceeded",
+      "code_attempts",
+      "code_expired",
+      "code_full",
+      "code_invalid",
+      "invalid_team",
+      "member_not_found",
+      "members_full",
+      "not_team_admin",
+      "not_team_owner",
+      "owner_cannot_leave",
+      "team_bot_unavailable",
+      "team_not_found",
+      "teams_full"
+    ],
+    "removeFields": [
+      "codeId"
+    ],
+    "resetCodeFields": [
+      "expiresInDays",
+      "maxUses"
+    ],
+    "roleFields": [
+      "role"
+    ],
+    "roles": [
+      "admin",
+      "member",
+      "owner"
+    ],
+    "teamKeys": [
+      "bots",
+      "createdAt",
+      "description",
+      "members",
+      "name",
+      "role",
+      "teamId"
     ]
   },
   "twinDrafts": {

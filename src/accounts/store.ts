@@ -1495,6 +1495,9 @@ export class AccountStore {
     throw new AccountError("ACCOUNT_OPERATION_FAILED");
   }
 
+  /** For features that keep their own tables (teams) and record who changed what here. */
+  recordAudit(event: string, userId: string, detail: Record<string, unknown>, now = Date.now()): void { guarded(() => { this.#audit(event, userId, detail, now); }); }
+
   #audit(event: string, userId: string | null, detail: Record<string, unknown>, at: number): void {
     this.db.query("INSERT INTO account_audit(audit_id,at,event,user_id,detail_json) VALUES(?,?,?,?,?)")
       .run(randomUUID(), at, event, userId, JSON.stringify(detail));

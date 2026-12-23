@@ -138,6 +138,10 @@ export class A2aInboundStore {
     args.push(Math.max(1, Math.min(200, options.limit)));
     return this.#db.query<Row, Array<string | number>>(`SELECT * FROM a2a_inbound_tasks WHERE ${where.join(" AND ")} ORDER BY created_at DESC, task_id DESC LIMIT ?`).all(...args).map(record);
   }
+  unfinishedForToken(tokenId: string, agent?: { ownerAccountId: string; agentId: string }): A2aInboundRecord[] {
+    return this.#db.query<Row, [string]>("SELECT * FROM a2a_inbound_tasks WHERE token_id=? AND request_id IS NOT NULL AND terminal_projected=0").all(tokenId).map(record)
+      .filter(row => agent === undefined || (row.ownerAccountId === agent.ownerAccountId && row.agentId === agent.agentId));
+  }
   byMessage(tokenId: string, ownerAccountId: string, agentId: string, messageId: string): A2aInboundRecord | null {
     const row = this.#db.query<Row, [string, string, string, string]>(
       "SELECT * FROM a2a_inbound_tasks WHERE token_id=? AND owner_account_id=? AND agent_id=? AND message_id=?").get(tokenId, ownerAccountId, agentId, messageId);

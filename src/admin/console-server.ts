@@ -220,6 +220,8 @@ import { createGroupLinkHandler } from "../groups/link-server.ts";
 import { createContactLinkHandler } from "../contacts/link-server.ts";
 import { ContactService } from "../contacts/service.ts";
 import { ContactStore } from "../contacts/store.ts";
+import { TeamService } from "../teams/service.ts";
+import { TeamStore } from "../teams/store.ts";
 import { P2pTransport, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
@@ -2577,6 +2579,10 @@ export async function startAdminConsole(options: {
         const peer = peerCardOf({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, name: view.name, serviceProfile: view.serviceProfile }, { ownerDisplayName: "", viewer: "other" });
         return { ownerAccountId: view.ownerAccountId, agentId: view.agentId, name: view.name, description: publicCapabilitySummary(peer), view };
       };
+      const ownedLocalAgent = (accountId: string, agentId: string) => {
+        const view = agentResolver?.get(accountId, { ownerAccountId: accountId, agentId }) ?? null;
+        return view === null || view.ownerAccountId !== accountId || view.kind !== "local" ? null : describeLocalAgent(view);
+      };
       const contacts = new ContactService({
         store: contactStore,
         engine: {
@@ -2607,19 +2613,32 @@ export async function startAdminConsole(options: {
             listOwnedLocal: accountId => (agentResolver?.list(accountId) ?? [])
               .filter(view => view.ownerAccountId === accountId && view.kind === "local")
               .map(describeLocalAgent),
-            getOwnedLocal: (accountId, agentId) => {
-              const view = agentResolver?.get(accountId, { ownerAccountId: accountId, agentId }) ?? null;
-              if (view === null || view.ownerAccountId !== accountId || view.kind !== "local") return null;
-              return describeLocalAgent(view);
-            },
+            getOwnedLocal: ownedLocalAgent,
             contactCardOf: (ownerAccountId, view, interfaceUrl) => accountContext.a2a!.contactCardOf(ownerAccountId, view, interfaceUrl),
             handleContactRpc: async (request, input) => await accountContext.a2a!.handleContactRpc(request, input),
           },
         }),
         publish: (accountId, contactId) => agentEvents.publish(accountId, { type: "contact.changed", contactId }),
       });
+      const teamStore = TeamStore.open(join(options.paths.root, "teams", "teams.db"));
+      const teams = new TeamService({
+        store: teamStore,
+        directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
+        secrets: { get: id => linkCredentials.getTeamCode(id), put: (id, code) => { linkCredentials.putTeamCode(id, code); }, delete: id => { linkCredentials.deleteTeamCode(id); } },
+        ...(accountContext.a2a == null ? {} : {
+          agents: {
+            getOwnedLocal: ownedLocalAgent,
+            rpc: async (request, { caller, ...input }) => await accountContext.a2a!.handleContactRpc(request, { ...input, teamCaller: caller }),
+            cancel: async (caller, agent) => { await accountContext.a2a!.cancelCaller(`team:${caller}`, agent); },
+          },
+        }),
+        publish: (accountId, teamId) => agentEvents.publish(accountId, { type: "team.changed", teamId }),
+        audit: (event, accountId, detail) => { registry.accounts().recordAudit(event, accountId, detail); },
+      });
+      stopAgentEvents.push(() => { teamStore.close(); });
       // L0 inbox caller labels also resolve C2 contact-link callers (`contact:<contactId>` -> peer display name).
       service.setA2aInviteLabelResolver((userId, tokenId) => {
+        if (tokenId.startsWith("team:")) return teams.labelForCaller(tokenId.slice("team:".length));
         if (tokenId.startsWith("contact:")) return contacts.labelForContact(userId, tokenId.slice("contact:".length));
         return registry.accounts().getA2aInviteMetadata(userId, tokenId)?.label ?? null;
       });
@@ -2837,6 +2856,7 @@ export async function startAdminConsole(options: {
         events: agentEvents,
         groups,
         contacts,
+        teams,
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),
         ...(watchHost === null ? {} : {
           watches: {

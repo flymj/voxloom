@@ -36,6 +36,8 @@ import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./act
 import { handleGroupsRoute } from "./groups-http.ts";
 import { handleContactsRoute } from "./contacts-http.ts";
 import type { ContactService } from "../../contacts/service.ts";
+import { handleTeamsRoute } from "./teams-http.ts";
+import type { TeamService } from "../../teams/service.ts";
 import { handleMemoryRoute, isMemoryRoute } from "./memory-http.ts";
 import type { GroupService } from "../../groups/service.ts";
 import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
@@ -241,6 +243,8 @@ export interface AgentApiOptions {
   events?: AccountEventHub;
   /** Contacts with people on other engines (`capabilities.contacts`, C1). Absent, or without an engine identity: the `/contacts` routes answer `unavailable`. */
   contacts?: ContactService;
+  /** Teams of accounts on this server (`capabilities.teams`). Absent: the `/teams` routes answer `unavailable`. */
+  teams?: TeamService;
   /** The group chat (`capabilities.groups`). Absent: the `/groups` routes answer `unavailable`. */
   groups?: GroupService;
   /** Loopback PKCE OAuth manager for personal MCP servers. */
@@ -490,7 +494,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined && this.options.engine.relayLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]),
@@ -789,6 +793,11 @@ export class AgentApiHttp {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "Contacts require a management-preset credential.");
         if (this.options.contacts === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer contacts.");
         return await handleContactsRoute({ request, url, rest, accountId: principal.userId, service: this.options.contacts, body: allowed => this.body(request, allowed) });
+      }
+      if (head === "teams") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Teams require a management-preset credential.");
+        if (this.options.teams === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer teams.");
+        return await handleTeamsRoute({ request, url, rest, accountId: principal.userId, service: this.options.teams, body: allowed => this.body(request, allowed) });
       }
       if (head === "changes") return await this.changes(request, principal, url, rest);
       if (head === "standing-approvals") return await this.standingApprovals(request, principal, url, rest);

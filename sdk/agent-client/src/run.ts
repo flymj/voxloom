@@ -193,6 +193,11 @@ export function supportsPeerReplies(meta: Meta): boolean {
   return meta?.capabilities?.peerReplies === true;
 }
 
+/** True when accounts on this server can form teams and open their Agents to them (`teams`, SDK 1.5.8). */
+export function supportsTeams(meta: Meta): boolean {
+  return meta?.capabilities?.teams === true;
+}
+
 /** True when the server holds contacts with people on other engines (`contacts`, SDK 1.5.1): contact cards, requests, accept, decline, remove. */
 export function supportsContacts(meta: Meta): boolean {
   return meta?.capabilities?.contacts === true;
