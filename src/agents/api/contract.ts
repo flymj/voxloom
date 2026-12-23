@@ -10,6 +10,13 @@ export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
 export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true } as const;
 
 export const AGENT_API_DINGTALK_DUTIES = { capability: "dingTalkDuties", profileCapability: "dingTalkDutyProfiles", organizationCapability: "dingTalkDutyOrganizations", recoveryCapability: "dingTalkDutyRecovery", scope: "management", actions: ["list", "create", "search", "bind", "toggleTwin", "configure", "diagnose", "login", "loginStatus", "cancelLogin"] } as const;
+/** The caller's own computers behind one Agent. `computer` null is the main computer, where the Agent itself runs. */
+export const AGENT_API_COMPUTERS = {
+  capability: "computers", scope: "management", idPattern: "^pc-[a-z0-9]{8,40}$",
+  responseKeys: ["computers", "main"], mainKeys: ["name", "platform"],
+  rowKeys: ["access", "arch", "connected", "home", "hostname", "id", "lastSeenAt", "name", "platform", "signedIn", "user"],
+  selectionKeys: ["chosen", "computer"],
+} as const;
 export const AGENT_API_TWIN_DRAFTS = { capability: "twinDrafts", scope: "management", decisions: ["approve", "reject"] } as const;
 
 export const AGENT_API_ROUTES = [
@@ -128,6 +135,10 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/runs/:id/cancel", auth: true },
   { method: "GET", path: "/conversations", auth: true },
   { method: "GET", path: "/conversations/:id/runs", auth: true },
+  { method: "GET", path: "/conversations/:id/computer", auth: true },
+  { method: "PUT", path: "/conversations/:id/computer", auth: true },
+  { method: "GET", path: "/computers", auth: true },
+  { method: "DELETE", path: "/computers/:id", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/bundle", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/a2a-invite", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/a2a-inbox", auth: true },

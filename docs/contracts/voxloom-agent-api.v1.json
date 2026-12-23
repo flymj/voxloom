@@ -492,6 +492,36 @@
       "inverse"
     ]
   },
+  "computers": {
+    "capability": "computers",
+    "idPattern": "^pc-[a-z0-9]{8,40}$",
+    "mainKeys": [
+      "name",
+      "platform"
+    ],
+    "responseKeys": [
+      "computers",
+      "main"
+    ],
+    "rowKeys": [
+      "access",
+      "arch",
+      "connected",
+      "home",
+      "hostname",
+      "id",
+      "lastSeenAt",
+      "name",
+      "platform",
+      "signedIn",
+      "user"
+    ],
+    "scope": "management",
+    "selectionKeys": [
+      "chosen",
+      "computer"
+    ]
+  },
   "contacts": {
     "acceptGroupInviteFields": [
       "agents",
@@ -2400,6 +2430,16 @@
     },
     {
       "method": "GET",
+      "path": "/computers",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/computers/:id",
+      "auth": true
+    },
+    {
+      "method": "GET",
       "path": "/contacts",
       "auth": true
     },
@@ -2506,6 +2546,16 @@
     {
       "method": "GET",
       "path": "/conversations",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/conversations/:id/computer",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/conversations/:id/computer",
       "auth": true
     },
     {

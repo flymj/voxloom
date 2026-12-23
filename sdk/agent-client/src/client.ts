@@ -3,6 +3,7 @@ import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
 import { decodeDutyResult } from "./dingtalk-duties.ts";
+import type { ComputersResult, ConversationComputer } from "./types.ts";
 import type { ContactAgentGrantInput, ContactCardPreview, ContactChatResult, ContactGrantsView, ContactGroupInviteAccepted, ContactGroupInviteView, ContactInviteCreated, ContactInviteView, ContactPeerAgentView, ContactView, GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryDreamResult, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, AgentSkillsDetail, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInboxExchange, A2aInboxListResult, A2aInboundPolicy, A2aInboundPolicyPatch, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, LibrarySkillDetail, MarketplaceSkillSearch, MarketplaceSkillInstallResult, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, McpServerListResult, McpServerTestResult, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, SkillSourceHostsResult, TwinActiveRunInfo, TwinDraftDecisionInput, TwinDraftInfo, WatchInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, TeamCodeView, TeamPreview, TeamView, UploadedFileRef } from "./types.ts";
 
 export interface AgentClientOptions {
@@ -275,6 +276,10 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       { method: "POST", body: { expectedRevision: input.expectedRevision, decision: input.decision } })).run,
     conversations: async (opts) => (await json<{ conversations: ConversationInfo[] }>(`/conversations${limitQuery(opts?.limit)}`)).conversations,
     conversationRuns: async (id, opts) => await json<ConversationHistory>(`/conversations/${encodeURIComponent(id)}/runs${limitQuery(opts?.limit)}`),
+    computers: async () => await json<ComputersResult>("/computers"),
+    forgetComputer: async (id) => await json<ComputersResult>(`/computers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    conversationComputer: async (id) => await json<ConversationComputer>(`/conversations/${encodeURIComponent(id)}/computer`),
+    setConversationComputer: async (id, computer) => await json<ConversationComputer>(`/conversations/${encodeURIComponent(id)}/computer`, { method: "PUT", body: { computer } }),
     exportBundle: async (agent, opts = {}) => {
       const query = new URLSearchParams();
       if (opts.memory !== undefined) query.set("memory", opts.memory);

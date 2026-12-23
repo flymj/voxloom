@@ -1,6 +1,7 @@
 import { dutyAction, type AgentDuties } from "../../accounts/personal-tools/digital-twin/agent-duties.ts";
 import { twinDecisionInput } from "../../accounts/personal-tools/digital-twin/http.ts";
 import type { TwinDraftStatus } from "../../accounts/personal-tools/digital-twin/model.ts";
+import type { ComputerHub } from "../../personal/computers/hub.ts";
 import type { VivariumMarketplace } from "../../skills/vivarium-marketplace.ts";
 import { createHash } from "node:crypto";
 import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
@@ -43,7 +44,7 @@ import type { GroupService } from "../../groups/service.ts";
 import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
-  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MARKETPLACE, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_COMPUTERS, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MARKETPLACE, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 import { McpServerError } from "../../mcp/servers.ts";
@@ -173,6 +174,8 @@ export interface AgentApiOptions {
   mcpServers?: {
     list(principal: McpPrincipal): { allowStdio: boolean; servers: AgentApiMcpServerSummary[] };
   };
+  /** The caller's other computers (`capabilities.computers`), and how the sign-ins of a removed one end. Absent: not advertised, and the routes answer `unavailable`. */
+  computers?: { of(userId: string): Pick<ComputerHub, "view" | "selection" | "select" | "forget"> | null; revoke(userId: string, tokens: readonly string[]): void };
   /** Platform allowed skill source hosts (`GET /skill-source-hosts`). */
   skillSourceHosts?: {
     list(): string[];
@@ -494,7 +497,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.computers === undefined ? {} : { [AGENT_API_COMPUTERS.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined && this.options.engine.relayLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]),
@@ -1198,6 +1201,10 @@ export class AgentApiHttp {
       }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }
       if (head === "conversations" && rest.length === 1) { allow("GET"); return await this.conversations(principal, url); }
+      if (head === "computers" && rest.length === 2) { allow("DELETE"); return this.forgetComputer(principal, id ?? "", url); }
+      if ((head === "computers" && rest.length === 1) || (head === "conversations" && rest.length === 3 && action === "computer")) {
+        return await this.computers(request, principal, url, head === "computers" ? null : id ?? "");
+      }
       if (head === "conversations" && rest.length === 3 && action === "runs") {
         allow("GET");
         if (id === undefined || !API_CONVERSATION_ID.test(id)) throw new AgentApiError("not_found", "Conversation not found.");
@@ -1207,6 +1214,45 @@ export class AgentApiHttp {
     } catch (error) {
       return failure(toAgentApiError(error));
     }
+  }
+
+  /**
+   * The owner's computers (`capabilities.computers`) and which one a conversation is on. The choice may be made before the conversation's
+   * first run, and applies from its next one. Null is the main computer; `chosen: false` means the conversation never named one.
+   */
+  private async computers(request: Request, principal: McpPrincipal, url: URL, conversation: string | null): Promise<Response> {
+    queryOf(url, []);
+    const hub = this.ownComputers(principal);
+    if (conversation === null) {
+      if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET is required.");
+      return json(hub.view());
+    }
+    if (!API_CONVERSATION_ID.test(conversation)) throw new AgentApiError("not_found", "Conversation not found.");
+    if (request.method === "PUT") {
+      const body = await this.body(request, ["computer"]);
+      if (body.computer !== null && typeof body.computer !== "string") throw new AgentApiError("invalid_request", "computer must be a computer id or null.");
+      if (!hub.select(conversation, body.computer)) throw new AgentApiError("not_found", "Computer not found.");
+    } else if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET or PUT is required.");
+    const selected = hub.selection(conversation);
+    return json({ computer: selected ?? null, chosen: selected !== undefined });
+  }
+
+  private ownComputers(principal: McpPrincipal): Pick<ComputerHub, "view" | "selection" | "select" | "forget"> {
+    if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+    const hub = this.options.computers?.of(principal.userId) ?? null;
+    if (hub === null) throw new AgentApiError("unavailable", "Computers are unavailable on this server.");
+    return hub;
+  }
+
+  /** Takes a computer off the list and ends its sign-in. One without a sign-in of its own would only come back while it is connected, so that is refused. */
+  private forgetComputer(principal: McpPrincipal, id: string, url: URL): Response {
+    queryOf(url, []);
+    const hub = this.ownComputers(principal);
+    const { outcome, tokens } = hub.forget(id);
+    this.options.computers!.revoke(principal.userId, tokens);
+    if (outcome === "unknown") throw new AgentApiError("not_found", "Computer not found.");
+    if (outcome === "connected") throw new AgentApiError("invalid_request", "This computer is connected. Stop its agent first.");
+    return json(hub.view());
   }
 
   /**

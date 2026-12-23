@@ -16,6 +16,17 @@ when `--notes` is omitted.
   commands, saved machines, MCP servers, web access, plugins, knowledge bases or calls to other Agents. Before, it had the owner's own permissions,
   so a contact or a group member could make an Agent read files and run commands on the owner's computer. This covers every group chat, also
   one whose only person is the owner. Small text attachments can still be read. An Agent on a local coding CLI model cannot answer these requests.
+- Account server (SDK 1.5.7). `voxloom account-server open --origin https://HOST` lets the person's other computers sign in with a username and
+  password instead of ssh. A second loopback listener, meant for an HTTPS proxy or tunnel, serves `/api/auth/v1/server`, `/api/auth/v1/devices*`
+  and the Agent API and nothing else; every computer gets its own sign-in, which removing the computer ends. Off by default, no public
+  registration (`closed`, or `code` with one-time invitations). `voxloom computer-agent --server` attaches a computer over that connection.
+  With `voxloom console`/`serve` every account has its own computers. See `docs/account-server.md`.
+- `machines.copy` moves one file between two of the person's computers without passing through the conversation.
+- One Agent on several computers (personal mode, SDK 1.5.6). `voxloom computer-agent -- ssh -T MAIN voxloom computer-link` attaches a computer
+  to the `voxloom up` on the main one, over the person's own ssh (no port, no key of its own). A private conversation names the computer the
+  person is on (`GET /computers`, `DELETE /computers/:id`, `GET|PUT /conversations/:id/computer`, capability `computers`, management key); from its next run the Agent
+  reaches that computer through `machines.exec`, while the Agent, its history and its memory stay on the main computer. Conversations that never
+  named a computer, shared Agents, guests, groups and calls between Agents see none. macOS and Linux only.
 - One voice and one language rule (needs a FlyClaw Runtime release that exports `AGENT_VOICE_INSTRUCTIONS`; move the release pin
   with this change). VoxLoom no longer adds its own narration or cadence rules: Runtime runs get the voice from the Runtime;
   answers VoxLoom assembles itself (answer lane, tool-free chat, ACP and Qoder executors, channel guest, public draft) include it once.

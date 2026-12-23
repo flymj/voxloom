@@ -1183,7 +1183,8 @@ export class AccountStore {
     });
   }
 
-  async resetPassword(userId: string, password: string): Promise<void> {
+  /** Everything that was signed in with the old password ends, except the key of this computer itself when it is named. */
+  async resetPassword(userId: string, password: string, keepTokenId?: string): Promise<void> {
     try {
       identifier(userId);
       if (!validPassword(password)) throw new AccountError("INVALID_INPUT");
@@ -1193,7 +1194,7 @@ export class AccountStore {
         const result = this.db.query("UPDATE app_users SET password_hash=? WHERE user_id=?").run(passwordHash, userId);
         if (result.changes !== 1) throw new AccountError("USER_NOT_FOUND");
         this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
-        this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=?").run(userId);
+        this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=? AND token_id IS NOT ?").run(userId, keepTokenId ?? null);
       }).immediate();
     } catch (error) {
       throw safeError(error);

@@ -1,0 +1,14 @@
+# ~/.config/systemd/user/voxloom.service: keeps the main voxloom running on a Linux server, also when nobody is logged in there.
+#   systemctl --user daemon-reload && systemctl --user enable --now voxloom && loginctl enable-linger
+# Do not use it together with a Flybots that starts its own engine on the same data directory.
+[Unit]
+Description=VoxLoom, the main computer of your Agents
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/voxloom up --no-web-ui
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -106,6 +106,11 @@ export function supportsMcpManagement(meta: Meta): boolean {
   return meta?.capabilities?.mcpManagement === true;
 }
 
+/** True when the owner's other computers can attach and a conversation can name the one the person is on (`computers`). */
+export function supportsComputers(meta: Meta): boolean {
+  return meta?.capabilities?.computers === true;
+}
+
 /** True when the server exposes allowed remote skill source hostnames (`skillSourceHosts`). */
 export function supportsSkillSourceHosts(meta: Meta): boolean {
   return meta?.capabilities?.skillSourceHosts === true;
