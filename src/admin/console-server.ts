@@ -101,7 +101,10 @@ import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
 import { normalizeA2aTaskState } from "../accounts/personal-tools/a2a-inbox.ts";
 import { PersonalToolsService, forwardPersonalExecutorLink, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
-import type { ComputerHub } from "../personal/computers/hub.ts";
+import { ComputerHubs } from "../personal/computers/hubs.ts";
+import { readAccountServer } from "../account-server/config.ts";
+import { DeviceAuth } from "../account-server/devices.ts";
+import { startAccountServer } from "../account-server/listener.ts";
 import { stampPersonalRunRound } from "../app.ts";
 import { bindParentLinkRunEventsSink } from "../accounts/parent-link-run-events.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
@@ -738,8 +741,8 @@ export async function startAdminConsole(options: {
    * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
    */
   executor?: ExecutorConsoleOptions;
-  /** `voxloom up` only: the owner's other computers, attached through their resident agents. */
-  computers?: { ownerId: string; hub: ComputerHub };
+  /** `voxloom up`: the owner's computers, over its own socket. Without it an account server (`control/server.json`) makes a list per account. */
+  computers?: ComputerHubs;
   /**
    * `voxloom up` (personal mode) only: `"closed"` makes `POST /api/auth/v1/register` refuse with `registration_closed`, so the
    * single-owner premise cannot change while a same-user executor runs. Default (absent) leaves registration as it is.
@@ -786,6 +789,10 @@ export async function startAdminConsole(options: {
         "account sign-in requires an explicit public origin",
     );
   }
+  // Only the root process is a server for other computers; an account worker's data directory is not one.
+  const accountServer = options.accountWorker === true ? null : readAccountServer(options.paths.root);
+  const accountServerOrigin = accountServer?.publicOrigin ?? null;
+  const computers = options.computers ?? (accountServerOrigin === null ? null : new ComputerHubs({ root: options.paths.root, log: text => console.warn(`VoxLoom computers: ${text}`) }));
   const port = options.port ?? 47_821;
   if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) {
     throw new Error("administration console port is invalid");
@@ -1138,6 +1145,9 @@ export async function startAdminConsole(options: {
   const stopEventLoopMonitor = options.accountWorker === true ? () => {} : startEventLoopMonitor({ component: "console" });
   let stopServer: (() => Promise<void>) | null = null;
   let stopA2aIngress: (() => Promise<void>) | null = null;
+  let stopAccountServer: (() => Promise<void>) | null = null;
+  /** The computers passed in belong to the caller. */
+  const closeAccountServer = async (): Promise<void> => { await stopAccountServer?.(); if (options.computers === undefined) await computers?.close(); };
   /** The group-link handler (G2), answered on the SSH A2A listener once the group service exists. */
   let groupLinkHandler: ((request: Request) => Promise<Response | null>) | null = null;
   let contactLinkHandler: ((request: Request) => Promise<Response | null>) | null = null;
@@ -1407,7 +1417,7 @@ export async function startAdminConsole(options: {
           record: row => { registry.recordPluginAudit(row); },
         }),
         machines: userId => machines.forUser(userId),
-        ...(options.computers === undefined ? {} : { computers: (userId: string) => userId === options.computers!.ownerId ? options.computers!.hub : null }),
+        ...(computers === null ? {} : { computers: (userId: string) => computers.of(userId) }),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers, nudgeAgentEvents), restoreAgent: workerAgentRestorer(accountContext.workers, nudgeAgentEvents), invokeAgentSkills: workerAgentSkills(accountContext.workers, nudgeAgentEvents) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
@@ -1715,6 +1725,42 @@ export async function startAdminConsole(options: {
         await closeChannelTasks();
       }
     }
+    /** Bounds a request's body by its route, before anything reads it. A response is a refusal. */
+    const boundRequest = async (request: Request): Promise<Request | Response> => {
+      if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && !isRunFileUpload(request, new URL(request.url).pathname) && request.body !== null) {
+        // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
+        const bodyPath = new URL(request.url).pathname;
+        const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES
+          : bodyPath === `${AGENT_API_PATH}/runs` || bodyPath === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES
+          : request.method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? HOST_SKILLS_BODY_LIMIT
+          : MAX_BODY_BYTES;
+        const declared = request.headers.get("content-length");
+        if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
+          return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
+        }
+        // Chunked requests and in-process callers need not declare a length. Bound actual bytes
+        // before handing them to JSON routes or forwarding them into an account worker.
+        const reader = request.body.getReader();
+        const chunks: Uint8Array[] = []; let size = 0;
+        try {
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            size += chunk.value.byteLength;
+            if (size > bodyLimit) {
+              await reader.cancel();
+              return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
+            }
+            chunks.push(chunk.value);
+          }
+        } catch { return jsonResponse(400, { code: "invalid_request", message: "Request body could not be read." }); }
+        finally { reader.releaseLock(); }
+        const bytes = new Uint8Array(size); let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+        return new Request(request, { body: bytes });
+      }
+      return request;
+    };
     const server = Bun.serve({
       hostname,
       port,
@@ -1723,38 +1769,9 @@ export async function startAdminConsole(options: {
       fetch: async (request, bunServer) => {
         // Informational only (login-link used_ip); test doubles may not implement requestIP.
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
-        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && !isRunFileUpload(request, new URL(request.url).pathname) && request.body !== null) {
-          // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
-          const bodyPath = new URL(request.url).pathname;
-          const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES
-            : bodyPath === `${AGENT_API_PATH}/runs` || bodyPath === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES
-            : request.method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? HOST_SKILLS_BODY_LIMIT
-            : MAX_BODY_BYTES;
-          const declared = request.headers.get("content-length");
-          if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
-            return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
-          }
-          // Chunked requests and in-process callers need not declare a length. Bound actual bytes
-          // before handing them to JSON routes or forwarding them into an account worker.
-          const reader = request.body.getReader();
-          const chunks: Uint8Array[] = []; let size = 0;
-          try {
-            for (;;) {
-              const chunk = await reader.read();
-              if (chunk.done) break;
-              size += chunk.value.byteLength;
-              if (size > bodyLimit) {
-                await reader.cancel();
-                return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
-              }
-              chunks.push(chunk.value);
-            }
-          } catch { return jsonResponse(400, { code: "invalid_request", message: "Request body could not be read." }); }
-          finally { reader.releaseLock(); }
-          const bytes = new Uint8Array(size); let offset = 0;
-          for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-          request = new Request(request, { body: bytes });
-        }
+        const bounded = await boundRequest(request);
+        if (bounded instanceof Response) return bounded;
+        request = bounded;
         if (peer !== undefined) requestAddresses.set(request, peer);
         const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
         return await versionTelemetryErrorResponse(request, response);
@@ -2509,12 +2526,21 @@ export async function startAdminConsole(options: {
         return operator ? { ...base, platform: platformPort() } : base;
       };
       service.setAdmin({ context: principal => controlContextFor(principal), tenant: tenantClient, isOperator: isOperatorAccount });
+      /** A personal key is bound to the console's address, a computer's sign-in to the account server's. */
+      const mcpAccess = (bearer: string) => {
+        for (const audience of accountServerOrigin === null || accountServerOrigin === origin ? [origin] : [origin, accountServerOrigin]) {
+          const access = registry.accounts().getMcpAccessPrincipal(bearer, audience);
+          if (access !== null) return { access, audience };
+        }
+        return null;
+      };
       /** The one resolver of a personal `mcp`-scoped bearer, shared by inbound MCP and the Agent API. Only the bearer is a credential: a cookie session, even a valid one, never authenticates either. */
       const mcpBearerPrincipal = (authorization: string | null): McpPrincipal | null => {
         const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization ?? "")?.[1];
-        const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
-        if (bearer === undefined || access === null) return null;
-        const expiresAt = registry.accounts().getAccessTokenExpiry(bearer, origin, "mcp");
+        const found = bearer === undefined ? null : mcpAccess(bearer);
+        if (bearer === undefined || found === null) return null;
+        const { access, audience } = found;
+        const expiresAt = registry.accounts().getAccessTokenExpiry(bearer, audience, "mcp");
         return { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset,
           ...(expiresAt === null ? {} : { credentialExpiresAt: expiresAt }), ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) };
       };
@@ -2764,7 +2790,7 @@ export async function startAdminConsole(options: {
             },
           },
         }),
-        ...(options.computers === undefined ? {} : { computers: options.computers }),
+        ...(computers === null ? {} : { computers: { of: (userId: string) => computers.of(userId), revoke: (userId: string, tokens: readonly string[]) => { for (const token of tokens) { try { registry.accounts().revokeAccessToken(userId, token); } catch { /* its account is gone */ } } } } }),
         skillSourceHosts: {
           list: () => readSettings(options.paths).skillSourceHosts,
         },
@@ -2967,7 +2993,7 @@ export async function startAdminConsole(options: {
               // Worker startup can await for a long time. Recheck the original credential before any write leaves the parent.
               await accountContext.workers!.ensure(principal.userId);
               const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(request.headers.get("authorization") ?? "")?.[1];
-              if (bearer === undefined || registry.accounts().getMcpAccessToken(bearer, origin)?.userId !== principal.userId) {
+              if (bearer === undefined || mcpAccess(bearer)?.access.user.userId !== principal.userId) {
                 return jsonResponse(401, { code: "unauthorized", message: "The personal MCP credential is no longer valid; sign in again." });
               }
               return await tenantClient.invoke(principal, name, args);
@@ -3008,6 +3034,23 @@ export async function startAdminConsole(options: {
       pumpTick();
       pumpTimer = setInterval(pumpTick, 5000);
       pumpTimer.unref?.();
+    }
+    if (accountServer !== null && accountServerOrigin !== null && computers !== null && accountContext.agentApi != null) {
+      const config = { ...accountServer, publicOrigin: accountServerOrigin };
+      const devices = new DeviceAuth({
+        accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, registrationClosed: options.registration === "closed",
+        afterRegister: userId => { if (closed) return; prepareAccountTenant(options.paths, userId); return knowledge?.reconcile(); },
+      });
+      // The console keeps working when the port is taken, for example by another process of this data directory.
+      try {
+        stopAccountServer = startAccountServer({
+          config, devices, hubs: computers, maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
+          agentApi: async request => {
+            const bounded = await boundRequest(request);
+            return bounded instanceof Response ? bounded : await accountContext.agentApi!.handle(bounded) ?? jsonResponse(404, { code: "not_found", message: "Not found." });
+          },
+        }).stop;
+      } catch (error) { console.error(`VoxLoom account server did not start on 127.0.0.1:${accountServer.port}: ${error instanceof Error ? error.message : String(error)}`); }
     }
     // Last, so a client that finds the file can already use every route it advertises. Root process only.
     if (!accountContext.worker && server.port !== undefined) {
@@ -3053,6 +3096,7 @@ export async function startAdminConsole(options: {
         await pumpPending?.catch(() => {});
         const closingKnowledge = knowledge?.close();
         await stopA2aIngress?.();
+        await closeAccountServer();
         await server.stop(true);
         let twinStopError: unknown;
         try { await twinHost?.stop(); } catch (error) { twinStopError = error; }
@@ -3092,6 +3136,7 @@ export async function startAdminConsole(options: {
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await memoryUpkeep?.stop();
     await stopA2aIngress?.();
+    await closeAccountServer();
     await stopServer?.();
     try { await twinHost?.stop(); } catch { /* Preserve the startup error while completing shutdown. */ }
     await closeChannelTasks();

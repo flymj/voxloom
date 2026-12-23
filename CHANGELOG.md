@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Account server (SDK 1.5.7). `voxloom account-server open --origin https://HOST` lets the person's other computers sign in with a username and
+  password instead of ssh. A second loopback listener, meant for an HTTPS proxy or tunnel, serves `/api/auth/v1/server`, `/api/auth/v1/devices*`
+  and the Agent API and nothing else; every computer gets its own sign-in, which removing the computer ends. Off by default, no public
+  registration (`closed`, or `code` with one-time invitations). `voxloom computer-agent --server` attaches a computer over that connection.
+  With `voxloom console`/`serve` every account has its own computers. See `docs/account-server.md`.
+- `machines.copy` moves one file between two of the person's computers without passing through the conversation.
 - One Agent on several computers (personal mode, SDK 1.5.6). `voxloom computer-agent -- ssh -T MAIN voxloom computer-link` attaches a computer
   to the `voxloom up` on the main one, over the person's own ssh (no port, no key of its own). A private conversation names the computer the
   person is on (`GET /computers`, `DELETE /computers/:id`, `GET|PUT /conversations/:id/computer`, capability `computers`, management key); from its next run the Agent

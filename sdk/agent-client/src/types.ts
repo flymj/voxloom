@@ -380,10 +380,13 @@ export interface StartRunInput {
 
 }
 
-/** One of the owner's own computers, attached to the main one through its resident agent (`capabilities.computers`). */
+/**
+ * One of the owner's own computers (`capabilities.computers`). `connected`: the Agent can work there now. `access`: its person allows that.
+ * `signedIn` (1.5.7): it signed in to the account server itself, so removing it signs it out, also while it is connected.
+ */
 export interface ComputerInfo {
   id: string; name: string; platform: string; arch: string; hostname: string; user: string; home: string;
-  connected: boolean; lastSeenAt: number;
+  connected: boolean; lastSeenAt: number; access?: boolean; signedIn?: boolean;
 }
 export interface ComputersResult { main: { name: string; platform: string }; computers: ComputerInfo[] }
 /** `computer` null is the main computer; `chosen` false means the conversation never named one, so its runs see no other computer. */

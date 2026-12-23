@@ -121,6 +121,8 @@ export class MachineExecutionBroker implements MachineExecutionPort {
         if (!machineResultSchema.safeParse(result).success) throw new MachineExecutionError("machine_unavailable");
         return result;
       }
+      // Files are copied between the person's own computers (`src/personal/computers`); a saved SSH machine is not one of them.
+      if (parsed.data.operation === "copy") throw new MachineExecutionError("machine_target_unknown");
       return await this.#execute(parsed.data.args, context);
     } catch (error) { throw safeError(error); }
   }

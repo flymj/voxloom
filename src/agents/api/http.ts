@@ -172,8 +172,8 @@ export interface AgentApiOptions {
   mcpServers?: {
     list(principal: McpPrincipal): { allowStdio: boolean; servers: AgentApiMcpServerSummary[] };
   };
-  /** Personal mode: the owner's other computers (`capabilities.computers`). Absent: not advertised, and the routes answer `unavailable`. */
-  computers?: { ownerId: string; hub: Pick<ComputerHub, "view" | "selection" | "select" | "forget"> };
+  /** The caller's other computers (`capabilities.computers`), and how the sign-ins of a removed one end. Absent: not advertised, and the routes answer `unavailable`. */
+  computers?: { of(userId: string): Pick<ComputerHub, "view" | "selection" | "select" | "forget"> | null; revoke(userId: string, tokens: readonly string[]): void };
   /** Platform allowed skill source hosts (`GET /skill-source-hosts`). */
   skillSourceHosts?: {
     list(): string[];
@@ -1213,33 +1213,34 @@ export class AgentApiHttp {
    */
   private async computers(request: Request, principal: McpPrincipal, url: URL, conversation: string | null): Promise<Response> {
     queryOf(url, []);
-    const computers = this.ownComputers(principal);
+    const hub = this.ownComputers(principal);
     if (conversation === null) {
       if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET is required.");
-      return json(computers.hub.view());
+      return json(hub.view());
     }
     if (!API_CONVERSATION_ID.test(conversation)) throw new AgentApiError("not_found", "Conversation not found.");
     if (request.method === "PUT") {
       const body = await this.body(request, ["computer"]);
       if (body.computer !== null && typeof body.computer !== "string") throw new AgentApiError("invalid_request", "computer must be a computer id or null.");
-      if (!computers.hub.select(conversation, body.computer)) throw new AgentApiError("not_found", "Computer not found.");
+      if (!hub.select(conversation, body.computer)) throw new AgentApiError("not_found", "Computer not found.");
     } else if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET or PUT is required.");
-    const selected = computers.hub.selection(conversation);
+    const selected = hub.selection(conversation);
     return json({ computer: selected ?? null, chosen: selected !== undefined });
   }
 
-  private ownComputers(principal: McpPrincipal): NonNullable<AgentApiOptions["computers"]> {
+  private ownComputers(principal: McpPrincipal): Pick<ComputerHub, "view" | "selection" | "select" | "forget"> {
     if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
-    const computers = this.options.computers;
-    if (computers === undefined || computers.ownerId !== principal.userId) throw new AgentApiError("unavailable", "Computers are unavailable on this server.");
-    return computers;
+    const hub = this.options.computers?.of(principal.userId) ?? null;
+    if (hub === null) throw new AgentApiError("unavailable", "Computers are unavailable on this server.");
+    return hub;
   }
 
-  /** Takes a computer that is not used any more off the list. One that is connected would only come back, so it is refused. */
+  /** Takes a computer off the list and ends its sign-in. One without a sign-in of its own would only come back while it is connected, so that is refused. */
   private forgetComputer(principal: McpPrincipal, id: string, url: URL): Response {
     queryOf(url, []);
-    const { hub } = this.ownComputers(principal);
-    const outcome = hub.forget(id);
+    const hub = this.ownComputers(principal);
+    const { outcome, tokens } = hub.forget(id);
+    this.options.computers!.revoke(principal.userId, tokens);
     if (outcome === "unknown") throw new AgentApiError("not_found", "Computer not found.");
     if (outcome === "connected") throw new AgentApiError("invalid_request", "This computer is connected. Stop its agent first.");
     return json(hub.view());
