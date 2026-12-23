@@ -45,7 +45,10 @@ console's own port (47821) behind the proxy.
   sign-in and its connection. A new password ends all of them.
 - Sign-in attempts are limited per name and address (10 in 15 minutes), per address (40) and per name (60).
 - New accounts: none by default. `open --registration code` and `voxloom account-server invite` make one-time codes.
-- Several accounts need `voxloom console` or `serve` with an isolated executor. `voxloom up` runs as you, has one account, and never takes another.
+- Several full accounts need `voxloom console` or `serve` with an isolated executor. `voxloom up` runs as you and has one full account.
+- With `voxloom up`, an invitation code makes a **visitor**. A visitor has no Agents here and runs nothing: they join a team with its code and
+  chat with the Agents that were opened to it, in runs without files, commands or your accounts. They reach `/teams…`, `/events` and a short
+  `/meta`, and nothing else; not the console either. `voxloom account-server visitors` lists them, `remove-visitor --username USER` ends one at once.
 
 What this does not protect against: whoever has the password of an account can use every connected computer that allows the Agent, as its
 user. There is no second factor yet. Use a long password, and prefer the Tailscale front while the server is only for yourself.

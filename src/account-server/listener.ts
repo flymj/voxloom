@@ -8,6 +8,7 @@ import type { ComputerHubs } from "../personal/computers/hubs.ts";
 import { COMPUTER_LINE_MAX_BYTES } from "../personal/computers/protocol.ts";
 import type { AccountServerConfig } from "./config.ts";
 import type { DeviceAuth } from "./devices.ts";
+import { VISITOR_REFUSAL } from "./visitors.ts";
 
 export const COMPUTER_LINK_PATH = `${AGENT_API_PATH}/computers/link`;
 const WAKE = new RegExp(`^${AGENT_API_PATH}/watches/wake/[^/]+$`, "u");
@@ -21,6 +22,7 @@ export function startAccountServer(options: {
   config: AccountServerConfig & { publicOrigin: string };
   devices: DeviceAuth;
   hubs: ComputerHubs;
+  visitor(userId: string): boolean;
   maxRequestBodySize: number;
   /** The Agent API with the console's own body limits; every request given to it has a valid sign-in. */
   agentApi(request: Request): Promise<Response>;
@@ -36,6 +38,8 @@ export function startAccountServer(options: {
       if (auth !== null) return auth;
       if (pathname === COMPUTER_LINK_PATH) {
         const computer = devices.computer(request);
+        // A visitor owns no Agent here, so there is nobody their computer could be for.
+        if (computer !== null && options.visitor(computer.userId)) return accountJson(403, { code: "visitor", message: VISITOR_REFUSAL });
         if (computer === null) return accountJson(401, { code: "unauthorized", message: "This computer is not signed in any more." });
         return bunServer.upgrade(request, { data: computer }) ? undefined : accountJson(426, { code: "upgrade_required", message: "This address is for a computer's connection." });
       }

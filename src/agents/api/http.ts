@@ -38,6 +38,7 @@ import { handleGroupsRoute } from "./groups-http.ts";
 import { handleContactsRoute } from "./contacts-http.ts";
 import type { ContactService } from "../../contacts/service.ts";
 import { handleTeamsRoute } from "./teams-http.ts";
+import { VISITOR_REFUSAL, VISITOR_ROUTES } from "../../account-server/visitors.ts";
 import type { TeamService } from "../../teams/service.ts";
 import { handleMemoryRoute, isMemoryRoute } from "./memory-http.ts";
 import type { GroupService } from "../../groups/service.ts";
@@ -155,6 +156,8 @@ export interface AgentApiOptions {
   publicDraft?(ownerAccountId: string, agentId: string, message: string, signal: AbortSignal): Promise<{ text: string }>;
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
   authenticate(request: Request): McpPrincipal | null;
+  /** Visitors of somebody's own voxloom: they reach {@link VISITOR_ROUTES} only. */
+  visitor?(userId: string): boolean;
   service: PersonalToolsService;
   /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
   context(principal: McpPrincipal): AgentListContext;
@@ -493,6 +496,11 @@ export class AgentApiHttp {
       const rest = url.pathname.slice(AGENT_API_PATH.length).split("/").slice(1).map(part => { try { return decodeURIComponent(part); } catch { return "\u0000"; } });
       if (rest.length === 1 && rest[0] === "meta") {
         if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET is required.");
+        const caller = this.options.visitor === undefined ? null : this.options.authenticate(request);
+        if (caller !== null && this.options.visitor?.(caller.userId) === true) {
+          // What is installed on somebody else's computer is not a visitor's business, and neither are the features they cannot use.
+          return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION }, capabilities: { accountEvents: AGENT_API_CAPABILITIES.accountEvents, teams: this.options.teams !== undefined, visitor: true } });
+        }
         const hostEnvironment = typeof this.options.hostEnvironment === "function"
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
@@ -536,6 +544,11 @@ export class AgentApiHttp {
       const principal = this.options.authenticate(request);
       if (principal === null) throw new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");
       const [head, id, action, approvalId] = rest;
+      if (this.options.visitor?.(principal.userId) === true) {
+        // The app asks for the Agents first; a visitor has none.
+        if (rest.length === 1 && head === "agents" && request.method === "GET") return json({ agents: [] });
+        if (!VISITOR_ROUTES.has(head ?? "")) throw new AgentApiError("scope_required", VISITOR_REFUSAL, "visitor");
+      }
       const allow = (method: string): void => { if (request.method !== method) throw new AgentApiError("method_not_allowed", `${method} is required.`); };
       if (rest.length === 2 && head === "qca-outbound") {
         allow("POST");
@@ -1742,7 +1755,7 @@ export class AgentApiHttp {
       agents: () => new Map(listAgentPayloads(options.context(principal), principal).flatMap(row =>
         typeof row.ownerAccountId === "string" && typeof row.agentId === "string" && typeof row.revision === "number" ? [[`${row.ownerAccountId}/${row.agentId}`, row.revision] as const] : [])),
       // What `GET /models` answers, `executorCurrent` included: `models.changed` also tells that the executor has just picked up the models.
-      models: async () => options.models === undefined ? null : JSON.stringify([await options.models(modelPrincipal), options.executorCurrent?.() ?? null]),
+      models: async () => options.models === undefined || options.visitor?.(principal.userId) === true ? null : JSON.stringify([await options.models(modelPrincipal), options.executorCurrent?.() ?? null]),
     });
     const management = principal.preset === "management";
     const body = openAccountEventStream({ hub, accountId: principal.userId, after, accept: type => management || !isManagementOnly(type), signal: request.signal });

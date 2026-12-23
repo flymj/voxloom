@@ -1176,6 +1176,14 @@ export class AccountStore {
     ).all() as UserRow[]).map(userFromRow));
   }
 
+  /** The account with exactly this username; letter case does not matter. */
+  userByUsername(username: string): AccountUser | null {
+    return guarded(() => {
+      const row = validUsername(username) ? this.db.query(`SELECT ${USER_COLUMNS} FROM app_users WHERE username=?`).get(username.toLowerCase()) as UserRow | null : null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
   getUser(userId: string): AccountUser | null {
     return guarded(() => {
       const row = this.db.query(`SELECT ${USER_COLUMNS} FROM app_users WHERE user_id=?`).get(identifier(userId)) as UserRow | null;

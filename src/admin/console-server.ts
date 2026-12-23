@@ -105,6 +105,7 @@ import { ComputerHubs } from "../personal/computers/hubs.ts";
 import { readAccountServer } from "../account-server/config.ts";
 import { DeviceAuth } from "../account-server/devices.ts";
 import { startAccountServer } from "../account-server/listener.ts";
+import { Visitors } from "../account-server/visitors.ts";
 import { stampPersonalRunRound } from "../app.ts";
 import { bindParentLinkRunEventsSink } from "../accounts/parent-link-run-events.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
@@ -676,6 +677,8 @@ export interface AdminConsoleHost {
   token: string;
   /** Whether the shared executor link currently has a live executor connected (false when none is configured). */
   executorLive(): boolean;
+  /** Whether this account is a visitor of somebody's own voxloom (`account-server/visitors.ts`). */
+  visitor(accountId: string): boolean;
   /**
    * What the shared executor process is doing for this host right now: the runs it holds (they end if the process is replaced). A task
    * parked on a question is not counted: the executor released its Runtime run into its park file, which survives a replacement.
@@ -794,6 +797,7 @@ export async function startAdminConsole(options: {
   // Only the root process is a server for other computers; an account worker's data directory is not one.
   const accountServer = options.accountWorker === true ? null : readAccountServer(options.paths.root);
   const accountServerOrigin = accountServer?.publicOrigin ?? null;
+  const visitors = new Visitors(options.paths.root);
   const computers = options.computers ?? (accountServerOrigin === null ? null : new ComputerHubs({ root: options.paths.root, log: text => console.warn(`VoxLoom computers: ${text}`) }));
   const port = options.port ?? 47_821;
   if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) {
@@ -805,6 +809,7 @@ export async function startAdminConsole(options: {
     : persistentConsoleToken(options.paths.root));
   if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
+  const isVisitor = (userId: string): boolean => { const user = registry.accounts().getUser(userId); return user !== null && visitors.has(user.username); };
   // R7: legacy `channelTaskUsers` become task-permission rows once, then the key is dropped (idempotent).
   try { migrateLegacyChannelTaskUsers(options.paths, registry.accounts()); } catch (error) { console.warn("VoxLoom channel_task_users_migration_failed", error instanceof Error ? error.message : error); }
   // R12: repository bindings are gone; say once (marker row in the audit table) which conversations used to have one.
@@ -1455,7 +1460,8 @@ export async function startAdminConsole(options: {
           // and MCP mounting are production concerns of the executor path and stay off for this seam.
           inProcessForTests: { runtime: async () => options.personalInProcessFactory!(personalService!.hostOptions()!) },
         }) },
-        isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+        // Nothing of a visitor's runs, whatever door it came through.
+        isUserEnabled: userId => { const user = registry.accounts().getUser(userId); return user?.enabled === true && !visitors.has(user.username); },
         linkedHistoryOwners: userId => registry.accounts().linkedHistoryOwners(userId),
         // agent_call may only reach the Agents the initiator can already use.
         callLimits: () => readSettings(options.paths).agentCallLimits,
@@ -1796,6 +1802,7 @@ export async function startAdminConsole(options: {
         },
         platformPaths: options.paths,
         ...(options.registration === "closed" ? { registrationClosed: true } : {}),
+        refuseLogin: username => visitors.has(username),
         robotNames: () => registry.listConnections().filter(item => item.provider === "dingtalk" && item.enabled).map(item => item.displayName),
         notifyIdentity: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
         // Retain the source unconditionally: no asynchronous empty-account check can race with new task admission.
@@ -2903,6 +2910,7 @@ export async function startAdminConsole(options: {
           relayStatus: () => p2p.status(),
         },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
+        visitor: isVisitor,
         service,
         context: principal => baseContextFor(principal),
         ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
@@ -2993,7 +3001,7 @@ export async function startAdminConsole(options: {
             return { ok: true, principal: { userId: "", displayName: "anonymous", anonymous: true } };
           }
           const principal = mcpBearerPrincipal(authorization);
-          return principal === null
+          return principal === null || isVisitor(principal.userId)
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
             : { ok: true, principal };
         },
@@ -3058,13 +3066,13 @@ export async function startAdminConsole(options: {
     if (accountServer !== null && accountServerOrigin !== null && computers !== null && accountContext.agentApi != null) {
       const config = { ...accountServer, publicOrigin: accountServerOrigin };
       const devices = new DeviceAuth({
-        accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, registrationClosed: options.registration === "closed",
+        accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, onlyVisitors: options.registration === "closed", visitors,
         afterRegister: userId => { if (closed) return; prepareAccountTenant(options.paths, userId); return knowledge?.reconcile(); },
       });
       // The console keeps working when the port is taken, for example by another process of this data directory.
       try {
         stopAccountServer = startAccountServer({
-          config, devices, hubs: computers, maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
+          config, devices, hubs: computers, visitor: isVisitor, maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
           agentApi: async request => {
             const bounded = await boundRequest(request);
             return bounded instanceof Response ? bounded : await accountContext.agentApi!.handle(bounded) ?? jsonResponse(404, { code: "not_found", message: "Not found." });
@@ -3098,6 +3106,7 @@ export async function startAdminConsole(options: {
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
       token,
       executorLive: () => executorLink?.isLive() === true,
+      visitor: isVisitor,
       executorWork: () => currentExecutorWork(),
       memoryUpkeepActive: () => memoryUpkeep !== null,
       stop() {
