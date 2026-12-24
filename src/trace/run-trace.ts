@@ -166,6 +166,8 @@ const DROPPED = new Set([
   "harness.snapshot.saved", "run.output.started", "run.output.delta", "run.output.accepted", "run.output.discarded", "run.output.control",
   "model.request.started", "model.request.receipt", "model.tool.request.started", "model.tool.arguments.delta", "model.provider.continuation",
 ]);
+/** A run that waits for a person may go on for days, so `run.suspended` closes no account. */
+const ENDED = new Set(["run.completed", "run.partial", "run.cancelled", "run.failed"]);
 const NOISE_KEY = /(?:^|_)digest$|_handles?$|^attestation|^checkpoint_id$|^transition$/;
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const label = (value: unknown, fallback = ""): string => typeof value === "string" && value !== "" ? value : typeof value === "number" ? String(value) : fallback;
@@ -228,22 +230,37 @@ function modelFailureDetail(data: Record<string, unknown>): Record<string, unkno
   }
   return detail;
 }
-function describe(type: string, data: Record<string, unknown>): { level: TraceLevel; title: string; detail: Record<string, unknown> } {
+export function seconds(ms: number): string {
+  const s = ms / 1000;
+  return s < 10 ? `${s.toFixed(1)} 秒` : s < 60 ? `${Math.round(s)} 秒` : `${Math.floor(s / 60)} 分 ${Math.round(s) % 60} 秒`;
+}
+const took = (ms: unknown, brackets = false): string =>
+  typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 ? "" : brackets ? `（${seconds(ms)}）` : `，${seconds(ms)}`;
+/** What a call works on, in one line: the command, file, query or address. Secrets are masked with the rest of the title. */
+function subjectOf(value: unknown): string {
+  const args = record(parsedArguments(value));
+  const found = Array.isArray(args.argv) ? args.argv.map(String).join(" ") : ["command", "path", "file_path", "pattern", "query", "url", "skill_id", "name"]
+    .map(key => args[key]).find((item): item is string => typeof item === "string" && item.trim() !== "") ?? "";
+  const line = Array.from(maskSecrets(found).replace(/\s+/gu, " ").trim());
+  return line.length <= 80 ? line.join("") : `${line.slice(0, 79).join("")}…`;
+}
+function describe(type: string, data: Record<string, unknown>, subject = ""): { level: TraceLevel; title: string; detail: Record<string, unknown> } {
   const detail = tidy(data);
   const tool = label(data.projected_tool_name, label(data.tool_id, label(data.name, "?")));
+  const about = subject === "" ? "" : `：${subject}`;
   switch (type) {
     case "run.started": return { level: "info", title: `运行开始（模型 ${label(data.model_binding, "?")}）`, detail: runStartedDetail(data) };
     case "model.requested": return { level: "info", title: `第 ${label(data.turn, "?")} 轮：请求模型`, detail };
     case "model.failover": return { level: "warn", title: "切换备用模型继续", detail };
     case "model.tool.request.completed": return { level: "info", title: `模型调用工具 ${label(data.name, "?")}`, detail: { name: data.name, call_id: data.call_id, arguments: parsedArguments(data.arguments) } };
     case "model.usage": return { level: "info", title: "模型用量", detail };
-    case "model.stop": return { level: "info", title: `模型本轮结束（${label(data.reason, "?")}）`, detail };
+    case "model.stop": return { level: "info", title: `模型本轮结束（${label(data.reason, "?")}${took(data.model_ms)}）`, detail };
     case "model.error": return { level: "error", title: `模型错误：${label(data.code, "unknown")}`, detail: modelFailureDetail(data) };
     case "model.request.attempt.failed": return { level: "warn", title: `模型请求失败，将重试：${label(data.code, label(data.status, "unknown"))}`, detail: modelFailureDetail(data) };
-    case "tool.requested": return { level: "info", title: `工具请求 ${tool}`, detail };
-    case "tool.started": return { level: "info", title: `工具开始 ${tool}`, detail };
-    case "tool.completed": return { level: "info", title: `工具完成 ${tool}`, detail };
-    case "tool.failed": return { level: "warn", title: `工具失败 ${tool}：${label(data.error_code, "unknown")}`, detail };
+    case "tool.requested": return { level: "info", title: `工具请求 ${tool}${about}`, detail };
+    case "tool.started": return { level: "info", title: `工具开始 ${tool}${about}`, detail };
+    case "tool.completed": return { level: "info", title: `工具完成 ${tool}${about}${took(data.duration_ms, true)}`, detail };
+    case "tool.failed": return { level: "warn", title: `工具失败 ${tool}${about}：${label(data.error_code, "unknown")}${took(data.duration_ms, true)}`, detail };
     case "tool.cancelled": return { level: "warn", title: `工具已取消 ${tool}`, detail };
     case "tool.waiting_approval": return { level: "warn", title: `工具等待确认 ${tool}`, detail };
     case "run.suspended": return { level: "warn", title: `运行挂起（${label(data.status, "?")}）`, detail };
@@ -267,7 +284,49 @@ function describe(type: string, data: Record<string, unknown>): { level: TraceLe
 export class RunTraceProjector {
   #lastSequence = 0;
   #text = ""; #reasoning = ""; #textAt = 0; #reasoningAt = 0; #pendingSequence = 0;
+  // Time account of the run: where the wall clock went, whatever ran side by side.
+  #startedAt = 0; #modelAt = 0; #modelMs = 0; #modelTurns = 0; #toolsAt = 0; #toolsMs = 0; #toolCalls = 0; #waitAt = 0; #waitMs = 0; #closed = false;
+  readonly #subjects = new Map<string, string>();
+  readonly #slowest: Array<{ title: string; ms: number }> = [];
   constructor(private readonly masks: TraceMasks = []) {}
+
+  /** Follows the clock of the run; returns what this event adds to its own step. */
+  #account(type: string, data: Record<string, unknown>, at: number): Record<string, unknown> {
+    if (this.#startedAt === 0) this.#startedAt = at;
+    // The tools of a turn end when the next model request starts or the run ends; their own times may overlap.
+    if (this.#toolsAt > 0 && (type === "model.requested" || type === "run.suspended" || ENDED.has(type))) { this.#toolsMs += Math.max(0, at - this.#toolsAt); this.#toolsAt = 0; }
+    if (this.#waitAt > 0) { this.#waitMs += Math.max(0, at - this.#waitAt); this.#waitAt = 0; }
+    if (type === "run.suspended") this.#waitAt = at;
+    if (type === "model.requested") this.#modelAt = at;
+    if (type === "tool.requested" && this.#toolsAt === 0) this.#toolsAt = at;
+    if (type === "model.tool.request.completed") this.#subjects.set(label(data.call_id), subjectOf(data.arguments));
+    if (type === "tool.completed" || type === "tool.failed") {
+      this.#toolCalls += 1;
+      if (typeof data.duration_ms === "number") {
+        this.#slowest.push({ title: [label(data.projected_tool_name, label(data.tool_id, "?")), this.#subject(data)].filter(Boolean).join("："), ms: data.duration_ms });
+        this.#slowest.sort((a, b) => b.ms - a.ms).splice(3);
+      }
+    }
+    if (type !== "model.stop" || this.#modelAt === 0) return data;
+    const ms = Math.max(0, at - this.#modelAt);
+    this.#modelMs += ms; this.#modelTurns += 1; this.#modelAt = 0;
+    return { ...data, model_ms: ms };
+  }
+
+  /** The Runtime's request id ends in the model's own call id. */
+  #subject(data: Record<string, unknown>): string {
+    return this.#subjects.get(label(data.request_id).split(":").at(-1) ?? "") ?? "";
+  }
+
+  /** One line that says where the time went, after the step that ends the run. */
+  #timing(at: number): TraceStepInput | null {
+    const total = Math.max(0, at - this.#startedAt), other = Math.max(0, total - this.#modelMs - this.#toolsMs - this.#waitMs);
+    return boundTraceStep({ at, origin: "runtime", kind: "run.timing", level: "info",
+      title: `共 ${seconds(total)}：模型 ${this.#modelTurns} 次 ${seconds(this.#modelMs)}，工具 ${this.#toolCalls} 次 ${seconds(this.#toolsMs)}${this.#waitMs === 0 ? "" : `，等人 ${seconds(this.#waitMs)}`}，其他 ${seconds(other)}`,
+      detail: { total_ms: total, model_ms: this.#modelMs, model_turns: this.#modelTurns, tools_ms: this.#toolsMs, tool_calls: this.#toolCalls, other_ms: other, ...(this.#waitMs === 0 ? {} : { waited_ms: this.#waitMs }),
+        slowest: this.#slowest.map(item => `${item.title}（${seconds(item.ms)}）`) },
+    }, this.masks);
+  }
 
   push(envelope: unknown): TraceStepInput[] {
     const event = record(envelope);
@@ -277,7 +336,7 @@ export class RunTraceProjector {
     this.#lastSequence = sequence;
     // The Runtime journal stamps events with Unix seconds (float).
     const at = typeof event.occurred_at === "number" && Number.isFinite(event.occurred_at) && event.occurred_at >= 0 ? Math.round(event.occurred_at * 1000) : Date.now();
-    const data = record(event.data);
+    const data = this.#account(type, record(event.data), at);
     if (type === "model.content.delta" || type === "model.reasoning.delta") {
       const delta = typeof data.delta === "string" ? data.delta : "";
       if (type === "model.content.delta") { if (this.#text === "") this.#textAt = at; this.#text = (this.#text + delta).slice(0, 4 * TRACE_LIMITS.stringChars); }
@@ -287,9 +346,14 @@ export class RunTraceProjector {
     }
     if (DROPPED.has(type)) return [];
     const steps = this.flush();
-    const { level, title, detail } = describe(type, data);
+    const { level, title, detail } = describe(type, data, type.startsWith("tool.") ? this.#subject(data) : "");
     const step = boundTraceStep({ at, origin: "runtime", kind: type, level, title, detail: detail as Record<string, TraceJson>, runtimeSequence: sequence }, this.masks);
     if (step !== null) steps.push(step);
+    if (ENDED.has(type) && !this.#closed) {
+      this.#closed = true;
+      const timing = this.#timing(at);
+      if (timing !== null) steps.push(timing);
+    }
     return steps;
   }
 
