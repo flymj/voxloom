@@ -17,7 +17,7 @@ function rig(options: { answer?: (input: string) => Awaited<ReturnType<GroupTurn
   const clients = new Map<string, { frame(data: unknown): void; acks: unknown[]; closed: boolean }>();
   const started: Parameters<GroupTurnPort["start"]>[0][] = [], cancelled: string[] = [], sent: Array<{ url: string; text: string }> = [], forgotten: string[] = [];
   const secrets = new Map<string, string>();
-  const agents = new Map([["agent-a", { name: "小助手" }], ["agent-b", { name: "分析师" }]]);
+  const agents = new Map<string, { name: string; localCli?: boolean }>([["agent-a", { name: "小助手" }], ["agent-b", { name: "分析师" }]]);
   let replyAnswer = { status: 200, body: '{"errcode":0}' };
   const service = new DingTalkBotService({
     store, pollMs: 2, connectWaitMs: 50,
@@ -128,6 +128,15 @@ test("the reason for a missing answer is kept for the owner; the group reads onl
   expect(gone.started).toHaveLength(0);
   expect(gone.service.detail(OWNER, chats(gone)[0]!.conversation).messages.map(item => item.reason).sort()).toEqual(["agent_unavailable", "not_text"]);
   gone.service.close();
+
+  const cli = rig();
+  await cli.add();
+  cli.agents.set("agent-a", { name: "小助手", localCli: true });
+  cli.say("dingclient1", { id: "m1" });
+  await until(() => cli.sent.length === 1);
+  expect(cli.started).toHaveLength(0);
+  expect(cli.service.detail(OWNER, chats(cli)[0]!.conversation).messages[0]!.reason).toBe("agent_local_cli");
+  cli.service.close();
 });
 
 test("an answer DingTalk did not take is not shown as answered", async () => {
@@ -207,7 +216,7 @@ test("a restart reconnects the robots and says which message was lost", async ()
 });
 
 test("adding: the keys are checked first, never stored when refused, and appear nowhere but in the credential store", async () => {
-  const context = (r: ReturnType<typeof rig>) => chatRobotContext({ dingtalkBots: r.service, principal: { userId: OWNER }, ownedAgents: () => [{ agentId: "agent-a", displayName: "小助手", kind: "local", enabled: true }] } as never)!;
+  const context = (r: ReturnType<typeof rig>) => chatRobotContext({ dingtalkBots: r.service, principal: { userId: OWNER }, ownedAgents: () => [{ agentId: "agent-a", displayName: "小助手", kind: "local", enabled: true, modelId: "m" }, { agentId: "agent-cli", displayName: "命令行", kind: "local", enabled: true, modelId: "acp:codex" }] } as never)!;
   const fields = { clientId: "dingclient1", clientSecret: "secret-value-1" };
   const refused = rig({ token: 400 });
   expect(await executeAddDingTalkChatRobot({ name: "值班", agent: "小助手" }, fields, context(refused))).toMatchObject({ isError: true, payload: { code: "credentials_rejected" } });
@@ -219,6 +228,7 @@ test("adding: the keys are checked first, never stored when refused, and appear 
   const proposal = addDingTalkChatRobotProposal({ name: "值班", agent: "小助手" }, context(r));
   expect(proposal).toMatchObject({ tool: "add_dingtalk_chat_robot", args: { name: "值班", agent: "agent-a" } });
   expect(addDingTalkChatRobotProposal({ name: "值班", agent: "别人的" }, context(r))).toMatchObject({ isError: true, payload: { code: "agent_not_found" } });
+  expect(addDingTalkChatRobotProposal({ name: "值班", agent: "命令行" }, context(r))).toMatchObject({ isError: true, payload: { code: "agent_model_unsupported" } });
   const added = await executeAddDingTalkChatRobot({ name: "值班", agent: "agent-a" }, fields, context(r));
   expect(added).toMatchObject({ payload: { robot: "值班", agent: "小助手", connection: "connected" } });
   for (const shown of [added, proposal, listDingTalkChatRobots(context(r)), r.service.view(OWNER)]) expect(JSON.stringify(shown)).not.toMatch(/secret-value-1|dingclient1/u);

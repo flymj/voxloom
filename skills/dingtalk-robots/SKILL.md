@@ -65,7 +65,7 @@ description: 系统内置的钉钉机器人接入说明；当用户要在对话�
    - 在「凭证与基础信息」里复制 Client ID 和 Client Secret（旧版叫 AppKey 和 AppSecret），填进弹出的输入框并确认。
    - 接好以后，在群里「群设置 → 机器人 → 添加机器人」搜这个应用的名字加进来，再 @ 它说句话试试。要进别的群就再加一次，不用重新接入。
    菜单名称可能随钉钉版本略有不同；没有创建应用的权限时，请用户找企业管理员开通。
-3. 两个 key 由钉钉验证通过才会保存。返回里 `connection` 是 `connected` 就可以用了；是别的值就把 `connectionDetail` 如实告诉用户。
+3. 两个 key 由钉钉验证通过才会保存。用户确认以后，调用一次 `list_dingtalk_chat_robots`：`connection` 是 `connected` 就告诉用户可以用了；`connecting` 说明还在连；`failed` 就把 `connectionDetail` 如实告诉用户。
 
 | 失败码 | 怎么做 |
 |---|---|
@@ -73,6 +73,7 @@ description: 系统内置的钉钉机器人接入说明；当用户要在对话�
 | `robot_in_use` | 这个应用已经接入过；换 key 就用原来的名字再接入 |
 | `robot_unreachable` | 引擎所在的机器连不上钉钉，如实告诉用户 |
 | `agent_not_found` | 换成用户自己的 Agent 之一 |
+| `agent_model_unsupported` | 这个 Agent 用的是本机命令行模型（如 Codex、Claude Code），不能替别人运行；请用户换一个 Agent，或先给它换成普通模型 |
 
 ## 要让用户知道的
 

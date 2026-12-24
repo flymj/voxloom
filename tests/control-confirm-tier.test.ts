@@ -92,7 +92,7 @@ describe("the confirm tier gate", () => {
   CredentialStore.open(settingsPaths.credentialsFile).putDingTalkWebhook("robot-0001", JSON.stringify({ schemaVersion: 1, name: "项目群", accessToken: "token-0123456789" }));
   const principal = (channel?: "chat" | "app") => ({ userId: "alice", displayName: "a", preset: "management" as const, ...(channel === undefined ? {} : { channel }) });
   const context = (channel?: "chat" | "app", extra: Partial<ControlContext> = {}) => ({
-    principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }, { agentId: "answerer", displayName: "Answerer", kind: "local", enabled: true }],
+    principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }, { agentId: "answerer", displayName: "Answerer", kind: "local", enabled: true, modelId: "m" }],
     allowStdioMcp: true, settingsPaths, dingtalkBots: { find: () => ({ botId: "bot-0001", name: "值班", agentId: "x" }), bots: () => [] },
     agents: { get: () => ({ name: "Xavier" }) },
     service: {

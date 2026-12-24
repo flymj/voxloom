@@ -5,6 +5,7 @@
  */
 import type { AgentDefinition } from "../domain.ts";
 import { DingTalkBotError, type DingTalkBotService } from "../channels/dingtalk-bots/service.ts";
+import { isAcpModelId } from "../personal/acp-models.ts";
 import { ok, toolError, type ToolOutcome } from "./catalog.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
@@ -42,9 +43,10 @@ function checkAgent(value: unknown, context: ChatRobotContext): Checked<AgentDef
   const wanted = text(value);
   const agents = context.ownedAgents().filter(agent => agent.kind === "local" && agent.enabled !== false);
   const byId = agents.find(agent => agent.agentId === wanted);
-  if (byId !== undefined) return { ok: true, value: byId };
-  const byName = agents.filter(agent => same(agent.displayName, wanted));
-  if (byName.length === 1) return { ok: true, value: byName[0]! };
+  const byName = byId === undefined ? agents.filter(agent => same(agent.displayName, wanted)) : [byId];
+  if (byName.length === 1) return isAcpModelId(byName[0]!.modelId)
+    ? { ok: false, error: toolError("agent_model_unsupported", "That Agent runs on a local coding CLI, which brings its own file and command tools, so it is never run for other people. Pick an Agent with an ordinary model, or change its model first.") }
+    : { ok: true, value: byName[0]! };
   if (byName.length > 1) return bad(`Several of the owner's Agents have that name; use an agentId: ${byName.map(agent => agent.agentId).join(", ")}.`);
   return { ok: false, error: toolError("agent_not_found", `agent must be one of the owner's own Agents: ${agents.slice(0, 30).map(agent => agent.displayName).join(", ") || "there is none yet"}.`) };
 }

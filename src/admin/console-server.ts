@@ -2647,7 +2647,9 @@ export async function startAdminConsole(options: {
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         agent: (accountId, agentId) => {
           const view = groupAgents.get(accountId, { ownerAccountId: accountId, agentId });
-          return view === null || view.kind !== "local" ? null : { name: view.name };
+          if (view === null || view.kind !== "local") return null;
+          const modelId = loadTenantAgentDefinition(options.paths, { ownerAccountId: accountId, agentId, revision: 0 })?.modelId;
+          return { name: view.name, localCli: typeof modelId === "string" && isAcpModelId(modelId) };
         },
         accountEnabled: id => registry.accounts().getUser(id)?.enabled === true,
         notes: {

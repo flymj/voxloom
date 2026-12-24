@@ -28,7 +28,7 @@ export interface DingTalkBotOptions {
   secrets: BotSecrets;
   turns: GroupTurnPort;
   /** The owner's own local Agent by this id, or null when it is gone. */
-  agent(accountId: string, agentId: string): { name: string } | null;
+  agent(accountId: string, agentId: string): { name: string; /** Its model is a coding CLI of the machine, which brings tools of its own: such an Agent is never run for other people. */ localCli?: boolean } | null;
   accountEnabled(accountId: string): boolean;
   notes: BotNotes;
   clientFactory?: (clientId: string, clientSecret: string) => DingTalkStreamClient;
@@ -64,6 +64,7 @@ const BUSY_RETRIES = 5;
 /** What the owner reads next to a message that got no answer. The people in the group only read that it did not work. */
 const REASONS: Readonly<Record<string, string>> = {
   agent_unavailable: "这个机器人用的 Agent 已经不在了或被停用。换一个 Agent 就能恢复。",
+  agent_local_cli: "这个 Agent 用的是引擎那台机器上的命令行模型（例如 Codex 或 Claude Code），它自带读写文件的能力，所以不能替群里的人运行。请换一个用普通模型的 Agent。",
   account_not_connected: "Agent 用的模型账号没有连接，或登录已经过期。",
   executor_unavailable: "引擎的执行器没有准备好，没能开始回答。",
   conversation_busy: "上一条消息还没有结束，没能开始回答。",
@@ -288,7 +289,8 @@ export class DingTalkBotService {
     const bot = this.#o.store.bot(job.bot.botId), chat = this.#o.store.chat(job.chat.chatId);
     if (bot === null || bot.removed || chat === null) { this.#end(job.n, "failed", "robot_removed"); return; }
     if (job.reply === null) { this.#end(job.n, "failed", "no_reply_address"); return; }
-    if (!this.#o.accountEnabled(bot.accountId) || this.#o.agent(bot.accountId, bot.agentId) === null) { await this.#refuse(job, "agent_unavailable", ANSWER_FAILED); return; }
+    const agent = this.#o.accountEnabled(bot.accountId) ? this.#o.agent(bot.accountId, bot.agentId) : null;
+    if (agent === null || agent.localCli === true) { await this.#refuse(job, agent === null ? "agent_unavailable" : "agent_local_cli", ANSWER_FAILED); return; }
     const context = this.#o.store.contextOf(chat, bot.accountId, bot.agentId, this.#now());
     this.#o.store.updateMessage(job.n, { status: "running", conversation: context.conversation });
     const outcome = await this.#run(lane, job, bot, context);
