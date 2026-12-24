@@ -48,6 +48,21 @@ async function accountServer(registration: "closed" | "code" = "closed", host = 
   return { ...f, port, origin, publicCall: call, signIn, attach, root: f.paths.root };
 }
 
+test("on a shared server a team's code makes a visitor who is in that team, and an invitation a full account", async () => {
+  const s = await accountServer("code");
+  const ann = (await s.signIn("alice", laptop)).body.token as string;
+  const team = await s.publicCall("POST", "/api/agent/v1/teams", { name: "Design" }, ann), { teamId } = team.body.team;
+  const { code } = (await s.publicCall("POST", `/api/agent/v1/teams/${teamId}/code`, {}, ann)).body.code;
+  const cy = await s.signIn("cyrus", studio, { register: { code } });
+  expect(cy).toMatchObject({ status: 201, body: { visitor: true } });
+  expect((await s.publicCall("GET", "/api/agent/v1/teams", undefined, cy.body.token)).body.teams.map((item: { teamId: string }) => item.teamId)).toEqual([teamId]);
+  expect((await s.publicCall("GET", "/api/agent/v1/agents", undefined, cy.body.token)).body).toEqual({ agents: [] });
+  expect((await s.publicCall("GET", "/api/agent/v1/groups", undefined, cy.body.token)).status).toBe(403);
+  const dave = await s.signIn("dave", { ...studio, id: "pc-cccccccccccccccc" }, { register: { code: createInvite(s.root, 3_600_000).code } });
+  expect(dave.status).toBe(201);
+  expect(dave.body.visitor).toBeUndefined();
+});
+
 test("two computers signed in to one account see the same Agents, and each other", async () => {
   const s = await accountServer();
   expect((await s.publicCall("GET", "/api/auth/v1/server")).body).toEqual({ serverId: readAccountServer(s.root)!.serverId, name: "Home", registration: "closed" });

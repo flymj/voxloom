@@ -17,6 +17,11 @@ when `--notes` is omitted.
 - Fixed: a contact that one side had ended stayed on the other side, which then could not add the person again: the news was taken as delivered when the other engine
   was connected but not listening. It now waits until it arrives, both sides compare every minute (also what older versions left), and adding somebody asks their
   engine first instead of trusting the old entry.
+- Changed: a new friend's group invitation is accepted at once, as a person without any Agent. *Ask first* is still a switch of each contact (`joinGroups`).
+- Changed: a team's invitation code makes an account on a server that everybody signs in to, too, for somebody who keeps their Agents on their own computer.
+- Fixed: a group or a direct chat that was just joined said "no such group" until its first sync, so an app that opened it at once lost it again. Joining now
+  answers when the group can be read here.
+- Fixed: friends who end it and start again get their direct chat back instead of a second one. A contact's name follows the name the other person's server shows.
 
 ## 0.1.8 - 2026-12-24
 

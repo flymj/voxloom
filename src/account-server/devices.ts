@@ -39,7 +39,7 @@ export interface DeviceAuthOptions {
   /** Personal mode has one full account: every new one is a visitor. */
   onlyVisitors: boolean;
   visitors: Visitors;
-  /** Teams on this server: where new accounts are visitors, a team code also makes one, already in that team. */
+  /** Teams on this server: a team code makes a visitor, already in that team. */
   teams?: { codeWorks(code: unknown): boolean; join(accountId: string, code: unknown): unknown };
   afterRegister?: (userId: string) => Promise<void> | void;
 }
@@ -128,10 +128,11 @@ export class DeviceAuth {
       } else {
         if (this.#registration === "closed") throw new AccountHttpError(403, "registration_closed", "This server does not take new accounts.");
         const { code = "" } = input.register;
-        const byTeam = onlyVisitors && teams?.codeWorks(code) === true;
+        const byTeam = teams?.codeWorks(code) === true;
         const invite = byTeam ? { spent: () => undefined, giveBack: () => undefined } : claimInvite(root, code);
         if (invite === null) throw new AccountHttpError(403, "invite_invalid", "The invitation code is wrong, used or too old.");
-        const visitor = onlyVisitors && accounts.userByUsername(name) === null && !visitors.has(name);
+        // A team's code never makes a full account: only whoever runs the server hands those out.
+        const visitor = (onlyVisitors || byTeam) && accounts.userByUsername(name) === null && !visitors.has(name);
         try {
           if (visitor) visitors.add(name);
           const session = await accounts.register({ username: input.username, password: input.password, ...(input.register.displayName === undefined ? {} : { displayName: input.register.displayName }) });

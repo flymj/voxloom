@@ -51,10 +51,14 @@ export interface ContactGroupPort {
   hasLiveGroup(accountId: string, groupId: string): boolean;
   groupName(accountId: string, groupId: string): string | null;
   createDmGroup(accountId: string, name: string): { groupId: string };
+  /** The direct chat this person had here with them before, when only the two are in it: friends again go on where they were. */
+  directGroupWith?(accountId: string, peer: { engineId: string; accountId: string }, namedBy: string): string | null;
   createInvitation(accountId: string, groupId: string, input: { note?: string; expiresInDays?: number }, relayUrl?: string): { invitationId: string; code: string; expiresAt: number };
   revokeInvitation(accountId: string, groupId: string, invitationId: string): void;
   acceptInvitation(accountId: string, input: { code: string; agents: Array<{ ownerAccountId: string; agentId: string }>; asHumanOnly?: boolean }): Promise<{ groupId: string; joinSeq: number; history: "all" | "from_join" }>;
   declineInvitation(accountId: string, input: { code: string }): Promise<{ invitationId: string; state: "declined" }>;
+  /** Waits (for a moment only) until a group just joined can be read on this engine. */
+  arrived?(accountId: string, groupId: string): Promise<void>;
 }
 
 export interface ContactAgentPort {
@@ -463,7 +467,6 @@ export class ContactService {
     const row = this.#store.contact(contactId)!;
     const displayName = cleanText(peer.displayName, CONTACT_LIMITS.displayNameMaxChars) ?? row.peerDisplayName;
     const updated = this.#store.update(contactId, row.revision, { peerContactId: answer.contactId, peerDisplayName: displayName, ...(answer.state === "active" ? { state: "active" as const } : {}) }, this.#now()) ?? row;
-    if (friend) this.#store.putGrants({ ...this.#store.grants(contactId), joinGroups: true, updatedAt: this.#now() });
     this.#changed(accountId, contactId);
     return this.view(updated);
   }
@@ -622,6 +625,12 @@ export class ContactService {
    *   group and immediately auto-joins as human-only — so 1-click chat works from EITHER side!
    */
   async openChat(accountId: string, contactId: unknown): Promise<ContactChatResult> {
+    const chat = await this.#openChat(accountId, contactId);
+    await this.#options.groups?.arrived?.(accountId, chat.groupId);
+    return chat;
+  }
+
+  async #openChat(accountId: string, contactId: unknown): Promise<ContactChatResult> {
     const groups = this.#options.groups;
     if (groups === undefined) throw new ContactError("unavailable", "groups_unavailable", "Group chat is not available on this engine.");
     const row = this.#ownActive(accountId, contactId);
@@ -649,7 +658,8 @@ export class ContactService {
       let createdGroup: { groupId: string };
       let inv: { invitationId: string; code: string; expiresAt: number };
       try {
-        createdGroup = groups.createDmGroup(accountId, groupName);
+        const before = this.#formerDm(row);
+        createdGroup = before === null ? groups.createDmGroup(accountId, groupName) : { groupId: before };
         inv = groups.createInvitation(accountId, createdGroup.groupId, { note: "Direct chat", expiresInDays: CONTACT_LIMITS.maxDays }, this.#peerRelay(row));
       } catch (error) {
         throw mapGroupError(error);
@@ -684,6 +694,10 @@ export class ContactService {
     const joined = await this.#acceptVerifiedCode(accountId, row, code, [], true);
     this.#linkDmGroup(row.contactId, joined.groupId);
     return { groupId: joined.groupId, created: answer.created === true, pending: false };
+  }
+
+  #formerDm(row: ContactRow): string | null {
+    return this.#options.groups?.directGroupWith?.(row.accountId, { engineId: row.peerEngineId, accountId: row.peerAccountId }, `${this.#label(row.accountId)} & `) ?? null;
   }
 
   #linkDmGroup(contactId: string, groupId: string): void {
@@ -940,6 +954,7 @@ export class ContactService {
     this.#store.setGroupInviteState(inv.inviteId, "accepted", this.#now(), { clearCode: true });
     if (inv.kind === "dm") this.#linkDmGroup(row.contactId, joined.groupId);
     else this.#changed(accountId, row.contactId);
+    await this.#options.groups?.arrived?.(accountId, joined.groupId);
     return joined;
   }
 
@@ -996,6 +1011,9 @@ export class ContactService {
       if (error instanceof ContactError && (error.reason === "not_active" || error.reason === "not_found")) await this.#askAbout(row);
       return;
     }
+    // Somebody who joined a server since is known there, and to its teams, by the name they took on it.
+    const name = cleanText(answer.displayName, CONTACT_LIMITS.displayNameMaxChars), now = this.#store.contact(row.contactId);
+    if (name !== null && now !== null && now.peerDisplayName !== name && this.#store.update(now.contactId, now.revision, { peerDisplayName: name }, this.#now()) !== null) this.#changed(row.accountId, row.contactId);
     const list = Array.isArray(answer.invites) ? answer.invites : [];
     for (const raw of list) {
       if (!isRecord(raw)) continue;
@@ -1035,7 +1053,7 @@ export class ContactService {
       ? body.inviteId
       : newContactGroupInviteId();
 
-    // A 1:1 DM from an active contact, and any group of a friend, auto-joins as human-only (zero Agents attached, zero model cost).
+    // A 1:1 DM from an active contact, and any group unless this person wants to be asked, auto-joins as human-only (zero Agents attached, zero model cost).
     if ((kind === "dm" || grants.joinGroups) && this.#options.groups !== undefined) {
       try {
         const joined = await this.#acceptVerifiedCode(row.accountId, row, invitationCode, [], true);
@@ -1358,7 +1376,6 @@ export class ContactService {
         peerDisplayName: displayName, peerOrigin, peerCertPin, peerRelayUrl, peerRelayCertPin, peerContactId, inviteId, note: invite.note,
         endedBy: null, noticePending: null, createdAt: now, updatedAt: now,
       });
-      if (invite.friend) this.#store.putGrants({ ...this.#store.grants(contactId), joinGroups: true, updatedAt: now });
       this.#store.setInviteState(inviteId, "used", now, contactId);
       return { row: this.#store.contact(contactId)!, fresh: true };
     });
@@ -1490,8 +1507,9 @@ export class ContactService {
     } else {
       const myName = this.#label(row.accountId);
       const groupName = `${myName} & ${row.peerDisplayName}`.slice(0, 120);
-      try { groupId = groups.createDmGroup(row.accountId, groupName).groupId; } catch (error) { throw mapGroupError(error); }
-      created = true;
+      const before = this.#formerDm(row);
+      try { groupId = before ?? groups.createDmGroup(row.accountId, groupName).groupId; } catch (error) { throw mapGroupError(error); }
+      created = before === null;
       this.#linkDmGroup(row.contactId, groupId);
     }
     let inv: { invitationId: string; code: string; expiresAt: number };
@@ -1500,10 +1518,11 @@ export class ContactService {
   }
 
   /** `GET /contacts/:id/group-invites` (C4): lets the peer pull pending outbound group/DM invitations queued for them. */
-  linkListGroupInvites(header: string | null, method: string, path: string, contactId: string): { invites: Array<Record<string, unknown>> } {
+  linkListGroupInvites(header: string | null, method: string, path: string, contactId: string): { displayName: string; invites: Array<Record<string, unknown>> } {
     const row = this.#activePeerRow(header, contactId, method, path);
     const pending = this.#store.pendingGroupInvitesForContact(row.contactId, "out", this.#now()).filter(item => item.invitationCode !== null);
     return {
+      displayName: this.#label(row.accountId),
       invites: pending.map(item => ({
         inviteId: item.inviteId,
         kind: item.kind,
