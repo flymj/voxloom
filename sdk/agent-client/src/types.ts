@@ -380,6 +380,15 @@ export interface StartRunInput {
 
 }
 
+/** One of the owner's own computers, attached to the main one through its resident agent (`capabilities.computers`). */
+export interface ComputerInfo {
+  id: string; name: string; platform: string; arch: string; hostname: string; user: string; home: string;
+  connected: boolean; lastSeenAt: number;
+}
+export interface ComputersResult { main: { name: string; platform: string }; computers: ComputerInfo[] }
+/** `computer` null is the main computer; `chosen` false means the conversation never named one, so its runs see no other computer. */
+export interface ConversationComputer { computer: string | null; chosen: boolean }
+
 /** One row of `GET /conversations`. */
 export interface ConversationInfo {
   id: string;
@@ -1035,6 +1044,13 @@ export interface AgentBackend {
   listMcpServers?(): Promise<McpServerListResult>;
   /** Live readiness probe for one configured MCP server (`capabilities.mcpManagement`). */
   testMcpServer?(serverId: string): Promise<McpServerTestResult>;
+  /** The owner's computers (`capabilities.computers`; see supportsComputers). Management-preset key. */
+  computers?(): Promise<ComputersResult>;
+  /** Takes a computer that is not connected off the list; its agent may attach again. */
+  forgetComputer?(id: string): Promise<ComputersResult>;
+  conversationComputer?(conversation: string): Promise<ConversationComputer>;
+  /** Which computer the person is on in this conversation; may be set before its first run and applies from the next one. */
+  setConversationComputer?(conversation: string, computer: string | null): Promise<ConversationComputer>;
   /** Allowed remote skill source hostnames (`capabilities.skillSourceHosts`; see supportsSkillSourceHosts). */
   listSkillSourceHosts?(): Promise<SkillSourceHostsResult>;
   /** Server-configured marketplace, scoped to the selected owned Agent. Management-preset key. */

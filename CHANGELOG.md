@@ -8,6 +8,11 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- One Agent on several computers (personal mode, SDK 1.5.6). `voxloom computer-agent -- ssh -T MAIN voxloom computer-link` attaches a computer
+  to the `voxloom up` on the main one, over the person's own ssh (no port, no key of its own). A private conversation names the computer the
+  person is on (`GET /computers`, `DELETE /computers/:id`, `GET|PUT /conversations/:id/computer`, capability `computers`, management key); from its next run the Agent
+  reaches that computer through `machines.exec`, while the Agent, its history and its memory stay on the main computer. Conversations that never
+  named a computer, shared Agents, guests, groups and calls between Agents see none. macOS and Linux only.
 - One voice and one language rule (needs a FlyClaw Runtime release that exports `AGENT_VOICE_INSTRUCTIONS`; move the release pin
   with this change). VoxLoom no longer adds its own narration or cadence rules: Runtime runs get the voice from the Runtime;
   answers VoxLoom assembles itself (answer lane, tool-free chat, ACP and Qoder executors, channel guest, public draft) include it once.

@@ -78,7 +78,8 @@ function truncateUtf8(text: string, maximum: number): string {
   // Do not publish replacement characters from cutting a multibyte character.
   return new TextDecoder("utf-8", { fatal: false }).decode(bytes, { stream: true });
 }
-function boundResult(result: MachineExecResult, outputBytes: number): MachineExecResult {
+/** Cuts output to the byte budget and to what the JSON result may weigh. */
+export function boundMachineResult(result: MachineExecResult, outputBytes: number): MachineExecResult {
   const stdout = truncateUtf8(result.stdout, outputBytes);
   const stderr = truncateUtf8(result.stderr, outputBytes - Buffer.byteLength(stdout));
   if (stdout !== result.stdout || stderr !== result.stderr) result.truncated = true;
@@ -189,7 +190,7 @@ export class MachineExecutionBroker implements MachineExecutionPort {
         if (!timedOut && !cancelled && (!Number.isInteger(exit.value) || exit.value < 0 || exit.value > 255)) {
           throw new MachineExecutionError("machine_execution_failed");
         }
-        const result = boundResult({ exitCode: timedOut || cancelled ? null : exit.value,
+        const result = boundMachineResult({ exitCode: timedOut || cancelled ? null : exit.value,
           stdout: sanitize(out.value, sensitive, truncated), stderr: sanitize(err.value, sensitive, truncated),
           truncated, timedOut, cancelled }, outputBytes);
         if (!machineResultSchema.safeParse(result).success) throw new MachineExecutionError("machine_execution_failed");

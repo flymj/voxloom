@@ -96,7 +96,7 @@ import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { API_CONVERSATION_ID, a2aConversationSessionKey, apiConversationOf, apiConversationSessionKey, apiConversationSourceId, fallbackAgentThreadId } from "./api-conversation.ts";
+import { API_CONVERSATION_ID, a2aConversationSessionKey, apiConversationOf, apiConversationSessionKey, apiConversationSourceId, apiThreadOf, fallbackAgentThreadId } from "./api-conversation.ts";
 import { contentDigest, decide } from "./attention-policy.ts";
 import { destinationKey } from "./attention-store.ts";
 import { homedir } from "node:os";
@@ -771,6 +771,8 @@ export interface PersonalToolsServiceOptions {
   retainRunEvents?: (taskId: string) => boolean;
   /** Host-only resolver for the caller's saved machines; shared Agents never lend their owner's credentials. */
   machines?: (userId: string) => MachineExecutionPort;
+  /** Personal mode: the owner's own computers, reachable from a private conversation that names its current one. Null: no such computers for this caller. */
+  computers?: (userId: string) => { port(conversation: string, saved: MachineExecutionPort): MachineExecutionPort; instruction(conversation: string): string | null } | null;
   /** Host-only display name of a shared Agent's owner, shown in the Agent's self-context. */
   ownerDisplayName?: (ownerAccountId: string) => string | null;
   /** Host-only write of one Agent in its owner's account worker (agent_self.update_config). Absent: the operation is unavailable. */
@@ -1108,6 +1110,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #workbenchShareChoices: PersonalToolsServiceOptions["workbenchShareChoices"];
   readonly #workbenchConsult: PersonalToolsServiceOptions["workbenchConsult"];
   readonly #machines: PersonalToolsServiceOptions["machines"];
+  readonly #computers: PersonalToolsServiceOptions["computers"];
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
   readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
   readonly #restoreAgent: PersonalToolsServiceOptions["restoreAgent"];
@@ -1208,6 +1211,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#callLimits = options.callLimits ?? (() => DEFAULT_AGENT_CALL_LIMITS);
     this.#hostCapabilityExtensions = options.hostCapabilityExtensions ?? [];
     this.#machines = options.machines;
+    this.#computers = options.computers;
     this.#ownerDisplayName = options.ownerDisplayName;
     this.#updateAgent = options.updateAgent;
     this.#restoreAgent = options.restoreAgent;
@@ -4153,6 +4157,21 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#store.setSharedInstructions(userId, expectedRevision, instructions);
   }
 
+  /**
+   * The owner's computers for a run of their own Agent in their own private conversation (typed, woken or scheduled into it). Null for
+   * everyone else: a shared Agent, a guest, a group or another Agent's call never reaches a person's computer this way.
+   */
+  #conversationComputers(tracked: Tracked, request: PersonalAdmittedRequest): { instruction: string | null; port(saved: MachineExecutionPort): MachineExecutionPort } | null {
+    const { principal } = tracked.authority;
+    const owner = request.agent.ownerAccountId;
+    if (principal.kind !== "account" || principal.accountId !== owner || requesterAccountId(tracked.authority) !== owner
+      || this.#mcpEntries.isGuest(owner) || request.source.mcpEntry !== undefined || request.source.publicConversation !== undefined) return null;
+    const conversation = apiThreadOf(request.source, owner);
+    const computers = conversation === null ? null : this.#computers?.(owner) ?? null;
+    return conversation === null || computers === null ? null
+      : { instruction: computers.instruction(conversation), port: saved => computers.port(conversation, saved) };
+  }
+
   #isPrivateOwnedAgentRun(tracked: Tracked, request: PersonalAdmittedRequest, delegated: boolean): boolean {
     const { source, agent } = request;
     const owner = agent.ownerAccountId;
@@ -6441,6 +6460,9 @@ export class PersonalToolsService implements PersonalHttpService {
           },
         };
       }
+      const machinesOffered = !(tracked.managedCloudChild === true || this.#machines === undefined || this.#rehearsal || tracked.sharedPlugins !== null || delegation !== null);
+      const computers = machinesOffered ? this.#conversationComputers(tracked, request) : null;
+      if (computers?.instruction != null) wire.instructions = [...wire.instructions, computers.instruction];
       // Preparation awaits cannot dispatch a run whose owner was cancelled in the meantime.
       if(tracked.final!==null || tracked.retired || this.#revoked(tracked))return null;
       Object.assign(wire, reconcileInstructionBlocks(wire));
@@ -6455,7 +6477,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         ...(tracked.mcp ? { mcp: tracked.mcp.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
-        ...(tracked.managedCloudChild === true || this.#machines === undefined || this.#rehearsal || tracked.sharedPlugins !== null || delegation !== null ? {} : { machines: { invoke: async (operation, args, context) => {
+        ...(!machinesOffered ? {} : { machines: { invoke: async (operation, args, context) => {
           if (tracked.dryRun === true && operation !== "list") {
             this.#recordDryRunBlocked(tracked, {
               tool: `machines.${operation}`,
@@ -6466,7 +6488,8 @@ export class PersonalToolsService implements PersonalHttpService {
             throw new MachineExecutionError("machine_unavailable");
           }
           if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(principalAccountId(tracked.authority))) throw new MachineExecutionError("machine_unavailable");
-          return await this.#machines!(principalAccountId(tracked.authority)).invoke(operation, args, context);
+          const saved = this.#machines!(principalAccountId(tracked.authority));
+          return await (computers === null ? saved : computers.port(saved)).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
         self: { invoke: async (operation, args, context) => {

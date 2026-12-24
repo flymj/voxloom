@@ -101,6 +101,7 @@ import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
 import { normalizeA2aTaskState } from "../accounts/personal-tools/a2a-inbox.ts";
 import { PersonalToolsService, forwardPersonalExecutorLink, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
+import type { ComputerHub } from "../personal/computers/hub.ts";
 import { stampPersonalRunRound } from "../app.ts";
 import { bindParentLinkRunEventsSink } from "../accounts/parent-link-run-events.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
@@ -737,6 +738,8 @@ export async function startAdminConsole(options: {
    * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
    */
   executor?: ExecutorConsoleOptions;
+  /** `voxloom up` only: the owner's other computers, attached through their resident agents. */
+  computers?: { ownerId: string; hub: ComputerHub };
   /**
    * `voxloom up` (personal mode) only: `"closed"` makes `POST /api/auth/v1/register` refuse with `registration_closed`, so the
    * single-owner premise cannot change while a same-user executor runs. Default (absent) leaves registration as it is.
@@ -1404,6 +1407,7 @@ export async function startAdminConsole(options: {
           record: row => { registry.recordPluginAudit(row); },
         }),
         machines: userId => machines.forUser(userId),
+        ...(options.computers === undefined ? {} : { computers: (userId: string) => userId === options.computers!.ownerId ? options.computers!.hub : null }),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers, nudgeAgentEvents), restoreAgent: workerAgentRestorer(accountContext.workers, nudgeAgentEvents), invokeAgentSkills: workerAgentSkills(accountContext.workers, nudgeAgentEvents) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
@@ -2760,6 +2764,7 @@ export async function startAdminConsole(options: {
             },
           },
         }),
+        ...(options.computers === undefined ? {} : { computers: options.computers }),
         skillSourceHosts: {
           list: () => readSettings(options.paths).skillSourceHosts,
         },
