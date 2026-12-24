@@ -104,6 +104,7 @@ import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
 import { ComputerHubs } from "../personal/computers/hubs.ts";
 import { readAccountServer } from "../account-server/config.ts";
 import { DeviceAuth } from "../account-server/devices.ts";
+import { ensureDefaultAgent } from "../personal/default-agent.ts";
 import { startAccountServer } from "../account-server/listener.ts";
 import { Visitors } from "../account-server/visitors.ts";
 import { stampPersonalRunRound } from "../app.ts";
@@ -2662,7 +2663,7 @@ export async function startAdminConsole(options: {
         groups: {
           hasLiveGroup: (accountId, groupId) => {
             const link = groups.store().link(groupId);
-            if (link !== null) return link.localAccountId === accountId && link.closedReason === undefined;
+            if (link !== null && (link.localAccountId === accountId || link.closedReason !== undefined)) return link.closedReason === undefined;
             try { return groups.get(accountId, groupId) !== null; } catch { return false; }
           },
           groupName: (accountId, groupId) => { try { return groups.get(accountId, groupId).name; } catch { return null; } },
@@ -3106,7 +3107,21 @@ export async function startAdminConsole(options: {
       const config = { ...accountServer, publicOrigin: accountServerOrigin };
       const devices = new DeviceAuth({
         accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, onlyVisitors: options.registration === "closed", visitors, ...(teamService === null ? {} : { teams: teamService }),
-        afterRegister: userId => { if (closed) return; prepareAccountTenant(options.paths, userId); return knowledge?.reconcile(); },
+        afterRegister: async userId => {
+          if (closed) return;
+          prepareAccountTenant(options.paths, userId);
+          await knowledge?.reconcile();
+          if (closed || server.port === undefined) return;
+          // Somebody who comes from Flybots finds an Agent there, as on a computer of their own.
+          const accounts = registry.accounts(), issued = accounts.issueAccessToken(userId, origin, Date.now(), { scope: "mcp", preset: "management" });
+          try {
+            // The account's worker is only starting, and may not answer the first time.
+            for (let left = 5; left > 0 && !closed; left -= 1) {
+              if (await ensureDefaultAgent(connectableOrigin(hostname, server.port), issued.token, userId, false).catch(() => null) !== null) break;
+              await Bun.sleep(1_000);
+            }
+          } finally { accounts.revokeAccessToken(userId, issued.tokenId); }
+        },
       });
       // The console keeps working when the port is taken, for example by another process of this data directory.
       try {

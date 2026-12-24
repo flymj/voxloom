@@ -11,6 +11,7 @@ import {
   createCipheriv, createDecipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, type KeyObject,
 } from "node:crypto";
 import { ENGINE_ID_PATTERN, isEngineId, isPublicKey, verifySignature, type EngineIdentity } from "../groups/identity.ts";
+import { plainHttpAllowed } from "../account-server/lan.ts";
 import { normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 
 export const P2P_ORIGIN_PREFIX = "vxp2p://";
@@ -32,11 +33,10 @@ export function parseP2pOrigin(origin: unknown): string | null {
 
 export const isP2pOrigin = (origin: unknown): boolean => parseP2pOrigin(origin) !== null;
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-
 /**
- * Normalizes a relay URL into a canonical HTTP(S) origin (`https://host[:port]` or loopback `http://127.0.0.1[:port]`).
- * Accepts `https://` or `wss://` anywhere, and `http://` or `ws://` ONLY for loopback hosts (local tests/development).
+ * Normalizes a relay URL into a canonical HTTP(S) origin (`https://host[:port]` or `http://` on loopback or in the internal network).
+ * Accepts `https://` or `wss://` anywhere, and `http://` or `ws://` ONLY where an account server may use plain http: what the relay
+ * carries is encrypted between the engines either way.
  * Rejects paths, queries, fragments, and embedded credentials.
  */
 export function normalizeRelayUrl(raw: unknown): string | null {
@@ -51,7 +51,7 @@ export function normalizeRelayUrl(raw: unknown): string | null {
   if (parsed.protocol === "https:" || parsed.protocol === "wss:") {
     return `https://${parsed.host}`;
   }
-  if ((parsed.protocol === "http:" || parsed.protocol === "ws:") && LOOPBACK_HOSTS.has(host)) {
+  if ((parsed.protocol === "http:" || parsed.protocol === "ws:") && plainHttpAllowed(host)) {
     return `http://${parsed.host}`;
   }
   return null;

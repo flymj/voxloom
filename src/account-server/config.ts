@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { isLanHost, plainHttpAllowed } from "./lan.ts";
 
 // Not 47822: Flybots listens there to share Agents.
 export const DEFAULT_ACCOUNT_SERVER_PORT = 47_825;
@@ -15,20 +16,27 @@ const configSchema = z.object({
   name: z.string().min(1).max(80).regex(/^[^\u0000-\u001f\u007f]+$/u),
   /** The address people sign in at. Null: not open to other computers. */
   publicOrigin: z.string().refine((value) => accountServerOrigin(value) === value).nullable(),
-  /** Loopback only; TLS ends in the reverse proxy or tunnel in front of it. */
+  /** On loopback, where TLS ends in the reverse proxy or tunnel in front of it. With {@link lanHost} other computers reach it directly. */
   port: z.number().int().min(1).max(65_535),
   /** Who may make an account here: nobody, or people with an invitation code. Voxloom's own web registration is a separate setting. */
   registration: z.enum(["closed", "code"]),
 }).strict();
 export type AccountServerConfig = z.output<typeof configSchema>;
 
-/** The canonical origin, or null: https, or plain http on the computer itself. */
+/** The canonical origin, or null: https, or plain http on the computer itself or in the internal network. */
 export function accountServerOrigin(value: string): string | null {
   try {
     const url = new URL(value);
     if (url.username !== "" || url.password !== "" || url.pathname !== "/" || url.search !== "" || url.hash !== "" || value.endsWith("?") || value.endsWith("#")) return null;
-    return url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) ? url.origin : null;
+    return url.protocol === "https:" || (url.protocol === "http:" && plainHttpAllowed(url.hostname)) ? url.origin : null;
   } catch { return null; }
+}
+
+/** The host other computers reach the port at with plain http, without anything in front; null when a proxy or tunnel is expected on this computer. */
+export function lanHost(config: { publicOrigin: string | null; port: number }): string | null {
+  if (config.publicOrigin === null) return null;
+  const url = new URL(config.publicOrigin);
+  return url.protocol === "http:" && isLanHost(url.hostname) && Number(url.port || 80) === config.port ? url.hostname.replace(/^\[|\]$/gu, "") : null;
 }
 
 const file = (root: string): string => join(resolve(root), "control", "server.json");

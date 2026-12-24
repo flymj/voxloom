@@ -87,7 +87,7 @@ export async function runComputerAgent(root: string, args: readonly string[], sh
   const command = split < 0 ? [] : args.slice(split + 1);
   if ((server === undefined) === (command.length === 0)) return usage(server === undefined ? "the command that reaches the main computer is missing" : "--server and a command exclude each other");
   const origin = server === undefined ? null : accountServerOrigin(server);
-  if (server !== undefined && origin === null) return usage("--server must be an https origin, or http on this computer itself");
+  if (server !== undefined && origin === null) return usage("--server must be an https origin, or http on this computer itself or in the internal network");
   if (id !== undefined && !COMPUTER_ID.test(id)) return usage("--id must look like pc-0123456789abcdef");
   // Whoever started the agent may stop reading its status; that is no reason to stop.
   process.stdout.on("error", () => { /* nobody is reading */ });

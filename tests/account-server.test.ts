@@ -6,8 +6,9 @@ import { join, resolve } from "node:path";
 import { createAgentClient } from "../sdk/agent-client/src/index.ts";
 import { removeEndpointFile, writeEndpointFile } from "../src/admin/endpoint-file.ts";
 import { runAccountServer } from "../src/account-server/cli.ts";
-import { accountServerOrigin, readAccountServer, writeAccountServer } from "../src/account-server/config.ts";
+import { accountServerOrigin, lanHost, readAccountServer, writeAccountServer } from "../src/account-server/config.ts";
 import { Attempts } from "../src/account-server/devices.ts";
+import { clientAddress } from "../src/account-server/listener.ts";
 import { claimInvite, createInvite } from "../src/account-server/invites.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { ComputerAgent, serverTransport, type ComputerAgentStatus } from "../src/personal/computers/agent.ts";
@@ -28,8 +29,8 @@ async function until(done: () => boolean | Promise<boolean>, ms = 15_000): Promi
 }
 const freePort = () => new Promise<number>((done) => { const server = createServer(); server.listen(0, "127.0.0.1", () => { const { port } = server.address() as { port: number }; server.close(() => done(port)); }); });
 
-async function accountServer(registration: "closed" | "code" = "closed") {
-  const port = await freePort(), origin = `http://127.0.0.1:${port}`;
+async function accountServer(registration: "closed" | "code" = "closed", host = "127.0.0.1") {
+  const port = await freePort(), origin = `http://${host}:${port}`;
   const f = await setup({ prepare: (root) => { writeAccountServer(root, { publicOrigin: origin, port, name: "Home", registration }); } });
   const call = async (method: string, path: string, body?: unknown, token?: string, headers: Record<string, string> = {}) => {
     const response = await fetch(origin + path, { method, headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -151,6 +152,42 @@ test("an invitation makes one account", async () => {
   expect((await s.signIn("dave", studio, { register: { code } })).body.code).toBe("invite_invalid");
   const old = createInvite(s.root, 1_000, 1);
   expect(claimInvite(s.root, old.code)).toBeNull();
+}, 60_000);
+
+test("plain http is for this computer and the internal network only, and says where to listen", async () => {
+  for (const host of ["10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.1.20", "100.64.0.1", "30.21.0.4", "[fd12::1]", "bots", "bots.local", "bots.corp.internal", "127.0.0.1"]) expect([host, accountServerOrigin(`http://${host}:47825`)]).toEqual([host, `http://${host}:47825`]);
+  for (const host of ["8.8.8.8", "172.32.0.1", "100.128.0.1", "192.169.1.1", "169.254.169.254", "0.0.0.0", "[2001:db8::1]", "[fe80::1]", "bots.example.com", "local.example.com", "10.example.com"]) expect([host, accountServerOrigin(`http://${host}:47825`)]).toEqual([host, null]);
+  const at = (publicOrigin: string | null, port = 47_825) => lanHost({ publicOrigin, port });
+  expect([at("http://192.168.1.20:47825"), at("http://[fd12::1]:47825"), at("http://192.168.1.20", 80)]).toEqual(["192.168.1.20", "fd12::1", "192.168.1.20"]);
+  // A proxy in front (another port), TLS, this computer only, or closed: loopback alone.
+  expect([at("http://192.168.1.20"), at("https://192.168.1.20:47825"), at("http://127.0.0.1:47825"), at(null)]).toEqual([null, null, null, null]);
+
+  const root = makeShortTempDir("vxas-"), paths = resolvePaths(root);
+  const run = async (...args: string[]) => JSON.parse((await runAccountServer(args, { paths, json: true })).stdout);
+  const opened = await run("open", "--origin", "http://192.168.1.20", "--registration", "code");
+  expect(opened).toMatchObject({ publicOrigin: "http://192.168.1.20:47825", port: 47_825 });
+  expect(await run("open", "--origin", "http://192.168.1.20:8080")).toMatchObject({ publicOrigin: "http://192.168.1.20:8080", port: 8080 });
+  expect(await run("open", "--origin", "http://192.168.1.20", "--port", "47825")).toMatchObject({ publicOrigin: "http://192.168.1.20", port: 47_825 });
+  // To https later: the same server, the same accounts.
+  expect(await run("open", "--origin", "https://bots.example.com")).toMatchObject({ serverId: opened.serverId, publicOrigin: "https://bots.example.com", port: 47_825, registration: "code" });
+
+  // Directly connected, nobody can choose the address their attempts are counted under.
+  const request = new Request("http://x/", { headers: { "x-forwarded-for": "1.1.1.1, 2.2.2.2" } });
+  expect([clientAddress(request, "192.168.1.7"), clientAddress(request, "127.0.0.1"), clientAddress(request, "::1")]).toEqual(["192.168.1.7", "2.2.2.2", "2.2.2.2"]);
+});
+
+test("other computers of the internal network sign in and attach over plain http", async () => {
+  // A name resolves to nothing here, so what is checked is that the port answers on an address other than loopback.
+  const s = await accountServer("closed", "bots.local");
+  const { networkInterfaces } = await import("node:os");
+  const outside = Object.values(networkInterfaces()).flatMap((all) => all ?? []).find((item) => item.family === "IPv4" && !item.internal)?.address ?? "127.0.0.1";
+  const at = `http://${outside}:${s.port}`;
+  const answer = await (await fetch(`${at}/api/auth/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "alice", password, computer: laptop }) })).json() as { token: string };
+  const client = createAgentClient({ origin: at, token: answer.token });
+  expect((await client.agents()).map((agent) => agent.name)).toContain("接口助手");
+  const agent = new ComputerAgent({ computer: laptop, env: { PATH: process.env.PATH!, SHELL: "/bin/sh" }, transport: serverTransport(at, () => answer.token), retryMs: { first: 50, max: 200 } });
+  agent.start(); stops.push(() => agent.stop());
+  await until(async () => (await client.computers!()).computers[0]?.connected === true);
 }, 60_000);
 
 test("the command opens, describes and closes the server; its identity stays", async () => {
