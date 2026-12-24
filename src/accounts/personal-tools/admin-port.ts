@@ -37,6 +37,8 @@ export interface AdminConfirmation {
   status: ChangeDecidedStatus;
   /** The refusing tool's own code when the confirmed call failed. */
   failureCode?: string;
+  /** What came of the confirmed call, in the tool's own words. */
+  report?: string;
 }
 
 /** A direct write that was applied: what the host records as a Change receipt (the model learns nothing of it). */
@@ -108,6 +110,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     return { ok: true, payload: {
       status: confirmed.status, effective: "future_run", message: CHANGE_DECIDED_MESSAGES[confirmed.status], needsApproval,
       ...(confirmed.failureCode === undefined ? {} : { failureCode: confirmed.failureCode }),
+      ...(confirmed.report === undefined ? {} : { result: confirmed.report }),
     } };
   };
 

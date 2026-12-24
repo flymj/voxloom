@@ -420,6 +420,8 @@ interface ChangeSettled {
   revision?: number;
   /** The refusing tool's own code when the confirmed call failed. */
   failureCode?: string;
+  /** What came of a confirmed control call, in the tool's own words. */
+  report?: string;
   /** The confirm-tier fields the owner was asked about. */
   fields: string[];
 }
@@ -1049,7 +1051,9 @@ const PROCEDURE_OUTLINE_TRACE_STEPS = 400;
 /** Launch runtime of a command plugin: what the native CLI host hands a plugin command host. */
 export type ConnectorPluginRuntimes = (pluginId: string) => { host: DwsProviderRuntime["host"]; dirs: DwsProviderRuntime["dirs"]; policy: () => "unsandboxed" | "seatbelt" } | undefined;
 /** What an approved Change came to; `failureMessage` is the refusing tool's own reason (host text), shown with the failed outcome. */
-interface ApprovedOutcome { outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string; failureMessage?: string }
+interface ApprovedOutcome { outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string; failureMessage?: string; /** What the tool wants the Agent to know once it has run (its `next`). */ next?: string }
+/** For the Agent whose call waited: what came of it, in the tool's own words. */
+const reportOf = (done: ApprovedOutcome): { report?: string } => { const report = (done.outcome === "applied" ? done.next : done.failureMessage)?.slice(0, 600); return report === undefined ? {} : { report }; };
 /** What `SelfApprovals.finish` records from an approved Change's outcome: the revision, the failure code and the refusing tool's reason. */
 function finishDetail(done: ApprovedOutcome, extra: { runEnded?: boolean } = {}): Parameters<SelfApprovals["finish"]>[2] {
   return {
@@ -1109,7 +1113,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
   readonly #byRunRef = new Map<string, Tracked>();
   /** Calls parked on a model-origin Change they proposed, by Change id. In-memory by nature: a hold does not survive a restart. */
-  readonly #changeHolds = new Map<string, Array<{ requestId: string; settle(result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string }): void }>>();
+  readonly #changeHolds = new Map<string, Array<{ requestId: string; settle(result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string; report?: string }): void }>>();
   /** Finished-then-dropped runs: a lingering shell child must fail closed, never fall through to ambient credentials. */
   readonly #releasedRunRefs = new Set<string>();
   readonly #isUserEnabled: (userId: string) => boolean;
@@ -6935,7 +6939,7 @@ export class PersonalToolsService implements PersonalHttpService {
               const change: FrozenSelfChange = { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] };
               try {
                 const settled = await this.#proposeAndAwaitSelfChange(tracked, live(), operation, change, proposal.agentId ?? "", accountId);
-                return { ...(settled.standingApplied ? { standingApplied: true as const } : {}), status: settled.status, ...(settled.failureCode === undefined ? {} : { failureCode: settled.failureCode }) };
+                return { ...(settled.standingApplied ? { standingApplied: true as const } : {}), status: settled.status, ...(settled.failureCode === undefined ? {} : { failureCode: settled.failureCode }), ...(settled.report === undefined ? {} : { report: settled.report }) };
               } catch {
                 this.#note(tracked, "task.self_management", "变更停放失败，未写入；也没有生成确认卡片，请重试。", { operation, outcome: "park_failed" }, "warn");
                 throw new Error("change_not_parked");
@@ -9173,12 +9177,12 @@ export class PersonalToolsService implements PersonalHttpService {
    * owner's decision resumes the same call with the real outcome, so nothing is resumed by a message the user has to type.
    * A hold does not survive a restart: the run is gone, and the Change stays in the inbox to be decided there.
    */
-  #holdChange(tracked: Tracked, approval: SelfApprovalView): Promise<{ status: ChangeDecidedStatus; revision?: number; failureCode?: string }> {
+  #holdChange(tracked: Tracked, approval: SelfApprovalView): Promise<{ status: ChangeDecidedStatus; revision?: number; failureCode?: string; report?: string }> {
     return new Promise((resolve) => {
       let done = false;
       const hold = {
         requestId: tracked.requestId,
-        settle: (result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string }): void => {
+        settle: (result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string; report?: string }): void => {
           if (done) return;
           done = true;
           clearInterval(poll);
@@ -9202,7 +9206,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Ends the hold on a Change with what actually became of it. A Change nobody holds any more is ignored. */
-  #settleChangeHold(changeId: string, result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string }): void {
+  #settleChangeHold(changeId: string, result: { status: ChangeDecidedStatus; revision?: number; failureCode?: string; report?: string }): void {
     const held = this.#changeHolds.get(changeId);
     if (held === undefined) return;
     this.#changeHolds.delete(changeId);
@@ -9292,7 +9296,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const { outcome, revision } = done;
     this.#selfApprovals.finish(apply.approvalId, outcome, finishDetail(done, runLive ? {} : { runEnded: true }));
     // The call that proposed this Change resumes with what actually happened; nothing else has to be told.
-    this.#settleChangeHold(apply.approvalId, { status: outcome, ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
+    this.#settleChangeHold(apply.approvalId, { status: outcome, ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }), ...reportOf(done) });
     if (!runLive) return guarded(() => this.#view(userId, taskId));
     if (apply.control !== undefined) {
       this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
@@ -9360,7 +9364,7 @@ export class PersonalToolsService implements PersonalHttpService {
         if (result === null) return { outcome: "failed" };
         const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
         const code = result.isError ? payload.code : undefined;
-        if (!result.isError) return { outcome: "applied", ...(Number.isSafeInteger(payload.revision) ? { revision: payload.revision as number } : {}) };
+        if (!result.isError) return { outcome: "applied", ...(typeof payload.next === "string" ? { next: payload.next } : {}), ...(Number.isSafeInteger(payload.revision) ? { revision: payload.revision as number } : {}) };
         return code === "revision_conflict" || code === "skill_changed" ? { outcome: "stale" } : { outcome: "failed", ...(typeof code === "string" ? { failureCode: code } : {}), ...(typeof payload.message === "string" ? { failureMessage: payload.message } : {}) };
       } catch { return { outcome: "failed" }; }
     }
