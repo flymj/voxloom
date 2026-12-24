@@ -195,6 +195,8 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
         const count = (rates.get(key) ?? 0) + 1;
         rates.set(key, count);
         if (count > (msg.action === "rotate" ? 10 : 240)) return reply({ error: "rate_limit" });
+        // The engine of the account server this relay belongs to, for somebody who has only its address.
+        if (msg.action === "host") { const publicKey = access?.keyOf(access.hostEngineId) ?? null; return reply(publicKey === null ? { error: "invalid_request" } : { engineId: access!.hostEngineId, publicKey }); }
         try {
           if (msg.action === "get" || msg.action === "rotate") return reply({ code: assign(from, ws.data.publicKey!, msg.action === "rotate") });
           if (msg.action === "lookup" && typeof msg.code === "string" && /^[2-9A-HJ-NP-Z]{8}$/.test(msg.code)) {

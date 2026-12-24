@@ -2,6 +2,7 @@
  * The contact link: `/api/contact-link/v1` on the engine's public A2A listener and C3 P2P relay tunnel (C1–C4).
  *
  *   POST /requests                             {inviteId, secret, contactId, to, from, link?}  a card is used
+ *   POST /requests                             {username, contactId, from, link?, note?}       somebody asks by username (account servers)
  *   GET  /contacts/:id                                                                         how this side stands
  *   POST /contacts/:id/notice                  {state, contactId?}                             state notice
  *   GET  /contacts/:id/agents                                                                  C2 granted Agents directory

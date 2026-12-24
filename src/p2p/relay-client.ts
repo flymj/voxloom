@@ -291,8 +291,8 @@ export class P2pRelayClient {
 
   readonly #directory = new Map<string, (value: Record<string, unknown>) => void>();
 
-  async friend(action: "get" | "lookup" | "rotate", code?: string): Promise<Record<string, unknown>> {
-    await this.waitConnected();
+  async friend(action: "get" | "host" | "lookup" | "rotate", code?: string, connectMs?: number): Promise<Record<string, unknown>> {
+    await this.waitConnected(connectMs);
     const id = newStreamId();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.#directory.delete(id); reject(new Error("directory_timeout")); }, 5000);

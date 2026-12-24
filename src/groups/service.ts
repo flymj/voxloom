@@ -19,6 +19,7 @@ import { budgetRefusal, bestOwnerState, controlsOf, dayOf, effectiveOwnerState, 
 import { GroupLinkManager, LINK_DEFAULTS, type GroupLinkTimings } from "./link-client.ts";
 import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { isP2pOrigin, p2pOriginOf } from "../p2p/crypto.ts";
+import { advertiseDirectOrigin } from "../p2p/transport.ts";
 import { onlyOwnerEver, verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
 import { isEveryoneToken } from "../chat/mentions.ts";
@@ -2971,13 +2972,14 @@ export class GroupService implements BlobService {
 
   /**
    * An admin invites a person: the home logs `member.invited` (no secret) and answers ONE copyable code that carries its public address, certificate
-   * pin, engine key, the group, the invitation and a one-time secret. Refused when this home has no public address other people can reach.
+   * pin, engine key, the group, the invitation and a one-time secret. `viaRelay`: a relay the invited engine reaches this one through, when it has none itself. Refused when this home has no public address other people can reach.
    */
-  createInvitation(accountId: string, groupId: string, input: { note?: unknown; expiresInDays?: unknown }): { invitationId: string; code: string; expiresAt: number } {
+  createInvitation(accountId: string, groupId: string, input: { note?: unknown; expiresInDays?: unknown }, viaRelay?: string): { invitationId: string; code: string; expiresAt: number } {
     const state = this.#adminHome(accountId, groupId);
     const identity = this.#options.engine?.identity;
-    const publicLink = this.#options.engine?.publicLink;
-    const relayLink = this.#options.engine?.relayLink;
+    const relayLink = this.#options.engine?.relayLink ?? (viaRelay === undefined ? undefined : { url: viaRelay });
+    const listener = this.#options.engine?.publicLink;
+    const publicLink = listener !== undefined && advertiseDirectOrigin(listener.origin, relayLink !== undefined) ? listener : undefined;
     if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
     const hasPublic = publicLink !== undefined && publicLink.certPin !== undefined;
     if (!hasPublic && relayLink === undefined) {

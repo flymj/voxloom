@@ -119,7 +119,7 @@ describe("contacts routes", () => {
       "GET /contacts/:id/peer-agents", "GET /contacts/:id/peer-agents/:agentId/card", "GET /contacts/group-invites", "GET /contacts/invites",
       "POST /contacts/:id/accept", "POST /contacts/:id/chat", "POST /contacts/:id/decline", "POST /contacts/:id/group-invites",
       "POST /contacts/:id/peer-agents/:agentId/rpc", "POST /contacts/connect", "POST /contacts/friend-code", "POST /contacts/group-invites/:inviteId/accept",
-      "POST /contacts/group-invites/:inviteId/decline", "POST /contacts/invites", "POST /contacts/preview", "POST /contacts/sync",
+      "POST /contacts/group-invites/:inviteId/decline", "POST /contacts/invites", "POST /contacts/preview", "POST /contacts/request", "POST /contacts/sync",
       "PUT /contacts/:id/grants",
     ]);
     expect(AGENT_API_CONTACTS.reasons).toEqual([...CONTACT_REASONS]);

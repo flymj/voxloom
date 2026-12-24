@@ -1214,6 +1214,8 @@ export interface AgentBackend {
   revokeContactInvite?(inviteId: string): Promise<ContactInviteView>;
   previewContactCard?(code: string, options?: { allowPrivate?: boolean }): Promise<ContactCardPreview>;
   connectContact?(code: string, options?: { allowPrivate?: boolean; /** SDK 1.5.10: the card came from a friend request. */ friend?: boolean }): Promise<ContactView>;
+  /** SDK 1.5.12 (supportsContactRequests): asks somebody by the username they have on an account server; `server` is its origin. They accept or decline. */
+  requestContact?(input: { server: string; username: string; note?: string }): Promise<ContactView>;
   acceptContact?(contactId: string): Promise<ContactView>;
   declineContact?(contactId: string): Promise<ContactView>;
   removeContact?(contactId: string): Promise<ContactView>;

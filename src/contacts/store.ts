@@ -273,6 +273,12 @@ export class ContactStore {
     return result.changes === 0 ? null : this.contact(contactId);
   }
 
+  /** The same relation under a new id of this side, which the peer was just told; grants, chat and invitations go with it. */
+  renew(contactId: string, nextId: string, patch: ContactPatch, now: number): ContactRow {
+    for (const table of ["contacts", "contact_grants", "contact_agent_usage", "contact_group_invites"]) this.#db.query(`UPDATE ${table} SET contact_id = ? WHERE contact_id = ?`).run(nextId, contactId);
+    return this.update(nextId, this.contact(nextId)!.revision, patch, now)!;
+  }
+
   /** Drops a row that never reached the other engine (a request that could not be delivered leaves nothing behind). */
   deleteContact(contactId: string): void {
     this.#db.query("DELETE FROM contacts WHERE contact_id = ?").run(contactId);

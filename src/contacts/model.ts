@@ -32,6 +32,9 @@ export const CONTACT_LIMITS = {
   dailyRunsMax: 10_000,
   /** C4: maximum pending group invitations tracked per account. */
   groupInvitesPendingMax: 100,
+  /** Requests by username one engine may send, and all of them together, in an hour. */
+  namedRequestsPerEngine: 20,
+  namedRequestsMax: 200,
   /** How often an engine asks the other side about a request it sent, and re-sends a notice it could not deliver. */
   syncMs: 60_000,
   /** A request this engine sent stops being followed this long after it was sent; the inviter can still answer it and the next manual refresh reads it. */
@@ -69,7 +72,7 @@ export const CONTACT_REASONS = [
   "a2a_unavailable", "agent_not_granted", "budget_exceeded", "contacts_full", "engine_key_mismatch", "group_invites_disabled", "groups_unavailable",
   "invalid_code", "invalid_link", "invite_expired", "invite_invalid", "invite_locked", "invite_revoked", "invite_used", "invites_full",
   "no_engine", "no_public_origin", "not_active", "not_found", "not_group_admin", "own_code", "peer_unreachable", "peer_unsupported", "pending_full",
-  "private_address", "signature_refused", "state_conflict",
+  "private_address", "server_unreachable", "signature_refused", "state_conflict", "tries_exceeded", "user_not_found",
 ] as const;
 
 /** The person on the other side, as the owner's client may see it: a name and a fingerprint to compare by eye; never an id, key or address. */

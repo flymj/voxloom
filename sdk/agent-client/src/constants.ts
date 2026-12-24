@@ -67,7 +67,7 @@ export const CONTACT_REASONS = [
   "a2a_unavailable", "agent_not_granted", "budget_exceeded", "contacts_full", "engine_key_mismatch", "group_invites_disabled", "groups_unavailable",
   "invalid_code", "invalid_link", "invite_expired", "invite_invalid", "invite_locked", "invite_revoked", "invite_used", "invites_full",
   "no_engine", "no_public_origin", "not_active", "not_found", "not_group_admin", "own_code", "peer_unreachable", "peer_unsupported", "pending_full",
-  "private_address", "signature_refused", "state_conflict",
+  "private_address", "server_unreachable", "signature_refused", "state_conflict", "tries_exceeded", "user_not_found",
 ] as const;
 /** Friends by username (`capabilities.friends`, SDK 1.5.10): the values the server's contract lists. */
 export const FRIEND_REASONS = [

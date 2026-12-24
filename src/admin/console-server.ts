@@ -2662,6 +2662,8 @@ export async function startAdminConsole(options: {
           },
           query: (action, code) => p2p.friend(action, code),
         },
+        hostOf: relayUrl => p2p.hostOf(relayUrl),
+        ...(ownRelay === undefined ? {} : { accountOf: (username: string) => { const id = registry.accounts().userByUsername(username)?.userId; return id === undefined || isVisitor(id) ? null : id; } }),
         store: contactStore,
         engine: {
           identity: engineIdentity,
@@ -2678,7 +2680,7 @@ export async function startAdminConsole(options: {
           },
           groupName: (accountId, groupId) => { try { return groups.get(accountId, groupId).name; } catch { return null; } },
           createDmGroup: (accountId, name) => ({ groupId: groups.create(accountId, { name, agents: [], history: "all" }).groupId }),
-          createInvitation: (accountId, groupId, input) => groups.createInvitation(accountId, groupId, input),
+          createInvitation: (accountId, groupId, input, relayUrl) => groups.createInvitation(accountId, groupId, input, relayUrl),
           revokeInvitation: (accountId, groupId, invitationId) => { groups.revokeInvitation(accountId, groupId, invitationId); },
           acceptInvitation: async (accountId, input) => {
             const joined = await groups.acceptInvitation(accountId, input);

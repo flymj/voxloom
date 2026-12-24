@@ -75,6 +75,7 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/contacts/connect", auth: true },
   { method: "POST", path: "/contacts/friend-code", auth: true },
   { method: "POST", path: "/contacts/preview", auth: true },
+  { method: "POST", path: "/contacts/request", auth: true },
   { method: "POST", path: "/contacts/sync", auth: true },
   { method: "GET", path: "/contacts/invites", auth: true },
   { method: "POST", path: "/contacts/invites", auth: true },
@@ -812,6 +813,9 @@ export const AGENT_API_CONTACTS = {
   previewKeys: ["existing", "peer", "privateAddress"],
   previewOptionalKeys: ["note"],
   connectFields: ["allowPrivate", "code", "friend"],
+  /** `POST /contacts/request` (`requestCapability`): a person of an account server, by username. */
+  requestCapability: "contactRequests",
+  requestFields: ["note", "server", "username"],
   setGrantsFields: ["agents", "allowGroupInvites", "joinGroups"],
   inviteToGroupFields: ["expiresInDays", "groupId", "note"],
   acceptGroupInviteFields: ["agents", "asHumanOnly"],

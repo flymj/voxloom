@@ -58,6 +58,7 @@ export interface P2pTransportOptions {
 
 const DEFAULT_DIRECT_FALLBACK_TIMEOUT_MS = 4_000;
 const OLD_RELAY_WAIT_MS = 3_000;
+const HOST_WAIT_MS = 8_000;
 
 // mDNS names are link-local. A remote recipient would reject the card before reaching relay fallback.
 export function advertiseDirectOrigin(origin: string, hasRelay: boolean): boolean {
@@ -129,6 +130,15 @@ export class P2pTransport {
     return this.#primary.friend(action, code);
   }
 
+  /** The engine of the account server at this address, as its relay names it. Rejects with `relay_offline` when nothing answers there. */
+  async hostOf(relayUrl: string): Promise<{ engineId: string; publicKey: string }> {
+    const client = this.#relayClientFor(relayUrl);
+    try { await client.waitConnected(HOST_WAIT_MS); } catch { throw new Error("relay_offline"); }
+    const { engineId, publicKey } = await client.friend("host");
+    if (!isEngineId(engineId) || !isPublicKey(publicKey)) throw new Error("directory_unavailable");
+    return { engineId, publicKey };
+  }
+
   relayLink(): P2pRelayConfig | undefined {
     if (this.#primary === null) return undefined;
     return { url: this.#primary.relayUrl, ...(this.#primary.certPin === undefined ? {} : { certPin: this.#primary.certPin }) };
@@ -142,6 +152,7 @@ export class P2pTransport {
   setHandler(handler: P2pHttpHandler | null): void {
     this.#handler = handler;
     this.#primary?.setHandler(handler);
+    for (const client of this.#external.values()) client.setHandler(handler);
   }
 
   start(): void { this.#started = true; this.#primary?.start(); }
@@ -170,6 +181,8 @@ export class P2pTransport {
         identity: this.#identity,
         relayUrl: normalized,
         ...(pin === undefined ? {} : { certPin: pin }),
+        // The server's people reach this engine over the same connection: it is the only way to one without an address.
+        ...(this.#handler === null ? {} : { handler: this.#handler }),
         ...(this.#now === undefined ? {} : { now: this.#now }),
         ...(this.#connectTimeoutMs === undefined ? {} : { connectTimeoutMs: this.#connectTimeoutMs }),
         ...(this.#handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: this.#handshakeTimeoutMs }),

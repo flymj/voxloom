@@ -365,6 +365,11 @@ export function supportsContactGroups(meta: Meta): boolean {
   return meta?.capabilities?.contactGroups === true;
 }
 
+/** True when the server can ask a person of an account server by username, with only its address (`requestContact`, SDK 1.5.12). */
+export function supportsContactRequests(meta: Meta): boolean {
+  return meta?.capabilities?.contactRequests === true;
+}
+
 /** True when the server supports C3 end-to-end encrypted P2P relay transport. */
 export function supportsP2pRelay(meta: Meta): boolean {
   return meta?.capabilities?.p2pRelay === true;
