@@ -5,6 +5,7 @@ import { createContactLinkHandler } from "../src/contacts/link-server.ts";
 import { CONTACT_LIMITS, ContactError } from "../src/contacts/model.ts";
 import { ContactService, type ContactPeerAddress } from "../src/contacts/service.ts";
 import { ContactStore } from "../src/contacts/store.ts";
+import { p2pOriginOf } from "../src/p2p/crypto.ts";
 
 const PIN_A = "a".repeat(64);
 const PIN_B = "b".repeat(64);
@@ -341,5 +342,42 @@ describe("contact link", () => {
     const handler = createContactLinkHandler(ada.service);
     const response = await handler(new Request(`${ada.origin}/api/contact-link/v1/requests`, { method: "POST", body: "x".repeat(CONTACT_LIMITS.bodyMaxBytes + 1) }));
     expect(response?.status).toBe(413);
+  });
+});
+
+describe("friends", () => {
+  test("go by the relay alone, also when a card or an engine still names a direct address", async () => {
+    const relayUrl = "https://bots.example.com", dialed: string[] = [];
+    const handlers = new Map<string, (request: Request) => Promise<Response | null>>();
+    const make = (name: string) => {
+      const identity = createEngineIdentity(), store = ContactStore.open(":memory:");
+      const service = new ContactService({
+        store, engine: { identity, publicLink: { origin: `https://${name}.example:47822`, certPin: PIN_A }, relayLink: { url: relayUrl } },
+        directory: { accountLabel: id => id, accountEnabled: () => true }, resolveAddress: async () => ({ decision: "ok", addresses: [] }),
+        transport: peer => (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const url = new URL(String(input));
+          dialed.push(peer.origin);
+          return await handlers.get(peer.origin)!(new Request(`https://relay.invalid${url.pathname}`, init)) ?? new Response(null, { status: 404 });
+        }) as typeof fetch,
+      });
+      handlers.set(p2pOriginOf(identity.id), createContactLinkHandler(service));
+      return { service, store, identity };
+    };
+    const ada = make("ada"), bob = make("bob");
+    const { code } = ada.service.createInvite("ada", { friend: true });
+    expect(decodeContactCode(code)).toMatchObject({ origin: p2pOriginOf(ada.identity.id), relayUrl });
+    expect(decodeContactCode(code).certPin).toBeUndefined();
+    // A card of a version that put the direct address on it.
+    const older = encodeContactCode({ ...decodeContactCode(code), origin: "https://192.0.2.2:47822", certPin: PIN_A });
+    expect(bob.service.preview("bob", older, true).address).toMatchObject({ origin: p2pOriginOf(ada.identity.id), relayUrl });
+    expect(bob.service.preview("bob", older).address).toMatchObject({ origin: "https://192.0.2.2:47822" });
+    const contact = await bob.service.connect("bob", older, true);
+    expect(contact.state).toBe("active");
+    expect(dialed).toEqual([p2pOriginOf(ada.identity.id)]);
+    for (const [store, who, other] of [[bob.store, "bob", ada], [ada.store, "ada", bob]] as const) {
+      expect(store.live(who, other.identity.id, who === "bob" ? "ada" : "bob")).toMatchObject({ peerOrigin: p2pOriginOf(other.identity.id), peerCertPin: null, peerRelayUrl: relayUrl });
+    }
+    // An ordinary card keeps both ways.
+    expect(decodeContactCode(ada.service.createInvite("ada", {}).code)).toMatchObject({ origin: "https://ada.example:47822", certPin: PIN_A, relayUrl });
   });
 });

@@ -151,6 +151,8 @@ export interface ContactGrantsView {
   contactId: string;
   /** Whether this contact may invite you to groups or start 1:1 chats (default true). */
   allowGroupInvites: boolean;
+  /** Whether their group invitations are accepted at once, without any of your Agents (on for friends; otherwise each one waits for you). */
+  joinGroups: boolean;
   agents: ContactAgentGrantView[];
   updatedAt: number;
 }

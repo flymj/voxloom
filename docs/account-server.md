@@ -37,6 +37,7 @@ The account server is a listener of its own, on loopback only. It answers:
 | `POST /api/auth/v1/devices` | username and password (and an invitation code for a new account) |
 | `POST /api/auth/v1/devices/renew`, `PATCH`/`DELETE /api/auth/v1/devices/current` | this computer's sign-in |
 | `/api/agent/v1/*`, with `GET /api/agent/v1/computers/link` for the resident agent (WebSocket) | this computer's sign-in |
+| `GET /relay/v1/connect` (WebSocket) | the key of a voxloom, see [Friends](#friends) |
 
 Everything else is 404: the console, its operator token, web registration, MCP and A2A. Requests from browser pages are refused. Never put the
 console's own port (47821) behind the proxy.
@@ -45,10 +46,28 @@ console's own port (47821) behind the proxy.
   sign-in and its connection. A new password ends all of them.
 - Sign-in attempts are limited per name and address (10 in 15 minutes), per address (40) and per name (60).
 - New accounts: none by default. `open --registration code` and `voxloom account-server invite` make one-time codes.
-- Several accounts need `voxloom console` or `serve` with an isolated executor. `voxloom up` runs as you, has one account, and never takes another.
+- Several full accounts need `voxloom console` or `serve` with an isolated executor. `voxloom up` runs as you and has one full account.
+- With `voxloom up`, an invitation code, or the code of a team on this voxloom, makes a **visitor**. A visitor has no Agents here and runs nothing: they join a team with its code and
+  chat with the Agents that were opened to it, in runs without files, commands or your accounts. They reach `/teams…`, `/friends…`, `/events` and a short
+  `/meta`, and nothing else; not the console either. `voxloom account-server visitors` lists them, `remove-visitor --username USER` ends one at once.
+- A visitor can open Agents of their own computer to a team. Their Flybots carries the requests there and has to be running. The computer that keeps the
+  account sees those messages, like all others of its teams, but can only ask the Agents that were opened, and only to chat.
 
 What this does not protect against: whoever has the password of an account can use every connected computer that allows the Agent, as its
 user. There is no second factor yet. Use a long password, and prefer the Tailscale front while the server is only for yourself.
+
+## Friends
+
+Everybody with an account here can be found by their exact username. A request reaches the other person, who accepts, refuses or blocks; the asker
+is not told about a refusal or a block. The server only introduces them. The friendship is a contact between the two people's own voxlooms (the
+server's own one for its owner), so chats and groups are kept there and not on the server.
+
+Those voxlooms need no address: each keeps a connection to the relay of this server, which carries calls encrypted from end to end. It connects the
+voxlooms of its accounts with each other. Any other voxloom only reaches the server's own one, as with a public A2A address. The server does
+hand out the contact card of the asker, so whoever runs it could answer a request in somebody's name: compare the fingerprints under Contacts when that matters.
+
+A friend's group invitation is accepted at once, as a person without Agents. `joinGroups: false` for that contact makes each one wait. Two full accounts
+of one server (`voxloom console` or `serve`) cannot be friends yet, because they share one voxloom.
 
 ## Identity and moving
 

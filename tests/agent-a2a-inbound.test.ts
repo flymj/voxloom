@@ -386,7 +386,7 @@ test("7 replaying the same messageId returns the same task and starts no second 
   expect(other.id).not.toBe(first.id);
 }, 60_000);
 
-test("8 inbound permission denial ends the underlying task without executing the write", async () => {
+test("8 an inbound task that asks for a write is refused without an approval and without executing it", async () => {
   const f = await fixture();
   const client = await f.clientFor("vlu_token-a");
   let id = "";
@@ -395,8 +395,9 @@ test("8 inbound permission denial ends the underlying task without executing the
     expect(kindOf(ev)).not.toBe("status:TASK_STATE_AUTH_REQUIRED");
   }
   const requestId = f.inbound.get(id)!.requestId!;
-  const view = await f.until(requestId, v => v.status === "cancelled" || v.status === "failed");
-  expect(view.approvals.some(a => a.state === "pending")).toBe(false);
+  // The caller's run may only talk: the action is refused at once, so nothing waits for the owner and the model can say so.
+  const view = await f.until(requestId, v => v.status === "completed" || v.status === "cancelled" || v.status === "failed");
+  expect(view.approvals).toEqual([]);
   expect(f.driverCalls).toHaveLength(0);
 }, 60_000);
 
@@ -761,7 +762,7 @@ test("27 the same first messageId sent concurrently: one task, one personal task
   expect((await f.service.tasks(USER, 50)).length).toBe(1);
 }, 60_000);
 
-test("28 inbound permission denial reports a safe reason to the caller without notifying the owner", async () => {
+test("28 a refused write does not notify the owner, and the caller still gets an answer", async () => {
   const f = await fixture();
   const client = await f.clientFor("vlu_token-a");
   let last: StreamResponse | undefined;
@@ -770,10 +771,8 @@ test("28 inbound permission denial reports a safe reason to the caller without n
     expect(f.approvalNotices).toHaveLength(0);
   }
   const status = last?.payload?.$case === "statusUpdate" ? last.payload.value.status : undefined;
-  expect(status?.state).toBe(TaskState.TASK_STATE_FAILED);
-  expect(textOf(status?.message)).toContain("权限不足");
-  const data = status?.message?.parts.find(p => p.content?.$case === "data")?.content;
-  expect(data?.$case === "data" && data.value).toEqual({ reason: "permission_denied" });
+  expect(status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+  expect(f.driverCalls).toHaveLength(0);
 }, 60_000);
 
 test("29 multi-turn A2A within the same contextId reuses the durable session, while distinct contexts and callers stay isolated", async () => {

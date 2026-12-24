@@ -546,17 +546,17 @@ export class A2aInboundServer {
 
   /**
    * C2: executes one A2A 1.0 JSON-RPC request authenticated by a signed `VoxContact v1` contact link (no 14-day bearer key).
-   * Scopes task persistence to `contact:<contactId>` so contacts stay isolated from each other and from bearer-key callers,
+   * Scopes task persistence to `contact:<contactId>` (or `team:<caller>`) so callers stay isolated from each other and from bearer-key callers,
    * while reusing the full A2A 1.0 streaming, approval, L0 inbox, and Scheme B inbound routing pipeline.
    */
   async handleContactRpc(
     request: Request,
-    input: { contactId: string; ownerAccountId: string; view: PersonalAgentView },
+    input: ({ contactId: string } | { teamCaller: string }) & { ownerAccountId: string; view: PersonalAgentView },
   ): Promise<{ response: Response; isNewTask: boolean }> {
     const agentId = input.view.agentId;
     if (input.view.kind !== "local" || !AGENT_ID.test(agentId)) return { response: plain(403), isNewTask: false };
     const client: A2aClientIdentity = {
-      tokenId: `contact:${input.contactId}`,
+      tokenId: "teamCaller" in input ? `team:${input.teamCaller}` : `contact:${input.contactId}`,
       userId: input.ownerAccountId,
       agents: [{ ownerAccountId: input.ownerAccountId, agentId }],
     };
@@ -574,6 +574,11 @@ export class A2aInboundServer {
     const isNewTask = isSend && !(typeof msg?.taskId === "string" && msg.taskId !== "");
     const response = await this.#runRpc(request, body, record, client, published, false, true);
     return { response, isNewTask };
+  }
+
+  /** Ends a caller's unfinished tasks (they lost access), of every Agent or of one. */
+  async cancelCaller(tokenId: string, agent?: AgentGrantRef): Promise<void> {
+    for (const row of this.#options.store.unfinishedForToken(tokenId, agent)) await this.#options.service.cancelTask(row.userId, row.requestId!).catch(() => undefined);
   }
 
   async #rpc(request: Request, agentId: string, origin: string): Promise<Response> {

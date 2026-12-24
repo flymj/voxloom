@@ -66,6 +66,8 @@ async function route(context: ContactsRouteContext): Promise<Response> {
   const classify = async (origin: string, relayUrl?: string | null): Promise<"ok" | "private" | "forbidden"> => {
     const target = isP2pOrigin(origin) ? relayUrl : origin;
     if (typeof target !== "string" || target === "") return "forbidden";
+    // The relay this engine is already connected to.
+    if (isP2pOrigin(origin) && target === service.relayUrl) return "ok";
     const parsed = new URL(target);
     const plain = await check(parsed, {});
     if (plain === "ok") return "ok";
@@ -75,7 +77,7 @@ async function route(context: ContactsRouteContext): Promise<Response> {
   const readCard = async (allowed: readonly string[]) => {
     const body = await context.body(allowed);
     if (body.allowPrivate !== undefined && typeof body.allowPrivate !== "boolean") throw new AgentApiError("invalid_request", "allowPrivate must be a boolean.");
-    const preview = service.preview(accountId, body.code);
+    const preview = service.preview(accountId, body.code, body.friend === true);
     return { body, preview, address: await classify(preview.address.origin, preview.address.relayUrl) };
   };
   const forbidden = (): never => { throw new AgentApiError("invalid_request", "This engine may not call the address on that card.", "invalid_link"); };
@@ -96,7 +98,8 @@ async function route(context: ContactsRouteContext): Promise<Response> {
     const { body, address } = await readCard(AGENT_API_CONTACTS.connectFields);
     if (address === "forbidden") forbidden();
     if (address === "private" && body.allowPrivate !== true) throw new AgentApiError("invalid_request", "The card's address is on a private network. If you trust it, connect with allowPrivate: true.", "private_address");
-    return json({ contact: await service.connect(accountId, body.code) }, 201);
+    if (body.friend !== undefined && typeof body.friend !== "boolean") throw new AgentApiError("invalid_request", "friend must be a boolean.");
+    return json({ contact: await service.connect(accountId, body.code, body.friend === true) }, 201);
   }
   if (rest.length === 2 && second === "sync") {
     only("POST");

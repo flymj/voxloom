@@ -46,6 +46,10 @@ export type AccountEventBody =
   | { type: "change.settled"; changeId: string; state: Exclude<AccountChangeState, "pending"> }
   /** `capabilities.contacts`: a contact or contact request of this account changed (a request arrived, was answered, or a contact ended): re-read `GET /contacts`. */
   | { type: "contact.changed"; contactId: string }
+  /** `capabilities.friends`: a friend request of this account came, was answered or ended: re-read `GET /friends`. */
+  | { type: "friend.changed" }
+  /** `capabilities.teams`: a team of this account changed (members, opened Agents, its code), or the account is no longer in it: re-read `GET /teams`. */
+  | { type: "team.changed"; teamId: string }
   | { type: "watch.changed"; watchId: string; status: string }
   | { type: "watch.triggered"; watchId: string; status: string; title: string; ownerAccountId: string; agentId: string; conversationId: string | null }
   /** `capabilities.twinDrafts`: a digital twin reply draft entered approval or settled; re-read `GET /twin-drafts`. */

@@ -191,3 +191,13 @@ test("read returns text and JSON inline", async () => {
   const json = setup(null, () => ({ artifact: jsonMeta, data: { a: 1 } }));
   expect(await json.provider.invoke(context(), "read", { revision_id: REV })).toEqual({ artifact: jsonMeta, data: { a: 1 } });
 });
+
+test("without a workspace a small text attachment is returned inline and any other file is refused", async () => {
+  const bytes = Buffer.from("host,open\na,2\n");
+  const file = (media_type: string, content: Buffer) => setup(null, () => ({ artifact: view({ kind: "file", name: "samples.csv", media_type, size_bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") }), bytes_base64: content.toString("base64") })).provider;
+  expect(await file("text/csv", bytes).invoke(context(), "read", { revision_id: REV })).toMatchObject({ text: bytes.toString() });
+  for (const [type, content] of [["application/octet-stream", bytes], ["text/plain", Buffer.from([0xff, 0xfe, 0x00])], ["text/plain", Buffer.alloc(256 * 1024 + 1, 65)]] as const) {
+    await expect(file(type, content).invoke(context(), "read", { revision_id: REV })).rejects.toMatchObject({ code: "agent_artifact_failed" });
+  }
+  await expect(setup(null, () => ({ artifact: view() })).provider.invoke(context(), "publish", { kind: "file", name: "x", path: "out/x" })).rejects.toMatchObject({ code: "agent_artifact_path_invalid" });
+});

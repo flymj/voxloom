@@ -135,7 +135,7 @@ test("a mention gives the turn: message.posted, turn.granted, message.posted, tu
   expect(view).toMatchObject({ headSeq: 8, activeTurns: [], unread: 1, lastMessage: { seq: 7, text: "Fixed: the off-by-one is gone." } });
   // The turn ran as a group-sourced run in a per-Agent group conversation, with the transcript as its input.
   const conversations = (await f.api(f.token, "GET", "/conversations")).body.conversations as Array<{ id: string; agent: { agentId: string } }>;
-  expect(conversations.find(item => item.agent.agentId === agents[0]!.agentId)!.id).toMatch(new RegExp(`^group\\.${id}\\.[0-9a-f]{8}$`, "u"));
+  expect(conversations.find(item => item.agent.agentId === agents[0]!.agentId)!.id).toMatch(new RegExp(`^group\\.${id}\\.[0-9a-f]{8}\\.own$`, "u"));
   expect(gatewayTexts.some(text => text.includes('You are \\"Builder\\"') && text.includes("#5 alice: @Builder please fix the bug"))).toBe(true);
   await stream.close();
 });

@@ -37,6 +37,14 @@ import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./act
 import { handleGroupsRoute } from "./groups-http.ts";
 import { handleContactsRoute } from "./contacts-http.ts";
 import type { ContactService } from "../../contacts/service.ts";
+import { handleFriendsRoute } from "./friends-http.ts";
+import type { FriendDirectory } from "../../friends/directory.ts";
+import type { FriendLink } from "../../friends/link.ts";
+import { handleTeamsRoute } from "./teams-http.ts";
+import { VISITOR_REFUSAL, VISITOR_ROUTES } from "../../account-server/visitors.ts";
+import type { AwayTeams } from "../../teams/away.ts";
+import type { TeamRelay } from "../../teams/relay.ts";
+import type { TeamService } from "../../teams/service.ts";
 import { handleMemoryRoute, isMemoryRoute } from "./memory-http.ts";
 import type { GroupService } from "../../groups/service.ts";
 import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
@@ -153,6 +161,8 @@ export interface AgentApiOptions {
   publicDraft?(ownerAccountId: string, agentId: string, message: string, signal: AbortSignal): Promise<{ text: string }>;
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
   authenticate(request: Request): McpPrincipal | null;
+  /** Visitors of somebody's own voxloom: they reach {@link VISITOR_ROUTES} only. */
+  visitor?(userId: string): boolean;
   service: PersonalToolsService;
   /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
   context(principal: McpPrincipal): AgentListContext;
@@ -234,7 +244,7 @@ export interface AgentApiOptions {
     /** G5: the PUBLIC A2A listener, where engines of other people reach the group link. */
     publicLink?: { origin: string; certPin?: string };
     /** C3: end-to-end encrypted P2P relay address and live connection status. */
-    relayLink?: { url: string; certPin?: string };
+    relayLink?: { url: string; certPin?: string } | undefined;
     relayStatus?: () => { configured: boolean; connected: boolean; url?: string };
   };
   /**
@@ -244,6 +254,13 @@ export interface AgentApiOptions {
   events?: AccountEventHub;
   /** Contacts with people on other engines (`capabilities.contacts`, C1). Absent, or without an engine identity: the `/contacts` routes answer `unavailable`. */
   contacts?: ContactService;
+  /** Friends by username among the accounts of this server (`capabilities.friends`), and this engine's own way to a server (`friendLink`). */
+  friends?: FriendDirectory;
+  friendLink?: FriendLink;
+  /** Teams of accounts on this server (`capabilities.teams`). Absent: the `/teams` routes answer `unavailable`. */
+  teams?: TeamService;
+  /** Agents of members' own computers (`capabilities.teamRemoteBots`): the way to them, and this server's own ones in teams elsewhere. */
+  teamRemote?: { relay: TeamRelay; away: AwayTeams };
   /** The group chat (`capabilities.groups`). Absent: the `/groups` routes answer `unavailable`. */
   groups?: GroupService;
   /** Loopback PKCE OAuth manager for personal MCP servers. */
@@ -489,11 +506,16 @@ export class AgentApiHttp {
       const rest = url.pathname.slice(AGENT_API_PATH.length).split("/").slice(1).map(part => { try { return decodeURIComponent(part); } catch { return "\u0000"; } });
       if (rest.length === 1 && rest[0] === "meta") {
         if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET is required.");
+        const caller = this.options.visitor === undefined ? null : this.options.authenticate(request);
+        if (caller !== null && this.options.visitor?.(caller.userId) === true) {
+          // What is installed on somebody else's computer is not a visitor's business, and neither are the features they cannot use.
+          return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION }, capabilities: { accountEvents: AGENT_API_CAPABILITIES.accountEvents, teams: this.options.teams !== undefined, ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }), ...(this.options.friends === undefined ? {} : { friends: true }), visitor: true } });
+        }
         const hostEnvironment = typeof this.options.hostEnvironment === "function"
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.computers === undefined ? {} : { [AGENT_API_COMPUTERS.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.computers === undefined ? {} : { [AGENT_API_COMPUTERS.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }), ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }), ...(this.options.friends === undefined ? {} : { friends: true }), ...(this.options.friendLink === undefined ? {} : { friendLink: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined && this.options.engine.relayLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]),
@@ -532,6 +554,11 @@ export class AgentApiHttp {
       const principal = this.options.authenticate(request);
       if (principal === null) throw new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");
       const [head, id, action, approvalId] = rest;
+      if (this.options.visitor?.(principal.userId) === true) {
+        // The app asks for the Agents first; a visitor has none.
+        if (rest.length === 1 && head === "agents" && request.method === "GET") return json({ agents: [] });
+        if (!VISITOR_ROUTES.has(head ?? "")) throw new AgentApiError("scope_required", VISITOR_REFUSAL, "visitor");
+      }
       const allow = (method: string): void => { if (request.method !== method) throw new AgentApiError("method_not_allowed", `${method} is required.`); };
       if (rest.length === 2 && head === "qca-outbound") {
         allow("POST");
@@ -792,6 +819,15 @@ export class AgentApiHttp {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "Contacts require a management-preset credential.");
         if (this.options.contacts === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer contacts.");
         return await handleContactsRoute({ request, url, rest, accountId: principal.userId, service: this.options.contacts, body: allowed => this.body(request, allowed) });
+      }
+      if (head === "friends") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Friends require a management-preset credential.");
+        return await handleFriendsRoute({ request, url, rest, accountId: principal.userId, directory: this.options.friends, link: this.options.friendLink, body: allowed => this.body(request, allowed) });
+      }
+      if (head === "teams") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Teams require a management-preset credential.");
+        if (this.options.teams === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer teams.");
+        return await handleTeamsRoute({ request, url, rest, accountId: principal.userId, service: this.options.teams, ...this.options.teamRemote, body: (allowed, maxBytes) => this.body(request, allowed, maxBytes) });
       }
       if (head === "changes") return await this.changes(request, principal, url, rest);
       if (head === "standing-approvals") return await this.standingApprovals(request, principal, url, rest);
@@ -1733,7 +1769,7 @@ export class AgentApiHttp {
       agents: () => new Map(listAgentPayloads(options.context(principal), principal).flatMap(row =>
         typeof row.ownerAccountId === "string" && typeof row.agentId === "string" && typeof row.revision === "number" ? [[`${row.ownerAccountId}/${row.agentId}`, row.revision] as const] : [])),
       // What `GET /models` answers, `executorCurrent` included: `models.changed` also tells that the executor has just picked up the models.
-      models: async () => options.models === undefined ? null : JSON.stringify([await options.models(modelPrincipal), options.executorCurrent?.() ?? null]),
+      models: async () => options.models === undefined || options.visitor?.(principal.userId) === true ? null : JSON.stringify([await options.models(modelPrincipal), options.executorCurrent?.() ?? null]),
     });
     const management = principal.preset === "management";
     const body = openAccountEventStream({ hub, accountId: principal.userId, after, accept: type => management || !isManagementOnly(type), signal: request.signal });

@@ -330,6 +330,8 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
   pluginIdentity: {runId:string;clientRequestId:string;sessionId:string} | null;
   pluginResourceDigest: string | null;
   nativeCliGuidance: string | null;
+  /** Dispatched as chat-only: no local workspace and no local coding CLI in any round. */
+  chatOnly: boolean;
   /** True when this run executes on a local ACP CLI model (`acp:<preset>`) instead of FlyClaw RuntimeHost. */
   isAcp: boolean;
   /** Cancels an ACP execution even before `onStarted` supplies `runtimeRunId` (e.g. stuck in initialize/session/new). */
@@ -381,7 +383,7 @@ export async function awaitExecutorExecution(
 }
 
 type PersonalAuthorityDispatch = NonNullable<NonNullable<z.infer<typeof linkSchemas.dispatchParams>["continuation"]>["personalAuthority"]>;
-const FORBIDDEN_INPUT = ["workspace","pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope", "answerLane", "requireQuestionContinuation", "personalAuthority"] as const;
+const FORBIDDEN_INPUT = ["workspace","pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "localWorkspace", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope", "answerLane", "requireQuestionContinuation", "personalAuthority"] as const;
 // extraSkillScope is re-added only from the authenticated dispatch record (record.skillScope, fetched into skill-cache); never from input.
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
@@ -626,7 +628,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
 
     const agentArtifactProvider = createAgentArtifactCapabilityProvider({
       runForClientRequestId: id => byClient.get(id),
-      workspaceDirFor: runRef => runs.get(runRef)?.workspaceDir ?? null,
+      // A chat-only run publishes inline text and JSON only: no file on this computer is ever its own.
+      workspaceDirFor: runRef => { const run = runs.get(runRef); return run === undefined || run.chatOnly ? null : run.workspaceDir; },
       invoke: async (runRef, operation, args, context) => {
         if (channel === null || channel.isClosed) throw new LinkError("link_closed");
         return await channel.call(PARENT_METHODS.artifactsInvoke, { runRef, toolCallId: context.toolCallId, operation, args }, {
@@ -912,12 +915,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       // asks for exactly read+write); everything else, including every general run, is forced read-only. A write
       // Runtime session cannot use an assistant allocation root, so the executor-owned per-run directory becomes the
       // repository root instead; the parent never names it.
-      const wantsWrite = record.personal !== null && JSON.stringify(raw.requestedCapabilities) === JSON.stringify(["read", "write"]);
+      const wantsWrite = !record.chatOnly && record.personal !== null && JSON.stringify(raw.requestedCapabilities) === JSON.stringify(["read", "write"]);
       // The model's relative paths resolve against the Runtime's root: `<dir>/runtime-root` for an allocation (read-only)
       // session, the directory itself when it is the repository root of a write session. agent_artifacts uses the same root.
       const selectedRoot = realpathSync(dir);
       record.workspaceDir = wantsWrite || binding !== null ? selectedRoot : join(selectedRoot, "runtime-root");
       record.workspaceWrite = wantsWrite;
+      // Runtime's read tools accept absolute paths, so a read-only workspace still shows the whole computer: a chat-only run gets no workspace.
+      if (record.chatOnly) return { ...base, requestedCapabilities: ["read"], localWorkspace: false } as unknown as GenericRunInput;
       if (!wantsWrite && binding !== null) return { ...base, requestedCapabilities: ["read"], repositoryRoot: selectedRoot } as unknown as GenericRunInput;
       if (!wantsWrite) return { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput;
       return { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: selectedRoot } as unknown as GenericRunInput;
@@ -931,6 +936,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       try {
         const isAcp = typeof raw.modelId === "string" && isAcpModelId(raw.modelId);
         record.isAcp = isAcp;
+        if (isAcp && record.chatOnly) {
+          await traceFailure(record, "executor.chat_only_model_refused", "只能对话的运行不能使用本机编码 CLI 模型");
+          throw new Error("run_failed");
+        }
         let runtime: RuntimeHost | null = null;
         if (!isAcp) {
           try { runtime = await bounded(hostReady.promise, RUNTIME_START_WAIT_MS); }
@@ -1350,7 +1359,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
             privateModel: p.privateModel ?? null, backupPrivateModel: p.backupPrivateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, isAcp: false, acpAbort: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
-            machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
+            chatOnly: p.chatOnly === true, machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
             selfEnabled: p.self === true && p.personal !== null, selfMemoryEnabled: p.self === true && p.selfMemory === true && p.personal !== null, selfBackgroundEnabled: p.selfBackground !== false, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null, taskConnectorEnabled: p.taskConnector === true && p.personal !== null, taskConnectorBinding: null, a2aInboxEnabled: p.a2aInbox === true && p.personal !== null, a2aInboxBinding: null, imagegenEnabled: p.imagegen === true && p.personal !== null, imagegenBinding: null,
           };
           record.continuation = continuation;

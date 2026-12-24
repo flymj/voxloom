@@ -10,22 +10,28 @@ import type { AccountStore } from "../accounts/store.ts";
 import { Registry } from "../storage/registry.ts";
 import { accountServerOrigin, readAccountServer, writeAccountServer, type AccountServerConfig } from "./config.ts";
 import { createInvite } from "./invites.ts";
+import { Visitors } from "./visitors.ts";
 
 export const ACCOUNT_SERVER_HELP = `account-server [status] [--json]  # whether other computers can sign in to this voxloom with an account, and where
   voxloom [--data-dir PATH] account-server open --origin https://HOST [--port N] [--name TEXT] [--registration closed|code]  # listens on 127.0.0.1:47825 (or N) for the HTTPS proxy or tunnel of HOST, from the next start of up, console or serve; only sign-in and the Agent API are served there (docs/account-server.md)
   voxloom [--data-dir PATH] account-server close  # nobody signs in from other computers any more, from the next start
   voxloom [--data-dir PATH] account-server password [--username USER] [--password-stdin]  # sets an account's password; computers signed in with the old one are signed out. Personal mode's only account needs no --username
-  voxloom [--data-dir PATH] account-server invite [--days N]  # one code for one new account (registration: code), valid for 7 days unless N says otherwise`;
+  voxloom [--data-dir PATH] account-server invite [--days N]  # one code for one new account (registration: code), valid for 7 days unless N says otherwise. With voxloom up the account is a visitor: it uses the Agents opened to its teams and has none of its own
+  voxloom [--data-dir PATH] account-server visitors  # the visitor accounts
+  voxloom [--data-dir PATH] account-server remove-visitor --username USER  # ends a visitor's account and sign-ins at once`;
 
 const HOURS = 3_600_000;
 
 const openAccounts = (accounts: AccountStore) => accounts.listUsers().filter((user) => user.enabled && !accounts.isLinkedHistoryAccount(user.userId));
 
+/** The accounts that own Agents here. */
+const fullAccounts = (root: string, accounts: AccountStore) => { const visitors = new Visitors(root); return openAccounts(accounts).filter((user) => !visitors.has(user.username)); };
+
 /** Personal mode's only account: the name to sign in with. */
 function onlyUsername(paths: VoxLoomPaths): string | undefined {
   if (!existsSync(paths.registryDb)) return undefined;
   const registry = Registry.open(paths.registryDb);
-  try { const users = openAccounts(registry.accounts()); return users.length === 1 ? users[0]!.username : undefined; } finally { registry.close(); }
+  try { const users = fullAccounts(paths.root, registry.accounts()); return users.length === 1 ? users[0]!.username : undefined; } finally { registry.close(); }
 }
 
 /** The key of this computer itself, which a new password does not end: the running voxloom and its Flybots use it. */
@@ -54,7 +60,7 @@ export async function runAccountServer(args: readonly string[], context: { paths
   const values = new Map<string, string>(), flags = new Set<string>();
   const known: Record<string, { values: string[]; flags: string[] }> = {
     status: { values: [], flags: [] }, close: { values: [], flags: [] }, open: { values: ["--origin", "--port", "--name", "--registration"], flags: [] },
-    password: { values: ["--username"], flags: ["--password-stdin"] }, invite: { values: ["--days"], flags: [] },
+    password: { values: ["--username"], flags: ["--password-stdin"] }, invite: { values: ["--days"], flags: [] }, visitors: { values: [], flags: [] }, "remove-visitor": { values: ["--username"], flags: [] },
   };
   const allowed = Object.hasOwn(known, verb) ? known[verb]! : null;
   if (allowed === null) throw new Error(`usage: voxloom ${ACCOUNT_SERVER_HELP}`);
@@ -66,7 +72,7 @@ export async function runAccountServer(args: readonly string[], context: { paths
   }
   const answer = (value: Record<string, unknown>, text: string): CliResult => ({ code: 0, stdout: `${context.json ? JSON.stringify(value) : text}\n`, stderr: "" });
   const restart = readEndpointFile(root) === null ? "" : "\nVoxLoom is running; the change applies when it starts again.";
-  const username = verb === "password" || verb === "invite" ? undefined : onlyUsername(context.paths), signInAs = username === undefined ? {} : { username };
+  const username = verb !== "status" && verb !== "open" && verb !== "close" ? undefined : onlyUsername(context.paths), signInAs = username === undefined ? {} : { username };
   const describe = (config: AccountServerConfig | null, note = "", state: { listening?: boolean } = {}): CliResult => answer(
     config === null ? { open: false, ...signInAs } : { open: config.publicOrigin !== null, ...config, ...signInAs, ...state },
     config === null || config.publicOrigin === null ? `Other computers cannot sign in to this voxloom.${note}`
@@ -102,9 +108,17 @@ export async function runAccountServer(args: readonly string[], context: { paths
   const registry = Registry.open(context.paths.registryDb);
   try {
     const accounts = registry.accounts();
-    const users = openAccounts(accounts);
+    if (verb === "visitors" || verb === "remove-visitor") {
+      const visitors = new Visitors(root), listed = openAccounts(accounts).filter((user) => visitors.has(user.username));
+      if (verb === "visitors") return answer({ visitors: listed.map(({ username, displayName }) => ({ username, displayName })) }, listed.length === 0 ? "There are no visitor accounts." : listed.map(({ username }) => username).join("\n"));
+      const name = values.get("--username")?.toLowerCase(), gone = listed.find((user) => user.username === name);
+      if (gone === undefined) throw new Error(name === undefined ? "name the visitor with --username" : `there is no visitor ${name}`);
+      accounts.setUserEnabled(gone.userId, false);
+      return answer({ username: gone.username, removed: true }, `The account ${gone.username} is closed and signed out everywhere.`);
+    }
+    const users = openAccounts(accounts), owners = fullAccounts(root, accounts);
     const username = values.get("--username")?.toLowerCase();
-    const user = username === undefined ? users.length === 1 ? users[0]! : null : users.find((candidate) => candidate.username.toLowerCase() === username) ?? null;
+    const user = username === undefined ? owners.length === 1 ? owners[0]! : null : users.find((candidate) => candidate.username.toLowerCase() === username) ?? null;
     if (user === null) throw new Error(username === undefined ? users.length === 0 ? "there is no account yet; start voxloom up once" : "there are several accounts; name one with --username" : `there is no enabled account ${username}`);
     const password = flags.has("--password-stdin") ? (await (context.stdin ?? (() => Bun.stdin.text()))()).replace(/\r?\n$/u, "") : await (context.prompt ?? readMaskedSecret)(`New password for ${user.username}: `);
     if (password === null) throw new Error("a terminal or --password-stdin is needed");

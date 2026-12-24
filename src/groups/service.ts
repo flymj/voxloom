@@ -19,7 +19,7 @@ import { budgetRefusal, bestOwnerState, controlsOf, dayOf, effectiveOwnerState, 
 import { GroupLinkManager, LINK_DEFAULTS, type GroupLinkTimings } from "./link-client.ts";
 import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { isP2pOrigin, p2pOriginOf } from "../p2p/crypto.ts";
-import { verifyLoggedEvent } from "./verify.ts";
+import { onlyOwnerEver, verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
 import { isEveryoneToken } from "../chat/mentions.ts";
 import {
@@ -49,7 +49,7 @@ export interface GroupEngine {
   /** G5: where other people's engines reach this engine's group-link protocol: its PUBLIC A2A listener. */
   publicLink?: { origin: string; certPin?: string };
   /** C3: end-to-end encrypted key-dialed relay so this engine can invite and host groups behind NAT without a public IP. */
-  relayLink?: { url: string; certPin?: string };
+  relayLink?: { url: string; certPin?: string } | undefined;
 }
 /** Where a replica keeps the bearer token of its home (the credential store; the token is never in the group database). */
 export interface GroupLinkSecrets { get(groupId: string): string | null; put(groupId: string, token: string): void; delete(groupId: string): void }
@@ -114,6 +114,7 @@ export type TurnPoll =
 export interface GroupTurnPort {
   /** Starts the turn, or finds the one the same `idempotencyKey` started. Throws {@link TurnRefused} when the Agent cannot run now. */
   start(input: { accountId: string; agent: AgentRef; input: string; idempotencyKey: string; conversation: string; groupId: string; /** The `turn.granted` this runs. */ grantSeq: number;
+    /** Nobody but the Agent's owner was ever in the group (see `onlyOwnerEver`): the run keeps what the Agent can do in the owner's own chat. Absent: it may only talk. */ ownerOnly?: true;
     /** The member's kind when it is not a local Agent (`a2a`: an imported external Agent, called by the owner's engine; `qca`). Absent: local. */ agentKind?: "qca" | "a2a";
     /** G4: images of the window the run sees as vision input (only given when the Agent's model supports images). */ images?: Array<{ mime: string; filename: string; dataBase64: string }>;
     /** G4: files of the window, placed in the run's inbound files. */ files?: Array<{ filename: string; mime: string; bytes: Uint8Array }> }): Promise<{ runId: string }>;
@@ -1089,6 +1090,17 @@ export class GroupService implements BlobService {
     return state.members.some(member => member.ref.kind === "agent" && sameAgent(member.ref, agent) && member.agentKind === "a2a");
   }
 
+  /** Whether nobody but `accountId`'s person, with Agents of their own, was ever in the group, by the log up to `upToSeq` (absent: all of it). */
+  #onlyOwner(groupId: string, accountId: string, upToSeq = Number.MAX_SAFE_INTEGER): boolean {
+    const state = this.#store.state(groupId);
+    if (state === null) return false;
+    const events = this.#store.events(groupId).filter(event => event.seq <= upToSeq);
+    // A log that was not read whole says nothing about who was in it.
+    if (events[0]?.seq !== 1 || events.at(-1)!.seq < Math.min(upToSeq, state.headSeq)) return false;
+    const identity = this.#options.engine?.identity;
+    return onlyOwnerEver(state, events, { accountId, ...(identity === undefined ? {} : { engine: { id: identity.id, publicKey: identity.publicKey } }) });
+  }
+
   #gone(groupId: string, agent: AgentRef): boolean {
     const state = this.#store.state(groupId);
     return this.#closed || state === null || state.deleted || !hasAgent(state, agent);
@@ -1124,11 +1136,17 @@ export class GroupService implements BlobService {
     const events = this.#store.events(groupId).filter(event => event.seq <= grant.body.upToSeq);
     this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
     const agentKind = state.members.find(member => member.ref.kind === "agent" && sameAgent(member.ref, agent))?.agentKind;
+    // Read from the log up to the grant, so a turn that is picked up again after a restart starts as the same run.
+    const ownerOnly = this.#onlyOwner(groupId, accountId, grant.seq);
+    // Somebody else came in after the grant: what such a run does and says was meant for its owner alone. A reply held for its owner stays theirs to decide.
+    const joinedByOthers = (): boolean => ownerOnly && this.#store.draft(groupId, grant.seq) === null
+      && this.#store.events(groupId, grant.seq).some(event => event.type === "member.joined") && !this.#onlyOwner(groupId, accountId);
     const prepared = await this.#prepareTurn(accountId, groupId, state, events, agent, triggerSeq, grant.body.upToSeq, controls.files, grant.body.reason);
     if (this.#closed) return;
+    if (joinedByOthers()) { end("cancelled", "members_changed"); return; }
     let runId: string | null = null;
     const startInput = {
-      accountId, agent, input: prepared.input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq,
+      accountId, agent, input: prepared.input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent, ownerOnly), groupId, grantSeq: grant.seq, ...(ownerOnly ? { ownerOnly: true as const } : {}),
       ...(agentKind === undefined ? {} : { agentKind }),
       ...(prepared.images.length === 0 ? {} : { images: prepared.images }), ...(prepared.files.length === 0 ? {} : { files: prepared.files }),
     };
@@ -1148,6 +1166,7 @@ export class GroupService implements BlobService {
             return;
           }
           if (this.#stoppedSince(groupId, grant.seq)) { end("cancelled", "stopped"); return; }
+          if (joinedByOthers()) { end("cancelled", "members_changed"); return; }
           await Bun.sleep(pollStep);
           continue;
         }
@@ -1184,6 +1203,11 @@ export class GroupService implements BlobService {
         let poll: TurnPoll;
         try { poll = await this.#options.turns.poll(accountId, runId, cursor); }
         catch { end("failed", "poll_failed"); return; }
+        if (joinedByOthers()) {
+          try { await this.#options.turns.cancel(accountId, runId); } catch { /* the run ends by its own limits */ }
+          end("cancelled", "members_changed");
+          return;
+        }
         cursor = poll.cursor;
         if (poll.deltas.length > 0) answerStarted = true;
         for (const delta of poll.deltas) this.#liveOwn(groupId, { type: "message.delta", groupId, agent, chainId, grantSeq: grant.seq, delta });

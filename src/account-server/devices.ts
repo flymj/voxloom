@@ -7,6 +7,7 @@ import type { ComputerHubs } from "../personal/computers/hubs.ts";
 import { computerDescriptionSchema } from "../personal/computers/protocol.ts";
 import type { AccountServerConfig } from "./config.ts";
 import { claimInvite } from "./invites.ts";
+import type { Visitors } from "./visitors.ts";
 
 const signInSchema = z.object({
   username: z.string().min(1).max(64), password: z.string().min(1).max(256), computer: computerDescriptionSchema,
@@ -35,8 +36,11 @@ export interface DeviceAuthOptions {
   accounts: AccountStore;
   hubs: ComputerHubs;
   config: AccountServerConfig & { publicOrigin: string };
-  /** Personal mode has one account and makes no other. */
-  registrationClosed: boolean;
+  /** Personal mode has one full account: every new one is a visitor. */
+  onlyVisitors: boolean;
+  visitors: Visitors;
+  /** Teams on this server: where new accounts are visitors, a team code also makes one, already in that team. */
+  teams?: { codeWorks(code: unknown): boolean; join(accountId: string, code: unknown): unknown };
   afterRegister?: (userId: string) => Promise<void> | void;
 }
 
@@ -47,7 +51,7 @@ export class DeviceAuth {
 
   constructor(options: DeviceAuthOptions) { this.#options = options; }
 
-  get #registration(): "closed" | "code" { return this.#options.registrationClosed ? "closed" : this.#options.config.registration; }
+  get #registration(): "closed" | "code" { return this.#options.config.registration; }
 
   /** The account and token of a request that came through the public address, or null. */
   bearer(request: Request): { tokenId: string; user: AccountUser; preset: "usage" | "management" } | null {
@@ -108,7 +112,7 @@ export class DeviceAuth {
   #issue(userId: string) { return this.#options.accounts.issueAccessToken(userId, this.#options.config.publicOrigin, Date.now(), { scope: "mcp", preset: "management" }); }
 
   async #signIn(input: z.output<typeof signInSchema>, address: string): Promise<Response> {
-    const { accounts, hubs, root } = this.#options;
+    const { accounts, hubs, root, visitors, onlyVisitors, teams } = this.#options;
     const name = input.username.toLowerCase(), pair = `pair:${address}:${name}`;
     // One address may not try many names, and one name may not be tried from many addresses.
     if (this.#checking >= MAX_CHECKING || !this.#attempts.take([[pair, 10], [`address:${address}`, 40], [`name:${name}`, 60]])) {
@@ -123,15 +127,21 @@ export class DeviceAuth {
         user = session.user;
       } else {
         if (this.#registration === "closed") throw new AccountHttpError(403, "registration_closed", "This server does not take new accounts.");
-        const invite = claimInvite(root, input.register.code ?? "");
+        const { code = "" } = input.register;
+        const byTeam = onlyVisitors && teams?.codeWorks(code) === true;
+        const invite = byTeam ? { spent: () => undefined, giveBack: () => undefined } : claimInvite(root, code);
         if (invite === null) throw new AccountHttpError(403, "invite_invalid", "The invitation code is wrong, used or too old.");
+        const visitor = onlyVisitors && accounts.userByUsername(name) === null && !visitors.has(name);
         try {
+          if (visitor) visitors.add(name);
           const session = await accounts.register({ username: input.username, password: input.password, ...(input.register.displayName === undefined ? {} : { displayName: input.register.displayName }) });
           accounts.logout(session.sessionToken);
           user = session.user;
-        } catch (error) { invite.giveBack(); throw error; }
+        } catch (error) { invite.giveBack(); if (visitor && accounts.userByUsername(name) === null) visitors.remove(name); throw error; }
         invite.spent();
-        try { void Promise.resolve(this.#options.afterRegister?.(user.userId)).catch(() => undefined); } catch { /* prepared again when it is used */ }
+        // The team may have filled up meanwhile: then the account is there and the code can be tried again.
+        if (byTeam) { try { teams!.join(user.userId, code); } catch { /* the person sees no team yet */ } }
+        if (!visitors.has(user.username)) try { void Promise.resolve(this.#options.afterRegister?.(user.userId)).catch(() => undefined); } catch { /* prepared again when it is used */ }
       }
       this.#attempts.clear(pair);
       const hub = hubs.of(user.userId);
@@ -140,7 +150,7 @@ export class DeviceAuth {
       const before = hub.signIn(input.computer, issued.tokenId);
       this.revoke(user.userId, before ?? [issued.tokenId]);
       if (before === null) throw new AccountHttpError(409, "too_many_computers", "This account has too many computers. Remove one that is not used any more.");
-      return accountJson(input.register === undefined ? 200 : 201, { user, token: issued.token, expiresAt: issued.expiresAt, computerId: input.computer.id });
+      return accountJson(input.register === undefined ? 200 : 201, { user, token: issued.token, expiresAt: issued.expiresAt, computerId: input.computer.id, ...(visitors.has(user.username) ? { visitor: true } : {}) });
     } finally { this.#checking -= 1; }
   }
 }

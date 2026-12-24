@@ -151,7 +151,7 @@ import { formatPriorFailureContext, summarizeOversizedResult, type PriorFailedTu
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
 import type { QuestionEventInteraction, UserRunEvent } from "./run-events/model.ts";
 import { PRODUCTION_PERSONAL_ACTION_IDS, defaultPersonalTaskPolicy, generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
-import { CONSULT_POLICY, consultPolicyOf } from "./run-restrictions.ts";
+import { CHAT_ONLY_DISPATCH_KEYS, CHAT_ONLY_SELF_OPERATIONS, CHAT_ONLY_SENTENCE, CONSULT_POLICY, chatOnlySource, consultPolicyOf } from "./run-restrictions.ts";
 import { consultConversationId, NO_SHARE_CHOICES, parseConsultConversation, surfaceOfConversation, type DelegatedSurface, type ShareChoices } from "./delegated-surface.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
@@ -1585,11 +1585,15 @@ export class PersonalToolsService implements PersonalHttpService {
         : tracked.self!;
     return selfContextSection(base) + (this.#consulted(tracked) ? `\n${CONSULT_SENTENCE}` : "");
   }
-  /** Deny by default: a consulted run carries only the dispatch keys its policy lists, whatever the ordinary run would have been given. */
-  #restrictDispatch<T extends object>(delegation: TaskDelegation | null, input: T): T {
-    const consult = consultPolicyOf(delegation);
-    if (consult === null) return input;
-    return Object.fromEntries(Object.entries(input).filter(([key]) => consult.allowedDispatchKeys.has(key))) as T;
+  /** Deny by default: a consulted or chat-only run carries only the dispatch keys its policy lists, whatever the ordinary run would have been given. */
+  #restrictDispatch<T extends object>(delegation: TaskDelegation | null, chatOnly: boolean, input: T): T {
+    const allowed = chatOnly ? CHAT_ONLY_DISPATCH_KEYS : consultPolicyOf(delegation)?.allowedDispatchKeys;
+    if (allowed === undefined) return input;
+    return Object.fromEntries(Object.entries(input).filter(([key]) => allowed.has(key))) as T;
+  }
+  /** Whether somebody other than the owner can cause this run (see {@link chatOnlySource}); fails closed when the request cannot be read. */
+  #chatOnly(tracked: Tracked): boolean {
+    try { return chatOnlySource(this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source); } catch { return true; }
   }
   /** Whether this run is a requester's own Agent consulted by a shared lead: the read ceiling applies to it in every operation class. */
   #consulted(tracked: Tracked): boolean {
@@ -1645,6 +1649,7 @@ export class PersonalToolsService implements PersonalHttpService {
       for (const op of MCP_OPERATIONS) ops.delete(op);
       for (const op of WATCH_OPERATIONS) ops.delete(op);
     }
+    if (tracked !== undefined ? this.#chatOnly(tracked) : source !== undefined && chatOnlySource(source)) for (const op of ops) if (!CHAT_ONLY_SELF_OPERATIONS.has(op)) ops.delete(op);
     return ops;
   }
 
@@ -1714,15 +1719,18 @@ export class PersonalToolsService implements PersonalHttpService {
       return tracked !== undefined && this.#revoked(tracked);
     };
     const last = new WeakMap<Tracked, string>();
+    // The executor holds an empty action policy for a chat-only run; the parent decides again from the admitted source.
+    const chatOnly = (binding: unknown): boolean => { const tracked = owner(binding as { admissionRef?: unknown }); return tracked !== undefined && this.#chatOnly(tracked); };
     return {
       bindRun: (...args) => inner.bindRun(...args),
       execute: async function* (...args) {
         if (revoked(args[0])) { yield { kind: "failed", payload: { error_code: "personal_request_revoked" } } as PersonalExecutionEvent; return; }
+        if (chatOnly(args[0])) { yield { kind: "failed", payload: { error_code: "personal_provider_unavailable" } } as PersonalExecutionEvent; return; }
         yield* inner.execute(...args);
       },
       authorize: async (...args) => {
         if (revoked(args[0])) return { status: "deny", code: "personal_request_revoked" };
-        const decision = this.#actionImplemented(args[2].actionId) ? await inner.authorize(...args) : { status: "deny" as const, code: "personal_provider_unavailable" };
+        const decision = this.#actionImplemented(args[2].actionId) && !chatOnly(args[0]) ? await inner.authorize(...args) : { status: "deny" as const, code: "personal_provider_unavailable" };
         if (revoked(args[0])) return { status: "deny", code: "personal_request_revoked" };
         try {
           const [binding, , action, phase] = args;
@@ -1772,7 +1780,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return { mode: info.mode, detectedTools: info.detectedTools.map(tool => ({ id: tool.id, cli: tool.cli })) };
   }
   #isHostEnvRun(tracked: Tracked, source: PersonalRequestSource, sharedScope: unknown = null): boolean {
-    return tracked.managedCloudChild !== true && this.#currentHostEnvironment()?.mode === "host" && !this.#rehearsal && tracked.sharedPlugins === null && sharedScope === null && source.provider !== "digital_twin" && this.#workbenchDelegation(tracked) === null;
+    return tracked.managedCloudChild !== true && this.#currentHostEnvironment()?.mode === "host" && !this.#rehearsal && tracked.sharedPlugins === null && sharedScope === null && source.provider !== "digital_twin" && !chatOnlySource(source) && this.#workbenchDelegation(tracked) === null;
   }
   #hostEnvExtraPackages(captured: RunPluginSnapshot | null): StoredPluginPackage[] {
     const info = this.#currentHostEnvironment();
@@ -2626,7 +2634,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
    * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
    */
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number }; /** Vision input of the run (the Agent API's `images`, a group turn's images); only a plain "mcp" admission carries it. */ images?: readonly RuntimeImageAttachment[] }): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number; ownerOnly?: true }; /** Vision input of the run (the Agent API's `images`, a group turn's images); only a plain "mcp" admission carries it. */ images?: readonly RuntimeImageAttachment[] }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
@@ -4667,7 +4675,7 @@ export class PersonalToolsService implements PersonalHttpService {
       input = { ...input, skills: tracked.managedCloudChild === true ? [] : filterRunSkills(input.skills ?? [], ingressPolicy),
         instructions: [...input.instructions, ...(ingressPrompt === null ? [] : [ingressPrompt])] };
       let webAccess: WebAccessResolution;
-      if (tracked.managedCloudChild === true) webAccess = { effective: false, source: "binding_inactive" };
+      if (tracked.managedCloudChild === true || chatOnlySource(request.source)) webAccess = { effective: false, source: "binding_inactive" };
       else try {
         const settingsEnabled = platformWebAccessEnabled(execution.paths);
         if (inheritedIngress !== null) {
@@ -4723,6 +4731,8 @@ export class PersonalToolsService implements PersonalHttpService {
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
       } tracked.input = input; this.#adoptBuilt(tracked, request, built, delegation);
+      // A local coding CLI brings its own file and command tools, which no capability of ours can take away.
+      if (chatOnlySource(request.source) && isAcpModelId(input.modelId)) throw new Error("chat_only_model_unsupported");
       // The run holds a memory store now (bound by #withPersonalMemory above): restate 「关于你自己」 with the memory operations it really has.
       if (tracked.personal !== undefined || tracked.groupMemory !== undefined || tracked.a2aMemory !== undefined) { input = this.#withMemorySelfOperations(tracked, request, input); tracked.input = input; }
       if (delegation !== null && tracked.self !== null) {
@@ -4762,6 +4772,7 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   #runScopeSelection(request: PersonalAdmittedRequest, built: ReturnType<typeof buildPersonalAgentRun>, delegation: TaskDelegation | null): { knowloomKbs: readonly string[]; mcpServers: readonly string[] } | null {
     if (request.source.provider === "agent" && request.source.connectionScope.startsWith(MANAGED_CLOUD_SCOPE_PREFIX)) return { knowloomKbs: [], mcpServers: [] };
+    if (chatOnlySource(request.source)) return { knowloomKbs: [], mcpServers: [] };
     const twinGroup = request.source.provider === "digital_twin" && request.source.digitalTwin ? this.#resolveTwinGroup(request.source.digitalTwin) : undefined;
     if (request.source.provider === "digital_twin" && !twinGroup) throw new Error("digital_twin_authority_changed");
     const twinSnapshot=request.source.digitalTwin?.knowledge;
@@ -4798,7 +4809,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The host-side results of the Agent's run that the tracker keeps: private model routes and the self context (shared by start and rehydration). */
   #adoptBuilt(tracked: Tracked, request: PersonalAdmittedRequest, built: ReturnType<typeof buildPersonalAgentRun>, delegation: TaskDelegation | null): void {
     tracked.privateRoute = built.privateRoute ?? null; tracked.backupPrivateRoute = built.backupPrivateRoute ?? null;
-    tracked.self = built.self === undefined ? null : delegation === null && request.source.provider !== "digital_twin" ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
+    tracked.self = built.self === undefined ? null : delegation === null && request.source.provider !== "digital_twin" && !chatOnlySource(request.source) ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
   }
   #adoptGroupSkillInstall(tracked: Tracked, request: PersonalAdmittedRequest): void {
     const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
@@ -4842,14 +4853,16 @@ export class PersonalToolsService implements PersonalHttpService {
       try { limits = this.#callLimits(); } catch { /* defaults apply */ }
       callLimitsLine = callLimitsInstruction(limits);
     }
-    const selfHostEnvironment = tracked.managedCloudChild !== true && delegation === null && request.source.provider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
+    const chatOnly = chatOnlySource(request.source);
+    const selfHostEnvironment = tracked.managedCloudChild !== true && delegation === null && !chatOnly && request.source.provider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
     const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId: tracked.correlationId,
       agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
       // The gate was open at this dispatch (a real executor-mode start is executor-verified), or the continuation re-derives it.
       // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
       // A consulted Agent or dry-run test run never gets the write capability, whatever its directories allow.
-      executorVerified: this.#inProcess === null && executorVerified && tracked.dryRun !== true && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
-      self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId, request.source) : new Set(["describe"]),
+      // A chat-only run never does either: somebody other than the owner wrote its input.
+      executorVerified: this.#inProcess === null && executorVerified && !chatOnly && tracked.dryRun !== true && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
+      self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && !chatOnly && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId, request.source) : new Set(["describe"]),
         adminTools: this.#adminToolsForRun(tracked, request.source), adminRefusal: this.#adminRefusal(tracked, request.source, delegation !== null),
         adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId),
         ...(selfHostEnvironment === undefined ? {} : { hostEnvironment: selfHostEnvironment }) },
@@ -5772,7 +5785,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
     const delegation = this.#workbenchDelegation(tracked);
     const hostEnvActive=this.#isHostEnvRun(tracked,request.source);
-    const captured=this.#store.snapshots().get(tracked.requestId);
+    const chatOnly=chatOnlySource(request.source);
+    const captured=chatOnly?null:this.#store.snapshots().get(tracked.requestId);
     const hostEnvExtraPkgs=hostEnvActive?this.#hostEnvExtraPackages(captured):[];
     const capturedEntries=captured!==null&&tracked.sharedPlugins===null?captured.entries:[];
     if((captured!==null && tracked.sharedPlugins===null) || hostEnvExtraPkgs.length>0) {
@@ -5795,7 +5809,8 @@ export class PersonalToolsService implements PersonalHttpService {
         });
       }
     }
-    input = { ...input, instructions: [...input.instructions, connectedAccountContext(connectedAccountAwareness({
+    if (chatOnly) input = { ...input, requestedCapabilities: ["read"], localWorkspace: false, instructions: [...input.instructions, CHAT_ONLY_SENTENCE] };
+    else input = { ...input, instructions: [...input.instructions, connectedAccountContext(connectedAccountAwareness({
       snapshot:this.#runPluginSnapshot(tracked),
       accounts: this.#store.accounts(principalAccountId(tracked.authority)).map(account => this.#withRuntime(account)),
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
@@ -5803,10 +5818,13 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#agentCallsFor(tracked)) input = this.#withAgentCalls(tracked, input);
     else {
       const a2aInbox = this.#a2aInboxBinding(tracked, input);
+      const artifacts = chatOnly ? this.#artifactBinding(tracked, input) : null;
+      if (artifacts !== null) input = { ...input, hostCapabilityBinding: artifacts, instructions: [...input.instructions, AGENT_ARTIFACT_INSTRUCTION] };
       if (a2aInbox !== null) input = { ...input, hostCapabilityBinding: a2aInbox, instructions: [...input.instructions, A2A_INBOX_INSTRUCTION] };
     }
     if (tracked.dryRun === true) input = { ...input, requestedCapabilities: ["read"] };
-    if (tracked.sessionKey !== null) {
+    if (chatOnly && tracked.sessionKey !== null) input = { ...input, sessionScopeId: `personal:s:${tracked.sessionKey}` };
+    else if (tracked.sessionKey !== null) {
       const leaf = `s-${tracked.sessionKey}`;
       const workspaceRoot = join(this.#execution!.paths.resourceWorkspacesDir, "personal", leaf);
       mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
@@ -6195,10 +6213,13 @@ export class PersonalToolsService implements PersonalHttpService {
     // A platform Agent's channel-bound KBs are group resources, not the sharer's private knowledge.
     // The knowledge preparer still verifies the admitted channel, live binding and each requested KB.
     const entryKnowledge = this.#entryKnowledge(request);
+    const chatOnly = chatOnlySource(request.source);
+    // Set again at every dispatch: a task parked by an older version may still hold what that version gave it.
+    if (chatOnly) Object.assign(wire, { requestedCapabilities: ["read"], knowloomKbs: [], webAccessEnabled: false });
     const twinKbs = request.source.provider === "digital_twin" ? input.knowloomKbs ?? [] : [];
-    const allowBoundKnowledge = tracked.sharedPlugins === null || entryKnowledge !== null
+    const allowBoundKnowledge = !chatOnly && (tracked.sharedPlugins === null || entryKnowledge !== null
       || request.agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID && tracked.sharedPlugins.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID
-      || request.source.provider === "digital_twin" && twinKbs.length > 0;
+      || request.source.provider === "digital_twin" && twinKbs.length > 0);
     if (!allowBoundKnowledge) wire.knowloomKbs = [];
     // The entry's declaration is the ceiling: a task may never broaden it to another publisher KB.
     // K2: a platform Agent's task started in a group installation also reads what the source account lent that group.
@@ -6288,14 +6309,14 @@ export class PersonalToolsService implements PersonalHttpService {
         }
         if (!reuseKnowledge) this.#note(tracked, "knowledge.attached", "已接入本次任务获准的知识库", { count: wire.knowloomKbs.length });
       }
-      const selectedMcp = request.agent.ownerAccountId === principalAccountId(tracked.authority)
+      const selectedMcp = !chatOnly && request.agent.ownerAccountId === principalAccountId(tracked.authority)
         ? (input.mcpServers ?? []).filter(id => id !== WEB_ACCESS_SERVER_NAME) : [];
       // R6-2: a group message that runs as the member also carries the group's shared MCP servers, under the share source's identity.
       const shared = this.#sharedMcpLayer(tracked, request);
       const ownCopies = (shared?.ownServerIds ?? []).filter(id => !selectedMcp.includes(id));
       const ownIds = tracked.sharedPlugins === null ? [...selectedMcp, ...ownCopies] : [];
       const host = this.#execution?.mcp;
-      const basicWeb = input.webAccessEnabled === true && host?.supportsWebAccess === true;
+      const basicWeb = !chatOnly && input.webAccessEnabled === true && host?.supportsWebAccess === true;
       const remount = continuing && tracked.mcp === undefined && tracked.reprepareScopes?.mcp === true;
       if (continuing && !remount) {
         // The mount survives the park in this process: same lease (or none), same grant; only the delegated run's self section is restated.
@@ -6358,9 +6379,9 @@ export class PersonalToolsService implements PersonalHttpService {
           ...(shared === null ? {} : { shared_servers: tracked.mcp.grant.servers.filter(server => server.identity === "shared").map(server => server.serverId) }) });
       }
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
-      const nativeBridge = tracked.sharedPlugins === null && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
+      const nativeBridge = !chatOnly && tracked.sharedPlugins === null && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
       // R13: a read-only Agent is offered no plugin actions at all.
-      const actionIds = applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge).filter(id => this.#actionImplemented(id));
+      const actionIds = chatOnly ? [] : applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge).filter(id => this.#actionImplemented(id));
       // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
       // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
       const sharedScope = tracked.sharedPlugins !== null && this.#delegated !== null && this.#sharedCommandAvailable(tracked)
@@ -6369,10 +6390,10 @@ export class PersonalToolsService implements PersonalHttpService {
       const pluginRequestId = sharedScope?.requestId ?? tracked.requestId;
       const pluginUserId = sharedScope?.userId ?? principalAccountId(tracked.authority);
       const hostEnvRun = this.#isHostEnvRun(tracked, request.source, sharedScope);
-      const captured=this.#store.snapshots().get(pluginRequestId);
+      const captured=chatOnly?null:this.#store.snapshots().get(pluginRequestId);
       const hostEnvExtraPkgs=hostEnvRun?this.#hostEnvExtraPackages(captured):[];
       const accountAwareness = () => connectedAccountAwareness({
-        snapshot:sharedScope===null ? (tracked.sharedPlugins === null ? this.#runPluginSnapshot(tracked) : null) : (()=>{
+        snapshot:chatOnly ? null : sharedScope===null ? (tracked.sharedPlugins === null ? this.#runPluginSnapshot(tracked) : null) : (()=>{
           const snapshot=this.#store.snapshots().get(sharedScope.requestId);
           if(snapshot!==null)snapshot.entries=snapshot.entries.filter(e=>tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok);
           return snapshot;
@@ -6381,7 +6402,7 @@ export class PersonalToolsService implements PersonalHttpService {
         nativeBridge: !hostEnvRun && (sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null)),
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
-      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked),
+      wire.instructions = [...wire.instructions, chatOnly ? CHAT_ONLY_SENTENCE : connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked),
           { knowledgeBases: tracked.knowledge?.grant.kbIds.length ?? 0, mcpServers: tracked.mcp?.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId) ?? [] }) + (delegation === null ? "" : this.#consultNote(tracked, delegation)), { hostEnv: hostEnvRun }),
         "只描述本轮获准向当前会话公开的信息。"
       ];
@@ -6467,7 +6488,8 @@ export class PersonalToolsService implements PersonalHttpService {
       if(tracked.final!==null || tracked.retired || this.#revoked(tracked))return null;
       Object.assign(wire, reconcileInstructionBlocks(wire));
       const skillPackages = this.#executorSkillPackages(input, request.agent.ownerAccountId);
-      const dispatchInput: Parameters<PersonalExecutorLink["dispatchRun"]>[0] = this.#restrictDispatch(delegation, {
+      const dispatchInput: Parameters<PersonalExecutorLink["dispatchRun"]>[0] = this.#restrictDispatch(delegation, chatOnly, {
+        ...(chatOnly ? { chatOnly: true as const } : {}),
         // The run's original correlation id (and instruction revision) and exactly the run reference of the round that parked.
         ...(!continuing ? {} : { continuation: { baseCorrelationId: tracked.correlationId, runRef: tracked.parkRunRef!,
           ...(typeof tracked.input?.instructionRevision === "number" ? { instructionRevision: tracked.input.instructionRevision } : {}),
@@ -6505,6 +6527,7 @@ export class PersonalToolsService implements PersonalHttpService {
           }
           if (request.source.provider === "digital_twin" && operation !== "describe" && operation !== "send_owner_message") throw new SelfExecutionError("self_unavailable");
           if (delegation !== null && operation !== "describe") throw new SelfExecutionError("self_unavailable");
+          if (chatOnly && !CHAT_ONLY_SELF_OPERATIONS.has(operation)) throw new SelfExecutionError("self_unavailable");
           // Schedules belong to the tracked initiator, independent of the external account used for plugin calls.
           // Destination binding still enforces the group owner's public-delivery authority and the initiator's private target.
           if (tracked.sharedPlugins !== null && !["describe", "send_owner_message", "send_dingtalk_message", "dingtalk_message_status", ...SCHEDULE_OPERATIONS].includes(operation)) throw new SelfExecutionError("self_unavailable");
@@ -6694,16 +6717,16 @@ export class PersonalToolsService implements PersonalHttpService {
           const owned = currentRequest.agent.ownerAccountId === principalAccountId(tracked.authority);
           const sourceProvider = currentRequest.source.provider;
           let mcpServers: SelfContextInput["mcpServers"];
-          if (tracked.managedCloudChild !== true && tracked.sharedPlugins === null && owned && execution?.mcp !== undefined && delegation === null) {
+          if (tracked.managedCloudChild !== true && tracked.sharedPlugins === null && owned && execution?.mcp !== undefined && delegation === null && !chatOnly) {
             try {
               const mounted = new Set(tracked.self.mcpServerIds ?? []);
               mcpServers = execution.mcp.list(currentRequest.agent.ownerAccountId).slice(0, 32).map(server => ({ id: server.serverId, label: server.label, readOnly: server.readOnly, mounted: mounted.has(server.serverId) }));
             } catch { /* the owner scope is unreadable: describe stays without the MCP list */ }
           }
-          const describeHostEnv = tracked.managedCloudChild !== true && delegation === null && sourceProvider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
+          const describeHostEnv = tracked.managedCloudChild !== true && delegation === null && !chatOnly && sourceProvider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
           return describeSelf({
             ...tracked.self, ...(this.#scheduleConversations?.availability(currentRequest, principalAccountId(tracked.authority)) ?? { scheduleConversationKind: null }), owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
-            connectedAccounts: accountAwareness(),plugins:currentRequest.source.provider === "digital_twin" ? { plugins: [] } : this.#runPluginAwareness(tracked),
+            connectedAccounts: accountAwareness(),plugins:chatOnly || currentRequest.source.provider === "digital_twin" ? { plugins: [] } : this.#runPluginAwareness(tracked),
             ...(describeHostEnv === undefined ? {} : { hostEnvironment: describeHostEnv }),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
@@ -7939,7 +7962,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const admissionRef = await this.#bind(tracked, { runtimeRunId: run.runId, executionRunId: run.taskId });
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
-      policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy, "general", tracked.dryRun === true ? [] : request.policy.actionIds.filter(id => this.#actionImplemented(id))), inspection }),
+      policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy, "general", tracked.dryRun === true || chatOnlySource(request.source) ? [] : request.policy.actionIds.filter(id => this.#actionImplemented(id))), inspection }),
       deadlineAt: personalToolsDeadline(tracked.deadlineAt) };
     return tracked.hook;
   }
@@ -8966,8 +8989,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const userId = this.#requesterUserId(tracked);
     const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
     // The decider must be the owner (a shared run never auto-applies), the scope concrete, and the shape low-risk; anything else parks.
-    // A group chat turn never takes a standing approval: other members' text steers it, and no standing grant is scoped to a group yet.
-    if (!this.#isGroupChatRun(tracked) && userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
+    // A group chat turn takes a standing approval only when nobody but the owner was ever in the group: other members' text would steer it.
+    if ((!this.#isGroupChatRun(tracked) || !this.#chatOnly(tracked)) && userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
       const applied = await this.#applyStandingChange(tracked, operation, change, agentId, ownerAccountId);
       if (applied !== null) {
         return { standingApplied: true, status: "applied", ...("agent_revision" in applied ? { revision: applied.agent_revision } : {}), fields: [] };
@@ -10222,7 +10245,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Whether this run gets agent_call: ordinary runs always, delegated runs only on a known surface and when delegated peers are configured. */
   #agentCallsFor(tracked: Tracked): boolean {
-    if (this.#agentCalls === null || tracked.managedCloudChild === true) return false;
+    if (this.#agentCalls === null || tracked.managedCloudChild === true || this.#chatOnly(tracked)) return false;
     const delegation = this.#workbenchDelegation(tracked);
     return delegation === null || (this.#delegatedCalls && delegation.requester.subjectKind === "account" && this.#surfaceOf(tracked) !== null);
   }

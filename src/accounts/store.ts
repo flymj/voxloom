@@ -1176,6 +1176,14 @@ export class AccountStore {
     ).all() as UserRow[]).map(userFromRow));
   }
 
+  /** The account with exactly this username; letter case does not matter. */
+  userByUsername(username: string): AccountUser | null {
+    return guarded(() => {
+      const row = validUsername(username) ? this.db.query(`SELECT ${USER_COLUMNS} FROM app_users WHERE username=?`).get(username.toLowerCase()) as UserRow | null : null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
   getUser(userId: string): AccountUser | null {
     return guarded(() => {
       const row = this.db.query(`SELECT ${USER_COLUMNS} FROM app_users WHERE user_id=?`).get(identifier(userId)) as UserRow | null;
@@ -1495,6 +1503,9 @@ export class AccountStore {
     }
     throw new AccountError("ACCOUNT_OPERATION_FAILED");
   }
+
+  /** For features that keep their own tables (teams) and record who changed what here. */
+  recordAudit(event: string, userId: string, detail: Record<string, unknown>, now = Date.now()): void { guarded(() => { this.#audit(event, userId, detail, now); }); }
 
   #audit(event: string, userId: string | null, detail: Record<string, unknown>, at: number): void {
     this.db.query("INSERT INTO account_audit(audit_id,at,event,user_id,detail_json) VALUES(?,?,?,?,?)")

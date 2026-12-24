@@ -32,7 +32,7 @@ type Step = { tool: "personal" | "ask" | "named"; args: Record<string, unknown>;
 /** `bySession`: scripts keyed by a marker in the latest user message; a step is chosen by the tool results after that message (a continued conversation carries older tool results). */
 type SessionScripts = Record<string, Step[]>;
 function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScripts, slow?: { hold: boolean }, failPrimary = false) {
-  const log = { auth: [] as string[], requests: 0, retainedClassifications: 0, unauthorized: 0, seen: [] as string[][], bodies: [] as Array<Array<{ role: string; content?: unknown }>> };
+  const log = { auth: [] as string[], requests: 0, retainedClassifications: 0, unauthorized: 0, seen: [] as string[][], tools: [] as string[][], bodies: [] as Array<Array<{ role: string; content?: unknown }>> };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -74,6 +74,7 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
         return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
       }
       log.bodies.push(messages);
+      log.tools.push((body.tools ?? []).map((t) => String(t.function?.name ?? "")));
       let step = script[body.messages.filter((m) => m.role === "tool").length];
       if (bySession !== undefined) {
         const lastUser = messages.map((m) => m.role).lastIndexOf("user");
@@ -546,6 +547,44 @@ describe("agent-executor private sessions", () => {
     expect(lstatSync(join(f.root, "runtime", "executor-sessions.json")).mode & 0o777).toBe(0o600);
     expect(readFileSync(join(f.root, "runtime", "executor-sessions.json"), "utf8")).not.toContain("executor:" + plain.started.runRef);
   }, 240_000);
+
+  test("a chat-only run cannot reach this computer: no file or command tool, no path outside, no earlier session of the same key", async () => {
+    const outside = join(tmp("exe-owner-"), "secret.txt");
+    writeFileSync(outside, "owner-file-content");
+    const f = await fixture({ script: [], bySession: {
+      "MARK-OWNER": [READFILE(outside)], "MARK-GUEST": [READFILE(outside), named("bash", { command: `cat ${outside}` }), WRITE(`${outside}.new`, "x")], "MARK-AGAIN": [] } });
+    // The control: a read-only run with a workspace reads any absolute path, so read-only alone protects nothing.
+    expect((await run(f, "MARK-OWNER", KEY_A, { requestedCapabilities: ["read"] })).final.status).toBe("completed");
+    expect(lastRequestText(f)).toContain("owner-file-content");
+
+    const chat = async (message: string) => {
+      const started = await f.server.dispatchRun({ chatOnly: true, input: f.input({ message, ...writeCaps, localWorkspace: undefined }), personal: { ...f.personal(), policyInput: generalPolicyInput(defaultPersonalTaskPolicy(), "general", []) as unknown as Record<string, unknown> }, session: { key: KEY_A } });
+      const final = await finalOf(f, started.runRef);
+      // The Runtime parks a call to a file tool it never offered; the parent ends such a run (`unanswerable_wait_waiting_workspace`).
+      if (final.status !== "completed") { await f.server.cancelRun(started.runRef); await f.server.awaitRun(started.runRef); }
+      f.server.releaseRun(started.runRef);
+      return final;
+    };
+    const before = f.llm.log.bodies.length;
+    await chat("MARK-GUEST");
+    const bodies = JSON.stringify(f.llm.log.bodies.slice(before));
+    expect(bodies).toContain("MARK-GUEST");
+    expect(bodies).not.toContain("owner-file-content");
+    expect(bodies).not.toContain("MARK-OWNER"); // the session with the workspace is not continued
+    expect(existsSync(`${outside}.new`)).toBe(false);
+    const offered = new Set(f.llm.log.tools.slice(before).flat());
+    for (const name of offered) expect(name).not.toMatch(/read_file|write_file|edit_file|apply_patch|bash|run_command|grep|glob|git_|monitor|process|run_script|web_/u);
+    // A chat-only conversation continues its own history.
+    expect((await chat("MARK-AGAIN")).status).toBe("completed");
+    expect(lastRequestText(f)).toContain("MARK-GUEST");
+    expect(lastRequestText(f)).not.toContain("MARK-OWNER");
+  }, 240_000);
+
+  test("a chat-only run is refused on a local coding CLI model", async () => {
+    const f = await fixture({ script: [] });
+    await expect(f.server.dispatchRun({ chatOnly: true, input: f.input({ modelId: "acp:codex" }), personal: f.personal() })).rejects.toThrow();
+    expect(f.llm.log.requests).toBe(0);
+  }, 120_000);
 
   test("the session survives an executor restart", async () => {
     const f = await fixture({ script: [], bySession: { "MARK-ONE": [WRITE("note.txt", "persisted-text")], "MARK-TWO": [READFILE("note.txt")] } });

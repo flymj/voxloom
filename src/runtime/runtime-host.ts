@@ -292,6 +292,12 @@ export interface GenericRunInput {
   // MCP servers, or capability packs may be activated by this request.
   chatIsolation?: boolean;
   /**
+   * The Runtime session has no local workspace: the Runtime then withholds every tool that reads, writes or executes on this machine
+   * (its read tools accept absolute paths, so a read-only session is not a boundary). Host capabilities stay available; MCP servers (and
+   * with them our web access) do not, because the Runtime registers them per repository.
+   */
+  localWorkspace?: false;
+  /**
    * QA lane (spec §5; host-set, stripped from untrusted input): answer this turn with one completion over the
    * host's KnowLoom answers for `knowloomKbs`. No tools, no Runtime session, no examiner. The model may ask to
    * escalate (`{"voxloom_escalate": ...}`), which surfaces as `AnswerLaneEscalated` before anything is emitted so
@@ -2700,6 +2706,7 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   #resolveRuntimeRoot(input: GenericRunInput): string | null {
+    if (input.localWorkspace === false) return null;
     try {
       const requestedRoot = input.repositoryRoot?.trim() ?? "";
       if (requestedRoot !== "") return assertAccountResourcePath(this.#paths, requestedRoot);
@@ -2729,8 +2736,14 @@ export class RuntimeHost implements CodingRuntimePort {
       ? join(this.#paths.workspacesDir, workspaceId)
       : realpathSync(input.workspaceRoot);
     const assistantRoot = join(assistantBase, "runtime-root");
+    const unbound = input.localWorkspace === false;
     let runtimeRoot: string;
-    if (capabilities.includes("write")) {
+    if (unbound) {
+      if (capabilities.includes("write") || input.repositoryRoot !== undefined || input.repositories !== undefined) {
+        throw new Error("a Runtime session without a local workspace is read-only and names no repository");
+      }
+      runtimeRoot = "";
+    } else if (capabilities.includes("write")) {
       if (input.workspaceRoot !== undefined) {
         throw new Error("write Runtime session cannot use an assistant allocation root");
       }
@@ -2756,7 +2769,8 @@ export class RuntimeHost implements CodingRuntimePort {
         runtimeRoot = realpathSync(assistantRoot);
       }
     }
-    const rootDigest = input.repositories === undefined ? digest(runtimeRoot) : digest(JSON.stringify({
+    // The unbound digest matches no path, so a session is never reused across the boundary in either direction.
+    const rootDigest = unbound ? digest("no-local-workspace") : input.repositories === undefined ? digest(runtimeRoot) : digest(JSON.stringify({
       root: runtimeRoot, default: input.defaultRepositoryId,
       repositories: [...repositoryMembers!].sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
     }));
@@ -2846,20 +2860,18 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.requireQuestionContinuation === true) {
       throw questionContinuationNotFound(existing === null ? "the session does not exist" : "the session would be rotated");
     }
-    const registered = await this.#dispatchResult(
+    const repositoryId = unbound ? "" : requiredText(record((await this.#dispatchResult(
       "runtime.coding.register_repository",
       { path: runtimeRoot },
-    );
-    const repository = record(registered.repository, "registered repository");
-    const repositoryId = requiredText(repository.repository_id, "repository_id");
+    )).repository, "registered repository").repository_id, "repository_id");
     if (capabilities.includes("write")) {
       await this.#dispatchResult("runtime.coding.set_repository_write_eligibility", {
         repository_id: repositoryId,
         enabled: true,
       });
     }
-    const created = await this.#dispatchResult("runtime.coding.create_session", {
-      repository_id: repositoryId,
+    const created = await this.#dispatchResult(unbound ? "runtime.coding.create_unbound_session" : "runtime.coding.create_session", {
+      ...(unbound ? {} : { repository_id: repositoryId }),
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       requested_capabilities: capabilities,
       access_mode: capabilities.includes("write") ? "controlled_write" : "read_only",
@@ -3788,6 +3800,14 @@ export class RuntimeHost implements CodingRuntimePort {
 
   async #prepareKnowledgeScope(input: GenericRunInput, repositoryId: string, origin?: string): Promise<PreparedRunKnowledgeScope> {
     const identity = this.#knowledgeIdentity(input, origin);
+    if (input.localWorkspace === false) {
+      // MCP servers are registered per repository: a session without one selects none, and the Runtime refuses anything else.
+      if (input.externalMcp !== undefined || input.externalKnowledge !== undefined || (input.knowloomKbs?.length ?? 0) > 0) throw runtimeContractError("A run without a local workspace cannot mount knowledge or MCP servers");
+      const mcp_scope = normalizeReturnedRunScope({ mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: [] } })!;
+      const prepared: PreparedRunKnowledgeScope = { scopeId: digest(JSON.stringify(identity)), kbIds: [], mcp_scope };
+      this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared });
+      return prepared;
+    }
     if (this.#mcpScopeSupported === null) this.#mcpScopeSupported = this.#supportsMcpScope(
       await this.#dispatchResult("runtime.coding.capabilities", { contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION }),
     );

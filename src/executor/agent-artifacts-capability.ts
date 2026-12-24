@@ -85,6 +85,7 @@ const publishParameters = {
   },
 } as const;
 
+const INLINE_TEXT_MAX_BYTES = 256 * 1024;
 const SHA256 = /^[0-9a-f]{64}$/;
 const sha256Hex = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
@@ -120,6 +121,12 @@ function readWorkspaceFile(workspace: string | null, relative: string): Buffer {
 function safeFileName(name: string): string {
   const cleaned = name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 100);
   return cleaned === "" ? "artifact" : cleaned;
+}
+
+/** A run without a workspace (chat-only) can still read what its caller attached, when that is a small text file. */
+function inlineText(mediaType: string, bytes: Buffer): string | null {
+  if (!/^(text\/|application\/(json|xml|yaml|x-yaml|csv)$|image\/svg\+xml$)/u.test(mediaType) || bytes.length > INLINE_TEXT_MAX_BYTES) return null;
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return null; }
 }
 
 /** Writes verified bytes under <workspace>/artifacts and returns the relative path. Never replaces a different file. */
@@ -234,7 +241,9 @@ export function createAgentArtifactCapabilityProvider(options: AgentArtifactCapa
           const bytes = Buffer.from(bytes_base64, "base64");
           // The parent's metadata is the reference: bytes that do not match it are never written.
           if (!SHA256.test(artifact.sha256) || bytes.length !== artifact.size_bytes || sha256Hex(bytes) !== artifact.sha256) throw refusal("agent_artifact_failed");
-          out = { artifact, path: materialize(options.workspaceDirFor(record.runRef), artifact.revision_id, artifact.name, bytes) };
+          const workspace = options.workspaceDirFor(record.runRef);
+          const inline = workspace === null ? inlineText(artifact.media_type, bytes) : null;
+          out = inline === null ? { artifact, path: materialize(workspace, artifact.revision_id, artifact.name, bytes) } : { artifact, text: inline };
         } else if (artifact.kind === "text") {
           if (text === undefined) throw refusal("agent_artifact_failed");
           out = { artifact, text };

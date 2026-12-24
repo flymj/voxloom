@@ -236,8 +236,9 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment, serveWebUi,
       // Personal mode has no `serve`: the nightly Dream and hourly memory hygiene run here (feature `personal-memory`).
       memoryUpkeep: true,
+      personalOwnerId: owner.accountId,
       ...(nativeDws ? { nativeDws } : {}),
-      ...(computers === null ? {} : { computers: new ComputerHubs({ root: paths.root, owner: { id: owner.accountId, hub: computers } }) }),
+      ...(computers === null ? {} : { computers: new ComputerHubs({ root: paths.root, owner: { id: owner.accountId, hub: computers }, visitor: (accountId) => host?.visitor(accountId) === true }) }),
       ...(hostEnv ? { dwsGateHostEnv: resolvedEnv } : {}),
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),

@@ -15,14 +15,15 @@ export const ownerHub = (root: string, ownerId: string, log?: (text: string) => 
 
 export class ComputerHubs {
   readonly #hubs = new Map<string, ComputerHub>();
-  readonly #options: { root: string; owner?: { id: string; hub: ComputerHub }; log?: (text: string) => void };
+  readonly #options: { root: string; owner?: { id: string; hub: ComputerHub }; visitor?: (accountId: string) => boolean; log?: (text: string) => void };
 
-  constructor(options: { root: string; owner?: { id: string; hub: ComputerHub }; log?: (text: string) => void }) { this.#options = options; }
+  constructor(options: { root: string; owner?: { id: string; hub: ComputerHub }; visitor?: (accountId: string) => boolean; log?: (text: string) => void }) { this.#options = options; }
 
-  /** Null in personal mode for anyone but the owner. */
+  /** Null in personal mode for anyone but the owner and visitors. A visitor's hub only keeps their sign-ins. */
   of(accountId: string): ComputerHub | null {
-    const { root, owner, log } = this.#options;
-    if (owner !== undefined) return owner.id === accountId ? owner.hub : null;
+    const { root, owner, visitor, log } = this.#options;
+    if (owner?.id === accountId) return owner.hub;
+    if (owner !== undefined && visitor?.(accountId) !== true) return null;
     let hub = this.#hubs.get(accountId);
     if (hub === undefined) {
       hub = new ComputerHub({ root, stateFile: accountStateFile(root, accountId), main: false, ...(log === undefined ? {} : { log }) });
