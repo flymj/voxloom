@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: the data folder stops growing without end. In the background, the files of Runs that finished more than 7 days ago are packed, on the owner's computer, on a
+  server and in each account's executor alike. A conversation goes on as before: files come back when something needs them. What was asked, answered and done stays
+  searchable in `history.sqlite3` beside the Runtime's database. Nothing changes in what Agents learn: they do that after every task, per account and Agent.
+  See `docs/operators/history-archive.md`, also before going back to an older version.
 - New: DingTalk conversation robots answer when somebody @-mentions them in a group. The owner names one of their own Agents (its model is used) and types the app's
   Client ID and Client Secret into the approval form (`add_dingtalk_chat_robot`); DingTalk confirms them before anything is stored. The engine itself keeps the Stream
   connection, on the owner's computer and on an account server alike. One robot serves any number of groups. Every group is a chat-only group conversation of the task
