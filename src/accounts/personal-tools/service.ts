@@ -432,6 +432,8 @@ const PARTIAL_FINAL_REASONS = new Set([
   "termination_goal_unconfirmed",
   "completion_repair_budget_exhausted",
   "repeated_completion_rejection",
+  // A local ACP CLI that stopped before its work was complete.
+  "runtime_partial",
 ]);
 /**
  * Task-contract files a creating conversation may have produced. Creating a schedule copies whichever exist into the

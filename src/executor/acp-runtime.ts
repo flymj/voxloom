@@ -8,6 +8,7 @@ import { delimiter as pathDelimiter, dirname } from "node:path";
 import type { inProcess } from "@aerie/agent-core";
 import type { RuntimeOutputEvent } from "../domain.ts";
 import type { GenericRunInput, RuntimeRunResult } from "../runtime/runtime-host.ts";
+import { AcpRpcError, classifyAcpFailure } from "../runtime/acp-failure.ts";
 import { resolveHostAcpModel } from "../personal/acp-models.ts";
 import { DURABLE_SESSION_PREFIX } from "./session-store.ts";
 import { startAcpMcpBridge, type AcpMcpBridgeHandle } from "./acp-mcp-bridge.ts";
@@ -15,8 +16,13 @@ import type { McpRunGrant } from "./mcp-mount.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 
 const ACP_PROTOCOL_VERSION = 1;
-const RPC_REQUEST_TIMEOUT_MS = 30_000;
-const SESSION_NEW_TIMEOUT_MS = 60_000;
+/** `initialize`, `session/new` and one retry share this budget. It ends before the executor gives up on the start, so the real reason is reported. */
+const START_BUDGET_MS = 60_000;
+/** Pauses before the one automatic retry: a CLI that did not come up, and a model service that asked for time. */
+const START_RETRY_DELAY_MS = 1_000;
+const PROMPT_RETRY_DELAY_MS = 3_000;
+/** A start is only retried with this much of its budget left; otherwise the retry would time out and hide the first reason. */
+const MIN_RETRY_BUDGET_MS = 15_000;
 const PROMPT_DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const CANCEL_KILL_GRACE_MS = 3_000;
 const STEER_INTERRUPT_GRACE_MS = 5_000;
@@ -168,6 +174,8 @@ export interface AcpRuntimeOptions {
   readonly hostProviders: readonly inProcess.HostCapabilityProvider[];
   readonly spawn?: AcpSpawnFn | undefined;
   readonly rpcTimeoutMs?: number | undefined;
+  /** Test seam: replaces both pauses before an automatic retry. */
+  readonly retryDelayMs?: number | undefined;
   readonly steerInterruptGraceMs?: number | undefined;
 }
 
@@ -192,7 +200,7 @@ export interface AcpRunCallbacks {
 
 interface ActiveRun {
   readonly runtimeRunId: string;
-  status: "running" | "completed" | "failed" | "cancelled";
+  status: "running" | "completed" | "partial" | "failed" | "cancelled";
   cancel(): Promise<void>;
   steer(message: string): boolean;
 }
@@ -432,15 +440,13 @@ export class AcpExecutorRuntime {
   readonly #transcripts: AcpTranscriptStore;
   readonly #spawn: AcpSpawnFn;
   readonly #rpcTimeoutMs: number;
-  readonly #sessionNewTimeoutMs: number;
   readonly #steerInterruptGraceMs: number;
   readonly #platform: NodeJS.Platform;
 
   constructor(private readonly options: AcpRuntimeOptions) {
     this.#transcripts = options.transcripts ?? new AcpTranscriptStore(null);
     this.#spawn = options.spawn ?? defaultSpawn;
-    this.#rpcTimeoutMs = options.rpcTimeoutMs ?? RPC_REQUEST_TIMEOUT_MS;
-    this.#sessionNewTimeoutMs = options.rpcTimeoutMs ?? SESSION_NEW_TIMEOUT_MS;
+    this.#rpcTimeoutMs = options.rpcTimeoutMs ?? START_BUDGET_MS;
     this.#steerInterruptGraceMs = options.steerInterruptGraceMs ?? STEER_INTERRUPT_GRACE_MS;
     this.#platform = options.platform ?? process.platform;
   }
@@ -912,7 +918,12 @@ export class AcpExecutorRuntime {
           if (entry.timer !== null) clearTimeout(entry.timer);
           if (isRecord(message.error)) {
             const msg = typeof message.error.message === "string" ? message.error.message : "ACP request failed";
-            entry.reject(new Error(msg));
+            // The ACP SDK answers an unexpected exception with a bare "Internal error" and puts the reason in `data.details`.
+            const details = isRecord(message.error.data) && typeof message.error.data.details === "string" ? message.error.data.details.trim() : "";
+            entry.reject(new AcpRpcError(
+              details === "" || msg.includes(details) ? msg : `${msg}: ${clipText(details, 500)}`,
+              typeof message.error.code === "number" ? message.error.code : undefined,
+            ));
           } else {
             entry.resolve(message.result);
           }
@@ -958,12 +969,29 @@ export class AcpExecutorRuntime {
       return conn;
     };
 
+    let startDeadline = Date.now() + START_BUDGET_MS;
+    const startTimeout = (): number => Math.min(this.#rpcTimeoutMs, Math.max(1, startDeadline - Date.now()));
+    let retried = false;
+    /** Waits before the one automatic retry of this run. False: the run was cancelled meanwhile. */
+    const pauseBeforeRetry = async (error: unknown, delayMs: number): Promise<boolean> => {
+      retried = true;
+      const waitMs = this.options.retryDelayMs ?? delayMs;
+      emitEnvelope("acp.retry", { code: classifyAcpFailure(error, currentConn?.stderr()).code, delay_ms: waitMs });
+      await new Promise<void>((resolve) => {
+        const done = (): void => { clearTimeout(timer); abortController.signal.removeEventListener("abort", done); resolve(); };
+        const timer = setTimeout(done, waitMs);
+        abortController.signal.addEventListener("abort", done, { once: true });
+        if (abortController.signal.aborted) done();
+      });
+      return !cancelled;
+    };
+
     const initializeSession = async (conn: AcpChildConnection): Promise<void> => {
       const initResult = await conn.requestRpc("initialize", {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: {},
         clientInfo: { name: "voxloom", version: "1.0.0" },
-      }, this.#rpcTimeoutMs);
+      }, startTimeout());
 
       const agentCaps = isRecord(initResult) && isRecord(initResult.agentCapabilities)
         ? initResult.agentCapabilities
@@ -1007,7 +1035,7 @@ export class AcpExecutorRuntime {
       const sessionResult = await conn.requestRpc("session/new", {
         cwd: context.workspaceDir,
         mcpServers,
-      }, this.#sessionNewTimeoutMs);
+      }, startTimeout());
       if (!isRecord(sessionResult) || typeof sessionResult.sessionId !== "string" || sessionResult.sessionId === "") {
         throw new Error("acp_session_missing_id");
       }
@@ -1020,6 +1048,7 @@ export class AcpExecutorRuntime {
       if (prev !== null) await prev.terminate();
       const conn = spawnConnection();
       currentConn = conn;
+      if (notifiedStarted) startDeadline = Date.now() + START_BUDGET_MS;
       await initializeSession(conn);
       return conn;
     };
@@ -1108,8 +1137,15 @@ export class AcpExecutorRuntime {
 
     let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const initialConn = currentConn;
-      await initializeSession(initialConn);
+      let initialConn = currentConn;
+      try {
+        await initializeSession(initialConn);
+      } catch (error) {
+        // No prompt was sent, so nothing has run: starting the CLI again repeats nothing.
+        if (cancelled || startDeadline - Date.now() < MIN_RETRY_BUDGET_MS || !classifyAcpFailure(error, initialConn.stderr()).transient
+          || !await pauseBeforeRetry(error, START_RETRY_DELAY_MS)) throw error;
+        initialConn = await startFreshConnection();
+      }
 
       await callbacks.onStarted?.({ runtimeRunId, runtimeSessionId });
       notifiedStarted = true;
@@ -1274,6 +1310,15 @@ export class AcpExecutorRuntime {
             emitEnvelope("model.requested", { turn: turnIndex + 1, reason: "steer_fallback" });
             continue;
           }
+          // The CLI itself answered that this turn is over, before it said or did anything, for a reason that passes. A CLI that
+          // died or went silent is not retried here: its work may still be running, and a second prompt could do it twice.
+          if (!retried && promptError instanceof AcpRpcError && classifyAcpFailure(promptError).transient
+            && turnIndex === 0 && !currentStartedOutput && currentTurnTools.length === 0) {
+            if (!await pauseBeforeRetry(promptError, PROMPT_RETRY_DELAY_MS)) throw promptError;
+            await startFreshConnection();
+            emitEnvelope("model.requested", { turn: 1, reason: "retry" });
+            continue;
+          }
           throw promptError;
         }
 
@@ -1300,7 +1345,7 @@ export class AcpExecutorRuntime {
           finalizing = true;
           activeRun.status = "failed";
           if (currentStartedOutput) emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: "provider_error" });
-          emitEnvelope("run.failed", { code: "refused" });
+          emitEnvelope("run.failed", { code: "model_refusal" });
           await outputQueue;
           return {
             correlationId: context.input.correlationId,
@@ -1317,14 +1362,16 @@ export class AcpExecutorRuntime {
         const finalStatus: RuntimeRunResult["status"] = stopReason === "max_tokens" || stopReason === "max_turn_requests"
           ? "partial"
           : "completed";
-        activeRun.status = "completed";
+        // The host settles the task from this status, not from the result: an unfinished run must not read as completed.
+        activeRun.status = finalStatus;
         if (!currentStartedOutput && currentTurnText !== "") {
           currentStartedOutput = true;
           emitOutput({ kind: "started", outputId: currentOutputId });
           emitOutput({ kind: "delta", outputId: currentOutputId, delta: currentTurnText });
         }
         if (currentStartedOutput) emitOutput({ kind: "accepted", outputId: currentOutputId });
-        emitEnvelope(finalStatus === "completed" ? "run.completed" : "run.partial", { stop_reason: stopReason });
+        emitEnvelope(finalStatus === "completed" ? "run.completed" : "run.partial",
+          { stop_reason: stopReason, ...(finalStatus === "completed" ? {} : { reason: "runtime_partial" }) });
         await outputQueue;
 
         if (currentTurnText.trim() !== "") {
@@ -1355,7 +1402,19 @@ export class AcpExecutorRuntime {
             : String(error);
       activeRun.status = cancelled ? "cancelled" : "failed";
       if (currentStartedOutput) emitOutput({ kind: "discarded", outputId: currentOutputId, reasonCode: cancelled ? "cancelled" : "provider_error" });
-      emitEnvelope(cancelled ? "run.cancelled" : "run.failed", { code: cancelled ? "cancelled" : "acp_failed", message: errorText });
+      if (cancelled) {
+        emitEnvelope("run.cancelled", { code: "cancelled", message: errorText });
+      } else {
+        const failure = classifyAcpFailure(error, stderrTail);
+        emitEnvelope("run.failed", {
+          code: failure.code,
+          message: errorText,
+          agent: resolved.preset.label.replace(/ \(ACP\)$/u, ""),
+          ...(failure.httpStatus === undefined ? {} : { http_status: failure.httpStatus }),
+          ...(failure.identifier === undefined ? {} : { identifier: failure.identifier }),
+          ...(retried ? { retried: true } : {}),
+        });
+      }
       await outputQueue;
       // If the run never even started (e.g. initialize/session/onStarted failed), propagate rejection so dispatch reports failure cleanly.
       if (!notifiedStarted) throw error;
