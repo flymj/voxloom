@@ -21,6 +21,8 @@ import {
   executeCreateScheduleTool, executeDeleteScheduleTool, executeRunScheduleNowTool,
   executeSetScheduleEnabledTool, executeUpdateScheduleTool, listSchedulesTool,
 } from "./schedule-tools.ts";
+import type { FriendDesk } from "../friends/desk.ts";
+import { executeAddFriend, executeAnswerFriendRequest, friendContext, FRIENDS_UNAVAILABLE, listFriends } from "./friend-tools.ts";
 import type { DingTalkBotService } from "../channels/dingtalk-bots/service.ts";
 import {
   CHAT_ROBOTS_UNAVAILABLE, chatRobotContext, executeAddDingTalkChatRobot, executeRemoveDingTalkChatRobot, executeSetDingTalkChatRobotAgent, listDingTalkChatRobots,
@@ -80,6 +82,8 @@ export interface ControlContext {
   settingsPaths?: VoxLoomPaths;
   /** The engine's DingTalk conversation robots; every call names the principal's own account. Absent where the engine runs none. */
   dingtalkBots?: DingTalkBotService;
+  /** Hands what an Agent asks of the owner's friends to the owner's app. Absent where the engine has no contacts. */
+  friends?: FriendDesk;
   /** Sanitized model catalog of the principal's tenant. */
   models?: () => Array<Record<string, unknown>>;
   /** Trusted, owner-bound read port. Never wired for anonymous principals. */
@@ -690,6 +694,16 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         if (name === "remove_dingtalk_chat_robot") return await executeRemoveDingTalkChatRobot(args, robots);
         if (context.ownerFields === undefined) return toolError("fields_required", "This operation needs values only the owner can supply; finish it in the app.");
         return await executeAddDingTalkChatRobot(args, context.ownerFields, robots);
+      }
+      case "add_friend":
+      case "list_friends":
+      case "answer_friend_request": {
+        if (principal.guest === true || principal.anonymous === true) return toolError("scope_required", "Friends require a management-preset credential.");
+        const friends = friendContext(context);
+        if (friends === null) return FRIENDS_UNAVAILABLE;
+        if (name === "list_friends") return await listFriends(friends);
+        if (context.ownerConfirmed !== true) return toolError("confirmation_required", "This needs the owner's approval; finish it in the app.");
+        return name === "add_friend" ? await executeAddFriend(args, friends) : await executeAnswerFriendRequest(args, friends);
       }
       case "remove_mcp_server": {
         if (principal.guest === true) return toolError("scope_required", "Removing an MCP server requires a management-preset credential.");

@@ -86,6 +86,7 @@ describe("the confirm tier gate", () => {
     revoke_a2a_invite: { tokenId: "tok-1" },
     send_dingtalk_webhook_message: { robot: "项目群", title: "t", text: "x" }, remove_dingtalk_webhook_robot: { robot: "项目群" },
     set_dingtalk_chat_robot_agent: { robot: "值班", agent: "answerer" }, remove_dingtalk_chat_robot: { robot: "值班" },
+    add_friend: { friend: "ann@192.168.1.20", note: "我是小李" }, answer_friend_request: { request: "fr_0001", answer: "accept" },
   };
   const settingsPaths = resolvePaths(mkdtempSync(join(tmpdir(), "confirm-tier-")));
   afterAll(() => rmSync(settingsPaths.root, { recursive: true, force: true }));
@@ -94,6 +95,7 @@ describe("the confirm tier gate", () => {
   const context = (channel?: "chat" | "app", extra: Partial<ControlContext> = {}) => ({
     principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }, { agentId: "answerer", displayName: "Answerer", kind: "local", enabled: true, modelId: "m" }],
     allowStdioMcp: true, settingsPaths, dingtalkBots: { find: () => ({ botId: "bot-0001", name: "值班", agentId: "x" }), bots: () => [] },
+    friends: { request: () => ({ requestId: "fr_0001", name: "ann", direction: "in", state: "pending" }) },
     agents: { get: () => ({ name: "Xavier" }) },
     service: {
       mcpEntry: () => ({ audience: "granted", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [] }),

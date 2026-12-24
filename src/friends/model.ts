@@ -15,7 +15,7 @@ export const FRIEND_LIMITS = {
 
 /** The distinct reasons a friends call is refused with (`details.toolCode`). */
 export const FRIEND_REASONS = [
-  "card_invalid", "engine_refused", "engine_unknown", "friend_yourself", "link_unavailable", "request_not_found", "requests_full", "same_engine", "tries_exceeded", "user_not_found",
+  "answer_invalid", "card_invalid", "engine_refused", "engine_unknown", "friend_yourself", "link_unavailable", "request_not_found", "requests_full", "same_engine", "tries_exceeded", "user_not_found",
 ] as const;
 export type FriendReason = typeof FRIEND_REASONS[number];
 

@@ -165,6 +165,7 @@
       "not_granted",
       "operator_required",
       "payload_too_large",
+      "request_not_found",
       "revision_conflict",
       "robot_in_use",
       "robot_ip_not_allowed",
