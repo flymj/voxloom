@@ -41,6 +41,10 @@ const PRODUCT_OPERATIONS: readonly RegExp[] = [
   /\b(?:connected|linked)\s+accounts?\b|\bmy\s+accounts?\b/iu,
   /(?:安装|启用|停用|卸载|连接|配置|管理|查看)(?:一[个下])?(?:哪些)?插件/,
   /插件(?:怎么|如何)?(?:安装|启用|连接|配置|管理|列表)/,
+  // DingTalk robots: setting one up, or posting through one.
+  /(?:钉钉|群|推送|webhook)\s*(?:的)?\s*(?:推送|对话|自定义|webhook)?\s*机器人/iu,
+  /机器人.{0,12}(?:webhook|加签|钉钉)/iu,
+  /\bdingtalk\b[^.?!]{0,40}\b(?:robot|bot|webhook)\b|\b(?:robot|bot|webhook)\b[^.?!]{0,40}\bdingtalk\b/iu,
   // Capabilities of this Agent.
   /你(?:能|可以|会)(?:做|干|帮我做|帮我干)?(?:什么|哪些|啥)/,
   /你有(?:哪些|什么)(?:能力|功能|技能)/,

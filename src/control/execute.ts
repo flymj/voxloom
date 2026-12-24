@@ -21,6 +21,9 @@ import {
   executeCreateScheduleTool, executeDeleteScheduleTool, executeRunScheduleNowTool,
   executeSetScheduleEnabledTool, executeUpdateScheduleTool, listSchedulesTool,
 } from "./schedule-tools.ts";
+import {
+  executeAddDingTalkWebhookRobot, executeRemoveDingTalkWebhookRobot, executeSendDingTalkWebhookMessage, listDingTalkWebhookRobots,
+} from "./dingtalk-webhook-tool.ts";
 import { gateOwnerFields } from "./owner-fields.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
@@ -654,6 +657,19 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         // The door rule (gateOwnerFields) has already held a call without the owner's approval and token as a Change.
         if (context.ownerConfirmed !== true || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
         return executeAddMcpServerWithToken(args, context.ownerFields, input => service.addMcpServer(principal.userId, input));
+      }
+      case "add_dingtalk_webhook_robot":
+      case "list_dingtalk_webhook_robots":
+      case "send_dingtalk_webhook_message":
+      case "remove_dingtalk_webhook_robot": {
+        if (principal.guest === true || principal.anonymous === true) return toolError("scope_required", "DingTalk push robots require a management-preset credential.");
+        if (context.settingsPaths === undefined) return toolError("auth_required", "DingTalk push robots need a personal account.");
+        if (name === "list_dingtalk_webhook_robots") return listDingTalkWebhookRobots(context.settingsPaths);
+        if (context.ownerConfirmed !== true) return toolError("confirmation_required", "This needs the owner's approval; finish it in the app.");
+        if (name === "send_dingtalk_webhook_message") return await executeSendDingTalkWebhookMessage(args, context.settingsPaths);
+        if (name === "remove_dingtalk_webhook_robot") return executeRemoveDingTalkWebhookRobot(args, context.settingsPaths);
+        if (context.ownerFields === undefined) return toolError("fields_required", "This operation needs values only the owner can supply; finish it in the app.");
+        return await executeAddDingTalkWebhookRobot(args, context.ownerFields, context.settingsPaths);
       }
       case "remove_mcp_server": {
         if (principal.guest === true) return toolError("scope_required", "Removing an MCP server requires a management-preset credential.");

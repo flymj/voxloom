@@ -255,6 +255,22 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "rotate_mcp_server_credentials", description: "Replace every credential of one MCP server (bearer token, secret headers, secret env variables, secret files). Nothing secret is an argument and you never ask for or handle a key or file path: the owner types or pastes each new value into the approval form in the app, and the server's credentials are replaced only after they approve. Not for OAuth servers (use start_mcp_oauth).", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
+  { name: "add_dingtalk_webhook_robot", description: "Set up a DingTalk push robot (钉钉 推送 机器人 群机器人 webhook 加签 sign secret notify): a group's custom robot that only posts messages to that one group. Call it straight away with a name the owner will recognise, usually the group's name; an input window then opens for the owner to paste the Webhook address and the signing secret. Never ask for either in the conversation, and never send the owner to a command line. After the owner confirms, a test message is posted to the group and the robot is saved only if it arrives. One robot serves one group: add one per group, each with its own name; using an existing name replaces its Webhook.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 40, description: "How the owner and you refer to this robot, such as the group's name." },
+    keyword: { type: "string", minLength: 1, maxLength: 64, description: "Only when the robot's security setting is a custom keyword (自定义关键词): that keyword. Not a secret; it is added to every message." },
+  }, required: ["name"], additionalProperties: false } },
+  { name: "list_dingtalk_webhook_robots", description: "The DingTalk push robots (钉钉 推送 机器人 webhook) the account has set up, by name. Never returns an address or a secret.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "send_dingtalk_webhook_message", description: "Post one message to a DingTalk group through a push robot (钉钉 推送 机器人 发送 消息 群 webhook) that is set up, chosen by name. The owner sees the whole message and confirms it before it goes out. To reach several groups, call once per robot.", inputSchema: { type: "object", properties: {
+    robot: { type: "string", minLength: 1, maxLength: 40, description: "The robot's name from list_dingtalk_webhook_robots." },
+    title: { type: "string", minLength: 1, maxLength: 120, description: "Shown in the notification." },
+    text: { type: "string", minLength: 1, maxLength: 18000, description: "Markdown body. Images and HTML are removed." },
+    links: { type: "array", maxItems: 3, items: { type: "object", properties: {
+      title: { type: "string", minLength: 1, maxLength: 40 }, url: { type: "string", minLength: 1, maxLength: 2000 },
+    }, required: ["title", "url"], additionalProperties: false }, description: "Up to three public HTTPS links shown as buttons." },
+  }, required: ["robot", "title", "text"], additionalProperties: false } },
+  { name: "remove_dingtalk_webhook_robot", description: "Remove a DingTalk push robot (钉钉 推送 机器人 webhook) and delete its stored Webhook and secret. The robot in the DingTalk group itself stays until the owner deletes it there.", inputSchema: { type: "object", properties: {
+    robot: { type: "string", minLength: 1, maxLength: 40 },
+  }, required: ["robot"], additionalProperties: false } },
   { name: "list_knowledge_bases", description: "Knowledge sources and bases currently visible to the principal, with their queryable refs.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "query_knowledge", description: "Query one already-visible knowledge base with the principal's authorized source.", inputSchema: { type: "object", properties: {
     ref: { type: "string", minLength: 1, maxLength: 512 }, question: { type: "string", minLength: 1, maxLength: 8000 },
@@ -755,6 +771,7 @@ const BOTH: ReadonlySet<ControlSurface> = new Set(["mcp", "chat"]);
 const CHAT_ONLY: ReadonlySet<ControlSurface> = new Set(["chat"]);
 const annotation = (effect: ControlToolSpec["effect"], surfaces: ReadonlySet<ControlSurface>) => ({ scope: "account" as const, effect, surfaces });
 const DOMAINS: Record<string, ControlDomain> = {
+  add_dingtalk_webhook_robot: "conversations", list_dingtalk_webhook_robots: "conversations", send_dingtalk_webhook_message: "conversations", remove_dingtalk_webhook_robot: "conversations",
   server_info: "server",
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents",
   delete_agent: "agents", list_agent_revisions: "agents", restore_agent_revision: "agents",
@@ -852,6 +869,10 @@ const REVERSALS: Record<string, Reversal> = {
   set_conversation_state: inverse("set_conversation_state", "unbind"),
   set_conversation_mode: inverse("set_conversation_mode"),
   propose_channel_bind: confirm(),
+  // DingTalk push robots: adding needs the owner's two values, and a message that went out cannot be taken back.
+  add_dingtalk_webhook_robot: confirm(),
+  send_dingtalk_webhook_message: confirm(),
+  remove_dingtalk_webhook_robot: confirm(),
   // Knowledge jobs and memory
   create_knowledge_base: create(),
   cancel_knowledge_job: inverse("retry_knowledge_job"),
@@ -1000,6 +1021,14 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   // Every call is a Change (the owner types the token); reached in chat through search/invoke: voxloom_admin is at the Runtime's limit.
   add_mcp_server_with_token: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
     fields: [{ name: "bearerToken", label: "访问令牌（Bearer）", secret: true as const }] as readonly OwnerField[] },
+  add_dingtalk_webhook_robot: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
+    fields: [
+      { name: "webhook", label: "Webhook 地址", secret: true as const },
+      { name: "secret", label: "加签密钥（SEC 开头；没有加签就填“无”）", secret: true as const },
+    ] as readonly OwnerField[] },
+  list_dingtalk_webhook_robots: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  send_dingtalk_webhook_message: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  remove_dingtalk_webhook_robot: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   add_mcp_server_with_headers: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
     dynamicFields: (args: Record<string, unknown>) => {
       const raw = args.secretHeaderNames;
@@ -1099,6 +1128,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
 
 
 const AREA_OF: Record<string, ControlArea> = {
+  add_dingtalk_webhook_robot: "channels", list_dingtalk_webhook_robots: "channels", send_dingtalk_webhook_message: "channels", remove_dingtalk_webhook_robot: "channels",
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents", delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents",
   list_agent_revisions: "agents", restore_agent_revision: "agents",
   list_agent_runs: "agents", get_run_summary: "agents", test_agent: "agents",
@@ -1227,6 +1257,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "restore_agent_revision", "create_team", "update_team", "delete_team", "publish_agent", "unpublish_agent", "attach_agent_skills", "detach_agent_skills", "list_library_skills", "install_library_skill", "update_library_skill", "remove_library_skill", "install_agent_skill", "list_agent_skills", "remove_agent_skill",
   "add_mcp_server", "add_mcp_server_with_token", "add_mcp_server_with_headers", "add_stdio_mcp_server", "add_oauth_mcp_server", "start_mcp_oauth", "update_mcp_server", "remove_mcp_server", "rotate_mcp_server_credentials",
+  "add_dingtalk_webhook_robot", "list_dingtalk_webhook_robots", "send_dingtalk_webhook_message", "remove_dingtalk_webhook_robot",
   "create_schedule", "update_schedule", "pause_schedule", "resume_schedule", "delete_schedule", "run_schedule_now",
   "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",

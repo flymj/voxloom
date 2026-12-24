@@ -16,6 +16,7 @@ import {
   mcpStdioProposal,
   mcpUpdateWideningReasons,
 } from "./mcp-chat-tools.ts";
+import { removeDingTalkWebhookProposal, sendDingTalkWebhookProposal } from "./dingtalk-webhook-tool.ts";
 import { fingerprintOwnedAgent } from "./agent-definition.ts";
 import { checkCreateScheduleArgs, createScheduleProposal } from "./schedule-tools.ts";
 import { describeSchedule } from "../accounts/personal-tools/schedule-store.ts";
@@ -34,7 +35,7 @@ export const GATED_TOOLS: ReadonlySet<string> = new Set([
   "create_schedule", "delete_schedule", "run_schedule_now",
   "import_a2a_agent", "revoke_a2a_invite",
   "set_conversation_state", "control_loop", "connect_account",
-  "propose_channel_bind",
+  "propose_channel_bind", "send_dingtalk_webhook_message", "remove_dingtalk_webhook_robot",
   "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now", "set_memory_shareable", "set_group_memory", "forget_group",
   "update_group", "reject_agent_export",
 ]);
@@ -176,6 +177,8 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
       try { if (context.settingsPaths !== undefined) label = readSettings(context.settingsPaths).mcpServers.find(server => server.serverId === id)?.label ?? id; } catch { /* the id is shown */ }
       return make(`移除 MCP 服务 ${clip(label)}`, [{ key: "mcpServer", label: `MCP 服务 ${clip(label)}`, before: "已配置", after: "移除（地址和凭据不会保留）" }]);
     }
+    case "send_dingtalk_webhook_message": return sendDingTalkWebhookProposal(args, context.settingsPaths);
+    case "remove_dingtalk_webhook_robot": return removeDingTalkWebhookProposal(args, context.settingsPaths);
     case "set_conversation_state": {
       if (args.action !== "unbind") return null;
       return make("解除一个会话与 Agent 的绑定", [{ key: "conversation", label: `会话 ${clip(text(args.installationId) ?? "", 40)}`, before: "已绑定", after: "解除绑定" }]);
