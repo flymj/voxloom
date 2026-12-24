@@ -236,6 +236,8 @@ import { type TeamAgentPort, TeamService } from "../teams/service.ts";
 import { TeamStore } from "../teams/store.ts";
 import { createP2pRelay, type P2pRelayCore } from "../p2p/relay-server.ts";
 import { P2pTransport, advertiseDirectOrigin, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
+import { DingTalkBotService } from "../channels/dingtalk-bots/service.ts";
+import { DingTalkBotStore } from "../channels/dingtalk-bots/store.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
 import type { GroupGoneProbe } from "../memory/group-way-down.ts";
@@ -2151,6 +2153,7 @@ export async function startAdminConsole(options: {
           }
         },
       };
+      let dingtalkBots: DingTalkBotService | null = null;
       /** One ControlContext per call, shared by the MCP surface and the in-conversation voxloom_admin entry. */
       const baseContextFor = (principal: McpPrincipal): ControlContext => ({
             principal, service,
@@ -2174,6 +2177,8 @@ export async function startAdminConsole(options: {
               withdraw: (userId: string, exportId: string) => agentExports.withdraw(userId, exportId),
             } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
+            // Read at call time: the robots start after this closure.
+            ...(principal.anonymous === true || principal.guest === true || dingtalkBots === null ? {} : { dingtalkBots }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId, hostAcpPresets()), knowledge: {
               list: async (userId: string) => await listVisibleKnowledge(visibleKnowledgeContextFor(userId)),
               query: async (userId: string, ref: string, question: string) =>
@@ -2630,6 +2635,39 @@ export async function startAdminConsole(options: {
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });
+      // DingTalk conversation robots answer in this process, on every engine: the local one of an app and an account server alike.
+      const botCredentials = (accountId: string) => CredentialStore.open(prepareAccountTenant(options.paths, accountId).paths.credentialsFile);
+      const bots = new DingTalkBotService({
+        store: DingTalkBotStore.open(join(options.paths.root, "dingtalk-bots", "bots.db")),
+        secrets: {
+          get: (accountId, botId) => { try { return botCredentials(accountId).getDingTalkBotSecret(botId); } catch { return null; } },
+          put: (accountId, botId, secret) => botCredentials(accountId).putDingTalkBotSecret(botId, secret),
+          delete: (accountId, botId) => botCredentials(accountId).deleteDingTalkBotSecret(botId),
+        },
+        turns: createGroupTurnPort({ service, agents: groupAgents }),
+        agent: (accountId, agentId) => {
+          const view = groupAgents.get(accountId, { ownerAccountId: accountId, agentId });
+          if (view === null || view.kind !== "local") return null;
+          const modelId = loadTenantAgentDefinition(options.paths, { ownerAccountId: accountId, agentId, revision: 0 })?.modelId;
+          if (typeof modelId !== "string") return { name: view.name };
+          if (isAcpModelId(modelId)) return { name: view.name, localCli: true };
+          let model: string | null = null;
+          // For the owner's record only; a model that cannot be named is refused by the run itself.
+          try {
+            const resolved = resolveAgentRuntimeModel(options.paths, { ownerAccountId: accountId, agentId }, modelId);
+            model = String(listTenantModels(options.paths, accountId).find(row => row.modelId === resolved)?.label ?? resolved);
+          } catch { model = null; }
+          return { name: view.name, model };
+        },
+        accountEnabled: id => registry.accounts().getUser(id)?.enabled === true,
+        notes: {
+          list: (accountId, agentId, groupId) => service.personalMemoryService()?.groupNotes({ accountId, agentId }, groupId) ?? [],
+          forget: (accountId, agentId, groupId) => { service.personalMemoryService()?.forgetGroup({ accountId, agentId }, groupId, true); },
+        },
+      });
+      dingtalkBots = bots;
+      stopAgentEvents.push(() => bots.close());
+      bots.start();
       service.setGroupMemory(createGroupMemoryPort(groups));
       service.setGroupShare({ limits: (groupId, agent) => groups.shareLimits(groupId, agent), stage: (groupId, agent, input) => groups.stageShare(groupId, agent, input),
         attach: (groupId, grantSeq, agent, attachment) => groups.attachShare(groupId, grantSeq, agent, attachment), discard: (groupId, sha256) => groups.discardShare(groupId, sha256) });
@@ -2944,6 +2982,7 @@ export async function startAdminConsole(options: {
         },
         events: agentEvents,
         groups,
+        dingtalkBots: bots,
         contacts,
         teams,
         ...(friends === undefined ? {} : { friends }),

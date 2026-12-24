@@ -16,6 +16,7 @@ import {
   mcpStdioProposal,
   mcpUpdateWideningReasons,
 } from "./mcp-chat-tools.ts";
+import { CHAT_ROBOTS_UNAVAILABLE, chatRobotContext, removeDingTalkChatRobotProposal, setDingTalkChatRobotAgentProposal } from "./dingtalk-chat-robot-tool.ts";
 import { removeDingTalkWebhookProposal, sendDingTalkWebhookProposal } from "./dingtalk-webhook-tool.ts";
 import { fingerprintOwnedAgent } from "./agent-definition.ts";
 import { checkCreateScheduleArgs, createScheduleProposal } from "./schedule-tools.ts";
@@ -35,7 +36,7 @@ export const GATED_TOOLS: ReadonlySet<string> = new Set([
   "create_schedule", "delete_schedule", "run_schedule_now",
   "import_a2a_agent", "revoke_a2a_invite",
   "set_conversation_state", "control_loop", "connect_account",
-  "propose_channel_bind", "send_dingtalk_webhook_message", "remove_dingtalk_webhook_robot",
+  "propose_channel_bind", "send_dingtalk_webhook_message", "remove_dingtalk_webhook_robot", "set_dingtalk_chat_robot_agent", "remove_dingtalk_chat_robot",
   "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now", "set_memory_shareable", "set_group_memory", "forget_group",
   "update_group", "reject_agent_export",
 ]);
@@ -179,6 +180,12 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
     }
     case "send_dingtalk_webhook_message": return sendDingTalkWebhookProposal(args, context.settingsPaths);
     case "remove_dingtalk_webhook_robot": return removeDingTalkWebhookProposal(args, context.settingsPaths);
+    case "set_dingtalk_chat_robot_agent":
+    case "remove_dingtalk_chat_robot": {
+      const robots = chatRobotContext(context);
+      if (robots === null) return CHAT_ROBOTS_UNAVAILABLE;
+      return name === "set_dingtalk_chat_robot_agent" ? setDingTalkChatRobotAgentProposal(args, robots) : removeDingTalkChatRobotProposal(args, robots);
+    }
     case "set_conversation_state": {
       if (args.action !== "unbind") return null;
       return make("解除一个会话与 Agent 的绑定", [{ key: "conversation", label: `会话 ${clip(text(args.installationId) ?? "", 40)}`, before: "已绑定", after: "解除绑定" }]);

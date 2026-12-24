@@ -101,6 +101,7 @@ export interface MemoryStores {
   purgeA2a?(key: { accountId: string; agentId: string; callerScope: string }): boolean;
   hasAgent?(key: { accountId: string; agentId: string }): boolean;
   purgeGroup?(key: { accountId: string; agentId: string; groupId: string }): boolean;
+  hasGroup?(key: { accountId: string; agentId: string; groupId: string }): boolean;
   /** Personal Agent stores, used to rotate their forget epoch when the person layer forgets. */
   stores?(): Array<PersonalMemoryKey & { installationIds: string[] }>;
 }
@@ -404,6 +405,14 @@ export class MemoryService {
     if (typeof groupId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/u.test(groupId)) throw new PersonalMemoryError("invalid_arguments", "groupId is invalid.");
     const store = this.open({ kind: "personal", ...scope });
     return this.#group(() => patch === undefined || (patch.promote === undefined && patch.onLeave === undefined) ? this.#groupAdmin.settings(store, groupId) : this.#groupAdmin.setSettings(store, groupId, patch));
+  }
+  /** What the Agent wrote down in one group, newest first; empty (and nothing created) without a notebook. */
+  groupNotes(scope: PersonalMemoryScope, groupId: string, limit = 100): Array<{ text: string; at: number }> {
+    if (typeof groupId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/u.test(groupId)) throw new PersonalMemoryError("invalid_arguments", "groupId is invalid.");
+    const key = { accountId: scope.accountId, agentId: scope.agentId, groupId };
+    if (this.#manager.openGroup === undefined || this.#manager.hasGroup?.(key) !== true) return [];
+    return this.#guard(() => this.#manager.openGroup!(key).memory().list().filter(entry => entry.status !== "forgotten" && (entry.expiresAt === null || entry.expiresAt > this.#now()))
+      .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit).map(entry => ({ text: entry.content.slice(0, 2_000), at: entry.updatedAt })));
   }
   /**
    * "Forget what you learnt in this group": the Agent's notebook for it goes (and any archive), the proposals that quote it go, and with

@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: DingTalk conversation robots answer when somebody @-mentions them in a group. The owner names one of their own Agents (its model is used) and types the app's
+  Client ID and Client Secret into the approval form (`add_dingtalk_chat_robot`); DingTalk confirms them before anything is stored. The engine itself keeps the Stream
+  connection, on the owner's computer and on an account server alike. One robot serves any number of groups. Every group is a chat-only group conversation of the task
+  service: people there reach no tools, files, accounts, knowledge or personal memory of the owner, and each group has its own context and notebook.
+  `GET /dingtalk-robots` and `/dingtalk-robots/chats/:conversation` (capability `dingTalkRobots`, SDK 1.5.13) show the owner who wrote what, the run that answered, why a
+  message got no answer, and what the Agent noted; `POST .../clear` starts one group over.
 - Fixed: a run on a local ACP CLI (Aerie, Qoder CLI, OpenCode, Codex) that fails now says why: no model configured, not logged in, the model service refused the key,
   rate limited, unreachable, the CLI exited, and so on. Before, every one of them was `acp_failed`. The CLI's own words stay in the run's trace.
 - New: such a run is retried once by itself when that cannot repeat work: the CLI did not come up, or it reported a passing model failure before it said or did anything.

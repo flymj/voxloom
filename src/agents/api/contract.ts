@@ -12,6 +12,17 @@ export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
 export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true, transfer: true } as const;
 
 export const AGENT_API_DINGTALK_DUTIES = { capability: "dingTalkDuties", profileCapability: "dingTalkDutyProfiles", organizationCapability: "dingTalkDutyOrganizations", recoveryCapability: "dingTalkDutyRecovery", scope: "management", actions: ["list", "create", "search", "bind", "toggleTwin", "configure", "diagnose", "login", "loginStatus", "cancelLogin"] } as const;
+/**
+ * DingTalk conversation robots (`capabilities.dingTalkRobots`): `GET /dingtalk-robots` lists the account's robots and the DingTalk chats each was addressed in, `GET /dingtalk-robots/chats/:conversation`
+ * is one chat (every message with who wrote it, the run that answered it and why there was no answer; what the Agent noted there), `POST .../clear` starts the chat over with an empty context and
+ * notebook and answers like the GET. `conversation` is an Agent API conversation id: the runs and their traces are read there. Robots are added, changed and removed as Changes.
+ */
+export const AGENT_API_DINGTALK_ROBOTS = {
+  capability: "dingTalkRobots", scope: "management", conversationPattern: "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
+  robotKeys: ["agent", "chats", "connection", "name", "robotId"], connectionStates: ["connected", "connecting", "failed"],
+  chatKeys: ["agentId", "conversation", "current", "kind", "lastMessageAt", "messageCount", "problem", "title"], chatKinds: ["direct", "group"],
+  detailKeys: ["chat", "messages", "notes", "robot"], messageKeys: ["at", "detail", "endedAt", "id", "model", "reason", "run", "sender", "status", "text"], messageStatuses: ["answered", "failed", "queued", "running"],
+} as const;
 /** The caller's own computers behind one Agent. `computer` null is the main computer, where the Agent itself runs. */
 export const AGENT_API_COMPUTERS = {
   capability: "computers", scope: "management", idPattern: "^pc-[a-z0-9]{8,40}$",
@@ -23,6 +34,9 @@ export const AGENT_API_TWIN_DRAFTS = { capability: "twinDrafts", scope: "managem
 
 export const AGENT_API_ROUTES = [
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/dingtalk-duties", auth: true },
+  { method: "GET", path: "/dingtalk-robots", auth: true },
+  { method: "GET", path: "/dingtalk-robots/chats/:conversation", auth: true },
+  { method: "POST", path: "/dingtalk-robots/chats/:conversation/clear", auth: true },
   { method: "GET", path: "/twin-drafts", auth: true },
   { method: "POST", path: "/twin-drafts/:id/decide", auth: true },
   { method: "GET", path: "/meta", auth: false },

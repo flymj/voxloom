@@ -64,6 +64,10 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
       if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "群聊记忆只针对某个 Agent。");
       return memory.groupMemorySettings(scope, groupId, patch);
     },
+    groupNotes: (scope: PersonalMemoryScope, groupId: string) => {
+      if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "群聊记忆只针对某个 Agent。");
+      return memory.groupNotes(scope, groupId);
+    },
     forgetGroup: (scope: PersonalMemoryScope, groupId: string, alsoPromoted: boolean) => {
       if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "群聊记忆只针对某个 Agent。");
       return memory.forgetGroup(scope, groupId, alsoPromoted);

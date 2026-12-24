@@ -132,6 +132,7 @@ export interface KnowledgeShareCredential {
 
 const SHARE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const SHARE_REF = "knowledge-share:";
+const DINGTALK_BOT_REF = "dingtalk-bot:";
 const DINGTALK_WEBHOOK_REF = "dingtalk-webhook:";
 const DINGTALK_WEBHOOK_ID = /^[a-z0-9-]{8,64}$/u;
 
@@ -483,6 +484,14 @@ export class CredentialStore {
   deleteDingTalkWebhook(id: string): void {
     if (DINGTALK_WEBHOOK_ID.test(id)) this.deleteDingTalkSecret(`${DINGTALK_WEBHOOK_REF}${id}`);
   }
+
+  /** The Client Secret of an account's DingTalk conversation robot (`channels/dingtalk-bots`) lives under `dingtalk-bot:<id>`. */
+  putDingTalkBotSecret(id: string, clientSecret: string): void {
+    if (!DINGTALK_WEBHOOK_ID.test(id)) throw new Error("DingTalk robot id is invalid");
+    this.putDingTalkSecret(`${DINGTALK_BOT_REF}${id}`, clientSecret);
+  }
+  getDingTalkBotSecret(id: string): string | null { return this.read().values[`${DINGTALK_BOT_REF}${id}`]?.value ?? null; }
+  deleteDingTalkBotSecret(id: string): void { if (DINGTALK_WEBHOOK_ID.test(id)) this.deleteDingTalkSecret(`${DINGTALK_BOT_REF}${id}`); }
 
   /** Per-source KB MCP bearer tokens live under `knowledge-source:<sourceId>`. */
   putKnowledgeSourceToken(sourceId: string, token: string): number {

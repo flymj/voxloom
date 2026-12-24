@@ -37,6 +37,7 @@ const SUMMARY: Record<string, string> = {
   set_integration_key: "保存集成 API 密钥", set_web_access: "设置基础联网权限", set_git_hosts: "设置允许的 Git 仓库主机", set_skill_source_hosts: "设置允许的技能来源主机",
   set_workspace_write_without_sandbox: "设置无沙箱工作目录写入权限",
   add_dingtalk_webhook_robot: "接入钉钉推送机器人", send_dingtalk_webhook_message: "用钉钉推送机器人发消息", remove_dingtalk_webhook_robot: "移除钉钉推送机器人",
+  add_dingtalk_chat_robot: "接入钉钉对话机器人", set_dingtalk_chat_robot_agent: "更换钉钉对话机器人的 Agent", remove_dingtalk_chat_robot: "移除钉钉对话机器人",
 };
 const FIELD_LABEL: Record<string, string> = {
   name: "名称", model: "模型", instructions: "指令", thinkingEffort: "思考强度", serviceProfile: "服务简介", knowloomKbs: "知识库", mcpServers: "MCP 服务",

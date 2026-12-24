@@ -271,6 +271,18 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "remove_dingtalk_webhook_robot", description: "Remove a DingTalk push robot (钉钉 推送 机器人 webhook) and delete its stored Webhook and secret. The robot in the DingTalk group itself stays until the owner deletes it there.", inputSchema: { type: "object", properties: {
     robot: { type: "string", minLength: 1, maxLength: 40 },
   }, required: ["robot"], additionalProperties: false } },
+  { name: "add_dingtalk_chat_robot", description: "Set up a DingTalk conversation robot (钉钉 对话 聊天 问答 机器人 @ 群 应用 AppKey AppSecret Client ID Client Secret stream bot): the robot of an internal DingTalk app that answers when somebody @-mentions it, with one of the owner's own Agents and that Agent's model. Call it straight away with a name and the Agent; an input window then opens for the owner to paste the app's Client ID and Client Secret. Never ask for either in the conversation, and never send the owner to a command line. One robot serves any number of groups, and what is said in one group stays there. People in a group can only talk to it. Using an existing name replaces its keys and its Agent.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 40, description: "How the owner and you refer to this robot." },
+    agent: { type: "string", minLength: 1, maxLength: 128, description: "Which of the owner's own Agents answers: its agentId or exact name. Use the one the owner named; ask when it is not clear." },
+  }, required: ["name", "agent"], additionalProperties: false } },
+  { name: "list_dingtalk_chat_robots", description: "The DingTalk conversation robots (钉钉 对话 机器人) of the account: which Agent answers, whether the robot is connected and why not, its groups, and why the newest message of a group got no answer. Never returns a key.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "set_dingtalk_chat_robot_agent", description: "Let another of the owner's own Agents answer for a DingTalk conversation robot (钉钉 对话 机器人 换 Agent 模型). Its groups start over with the new Agent; the earlier record stays readable.", inputSchema: { type: "object", properties: {
+    robot: { type: "string", minLength: 1, maxLength: 40, description: "The robot's name from list_dingtalk_chat_robots." },
+    agent: { type: "string", minLength: 1, maxLength: 128, description: "The Agent's agentId or exact name." },
+  }, required: ["robot", "agent"], additionalProperties: false } },
+  { name: "remove_dingtalk_chat_robot", description: "Remove a DingTalk conversation robot (钉钉 对话 机器人): it stops answering and its stored keys are deleted. The app in DingTalk itself stays until the owner deletes it there.", inputSchema: { type: "object", properties: {
+    robot: { type: "string", minLength: 1, maxLength: 40 },
+  }, required: ["robot"], additionalProperties: false } },
   { name: "list_knowledge_bases", description: "Knowledge sources and bases currently visible to the principal, with their queryable refs.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "query_knowledge", description: "Query one already-visible knowledge base with the principal's authorized source.", inputSchema: { type: "object", properties: {
     ref: { type: "string", minLength: 1, maxLength: 512 }, question: { type: "string", minLength: 1, maxLength: 8000 },
@@ -772,6 +784,7 @@ const CHAT_ONLY: ReadonlySet<ControlSurface> = new Set(["chat"]);
 const annotation = (effect: ControlToolSpec["effect"], surfaces: ReadonlySet<ControlSurface>) => ({ scope: "account" as const, effect, surfaces });
 const DOMAINS: Record<string, ControlDomain> = {
   add_dingtalk_webhook_robot: "conversations", list_dingtalk_webhook_robots: "conversations", send_dingtalk_webhook_message: "conversations", remove_dingtalk_webhook_robot: "conversations",
+  add_dingtalk_chat_robot: "conversations", list_dingtalk_chat_robots: "conversations", set_dingtalk_chat_robot_agent: "conversations", remove_dingtalk_chat_robot: "conversations",
   server_info: "server",
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents",
   delete_agent: "agents", list_agent_revisions: "agents", restore_agent_revision: "agents",
@@ -873,6 +886,10 @@ const REVERSALS: Record<string, Reversal> = {
   add_dingtalk_webhook_robot: confirm(),
   send_dingtalk_webhook_message: confirm(),
   remove_dingtalk_webhook_robot: confirm(),
+  // DingTalk conversation robots: who answers strangers in the owner's name, and with whose model, is the owner's call.
+  add_dingtalk_chat_robot: confirm(),
+  set_dingtalk_chat_robot_agent: confirm(),
+  remove_dingtalk_chat_robot: confirm(),
   // Knowledge jobs and memory
   create_knowledge_base: create(),
   cancel_knowledge_job: inverse("retry_knowledge_job"),
@@ -1029,6 +1046,14 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   list_dingtalk_webhook_robots: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   send_dingtalk_webhook_message: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   remove_dingtalk_webhook_robot: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  add_dingtalk_chat_robot: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
+    fields: [
+      { name: "clientId", label: "Client ID（旧版叫 AppKey）", secret: true as const },
+      { name: "clientSecret", label: "Client Secret（旧版叫 AppSecret）", secret: true as const },
+    ] as readonly OwnerField[] },
+  list_dingtalk_chat_robots: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  set_dingtalk_chat_robot_agent: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  remove_dingtalk_chat_robot: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   add_mcp_server_with_headers: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
     dynamicFields: (args: Record<string, unknown>) => {
       const raw = args.secretHeaderNames;
@@ -1129,6 +1154,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
 
 const AREA_OF: Record<string, ControlArea> = {
   add_dingtalk_webhook_robot: "channels", list_dingtalk_webhook_robots: "channels", send_dingtalk_webhook_message: "channels", remove_dingtalk_webhook_robot: "channels",
+  add_dingtalk_chat_robot: "channels", list_dingtalk_chat_robots: "channels", set_dingtalk_chat_robot_agent: "channels", remove_dingtalk_chat_robot: "channels",
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents", delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents",
   list_agent_revisions: "agents", restore_agent_revision: "agents",
   list_agent_runs: "agents", get_run_summary: "agents", test_agent: "agents",
@@ -1258,6 +1284,7 @@ export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "restore_agent_revision", "create_team", "update_team", "delete_team", "publish_agent", "unpublish_agent", "attach_agent_skills", "detach_agent_skills", "list_library_skills", "install_library_skill", "update_library_skill", "remove_library_skill", "install_agent_skill", "list_agent_skills", "remove_agent_skill",
   "add_mcp_server", "add_mcp_server_with_token", "add_mcp_server_with_headers", "add_stdio_mcp_server", "add_oauth_mcp_server", "start_mcp_oauth", "update_mcp_server", "remove_mcp_server", "rotate_mcp_server_credentials",
   "add_dingtalk_webhook_robot", "list_dingtalk_webhook_robots", "send_dingtalk_webhook_message", "remove_dingtalk_webhook_robot",
+  "add_dingtalk_chat_robot", "list_dingtalk_chat_robots", "set_dingtalk_chat_robot_agent", "remove_dingtalk_chat_robot",
   "create_schedule", "update_schedule", "pause_schedule", "resume_schedule", "delete_schedule", "run_schedule_now",
   "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",

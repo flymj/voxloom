@@ -85,14 +85,15 @@ describe("the confirm tier gate", () => {
     import_a2a_agent: { name: "Peer", cardUrl: "https://peer.example.com/.well-known/agent-card.json", allowPrivate: false },
     revoke_a2a_invite: { tokenId: "tok-1" },
     send_dingtalk_webhook_message: { robot: "项目群", title: "t", text: "x" }, remove_dingtalk_webhook_robot: { robot: "项目群" },
+    set_dingtalk_chat_robot_agent: { robot: "值班", agent: "answerer" }, remove_dingtalk_chat_robot: { robot: "值班" },
   };
   const settingsPaths = resolvePaths(mkdtempSync(join(tmpdir(), "confirm-tier-")));
   afterAll(() => rmSync(settingsPaths.root, { recursive: true, force: true }));
   CredentialStore.open(settingsPaths.credentialsFile).putDingTalkWebhook("robot-0001", JSON.stringify({ schemaVersion: 1, name: "项目群", accessToken: "token-0123456789" }));
   const principal = (channel?: "chat" | "app") => ({ userId: "alice", displayName: "a", preset: "management" as const, ...(channel === undefined ? {} : { channel }) });
   const context = (channel?: "chat" | "app", extra: Partial<ControlContext> = {}) => ({
-    principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }],
-    allowStdioMcp: true, settingsPaths,
+    principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }, { agentId: "answerer", displayName: "Answerer", kind: "local", enabled: true, modelId: "m" }],
+    allowStdioMcp: true, settingsPaths, dingtalkBots: { find: () => ({ botId: "bot-0001", name: "值班", agentId: "x" }), bots: () => [] },
     agents: { get: () => ({ name: "Xavier" }) },
     service: {
       mcpEntry: () => ({ audience: "granted", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [] }),

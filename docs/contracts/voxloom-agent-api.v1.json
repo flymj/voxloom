@@ -781,6 +781,61 @@
     "recoveryCapability": "dingTalkDutyRecovery",
     "scope": "management"
   },
+  "dingTalkRobots": {
+    "capability": "dingTalkRobots",
+    "chatKeys": [
+      "agentId",
+      "conversation",
+      "current",
+      "kind",
+      "lastMessageAt",
+      "messageCount",
+      "problem",
+      "title"
+    ],
+    "chatKinds": [
+      "direct",
+      "group"
+    ],
+    "connectionStates": [
+      "connected",
+      "connecting",
+      "failed"
+    ],
+    "conversationPattern": "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
+    "detailKeys": [
+      "chat",
+      "messages",
+      "notes",
+      "robot"
+    ],
+    "messageKeys": [
+      "at",
+      "detail",
+      "endedAt",
+      "id",
+      "model",
+      "reason",
+      "run",
+      "sender",
+      "status",
+      "text"
+    ],
+    "messageStatuses": [
+      "answered",
+      "failed",
+      "queued",
+      "running"
+    ],
+    "robotKeys": [
+      "agent",
+      "chats",
+      "connection",
+      "name",
+      "robotId"
+    ],
+    "scope": "management"
+  },
   "errorBody": {
     "detailsKeys": [
       "toolCode"
@@ -2652,6 +2707,21 @@
     {
       "method": "GET",
       "path": "/conversations/:id/runs",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/dingtalk-robots",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/dingtalk-robots/chats/:conversation",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/dingtalk-robots/chats/:conversation/clear",
       "auth": true
     },
     {

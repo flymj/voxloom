@@ -227,7 +227,7 @@ interface StreamMediaState {
 }
 
 export function defaultClientFactory(
-  connection: ChannelConnection,
+  connection: Pick<ChannelConnection, "clientId">,
   clientSecret: string,
 ): DingTalkStreamClient {
   installRedactingConsole([clientSecret]);

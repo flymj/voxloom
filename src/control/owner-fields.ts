@@ -12,6 +12,7 @@ import { rotateMcpProposal } from "./mcp-rotate-tool.ts";
 import { checkModelProviderArgs, modelProviderProposal, rotateProviderKeyProposal } from "./model-provider-tool.ts";
 import { addImagegenProviderProposal, checkAddImagegenProviderArgs, rotateImagegenProviderKeyProposal } from "./imagegen-provider-tool.ts";
 import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
+import { addDingTalkChatRobotProposal, CHAT_ROBOTS_UNAVAILABLE, chatRobotContext } from "./dingtalk-chat-robot-tool.ts";
 import { addDingTalkWebhookProposal } from "./dingtalk-webhook-tool.ts";
 import { checkImportA2aArgs, importA2aProposal } from "./a2a-tools.ts";
 import {
@@ -162,6 +163,10 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
     return checked.ok ? mcpStdioProposal(checked.value) : checked.error;
   },
   add_dingtalk_webhook_robot: (args, context) => addDingTalkWebhookProposal(args, context.settingsPaths),
+  add_dingtalk_chat_robot: (args, context) => {
+    const robots = chatRobotContext(context);
+    return robots === null ? CHAT_ROBOTS_UNAVAILABLE : addDingTalkChatRobotProposal(args, robots);
+  },
   rotate_mcp_server_credentials: (args, context) => rotateMcpProposal(args, context),
   import_a2a_agent_with_key: (args) => {
     const checked = checkImportA2aArgs(args);

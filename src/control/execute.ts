@@ -21,6 +21,10 @@ import {
   executeCreateScheduleTool, executeDeleteScheduleTool, executeRunScheduleNowTool,
   executeSetScheduleEnabledTool, executeUpdateScheduleTool, listSchedulesTool,
 } from "./schedule-tools.ts";
+import type { DingTalkBotService } from "../channels/dingtalk-bots/service.ts";
+import {
+  CHAT_ROBOTS_UNAVAILABLE, chatRobotContext, executeAddDingTalkChatRobot, executeRemoveDingTalkChatRobot, executeSetDingTalkChatRobotAgent, listDingTalkChatRobots,
+} from "./dingtalk-chat-robot-tool.ts";
 import {
   executeAddDingTalkWebhookRobot, executeRemoveDingTalkWebhookRobot, executeSendDingTalkWebhookMessage, listDingTalkWebhookRobots,
 } from "./dingtalk-webhook-tool.ts";
@@ -74,6 +78,8 @@ export interface ControlContext {
   service: PersonalToolsService;
   /** The principal's own settings (tenant scope), used for read-only knowledge/MCP listings. Absent for anonymous discovery. */
   settingsPaths?: VoxLoomPaths;
+  /** The engine's DingTalk conversation robots; every call names the principal's own account. Absent where the engine runs none. */
+  dingtalkBots?: DingTalkBotService;
   /** Sanitized model catalog of the principal's tenant. */
   models?: () => Array<Record<string, unknown>>;
   /** Trusted, owner-bound read port. Never wired for anonymous principals. */
@@ -670,6 +676,20 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         if (name === "remove_dingtalk_webhook_robot") return executeRemoveDingTalkWebhookRobot(args, context.settingsPaths);
         if (context.ownerFields === undefined) return toolError("fields_required", "This operation needs values only the owner can supply; finish it in the app.");
         return await executeAddDingTalkWebhookRobot(args, context.ownerFields, context.settingsPaths);
+      }
+      case "add_dingtalk_chat_robot":
+      case "list_dingtalk_chat_robots":
+      case "set_dingtalk_chat_robot_agent":
+      case "remove_dingtalk_chat_robot": {
+        if (principal.guest === true || principal.anonymous === true) return toolError("scope_required", "DingTalk conversation robots require a management-preset credential.");
+        const robots = chatRobotContext(context);
+        if (robots === null) return CHAT_ROBOTS_UNAVAILABLE;
+        if (name === "list_dingtalk_chat_robots") return listDingTalkChatRobots(robots);
+        if (context.ownerConfirmed !== true) return toolError("confirmation_required", "This needs the owner's approval; finish it in the app.");
+        if (name === "set_dingtalk_chat_robot_agent") return executeSetDingTalkChatRobotAgent(args, robots);
+        if (name === "remove_dingtalk_chat_robot") return await executeRemoveDingTalkChatRobot(args, robots);
+        if (context.ownerFields === undefined) return toolError("fields_required", "This operation needs values only the owner can supply; finish it in the app.");
+        return await executeAddDingTalkChatRobot(args, context.ownerFields, robots);
       }
       case "remove_mcp_server": {
         if (principal.guest === true) return toolError("scope_required", "Removing an MCP server requires a management-preset credential.");
