@@ -159,7 +159,7 @@ Runtime answers and is specified when those are in.
   - **C1e-2 status (2026-11-16).** Done: a task parked on a question while holding a knowledge scope or MCP mount
     continues after a Console restart. Names are derived from the task id, never stored with a secret: the knowledge
     scope server id (`knowloom-scope-<36 hex>`, `stableScopeServerId`) and the MCP grant's `mount` key (24 hex,
-    `stableMountKey`, which names the Runtime server `mcp-mount-<key>` and its tool prefix). The park record keeps only
+    `stableMountKey`, which names the Runtime server `mcp-mount-<key>`; its tool prefix is the same for every task). The park record keeps only
     those names (`scope_names_json`); listener URL, bearer and grant are rebuilt fresh on the reply. The reply resolves
     what the Agent, installation and shares grant NOW with the same function the first start used
     (`#runScopeSelection`, shared by twin, delegated and plain tasks), re-prepares only the scopes the run froze, and

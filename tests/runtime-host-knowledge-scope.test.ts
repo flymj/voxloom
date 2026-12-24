@@ -8,7 +8,7 @@ import { inProcess, llmGateway } from "@aerie/agent-core";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { startup, type RunKnowledgeScopeCoordinator, type RunKnowledgeScopeIdentity } from "../src/knowledge/run-knowledge-scope.ts";
-import { mcpMountServerName, mcpMountToolPrefix, type McpRunGrant } from "../src/executor/mcp-mount.ts";
+import { MCP_MOUNT_TOOL_PREFIX, mcpMountServerName, type McpRunGrant } from "../src/executor/mcp-mount.ts";
 import { stableMountKey } from "../src/knowledge/stable-scope-names.ts";
 import { startWebAccessServer } from "../src/web/access-server.ts";
 import { resolveWebAccessConfig } from "../src/web/access-config.ts";
@@ -436,7 +436,7 @@ test("a run MCP mount joins the coordinator selection, is checked as merged, and
   expect(ids).toContain(name);
   expect(ids).toContain("public-notes");
   expect(ids.length).toBeGreaterThan(2);
-  expect(f.names(0)).toContain(providerName(`mcp.${mcpMountToolPrefix(grant)}.read_note`));
+  expect(f.names(0)).toContain(providerName(`mcp.${MCP_MOUNT_TOOL_PREFIX}.read_note`));
   // The merged selection is what question replies are validated against.
   const resumed = await f.host.run({ ...input, correlationId: "reply", message: "The first one" });
   expect(resumed.runtimeRunId).toBe(waiting.runtimeRunId);
@@ -543,7 +543,10 @@ test("two run MCP grants coexist in one repository while each Run selects only i
   expect(selected[1]).toContain(secondName); expect(selected[1]).not.toContain(firstName);
   const upserts = f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && [firstName, secondName].includes(String(call.params.name)));
   expect(new Set(upserts.map(call => call.params.repository_id)).size).toBe(1);
-  expect(new Set(upserts.map(call => (call.params.config as { tool_prefix: string }).tool_prefix)).size).toBe(2);
+  // The model sees the same tool names in both Runs: a name that changed per Run would invalidate the provider's prompt cache from the tool list on.
+  expect(upserts.map(call => (call.params.config as { tool_prefix: string }).tool_prefix)).toEqual([MCP_MOUNT_TOOL_PREFIX, MCP_MOUNT_TOOL_PREFIX]);
+  const noteTool = providerName(`mcp.${MCP_MOUNT_TOOL_PREFIX}.read_note`);
+  expect(f.names(0)).toContain(noteTool); expect(f.names(1)).toContain(noteTool);
   expect((await f.host.run({ ...firstInput, correlationId: "reply", message: "Continue" })).runtimeRunId).toBe(parked.runtimeRunId);
 });
 

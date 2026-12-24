@@ -5,8 +5,11 @@ import { inventoryRows, type PreparedRunKnowledgeScope, type RunKnowledgeScopeAd
 import { WEB_ACCESS_SERVER_NAME } from "../web/access-config.ts";
 import { MCP_SERVER_ID_PATTERN } from "../config/settings.ts";
 
-/** Base namespace; each grant receives its own deterministic prefix within a shared repository. */
-export const MCP_MOUNT_TOOL_PREFIX = "mcp";
+/**
+ * Tool namespace of every run's mount. The model provider caches a request by its leading bytes and the tool list comes first, so this
+ * is the same for every task; only the server name (`mcpMountServerName`) is per grant. A run selects one mount, so names cannot clash.
+ */
+export const MCP_MOUNT_TOOL_PREFIX = "voxloom_mount";
 /** The Runtime rejects an MCP request timeout above 300 seconds. */
 export const MCP_MOUNT_TIMEOUT_SECONDS = 300;
 
@@ -22,7 +25,7 @@ export const mcpRunGrantSchema = z.object({
   token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   /**
    * Stable mount key (24 hex, derived from the task id by the parent, see stable-scope-names.ts). When present it names the Runtime server
-   * and tool prefix instead of the token, so a parked task re-prepared after a Console restart (new token, same task) keeps the names the
+   * instead of the token, so a parked task re-prepared after a Console restart (new token, same task) keeps the name the
    * Runtime run froze. Absent: the name derives from the token, as before.
    */
   mount: z.string().regex(/^[0-9a-f]{24}$/).optional(),
@@ -48,11 +51,6 @@ export type McpRunGrant = z.infer<typeof mcpRunGrantSchema>;
 /** Deterministic, secret-free Runtime server name for a grant. */
 export function mcpMountServerName(grant: Pick<McpRunGrant, "token"> & { mount?: string | undefined }): string {
   return `mcp-mount-${grant.mount ?? createHash("sha256").update(grant.token).digest("hex").slice(0, 24)}`;
-}
-
-/** Secret-free, stable tool namespace for exactly one captured grant. */
-export function mcpMountToolPrefix(grant: Pick<McpRunGrant, "token"> & { mount?: string | undefined }): string {
-  return `${MCP_MOUNT_TOOL_PREFIX}_${mcpMountServerName(grant).slice("mcp-mount-".length, "mcp-mount-".length + 16)}`;
 }
 
 const REASON_LABEL = { destructive: "破坏性", external_send: "对外发送" } as const;
@@ -95,7 +93,7 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
   return [
     "MCP SERVERS",
     "本次运行挂载了下列外部 MCP 服务，工具名为 <serverId>__<工具名>：",
-    `本轮完整 Runtime 工具前缀为 mcp.${mcpMountToolPrefix(grant)}，请使用当前工具清单中的完整名称。`,
+    `本轮完整 Runtime 工具前缀为 mcp.${MCP_MOUNT_TOOL_PREFIX}，请使用当前工具清单中的完整名称。`,
     ...lines,
     ...(grant.servers.some(server => server.serverId === WEB_ACCESS_SERVER_NAME)
       ? ["基础网页访问：请使用当前工具清单中包含 voxloom-web__web_search 和 voxloom-web__web_fetch 的完整工具名，不调用没有该服务标记的同名 Runtime 内置工具。"] : []),
@@ -148,7 +146,7 @@ export async function prepareExecutorMcp(
   try {
     await adapter.upsert(name, {
       type: "http", url: accepted.url, headers: { Authorization: `Bearer ${accepted.token}` }, enabled: true,
-      timeout: MCP_MOUNT_TIMEOUT_SECONDS, label: "MCP", tool_prefix: mcpMountToolPrefix(accepted), run_scoped: true,
+      timeout: MCP_MOUNT_TIMEOUT_SECONDS, label: "MCP", tool_prefix: MCP_MOUNT_TOOL_PREFIX, run_scoped: true,
     });
     rows = inventoryRows(await adapter.inventory([...(base?.serverId === undefined ? [] : [base.serverId]), name]));
   } catch {
