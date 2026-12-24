@@ -393,6 +393,23 @@ export interface ComputersResult { main: { name: string; platform: string }; com
 export interface ConversationComputer { computer: string | null; chosen: boolean }
 
 /** One row of `GET /conversations`. */
+/**
+ * One DingTalk chat of a conversation robot, answered by one Agent. `conversation` is an ordinary conversation id: its runs and traces are read there.
+ * `current` is false for a chat from before its owner cleared it, or with an Agent the robot no longer uses. `problem` says why the newest message got no answer.
+ */
+export interface DingTalkRobotChat { conversation: string; kind: "group" | "direct"; title: string; agentId: string; messageCount: number; lastMessageAt: number | null; current: boolean; problem: string | null }
+export interface DingTalkRobot {
+  robotId: string; name: string; agent: AgentRef & { name: string | null };
+  connection: { state: "connected" | "connecting" | "failed"; detail: string | null; since: number };
+  chats: DingTalkRobotChat[];
+}
+/** A message somebody wrote to the robot. `run` is the run that answered it; `reason` is a code and `detail` the same in words when there was no answer. */
+export interface DingTalkRobotMessage { id: string; at: number; sender: string; text: string; status: "queued" | "running" | "answered" | "failed"; reason: string | null; detail: string | null; run: string | null; endedAt: number | null }
+export interface DingTalkRobotChatDetail {
+  robot: { robotId: string; name: string; removed: boolean }; chat: DingTalkRobotChat;
+  /** Oldest first, the newest 100. */ messages: DingTalkRobotMessage[];
+  /** What the Agent noted for itself in this chat, newest first. */ notes: Array<{ text: string; at: number }>;
+}
 export interface ConversationInfo {
   id: string;
   agent: AgentRef;
@@ -1016,6 +1033,11 @@ export interface TwinDraftDecisionInput {
 }
 
 export interface AgentBackend {
+  /** DingTalk conversation robots of the caller's account, with the chats each was addressed in. Management preset. See supportsDingTalkRobots. */
+  dingTalkRobots?(): Promise<DingTalkRobot[]>;
+  dingTalkRobotChat?(conversation: string): Promise<DingTalkRobotChatDetail>;
+  /** The chat starts over with an empty context and notebook; the earlier conversation stays readable. */
+  clearDingTalkRobotChat?(conversation: string): Promise<DingTalkRobotChatDetail>;
   /** Manage an owned Agent's external DingTalk group duties through the management preset. See supportsDingTalkDuties. */
   dingTalkDuties?(agent: AgentRef, action: import("./dingtalk-duties.ts").DutyAction): Promise<import("./dingtalk-duties.ts").DutyResult>;
   /** List pending & recent Digital Twin reply drafts for the owner (`capabilities.twinDrafts`). */

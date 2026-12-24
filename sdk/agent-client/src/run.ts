@@ -330,6 +330,11 @@ export function supportsMarketplaceSkills(meta: Meta): boolean {
   return meta?.capabilities?.marketplaceSkills === true;
 }
 
+/** The engine runs DingTalk conversation robots and shows their chats to the owner (`dingTalkRobots`, SDK 1.5.13). */
+export function supportsDingTalkRobots(meta: Meta): boolean {
+  return meta?.capabilities?.dingTalkRobots === true;
+}
+
 /** External DingTalk groups managed through the owner's DWS digital twins. */
 export function supportsDingTalkDuties(meta: Meta): boolean {
   return meta?.capabilities?.dingTalkDuties === true;

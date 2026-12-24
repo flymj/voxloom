@@ -46,12 +46,13 @@ import { VISITOR_REFUSAL, VISITOR_ROUTES } from "../../account-server/visitors.t
 import type { AwayTeams } from "../../teams/away.ts";
 import type { TeamRelay } from "../../teams/relay.ts";
 import type { TeamService } from "../../teams/service.ts";
+import { DingTalkBotError, type DingTalkBotService } from "../../channels/dingtalk-bots/service.ts";
 import { handleMemoryRoute, isMemoryRoute } from "./memory-http.ts";
 import type { GroupService } from "../../groups/service.ts";
 import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
-  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_COMPUTERS, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MARKETPLACE, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_COMPUTERS, AGENT_API_DINGTALK_ROBOTS, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MARKETPLACE, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 import { McpServerError } from "../../mcp/servers.ts";
@@ -264,6 +265,8 @@ export interface AgentApiOptions {
   teamRemote?: { relay: TeamRelay; away: AwayTeams };
   /** The group chat (`capabilities.groups`). Absent: the `/groups` routes answer `unavailable`. */
   groups?: GroupService;
+  /** The engine's DingTalk conversation robots (`capabilities.dingTalkRobots`). */
+  dingtalkBots?: DingTalkBotService;
   /** Loopback PKCE OAuth manager for personal MCP servers. */
   mcpOAuth?: {
     start(principal: McpPrincipal, serverId: string): Promise<{ serverId: string; authorizationUrl: string; state: string; expiresAt: number }>;
@@ -520,7 +523,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.computers === undefined ? {} : { [AGENT_API_COMPUTERS.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true, contactRequests: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }), ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }), ...(this.options.friends === undefined ? {} : { friends: true }), ...(this.options.friendLink === undefined ? {} : { friendLink: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.dingtalkBots === undefined ? {} : { [AGENT_API_DINGTALK_ROBOTS.capability]: true }), ...(this.options.dingTalkDuties === undefined ? {} : { dingTalkDuties: true, dingTalkDutyProfiles: true, dingTalkDutyOrganizations: true, dingTalkDutyRecovery: true }), ...(this.options.twinDrafts === undefined ? {} : { twinDrafts: true }), ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.computers === undefined ? {} : { [AGENT_API_COMPUTERS.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true, p2pRelay: true }), ...(this.options.contacts?.available() === true ? { contacts: true, contactChat: true, contactGrants: true, contactGroups: true, contactRequests: true } : {}), ...(this.options.teams === undefined ? {} : { teams: true }), ...(this.options.teamRemote === undefined ? {} : { teamRemoteBots: true }), ...(this.options.friends === undefined ? {} : { friends: true }), ...(this.options.friendLink === undefined ? {} : { friendLink: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined && this.options.engine.relayLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]),
@@ -636,6 +639,21 @@ export class AgentApiHttp {
         const draft = await this.options.publicDraft(id, action, message, request.signal);
         authorize();
         return json(draft);
+      }
+      if (head === "dingtalk-robots" && (rest.length === 1 || (id === "chats" && action !== undefined && (rest.length === 3 || (rest.length === 4 && approvalId === "clear"))))) {
+        queryOf(url, []);
+        if (principal.preset !== "management" || principal.anonymous || principal.guest) throw new AgentApiError("scope_required", "DingTalk robots require the owner's management credential.");
+        const bots = this.options.dingtalkBots;
+        if (bots === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not run DingTalk robots.");
+        allow(rest.length === 4 ? "POST" : "GET");
+        try {
+          if (rest.length === 1) return json({ robots: bots.view(principal.userId) });
+          if (rest.length === 4) await bots.clear(principal.userId, action!);
+          return json(bots.detail(principal.userId, action!));
+        } catch (error) {
+          if (error instanceof DingTalkBotError) throw new AgentApiError("not_found", "This DingTalk chat was not found.");
+          throw error;
+        }
       }
       if (head === "agents" && rest.length === 4 && approvalId === "dingtalk-duties") {
         allow("POST");
@@ -1797,7 +1815,7 @@ export class AgentApiHttp {
       const busyView = latestInteractive === undefined ? null : await viewOf(latestInteractive.requestId);
       conversations.push({
         id, agent: { ownerAccountId: oldest.agent.ownerAccountId, agentId: oldest.agent.agentId },
-        title: first === null ? "" : [...stripRenderedContext(first.input)].slice(0, AGENT_API_LIMITS.conversationTitleMaxChars).join(""),
+        title: this.options.dingtalkBots?.title(principal.userId, id) ?? (first === null ? "" : [...stripRenderedContext(first.input)].slice(0, AGENT_API_LIMITS.conversationTitleMaxChars).join("")),
         runCount: visible.length, createdAt: oldest.createdAt, lastActivityAt: newest.createdAt,
         busy: busyView !== null && !isTerminalTask(busyView.status),
       });

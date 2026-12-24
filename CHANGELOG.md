@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: DingTalk conversation robots answer when somebody @-mentions them in a group. The owner names one of their own Agents (its model is used) and types the app's
+  Client ID and Client Secret into the approval form (`add_dingtalk_chat_robot`); DingTalk confirms them before anything is stored. The engine itself keeps the Stream
+  connection, on the owner's computer and on an account server alike. One robot serves any number of groups. Every group is a chat-only group conversation of the task
+  service: people there reach no tools, files, accounts, knowledge or personal memory of the owner, and each group has its own context and notebook.
+  `GET /dingtalk-robots` and `/dingtalk-robots/chats/:conversation` (capability `dingTalkRobots`, SDK 1.5.13) show the owner who wrote what, the run that answered, why a
+  message got no answer, and what the Agent noted; `POST .../clear` starts one group over.
 - New: DingTalk push robots (a group's custom robot) are set up in a conversation. The Agent calls `add_dingtalk_webhook_robot` with a name; the owner types the Webhook
   address and the signing secret into the approval form, a test message goes to the group, and the robot is stored only if it arrives. One robot serves one group; an
   account keeps several and the Agent sends by name (`send_dingtalk_webhook_message`), each message after the owner read it. The builtin Skill `dingtalk-robots` has the
