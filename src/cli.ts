@@ -12,6 +12,7 @@ import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { COMPUTERS_HELP } from "./personal/computers/cli.ts";
+import { BACKUP_HELP } from "./backup/cli.ts";
 import { MIGRATE_HELP, MOVED_EXIT } from "./migrate/cli.ts";
 import { commandRefusal } from "./migrate/state.ts";
 import { ACCOUNT_SERVER_HELP } from "./account-server/cli.ts";
@@ -244,6 +245,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] up [--port N] [--exit-with-parent] [--json] [--host-env|--isolated-cli] [--native-dws-profiles] [--no-web-ui]  # personal mode: one owner on this machine. Starts the console on 127.0.0.1 (--port 0 = any free port), creates or reuses the single owner account, mints a local key for voxloom ask/endpoint, starts and supervises a same-user executor and creates a default Agent; prints endpoint, executor/model/agent state. Host environment sharing (--host-env) is on by default so shell/CLIs inherit your user env directly; pass --isolated-cli for legacy isolated plugin shims (multi-account servers always use the isolated executor). --no-web-ui (or VOXLOOM_NO_WEB_UI=1) disables the built-in browser Console UI while keeping /api/agent/v1/* and /api/mcp/v1 active. Registration is closed while it runs; one instance per data directory (exit 7 if running). --exit-with-parent stops when stdin closes (for apps that spawn it); --json prints one {"event":"ready",...} line
   voxloom [--data-dir PATH] ${COMPUTERS_HELP}
   voxloom [--data-dir PATH] ${MIGRATE_HELP}
+  voxloom [--data-dir PATH] ${BACKUP_HELP}
   voxloom [--data-dir PATH] ${ACCOUNT_SERVER_HELP}
   voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
@@ -3120,6 +3122,10 @@ export async function runCli(
     const gatedFeature = cliCommandFeatures(command, args).find((feature) => !featureEnabled(feature));
     if (gatedFeature !== undefined) {
       return { code: 2, stdout: "", stderr: FEATURE_DISABLED_MESSAGE };
+    }
+    if (command === "backup") {
+      const { runBackup } = await import("./backup/cli.ts");
+      return await runBackup(invocation.paths.root, args, invocation.json);
     }
     if (command === "platform-models") {
       if (!["migrate","release-session-defaults"].includes(args[0]??"")) throw new Error("unknown platform-models command");

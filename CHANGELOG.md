@@ -8,6 +8,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: before `voxloom up` opens data that another build used last, it copies everything but the Agents' own files to `<data>/backups/` and prints `backup` events
+  with `--json`. `voxloom backup list|restore|delete` (docs/operators/upgrade-backups.md). Backups do not move with `voxloom migrate`.
 - New: a person's Agents move with their conversations and memory from one of their engines to another one that already has Agents (`capabilities.transfer`,
   SDK 1.5.11; routes `/transfer…`). The client reads from the one and writes to the other. Nothing at the target is replaced and nothing at the source changes;
   an interrupted or repeated transfer adds only what is missing. The first new turn of such a conversation gives the model a transcript of what came before.
