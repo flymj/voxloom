@@ -44,7 +44,7 @@ describe("RunTraceProjector", () => {
     ]);
     expect(steps.map(step => step.kind)).toEqual([
       "run.started", "model.requested", "model.reasoning", "model.tool.request.completed", "model.stop",
-      "tool.requested", "tool.failed", "model.text", "model.error", "run.failed",
+      "tool.requested", "tool.failed", "model.text", "model.error", "run.failed", "run.timing",
     ]);
     expect(steps.every(step => step.origin === "runtime")).toBe(true);
     const byKind = Object.fromEntries(steps.map(step => [step.kind, step]));
@@ -58,6 +58,32 @@ describe("RunTraceProjector", () => {
     expect(JSON.stringify(steps)).not.toMatch(/digest|snapshot_handle|artifact:\/\//);
     expect(byKind["run.failed"]!.at).toBe((1_700_000_000 + 16) * 1000);
     expect(byKind["run.failed"]!.runtimeSequence).toBe(16);
+  });
+
+  test("steps say what a call worked on and how long it took, and the end says where the time went", () => {
+    let seq = 0;
+    const at = (seconds: number, type: string, data: Record<string, unknown> = {}) => ({ sequence: ++seq, type, occurred_at: 1_700_000_000 + seconds, data });
+    const call = (id: string, command: string) => at(4, "model.tool.request.completed", { call_id: id, name: "bash", arguments: JSON.stringify({ command, purpose: "p" }) });
+    const steps = project([
+      at(0, "run.started"), at(1, "model.requested", { turn: 1 }),
+      call("c0", "git log -5"), call("c1", `curl -H 'Authorization: Bearer abcdefghijkl' ${"x".repeat(200)}`),
+      at(4, "model.stop", { reason: "tool_calls" }),
+      at(4, "tool.requested", { tool_id: "run_command", projected_tool_name: "bash", request_id: "native:run:1:0:c0" }),
+      at(4, "tool.requested", { tool_id: "run_command", projected_tool_name: "bash", request_id: "native:run:1:1:c1" }),
+      // Side by side: 2 s and 5 s take 5 s of the clock, not 7.
+      at(9, "tool.completed", { tool_id: "run_command", request_id: "native:run:1:0:c0", duration_ms: 2_000 }),
+      at(9, "tool.failed", { tool_id: "run_command", request_id: "native:run:1:1:c1", error_code: "timeout", duration_ms: 5_000 }),
+      at(9, "run.suspended", { status: "waiting_user" }), at(3_609, "model.requested", { turn: 2 }),
+      at(3_611, "model.stop", { reason: "stop" }), at(3_612, "run.completed"),
+    ]);
+    const titles = steps.map(step => step.title);
+    expect(titles).toContain("模型本轮结束（tool_calls，3.0 秒）");
+    expect(titles).toContain("工具完成 run_command：git log -5（2.0 秒）");
+    const failed = titles.find(title => title.startsWith("工具失败"))!;
+    expect(failed).toContain("curl"); expect(failed).toEndWith("…：timeout（5.0 秒）");
+    expect(titles.join()).not.toContain("abcdefghijkl");
+    expect(steps.at(-1)).toMatchObject({ kind: "run.timing", title: "共 60 分 12 秒：模型 2 次 5.0 秒，工具 2 次 5.0 秒，等人 60 分 0 秒，其他 2.0 秒" });
+    expect(steps.at(-1)!.detail).toMatchObject({ model_ms: 5_000, tools_ms: 5_000, waited_ms: 3_600_000, slowest: [expect.stringContaining("curl"), "run_command：git log -5（2.0 秒）"] });
   });
 
   test("gateway diagnostics survive the private trace while credentials stay masked", () => {
@@ -99,7 +125,7 @@ describe("RunTraceProjector", () => {
     const projector = new RunTraceProjector();
     expect(project(first, projector).map(step => step.kind)).toEqual(["run.started", "run.suspended"]);
     const more = [event("model.requested", { turn: 2 }), event("run.completed", { final_answer: "ok" })];
-    expect(project([...first, ...more], projector).map(step => step.kind)).toEqual(["model.requested", "run.completed"]);
+    expect(project([...first, ...more], projector).map(step => step.kind)).toEqual(["model.requested", "run.completed", "run.timing"]);
   });
 
   test("an event type this code has never seen still becomes a step", () => {
