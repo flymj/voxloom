@@ -640,16 +640,16 @@ describe("row 6 A2A", () => {
     agent: agentRef(w), input: "a2a task", idempotencyKey: randomUUID(),
   });
 
-  test("the task runs as the key's account with that account's plugins and open gates; others cannot see it", async () => {
+  test("the task belongs to the key's account but gets none of its plugins, Agents or machines; others cannot see it", async () => {
     const w = await world();
     const view = await admit(w, "tok-a");
     const run = await waitDispatch(w, 1);
     expect(view.request.userId).toBe(X);
     expect(view.request.source).toMatchObject({ provider: "a2a", connectionScope: "a2a:tok-a" });
-    expect(pluginIdsOf(run)).toEqual(["example", "other"]);
-    // NOTE: gates are those of the key account's own task (agent_call and machines stay open); the key only narrows which Agents may be called.
-    expect(run.agents).toBeDefined();
-    expect(run.machines).toBeDefined();
+    // The key's holder is not the account's owner: the run only chats (see chat-only-runs.test.ts).
+    expect(run.plugins).toBeUndefined();
+    expect(run.agents).toBeUndefined();
+    expect(run.machines).toBeUndefined();
     await expect(w.service.task(U1, view.request.requestId)).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(await w.service.tasks(U1, 20)).toEqual([]);
   });

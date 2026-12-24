@@ -8,6 +8,39 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Changed: in a group that only ever had you and your own Agents (also those of your other computers), an Agent keeps all it can do in its own chat: files, commands, web,
+  plugins, knowledge bases, MCP. Once another person or an imported A2A Agent is in the group, its Agents may only talk, also after that member left again. A turn that is
+  running when they join is stopped (`turn.ended`, reason `members_changed`), and what earlier turns read is not in the conversation of the later ones.
+- New: friends by username on an account server (`capabilities.friends`, SDK 1.5.10; routes `/friends…`, event `friend.changed`, data in `<data>/friends/friends.db`).
+  Once a request is accepted the two people's own voxlooms are contacts, and the account server carries their end-to-end encrypted calls (`/relay/v1/connect`), so
+  neither needs an address. A voxloom of `up` takes that relay and its owner's name there with `PUT /friends/link` (`capabilities.friendLink`), without a restart.
+  Friends only use the relay: a private address on a friend's card is not dialed. An engine that finds another certificate at a peer's private address now uses the relay
+  too, which checks the peer's key; at any other address that still ends the call.
+  Friends join each other's groups at once, without Agents; `joinGroups` in the contact's grants turns that off. Old contacts keep waiting for an answer.
+- New: a team can use Agents that run on its members' own computers (`capabilities.teamRemoteBots`, SDK 1.5.9), also those of visitors. The member's client keeps
+  a stream to the team's server (`GET /teams/relay`) and carries each request to its own engine (`/teams/away/…`), so the computer needs no address. That
+  engine keeps the list of what is open and a daily limit of its own, and runs requests as chat only. While the computer is not connected the Agent shows as offline.
+- New: visitor accounts. On somebody's own voxloom (`voxloom up`), an invitation code (`account-server invite`) or a team code now makes a visitor: other people sign in
+  and use the Agents that were opened to their teams. A visitor owns and runs nothing, and only reaches `/teams…`, `/events` and a short `/meta`.
+  `account-server visitors` lists them and `remove-visitor` ends one at once.
+- New: teams (`capabilities.teams`, SDK 1.5.8). People with an account on one server form a team; a team code (`vxt1_…`, 7 days and 20 people by
+  default) lets a person join without an approval. A member can open their own Agents to the team; the team can only chat with them, 40 requests a day
+  by default, paid by the owner. A reset makes the old code useless at once, and everyone who joined with it can be removed in one step, which also
+  ends their running requests. Routes `/teams…`, account event `team.changed`, data in `<data>/teams/teams.db`.
+- Security: a run that someone other than the owner can cause (a contact, an A2A key, or a group chat) is now chat-only. It has no workspace,
+  commands, saved machines, MCP servers, web access, plugins, knowledge bases or calls to other Agents. Before, it had the owner's own permissions,
+  so a contact or a group member could make an Agent read files and run commands on the owner's computer. This covers every group chat, also
+  one whose only person is the owner. Small text attachments can still be read. An Agent on a local coding CLI model cannot answer these requests.
+- `voxloom migrate copy|undo|status`: move a whole server (accounts, Agents, history, memory, artifacts, model contexts) to another
+  computer over any command that runs voxloom there, usually ssh. Every file is checked by checksum before the new server switches, an
+  interrupted transfer continues, the old server keeps its data but refuses to run (exit 8), and `undo` goes back. See
+  `docs/operators/migrate-server.md`. Needs a FlyClaw Runtime release that exports `registerRelocatedRoot`; move the release pin with this change.
+- Account server (SDK 1.5.7). `voxloom account-server open --origin https://HOST` lets the person's other computers sign in with a username and
+  password instead of ssh. A second loopback listener, meant for an HTTPS proxy or tunnel, serves `/api/auth/v1/server`, `/api/auth/v1/devices*`
+  and the Agent API and nothing else; every computer gets its own sign-in, which removing the computer ends. Off by default, no public
+  registration (`closed`, or `code` with one-time invitations). `voxloom computer-agent --server` attaches a computer over that connection.
+  With `voxloom console`/`serve` every account has its own computers. See `docs/account-server.md`.
+- `machines.copy` moves one file between two of the person's computers without passing through the conversation.
 - One Agent on several computers (personal mode, SDK 1.5.6). `voxloom computer-agent -- ssh -T MAIN voxloom computer-link` attaches a computer
   to the `voxloom up` on the main one, over the person's own ssh (no port, no key of its own). A private conversation names the computer the
   person is on (`GET /computers`, `DELETE /computers/:id`, `GET|PUT /conversations/:id/computer`, capability `computers`, management key); from its next run the Agent

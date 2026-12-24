@@ -101,7 +101,11 @@ import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
 import { normalizeA2aTaskState } from "../accounts/personal-tools/a2a-inbox.ts";
 import { PersonalToolsService, forwardPersonalExecutorLink, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
-import type { ComputerHub } from "../personal/computers/hub.ts";
+import { ComputerHubs } from "../personal/computers/hubs.ts";
+import { readAccountServer } from "../account-server/config.ts";
+import { DeviceAuth } from "../account-server/devices.ts";
+import { startAccountServer } from "../account-server/listener.ts";
+import { Visitors } from "../account-server/visitors.ts";
 import { stampPersonalRunRound } from "../app.ts";
 import { bindParentLinkRunEventsSink } from "../accounts/parent-link-run-events.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
@@ -221,6 +225,13 @@ import { createGroupLinkHandler } from "../groups/link-server.ts";
 import { createContactLinkHandler } from "../contacts/link-server.ts";
 import { ContactService } from "../contacts/service.ts";
 import { ContactStore } from "../contacts/store.ts";
+import { AWAY_CALLER_PREFIX, AwayTeams } from "../teams/away.ts";
+import { FriendDirectory } from "../friends/directory.ts";
+import { FriendLink } from "../friends/link.ts";
+import { TeamRelay } from "../teams/relay.ts";
+import { type TeamAgentPort, TeamService } from "../teams/service.ts";
+import { TeamStore } from "../teams/store.ts";
+import { createP2pRelay, type P2pRelayCore } from "../p2p/relay-server.ts";
 import { P2pTransport, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
@@ -671,6 +682,8 @@ export interface AdminConsoleHost {
   token: string;
   /** Whether the shared executor link currently has a live executor connected (false when none is configured). */
   executorLive(): boolean;
+  /** Whether this account is a visitor of somebody's own voxloom (`account-server/visitors.ts`). */
+  visitor(accountId: string): boolean;
   /**
    * What the shared executor process is doing for this host right now: the runs it holds (they end if the process is replaced). A task
    * parked on a question is not counted: the executor released its Runtime run into its park file, which survives a replacement.
@@ -738,8 +751,8 @@ export async function startAdminConsole(options: {
    * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
    */
   executor?: ExecutorConsoleOptions;
-  /** `voxloom up` only: the owner's other computers, attached through their resident agents. */
-  computers?: { ownerId: string; hub: ComputerHub };
+  /** `voxloom up`: the owner's computers, over its own socket. Without it an account server (`control/server.json`) makes a list per account. */
+  computers?: ComputerHubs;
   /**
    * `voxloom up` (personal mode) only: `"closed"` makes `POST /api/auth/v1/register` refuse with `registration_closed`, so the
    * single-owner premise cannot change while a same-user executor runs. Default (absent) leaves registration as it is.
@@ -753,6 +766,8 @@ export async function startAdminConsole(options: {
   memoryUpkeep?: true | MemoryUpkeepSeams;
   a2aIngress?: ConsoleA2aIngress;
   sshA2aIngress?: PersonalA2aIngress & { ownerId: string };
+  /** `voxloom up` only: the one person this voxloom belongs to, who may connect it to an account server's friends (`friendLink`). */
+  personalOwnerId?: string;
   /** C3: optional self-hosted P2P relay configuration (defaults to VOXLOOM_P2P_RELAY_URL env). */
   p2pRelay?: P2pRelayConfig;
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
@@ -786,6 +801,11 @@ export async function startAdminConsole(options: {
         "account sign-in requires an explicit public origin",
     );
   }
+  // Only the root process is a server for other computers; an account worker's data directory is not one.
+  const accountServer = options.accountWorker === true ? null : readAccountServer(options.paths.root);
+  const accountServerOrigin = accountServer?.publicOrigin ?? null;
+  const visitors = new Visitors(options.paths.root);
+  const computers = options.computers ?? (accountServerOrigin === null ? null : new ComputerHubs({ root: options.paths.root, log: text => console.warn(`VoxLoom computers: ${text}`) }));
   const port = options.port ?? 47_821;
   if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) {
     throw new Error("administration console port is invalid");
@@ -796,6 +816,9 @@ export async function startAdminConsole(options: {
     : persistentConsoleToken(options.paths.root));
   if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
+  let teamService: TeamService | null = null;
+  let friendRelay: P2pRelayCore | null = null;
+  const isVisitor = (userId: string): boolean => { const user = registry.accounts().getUser(userId); return user !== null && visitors.has(user.username); };
   // R7: legacy `channelTaskUsers` become task-permission rows once, then the key is dropped (idempotent).
   try { migrateLegacyChannelTaskUsers(options.paths, registry.accounts()); } catch (error) { console.warn("VoxLoom channel_task_users_migration_failed", error instanceof Error ? error.message : error); }
   // R12: repository bindings are gone; say once (marker row in the audit table) which conversations used to have one.
@@ -1138,6 +1161,9 @@ export async function startAdminConsole(options: {
   const stopEventLoopMonitor = options.accountWorker === true ? () => {} : startEventLoopMonitor({ component: "console" });
   let stopServer: (() => Promise<void>) | null = null;
   let stopA2aIngress: (() => Promise<void>) | null = null;
+  let stopAccountServer: (() => Promise<void>) | null = null;
+  /** The computers passed in belong to the caller. */
+  const closeAccountServer = async (): Promise<void> => { await stopAccountServer?.(); if (options.computers === undefined) await computers?.close(); };
   /** The group-link handler (G2), answered on the SSH A2A listener once the group service exists. */
   let groupLinkHandler: ((request: Request) => Promise<Response | null>) | null = null;
   let contactLinkHandler: ((request: Request) => Promise<Response | null>) | null = null;
@@ -1407,7 +1433,7 @@ export async function startAdminConsole(options: {
           record: row => { registry.recordPluginAudit(row); },
         }),
         machines: userId => machines.forUser(userId),
-        ...(options.computers === undefined ? {} : { computers: (userId: string) => userId === options.computers!.ownerId ? options.computers!.hub : null }),
+        ...(computers === null ? {} : { computers: (userId: string) => computers.of(userId) }),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers, nudgeAgentEvents), restoreAgent: workerAgentRestorer(accountContext.workers, nudgeAgentEvents), invokeAgentSkills: workerAgentSkills(accountContext.workers, nudgeAgentEvents) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
@@ -1443,7 +1469,8 @@ export async function startAdminConsole(options: {
           // and MCP mounting are production concerns of the executor path and stay off for this seam.
           inProcessForTests: { runtime: async () => options.personalInProcessFactory!(personalService!.hostOptions()!) },
         }) },
-        isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+        // Nothing of a visitor's runs, whatever door it came through.
+        isUserEnabled: userId => { const user = registry.accounts().getUser(userId); return user?.enabled === true && !visitors.has(user.username); },
         linkedHistoryOwners: userId => registry.accounts().linkedHistoryOwners(userId),
         // agent_call may only reach the Agents the initiator can already use.
         callLimits: () => readSettings(options.paths).agentCallLimits,
@@ -1715,6 +1742,42 @@ export async function startAdminConsole(options: {
         await closeChannelTasks();
       }
     }
+    /** Bounds a request's body by its route, before anything reads it. A response is a refusal. */
+    const boundRequest = async (request: Request): Promise<Request | Response> => {
+      if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && !isRunFileUpload(request, new URL(request.url).pathname) && request.body !== null) {
+        // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
+        const bodyPath = new URL(request.url).pathname;
+        const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES
+          : bodyPath === `${AGENT_API_PATH}/runs` || bodyPath === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES
+          : request.method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? HOST_SKILLS_BODY_LIMIT
+          : MAX_BODY_BYTES;
+        const declared = request.headers.get("content-length");
+        if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
+          return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
+        }
+        // Chunked requests and in-process callers need not declare a length. Bound actual bytes
+        // before handing them to JSON routes or forwarding them into an account worker.
+        const reader = request.body.getReader();
+        const chunks: Uint8Array[] = []; let size = 0;
+        try {
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            size += chunk.value.byteLength;
+            if (size > bodyLimit) {
+              await reader.cancel();
+              return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
+            }
+            chunks.push(chunk.value);
+          }
+        } catch { return jsonResponse(400, { code: "invalid_request", message: "Request body could not be read." }); }
+        finally { reader.releaseLock(); }
+        const bytes = new Uint8Array(size); let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+        return new Request(request, { body: bytes });
+      }
+      return request;
+    };
     const server = Bun.serve({
       hostname,
       port,
@@ -1723,38 +1786,9 @@ export async function startAdminConsole(options: {
       fetch: async (request, bunServer) => {
         // Informational only (login-link used_ip); test doubles may not implement requestIP.
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
-        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && !isRunFileUpload(request, new URL(request.url).pathname) && request.body !== null) {
-          // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
-          const bodyPath = new URL(request.url).pathname;
-          const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES
-            : bodyPath === `${AGENT_API_PATH}/runs` || bodyPath === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES
-            : request.method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? HOST_SKILLS_BODY_LIMIT
-            : MAX_BODY_BYTES;
-          const declared = request.headers.get("content-length");
-          if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
-            return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
-          }
-          // Chunked requests and in-process callers need not declare a length. Bound actual bytes
-          // before handing them to JSON routes or forwarding them into an account worker.
-          const reader = request.body.getReader();
-          const chunks: Uint8Array[] = []; let size = 0;
-          try {
-            for (;;) {
-              const chunk = await reader.read();
-              if (chunk.done) break;
-              size += chunk.value.byteLength;
-              if (size > bodyLimit) {
-                await reader.cancel();
-                return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
-              }
-              chunks.push(chunk.value);
-            }
-          } catch { return jsonResponse(400, { code: "invalid_request", message: "Request body could not be read." }); }
-          finally { reader.releaseLock(); }
-          const bytes = new Uint8Array(size); let offset = 0;
-          for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-          request = new Request(request, { body: bytes });
-        }
+        const bounded = await boundRequest(request);
+        if (bounded instanceof Response) return bounded;
+        request = bounded;
         if (peer !== undefined) requestAddresses.set(request, peer);
         const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
         return await versionTelemetryErrorResponse(request, response);
@@ -1777,6 +1811,7 @@ export async function startAdminConsole(options: {
         },
         platformPaths: options.paths,
         ...(options.registration === "closed" ? { registrationClosed: true } : {}),
+        refuseLogin: username => visitors.has(username),
         robotNames: () => registry.listConnections().filter(item => item.provider === "dingtalk" && item.enabled).map(item => item.displayName),
         notifyIdentity: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
         // Retain the source unconditionally: no asynchronous empty-account check can race with new task admission.
@@ -2509,12 +2544,21 @@ export async function startAdminConsole(options: {
         return operator ? { ...base, platform: platformPort() } : base;
       };
       service.setAdmin({ context: principal => controlContextFor(principal), tenant: tenantClient, isOperator: isOperatorAccount });
+      /** A personal key is bound to the console's address, a computer's sign-in to the account server's. */
+      const mcpAccess = (bearer: string) => {
+        for (const audience of accountServerOrigin === null || accountServerOrigin === origin ? [origin] : [origin, accountServerOrigin]) {
+          const access = registry.accounts().getMcpAccessPrincipal(bearer, audience);
+          if (access !== null) return { access, audience };
+        }
+        return null;
+      };
       /** The one resolver of a personal `mcp`-scoped bearer, shared by inbound MCP and the Agent API. Only the bearer is a credential: a cookie session, even a valid one, never authenticates either. */
       const mcpBearerPrincipal = (authorization: string | null): McpPrincipal | null => {
         const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization ?? "")?.[1];
-        const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
-        if (bearer === undefined || access === null) return null;
-        const expiresAt = registry.accounts().getAccessTokenExpiry(bearer, origin, "mcp");
+        const found = bearer === undefined ? null : mcpAccess(bearer);
+        if (bearer === undefined || found === null) return null;
+        const { access, audience } = found;
+        const expiresAt = registry.accounts().getAccessTokenExpiry(bearer, audience, "mcp");
         return { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset,
           ...(expiresAt === null ? {} : { credentialExpiresAt: expiresAt }), ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) };
       };
@@ -2528,8 +2572,29 @@ export async function startAdminConsole(options: {
       const groupAgents = { list: (id: string) => agentResolver!.list(id), get: (id: string, ref: AgentRef) => agentResolver!.get(id, ref) };
       const engineIdentity = loadEngineIdentity(join(options.paths.root, "control", "instance-key"));
       const relayConfig = options.p2pRelay ?? p2pRelayConfigFromEnv(process.env);
-      const p2p = new P2pTransport({ identity: engineIdentity, ...(relayConfig === undefined ? {} : { relay: relayConfig }) });
-      const engineRelayLink = p2p.relayLink();
+      // The relay other people's engines reach this one through: a configured one, else this account server's own, else that of the account
+      // server the owner is signed in to (`friendLink`), which changes while we run.
+      const ownRelay = accountServer === null || accountServerOrigin === null || computers === null ? undefined : { url: accountServerOrigin, dialUrl: `http://127.0.0.1:${accountServer.port}` };
+      const fixedRelay = relayConfig ?? ownRelay;
+      const friendLink = options.personalOwnerId === undefined ? undefined : new FriendLink({
+        file: join(options.paths.root, "control", "friend-link.json"), ownerId: options.personalOwnerId, identity: engineIdentity,
+        onChange: state => { if (fixedRelay === undefined) p2p.setRelay(state === null ? null : { url: state.relayUrl }); },
+      });
+      const firstRelay = fixedRelay ?? (friendLink?.state == null ? undefined : { url: friendLink.state.relayUrl });
+      const p2p = new P2pTransport({ identity: engineIdentity, ...(firstRelay === undefined ? {} : { relay: firstRelay }) });
+      const friends = ownRelay === undefined ? undefined : new FriendDirectory({
+        file: join(options.paths.root, "friends", "friends.db"), relayUrl: ownRelay.url, engine: engineIdentity,
+        accounts: {
+          find: username => registry.accounts().userByUsername(username)?.userId ?? null, username: id => registry.accounts().getUser(id)?.username ?? null,
+          enabled: id => registry.accounts().getUser(id)?.enabled === true, visitor: isVisitor,
+        },
+        publish: accountId => agentEvents.publish(accountId, { type: "friend.changed" }),
+      });
+      if (friends !== undefined) {
+        const relay = friendRelay = createP2pRelay({ access: { keyOf: engineId => friends.keyOf(engineId), hostEngineId: engineIdentity.id } });
+        stopAgentEvents.push(() => { relay.shutdown(); friends.close(); });
+      }
+      const publicLabel = (id: string): string | null => (ownRelay === undefined ? friendLink?.nameOf(id) : null) ?? registry.accounts().getUser(id)?.username ?? null;
       let engineLink: { origin: string; certPin?: string } | undefined;
       if (options.sshA2aIngress !== undefined) {
         try { engineLink = { origin: options.sshA2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.sshA2aIngress.tls.cert).raw) }; } catch { engineLink = { origin: options.sshA2aIngress.origin }; }
@@ -2546,7 +2611,7 @@ export async function startAdminConsole(options: {
           identity: engineIdentity,
           ...(engineLink === undefined ? {} : { link: engineLink }),
           ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
-          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+          get relayLink() { return p2p.relayLink(); },
         },
         transport: link => p2p.fetchFor({
           engineId: link.homeEngineId,
@@ -2557,7 +2622,7 @@ export async function startAdminConsole(options: {
           ...(link.homeRelayCertPin ? { relayCertPin: link.homeRelayCertPin } : {}),
         }),
         secrets: { get: id => linkCredentials.getGroupLinkToken(id), put: (id, token) => { linkCredentials.putGroupLinkToken(id, token); }, delete: id => linkCredentials.deleteGroupLinkToken(id) },
-        directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
+        directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: publicLabel, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });
@@ -2581,15 +2646,19 @@ export async function startAdminConsole(options: {
         const peer = peerCardOf({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, name: view.name, serviceProfile: view.serviceProfile }, { ownerDisplayName: "", viewer: "other" });
         return { ownerAccountId: view.ownerAccountId, agentId: view.agentId, name: view.name, description: publicCapabilitySummary(peer), view };
       };
+      const ownedLocalAgent = (accountId: string, agentId: string) => {
+        const view = agentResolver?.get(accountId, { ownerAccountId: accountId, agentId }) ?? null;
+        return view === null || view.ownerAccountId !== accountId || view.kind !== "local" ? null : describeLocalAgent(view);
+      };
       const contacts = new ContactService({
         store: contactStore,
         engine: {
           identity: engineIdentity,
           ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
-          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+          get relayLink() { return p2p.relayLink(); },
         },
         transport: peer => p2p.fetchFor(peer),
-        directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
+        directory: { accountLabel: publicLabel, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
         groups: {
           hasLiveGroup: (accountId, groupId) => {
             const link = groups.store().link(groupId);
@@ -2611,19 +2680,36 @@ export async function startAdminConsole(options: {
             listOwnedLocal: accountId => (agentResolver?.list(accountId) ?? [])
               .filter(view => view.ownerAccountId === accountId && view.kind === "local")
               .map(describeLocalAgent),
-            getOwnedLocal: (accountId, agentId) => {
-              const view = agentResolver?.get(accountId, { ownerAccountId: accountId, agentId }) ?? null;
-              if (view === null || view.ownerAccountId !== accountId || view.kind !== "local") return null;
-              return describeLocalAgent(view);
-            },
+            getOwnedLocal: ownedLocalAgent,
             contactCardOf: (ownerAccountId, view, interfaceUrl) => accountContext.a2a!.contactCardOf(ownerAccountId, view, interfaceUrl),
             handleContactRpc: async (request, input) => await accountContext.a2a!.handleContactRpc(request, input),
           },
         }),
         publish: (accountId, contactId) => agentEvents.publish(accountId, { type: "contact.changed", contactId }),
       });
+      const teamStore = TeamStore.open(join(options.paths.root, "teams", "teams.db"));
+      const teamAudit = (event: string, accountId: string, detail: Record<string, unknown>): void => { registry.accounts().recordAudit(event, accountId, detail); };
+      const teamAgents: TeamAgentPort | undefined = accountContext.a2a == null ? undefined : {
+        getOwnedLocal: ownedLocalAgent,
+        rpc: async (request, { caller, ...input }) => await accountContext.a2a!.handleContactRpc(request, { ...input, teamCaller: caller }),
+        cancel: async (caller, agent) => { await accountContext.a2a!.cancelCaller(`team:${caller}`, agent); },
+      };
+      const teamRelay = new TeamRelay();
+      const awayTeams = new AwayTeams({ store: teamStore, ...(teamAgents === undefined ? {} : { agents: teamAgents }), audit: teamAudit });
+      const teams = teamService = new TeamService({
+        store: teamStore,
+        relay: teamRelay,
+        directory: { accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true },
+        secrets: { get: id => linkCredentials.getTeamCode(id), put: (id, code) => { linkCredentials.putTeamCode(id, code); }, delete: id => { linkCredentials.deleteTeamCode(id); } },
+        ...(teamAgents === undefined ? {} : { agents: teamAgents }),
+        publish: (accountId, teamId) => agentEvents.publish(accountId, { type: "team.changed", teamId }),
+        audit: teamAudit,
+      });
+      stopAgentEvents.push(() => { teamRelay.close(); teamStore.close(); });
       // L0 inbox caller labels also resolve C2 contact-link callers (`contact:<contactId>` -> peer display name).
       service.setA2aInviteLabelResolver((userId, tokenId) => {
+        if (tokenId.startsWith(`team:${AWAY_CALLER_PREFIX}`)) return awayTeams.labelForCaller(tokenId.slice("team:".length));
+        if (tokenId.startsWith("team:")) return teams.labelForCaller(tokenId.slice("team:".length));
         if (tokenId.startsWith("contact:")) return contacts.labelForContact(userId, tokenId.slice("contact:".length));
         return registry.accounts().getA2aInviteMetadata(userId, tokenId)?.label ?? null;
       });
@@ -2764,7 +2850,7 @@ export async function startAdminConsole(options: {
             },
           },
         }),
-        ...(options.computers === undefined ? {} : { computers: options.computers }),
+        ...(computers === null ? {} : { computers: { of: (userId: string) => computers.of(userId), revoke: (userId: string, tokens: readonly string[]) => { for (const token of tokens) { try { registry.accounts().revokeAccessToken(userId, token); } catch { /* its account is gone */ } } } } }),
         skillSourceHosts: {
           list: () => readSettings(options.paths).skillSourceHosts,
         },
@@ -2842,6 +2928,10 @@ export async function startAdminConsole(options: {
         events: agentEvents,
         groups,
         contacts,
+        teams,
+        ...(friends === undefined ? {} : { friends }),
+        ...(friendLink === undefined ? {} : { friendLink }),
+        ...(teamAgents === undefined ? {} : { teamRemote: { relay: teamRelay, away: awayTeams } }),
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),
         ...(watchHost === null ? {} : {
           watches: {
@@ -2853,10 +2943,11 @@ export async function startAdminConsole(options: {
           info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint },
           ...(engineLink === undefined ? {} : { link: engineLink }),
           ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }),
-          ...(engineRelayLink === undefined ? {} : { relayLink: engineRelayLink }),
+          get relayLink() { return p2p.relayLink(); },
           relayStatus: () => p2p.status(),
         },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
+        visitor: isVisitor,
         service,
         context: principal => baseContextFor(principal),
         ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
@@ -2947,7 +3038,7 @@ export async function startAdminConsole(options: {
             return { ok: true, principal: { userId: "", displayName: "anonymous", anonymous: true } };
           }
           const principal = mcpBearerPrincipal(authorization);
-          return principal === null
+          return principal === null || isVisitor(principal.userId)
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
             : { ok: true, principal };
         },
@@ -2967,7 +3058,7 @@ export async function startAdminConsole(options: {
               // Worker startup can await for a long time. Recheck the original credential before any write leaves the parent.
               await accountContext.workers!.ensure(principal.userId);
               const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(request.headers.get("authorization") ?? "")?.[1];
-              if (bearer === undefined || registry.accounts().getMcpAccessToken(bearer, origin)?.userId !== principal.userId) {
+              if (bearer === undefined || mcpAccess(bearer)?.access.user.userId !== principal.userId) {
                 return jsonResponse(401, { code: "unauthorized", message: "The personal MCP credential is no longer valid; sign in again." });
               }
               return await tenantClient.invoke(principal, name, args);
@@ -3009,6 +3100,23 @@ export async function startAdminConsole(options: {
       pumpTimer = setInterval(pumpTick, 5000);
       pumpTimer.unref?.();
     }
+    if (accountServer !== null && accountServerOrigin !== null && computers !== null && accountContext.agentApi != null && friendRelay !== null) {
+      const config = { ...accountServer, publicOrigin: accountServerOrigin };
+      const devices = new DeviceAuth({
+        accounts: registry.accounts(), hubs: computers, root: options.paths.root, config, onlyVisitors: options.registration === "closed", visitors, ...(teamService === null ? {} : { teams: teamService }),
+        afterRegister: userId => { if (closed) return; prepareAccountTenant(options.paths, userId); return knowledge?.reconcile(); },
+      });
+      // The console keeps working when the port is taken, for example by another process of this data directory.
+      try {
+        stopAccountServer = startAccountServer({
+          config, devices, hubs: computers, visitor: isVisitor, relay: friendRelay, maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
+          agentApi: async request => {
+            const bounded = await boundRequest(request);
+            return bounded instanceof Response ? bounded : await accountContext.agentApi!.handle(bounded) ?? jsonResponse(404, { code: "not_found", message: "Not found." });
+          },
+        }).stop;
+      } catch (error) { console.error(`VoxLoom account server did not start on 127.0.0.1:${accountServer.port}: ${error instanceof Error ? error.message : String(error)}`); }
+    }
     // Last, so a client that finds the file can already use every route it advertises. Root process only.
     if (!accountContext.worker && server.port !== undefined) {
       writeEndpointFile(options.paths.root, { origin: connectableOrigin(hostname, server.port), audience: origin, pid: process.pid });
@@ -3035,6 +3143,7 @@ export async function startAdminConsole(options: {
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
       token,
       executorLive: () => executorLink?.isLive() === true,
+      visitor: isVisitor,
       executorWork: () => currentExecutorWork(),
       memoryUpkeepActive: () => memoryUpkeep !== null,
       stop() {
@@ -3053,6 +3162,7 @@ export async function startAdminConsole(options: {
         await pumpPending?.catch(() => {});
         const closingKnowledge = knowledge?.close();
         await stopA2aIngress?.();
+        await closeAccountServer();
         await server.stop(true);
         let twinStopError: unknown;
         try { await twinHost?.stop(); } catch (error) { twinStopError = error; }
@@ -3092,6 +3202,7 @@ export async function startAdminConsole(options: {
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await memoryUpkeep?.stop();
     await stopA2aIngress?.();
+    await closeAccountServer();
     await stopServer?.();
     try { await twinHost?.stop(); } catch { /* Preserve the startup error while completing shutdown. */ }
     await closeChannelTasks();

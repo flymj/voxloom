@@ -111,9 +111,9 @@ function fixture(beforeApply?: () => void) {
     return { id, self: held.self!, admin: held.admin! };
   };
   /** A turn the group chat granted: the same admission as `POST /runs` with the group marker (src/groups). It never holds the account-management port. */
-  const startGroupTurn = async () => {
+  const startGroupTurn = async (ownerOnly = false) => {
     const id = (await service.createTask(A, { agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: "Group turn", idempotencyKey: randomUUID() }, "mcp",
-      { conversation: `group.${"G".repeat(26)}.abcdef01`, groupChat: { groupId: "G".repeat(26) } })).request.requestId;
+      { conversation: `group.${"G".repeat(26)}.abcdef01`, groupChat: { groupId: "G".repeat(26), ...(ownerOnly ? { ownerOnly: true as const } : {}) } })).request.requestId;
     await until(() => held.self !== null);
     return { id, self: held.self!, admin: held.admin };
   };
@@ -227,46 +227,20 @@ describe("agent_self.update_config under a standing approval", () => {
 describe("a group chat turn never takes a standing approval", () => {
   // Design section 3: a standing approval does not apply to a group run unless its grant names the group; no such grant exists yet, and
   // other members' text steers a group turn, so an "always allow" given in a private thread must not be reachable from it.
-  test("a matching grant is ignored: the model's config change parks a card, nothing is written, and the account-management port is withheld", async () => {
+  test("a matching grant is ignored: a group turn is chat-only, so the config change is refused and nothing is written or parked", async () => {
     const f = fixture();
     const { id, self, admin } = await f.startGroupTurn();
     expect(admin).toBeNull();
     f.service.setStandingApproval(A, { agentId: f.agent.agentId, tool: "update_config" });
-    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
-    await until(() => f.service.changesOfRun(A, id).length === 1);
-    expect(await stillParked(call)).toBe(true);
+    await expect((async () => self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx()))()).rejects.toThrow();
     expect(f.worker.state.writes).toEqual([]);
-    const task = await f.service.task(A, id);
-    expect(task.status).toBe("waiting_for_approval");
-    expect(task.selfApprovals![0]).toMatchObject({ state: "pending" });
-    expect(f.service.changesOfRun(A, id).filter(change => change.state === "applied")).toEqual([]);
-    // The card is the owner's own to answer, and their refusal still writes nothing.
-    const approval = task.selfApprovals![0]!;
-    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
-    expect(await call).toMatchObject({ status: "rejected", effective: "future_run", needs_approval: ["modelId"] });
-    expect(f.worker.state.writes).toEqual([]);
+    expect(f.service.changesOfRun(A, id)).toEqual([]);
+    expect(await createGroupTurnPort({ service: f.service, agents: { list: () => [], get: () => null } }).poll(A, id, 0)).toMatchObject({ state: "running" });
   });
 
-  test("a group turn held for an approval reads as waiting through the group port (the run is not cancelled), and the owner's decision through the run door releases it", async () => {
+  for (const where of ["private run", "group without anybody else"]) test(`the same grant still applies in the owner's own ${where}`, async () => {
     const f = fixture();
-    const { id, self } = await f.startGroupTurn();
-    const port = createGroupTurnPort({ service: f.service, agents: { list: () => [], get: () => null } });
-    expect(await port.poll(A, id, 0)).toMatchObject({ state: "running" });
-    const call = self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
-    await until(() => f.service.changesOfRun(A, id).length === 1);
-    expect(await port.poll(A, id, 0)).toMatchObject({ state: "waiting", kind: "approval" });
-    expect((await f.service.task(A, id)).status).toBe("waiting_for_approval"); // parked like any personal run
-    const approval = (await f.service.task(A, id)).selfApprovals![0]!;
-    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
-    expect(f.worker.state.writes).toHaveLength(1); // the owner's approval, not a standing grant, applied it
-    expect(await call).toMatchObject({ agent_revision: 2, effective: "future_run", changed: ["modelId"] });
-    await until(async () => (await port.poll(A, id, 0)).state === "running");
-    expect(await port.poll(A, id, 0)).toMatchObject({ state: "running" });
-  });
-
-  test("the same grant still applies in the owner's own private run (the guard is the group marker, nothing else)", async () => {
-    const f = fixture();
-    const { self } = await f.start();
+    const { self } = where === "private run" ? await f.start() : await f.startGroupTurn(true);
     f.service.setStandingApproval(A, { agentId: f.agent.agentId, tool: "update_config" });
     const result = await self.invoke("update_config", { expected_revision: 1, patch: { modelId: "fixture.other" } }, ctx());
     expect(result).toEqual({ agent_revision: 2, effective: "future_run", changed: ["modelId"] });

@@ -139,7 +139,7 @@ test("relay dial refuses wrong peer publicKey (MITM protection), reports offline
     identity: idA,
     relay: { url: relay.origin },
     directFetch: ({ origin }) => Object.assign(async () => {
-      if (origin === "https://pin-mismatch.test") throw new A2aTlsError("pin_mismatch", "Certificate pin mismatch");
+      if (origin === "https://pin-mismatch.test" || origin === "https://192.168.1.2:47822") throw new A2aTlsError("pin_mismatch", "Certificate pin mismatch");
       throw new Error("ECONNREFUSED");
     }, { preconnect: () => {} }) as typeof fetch,
   });
@@ -174,4 +174,9 @@ test("relay dial refuses wrong peer publicKey (MITM protection), reports offline
     engineId: idB.id, publicKey: idB.publicKey, origin: "https://pin-mismatch.test", certPin: "a".repeat(64),
   });
   await expect(pinMismatchFetcher("https://pin-mismatch.test/api/test")).rejects.toThrow(A2aTlsError);
+
+  // A private address may be another machine on this network: the relay is used, and still only reaches the peer's key.
+  const elsewhere = { engineId: idB.id, origin: "https://192.168.1.2:47822", certPin: "a".repeat(64) };
+  expect(await (await tA.fetchFor({ ...elsewhere, publicKey: idB.publicKey })("https://192.168.1.2:47822/api/test")).json()).toEqual({ ok: true, via: "relay" });
+  await expect(tA.fetchFor({ ...elsewhere, publicKey: wrongKey })("https://192.168.1.2:47822/api/test")).rejects.toThrow("p2p_peer_key_mismatch");
 });

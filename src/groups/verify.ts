@@ -40,3 +40,28 @@ export function verifyLoggedEvent(state: GroupState | null, event: GroupEvent): 
   }
   return { ok: true };
 }
+
+/**
+ * Whether `me` is the only person who was ever in the group, by its log: every human that joined is an account of theirs, and every Agent is theirs. Someone who
+ * left again counts, because their text stays in the transcript, and so does an imported A2A Agent, because somebody else writes its answers. Another account is
+ * the same person only by a person link that this engine signed too; the link is checked here again, because a home vouches for the first, unsigned part of a log.
+ */
+export function onlyOwnerEver(state: GroupState, events: readonly GroupEvent[], me: { accountId: string; engine?: { id: string; publicKey: string } }): boolean {
+  // A group that was never replicated names no engine: all of it is on this one.
+  const keyOf = (ref: { accountId: string; engineId?: string }): string => JSON.stringify([ref.engineId ?? state.originEngineId ?? me.engine?.id ?? null, ref.accountId]);
+  const joins = events.flatMap(event => event.type === "member.joined" ? [event.body] : []);
+  const self = keyOf({ accountId: me.accountId, ...(me.engine === undefined ? {} : { engineId: me.engine.id }) });
+  const mine = new Set([self]);
+  for (let before = 0; before < mine.size;) {
+    before = mine.size;
+    for (const { sameAs, ownerOf, personLink } of joins) {
+      if (sameAs === undefined || ownerOf === undefined || personLink === undefined || mine.has(keyOf(sameAs)) === mine.has(keyOf(ownerOf))) continue;
+      const accounts = new Set(personLink.link.accounts.map(keyOf));
+      if (!accounts.has(self) || !accounts.has(keyOf(sameAs)) || !accounts.has(keyOf(ownerOf))) continue;
+      if (!verifyPersonLink(personLink.link, personLink.signatures, id => id === me.engine?.id ? me.engine.publicKey : state.engines[id]).ok) continue;
+      mine.add(keyOf(sameAs)).add(keyOf(ownerOf));
+    }
+  }
+  return joins.length > 0 && joins.every(({ member, ownerOf, agentKind }) => member.kind === "human" ? mine.has(keyOf(member))
+    : agentKind !== "a2a" && mine.has(keyOf({ accountId: member.ownerAccountId, ...(member.engineId === undefined ? {} : { engineId: member.engineId }) })) && (ownerOf === undefined || mine.has(keyOf(ownerOf))));
+}

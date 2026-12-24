@@ -7,7 +7,7 @@ import { createMachineCapabilityProvider, machineBindingForDispatch, type Machin
 const clientId = "voxloom:machine-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: "voxloom.machines", operations: ["list", "exec"] }],
+  grants: [{ provider_id: "voxloom.machines", operations: ["list", "exec", "copy"] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: "voxloom.machines", subject_id: binding.subject_id, subject_revision: 3,

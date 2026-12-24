@@ -3,17 +3,20 @@
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
 import { CONTACT_CODE_PREFIX, CONTACT_GROUP_INVITE_KINDS, CONTACT_GROUP_INVITE_STATES, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
+import { FRIEND_LIMITS, FRIEND_REASONS } from "../../friends/model.ts";
+import { TEAM_CODE_PREFIX, TEAM_LIMITS, TEAM_REASONS, TEAM_ROLES } from "../../teams/model.ts";
+import { TEAM_RELAY } from "../../teams/relay.ts";
 
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
 export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true } as const;
 
 export const AGENT_API_DINGTALK_DUTIES = { capability: "dingTalkDuties", profileCapability: "dingTalkDutyProfiles", organizationCapability: "dingTalkDutyOrganizations", recoveryCapability: "dingTalkDutyRecovery", scope: "management", actions: ["list", "create", "search", "bind", "toggleTwin", "configure", "diagnose", "login", "loginStatus", "cancelLogin"] } as const;
-/** Personal mode: the owner's own computers behind one Agent. `computer` null is the main computer, where the Agent itself runs. */
+/** The caller's own computers behind one Agent. `computer` null is the main computer, where the Agent itself runs. */
 export const AGENT_API_COMPUTERS = {
   capability: "computers", scope: "management", idPattern: "^pc-[a-z0-9]{8,40}$",
   responseKeys: ["computers", "main"], mainKeys: ["name", "platform"],
-  rowKeys: ["arch", "connected", "home", "hostname", "id", "lastSeenAt", "name", "platform", "user"],
+  rowKeys: ["access", "arch", "connected", "home", "hostname", "id", "lastSeenAt", "name", "platform", "signedIn", "user"],
   selectionKeys: ["chosen", "computer"],
 } as const;
 export const AGENT_API_TWIN_DRAFTS = { capability: "twinDrafts", scope: "management", decisions: ["approve", "reject"] } as const;
@@ -78,6 +81,39 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/contacts/group-invites", auth: true },
   { method: "POST", path: "/contacts/group-invites/:inviteId/accept", auth: true },
   { method: "POST", path: "/contacts/group-invites/:inviteId/decline", auth: true },
+  { method: "GET", path: "/friends", auth: true },
+  { method: "PUT", path: "/friends/engine", auth: true },
+  { method: "POST", path: "/friends/requests", auth: true },
+  { method: "DELETE", path: "/friends/requests/:id", auth: true },
+  { method: "POST", path: "/friends/requests/:id/accept", auth: true },
+  { method: "POST", path: "/friends/requests/:id/finish", auth: true },
+  { method: "PUT", path: "/friends/blocks/:username", auth: true },
+  { method: "DELETE", path: "/friends/blocks/:username", auth: true },
+  { method: "GET", path: "/friends/link", auth: true },
+  { method: "PUT", path: "/friends/link", auth: true },
+  { method: "GET", path: "/teams", auth: true },
+  { method: "POST", path: "/teams", auth: true },
+  { method: "POST", path: "/teams/preview", auth: true },
+  { method: "POST", path: "/teams/join", auth: true },
+  { method: "GET", path: "/teams/relay", auth: true },
+  { method: "POST", path: "/teams/relay/:requestId", auth: true },
+  { method: "GET", path: "/teams/away", auth: true },
+  { method: "PUT", path: "/teams/away/:serverId/:teamId/:agentId", auth: true },
+  { method: "DELETE", path: "/teams/away/:serverId/:teamId/:agentId", auth: true },
+  { method: "POST", path: "/teams/away/:serverId/:teamId/:agentId/rpc", auth: true },
+  { method: "POST", path: "/teams/away/:serverId/:teamId/:agentId/cancel", auth: true },
+  { method: "GET", path: "/teams/:id", auth: true },
+  { method: "PATCH", path: "/teams/:id", auth: true },
+  { method: "DELETE", path: "/teams/:id", auth: true },
+  { method: "GET", path: "/teams/:id/code", auth: true },
+  { method: "POST", path: "/teams/:id/code", auth: true },
+  { method: "POST", path: "/teams/:id/leave", auth: true },
+  { method: "POST", path: "/teams/:id/members/remove", auth: true },
+  { method: "DELETE", path: "/teams/:id/members/:accountId", auth: true },
+  { method: "PUT", path: "/teams/:id/members/:accountId/role", auth: true },
+  { method: "PUT", path: "/teams/:id/bots/:ownerAccountId/:agentId", auth: true },
+  { method: "DELETE", path: "/teams/:id/bots/:ownerAccountId/:agentId", auth: true },
+  { method: "POST", path: "/teams/:id/bots/:ownerAccountId/:agentId/rpc", auth: true },
   { method: "GET", path: "/presence", auth: true },
   { method: "PUT", path: "/presence", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/controls", auth: true },
@@ -372,10 +408,10 @@ export const AGENT_API_PEER_REPLIES = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "twin.draft", "watch.changed", "watch.triggered"],
-  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
+  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "friend.changed": [], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "team.changed": ["teamId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],
@@ -450,7 +486,7 @@ export const AGENT_API_GROUPS = {
   /** The `details.toolCode` values a group route can carry. */
   reasons: ["a2a_card_missing","a2a_unsupported","account_conflict","agent_disabled","agent_not_found","already_delivered","already_home","already_member","already_removed","attachment_mismatch","attachment_not_found","attestation_expired","bad_attestation","bad_home_answer","bad_signature","blob_expired","blob_missing","blob_not_found","blob_quota_exceeded","blob_removed","blob_unavailable","blobs_unavailable","body_too_large","cannot_serve_all","choose_agents","chunk_too_large","consent_mismatch","cursor_ahead","diverged","draft_decided","draft_not_found","draft_rejected","duplicate_attachment","engine_key_conflict","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","file_too_large","grant_closed","group_limit","group_not_found","group_quota_exceeded","handle_taken","hash_mismatch","home_is_self","home_key_mismatch","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attachment_name","invalid_attachments","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_code","invalid_consent","invalid_controls","invalid_cursor","invalid_decision","invalid_engine","invalid_event_id","invalid_expiry","invalid_files","invalid_group_id","invalid_handle","invalid_history","invalid_join","invalid_json","invalid_lease","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_note","invalid_person_link","invalid_pin_id","invalid_presence","invalid_previous","invalid_proposals","invalid_range","invalid_retention","invalid_role","invalid_seq","invalid_signatures","invalid_sources","invalid_takeover","invalid_target","invalid_term","invalid_text","invalid_thumb","invalid_waiting","invitation_declined","invitation_exists","invitation_expired","invitation_invalid","invitation_limit","invitation_locked","invitation_not_found","invitation_not_open","invitation_revoked","invitation_unknown","invitation_used","is_home","key_mismatch","last_admin","lease_live","length_required","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link","no_link_listener","no_origin","no_public_origin","not_a_claim","not_admin","not_agent","not_authorized","not_eligible","not_home","not_log_head","not_member","not_member_engine","not_own_account","not_owner","not_permitted","not_poster","not_self","not_system","offset_mismatch","open_needs_agent","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","private_address","qca_unsupported","range_overruns_total","rate_limited","repeated_request","replica_behind","reply_missing","retention_off","same_engine","single_needs_one_agent","stale_request","takeover_manual","takeover_needs_two_engines","takeover_no_candidate","takeover_unadvertised","target_not_member","text_too_long","thumb_invalid","thumb_too_large","token_refused","too_many_attachments","type_not_proposable","unbounded_needs_open","unknown_engine","unknown_mention","unknown_reply_target","unsigned","use_invitation","use_leave"],
   /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
-  turnReasons: ["account_not_connected", "agent_unavailable", "budget_used_up", "chain_agent_runs", "chain_runs", "conversation_busy", "draft_rejected", "engine_offline", "muted", "owner_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input", "stopped"],
+  turnReasons: ["account_not_connected", "agent_unavailable", "budget_used_up", "chain_agent_runs", "chain_runs", "conversation_busy", "draft_rejected", "engine_offline", "members_changed", "muted", "owner_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input", "stopped"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
   /** An Agent's turns run in this Agent API conversation (a conversation belongs to one Agent, so the id ends with a digest of it). */
   conversationPattern: "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
@@ -682,6 +718,68 @@ export const AGENT_API_GROUP_PEOPLE = {
   limits: { postsPerMinute: 20, blobDailyBytesPerEngine: 268_435_456 },
 } as const;
 /**
+ * Friends by username, on a server other computers sign in to (`capabilities.friends`). The server introduces two people; the friendship is a
+ * contact between their own engines, over this server's relay (`/relay/v1/connect`). `friendLink`: the person's own engine takes the relay and
+ * the name it is known by. Management preset only.
+ */
+export const AGENT_API_FRIENDS = {
+  capability: "friends",
+  linkCapability: "friendLink",
+  limits: {
+    noteMaxChars: FRIEND_LIMITS.noteMaxChars, openRequestsMax: FRIEND_LIMITS.openRequestsMax, waitingMax: FRIEND_LIMITS.waitingMax, blocksMax: FRIEND_LIMITS.blocksMax,
+    enginesPerAccountMax: FRIEND_LIMITS.enginesPerAccountMax, requestMs: FRIEND_LIMITS.requestMs, triesMax: FRIEND_LIMITS.triesMax, triesWindowMs: FRIEND_LIMITS.triesWindowMs,
+  },
+  engineFields: ["engineId", "proof", "publicKey"],
+  requestFields: ["card", "note", "username"],
+  acceptFields: ["engineId"],
+  linkFields: ["name", "relayUrl"],
+  viewKeys: ["blocked", "name", "relayUrl", "requests"],
+  requestKeys: ["createdAt", "direction", "name", "requestId", "state"],
+  requestOptionalKeys: ["inviteId", "note"],
+  requestStates: ["accepted", "pending"],
+  /** The distinct reasons a friends call is refused with (`details.toolCode`). */
+  reasons: [...FRIEND_REASONS],
+} as const;
+/** Teams of accounts on this server and the Agents opened to them (`capabilities.teams`). Management preset only. */
+export const AGENT_API_TEAMS = {
+  capability: "teams",
+  codePrefix: TEAM_CODE_PREFIX,
+  limits: {
+    nameMaxChars: TEAM_LIMITS.nameMaxChars, descriptionMaxChars: TEAM_LIMITS.descriptionMaxChars, teamsPerAccountMax: TEAM_LIMITS.teamsPerAccountMax, membersMax: TEAM_LIMITS.membersMax,
+    botsPerMemberMax: TEAM_LIMITS.botsPerMemberMax, codeDefaultDays: TEAM_LIMITS.codeDefaultDays, codeMaxDays: TEAM_LIMITS.codeMaxDays, codeDefaultUses: TEAM_LIMITS.codeDefaultUses,
+    codeMaxUses: TEAM_LIMITS.codeMaxUses, dailyRunsDefault: TEAM_LIMITS.dailyRunsDefault, dailyRunsMax: TEAM_LIMITS.dailyRunsMax,
+  },
+  roles: [...TEAM_ROLES],
+  createFields: ["description", "name"],
+  codeFields: ["code"],
+  resetCodeFields: ["expiresInDays", "maxUses"],
+  removeFields: ["codeId"],
+  roleFields: ["role"],
+  botFields: ["dailyRuns", "remote"],
+  /** Agents on a member's own computer (`capabilities.teamRemoteBots`). */
+  remoteCapability: "teamRemoteBots",
+  remoteFields: ["description", "name"],
+  remoteStates: ["offline", "online"],
+  remoteMethods: [...TEAM_RELAY.methods],
+  relayEvents: ["cancel", "ready", "request"],
+  relayAnswerFields: ["body", "status"],
+  awayFields: ["dailyRuns"],
+  awayRpcFields: ["caller", "request"],
+  awayCancelFields: ["accountId"],
+  awayKeys: ["agentId", "dailyRuns", "openedAt", "serverId", "teamId"],
+  teamKeys: ["bots", "createdAt", "description", "members", "name", "role", "teamId"],
+  memberKeys: ["accountId", "joinedAt", "name", "role", "you"],
+  memberOptionalKeys: ["codeId"],
+  botKeys: ["agentId", "dailyRuns", "description", "name", "ownerAccountId", "ownerName", "usedToday", "yours"],
+  botOptionalKeys: ["remote"],
+  codeKeys: ["code", "codeId", "createdAt", "expiresAt", "maxUses", "state", "uses"],
+  codeStates: ["expired", "full", "open"],
+  previewKeys: ["description", "joined", "memberCount", "name", "ownerName", "teamId"],
+  /** The distinct reasons a team call is refused with (`details.toolCode`). */
+  reasons: [...TEAM_REASONS],
+} as const;
+
+/**
  * Contacts between people on different engines (`capabilities.contacts`, C1 of Flybots design 2026-12-10-p2p-contacts.md). A person's client asks
  * THEIR engine for a contact card (one copyable code with a one-time secret) and hands it to the other person out of band. The other person's
  * client asks THEIR engine to connect with it: that engine calls the inviter's engine over its public A2A listener (pinned TLS, every call signed
@@ -699,7 +797,7 @@ export const AGENT_API_CONTACTS = {
     failuresMax: CONTACT_LIMITS.failuresMax, pendingInMax: CONTACT_LIMITS.pendingInMax, contactsMax: CONTACT_LIMITS.contactsMax, syncMs: CONTACT_LIMITS.syncMs,
     grantsAgentsMax: CONTACT_LIMITS.grantsAgentsMax, dailyRunsMax: CONTACT_LIMITS.dailyRunsMax,
   },
-  createInviteFields: ["expiresInDays", "note"],
+  createInviteFields: ["expiresInDays", "friend", "note"],
   createdInviteKeys: ["code", "expiresAt", "inviteId"],
   inviteViewKeys: ["createdAt", "expired", "expiresAt", "inviteId", "state"],
   inviteViewOptionalKeys: ["note"],
@@ -707,8 +805,8 @@ export const AGENT_API_CONTACTS = {
   previewFields: ["allowPrivate", "code"],
   previewKeys: ["existing", "peer", "privateAddress"],
   previewOptionalKeys: ["note"],
-  connectFields: ["allowPrivate", "code"],
-  setGrantsFields: ["agents", "allowGroupInvites"],
+  connectFields: ["allowPrivate", "code", "friend"],
+  setGrantsFields: ["agents", "allowGroupInvites", "joinGroups"],
   inviteToGroupFields: ["expiresInDays", "groupId", "note"],
   acceptGroupInviteFields: ["agents", "asHumanOnly"],
   contactViewKeys: ["contactId", "createdAt", "direction", "peer", "state", "updatedAt"],

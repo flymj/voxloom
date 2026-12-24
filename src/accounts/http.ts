@@ -104,6 +104,8 @@ export class AccountHttp {
       platformPaths?: VoxLoomPaths;
       /** Personal mode only: refuse `POST /api/auth/v1/register` with `registration_closed`. Absent keeps registration as it is. */
       registrationClosed?: boolean;
+      /** Accounts that may not sign in to the console: visitors of somebody's own voxloom. */
+      refuseLogin?: (username: string) => boolean;
       /** Display names of the enabled DingTalk robots, for the "no identity yet" instruction of 我的账号. */
       robotNames?: () => string[];
       /** DMs a staff identity (the coordinator's `notifyIdentity`). */
@@ -115,12 +117,14 @@ export class AccountHttp {
     this.#accountHasData = options.accountHasData;
     this.#platformPaths = options.platformPaths;
     this.#registrationClosed = options.registrationClosed === true;
+    this.#refuseLogin = options.refuseLogin;
     this.#robotNames = options.robotNames;
     this.#notifyIdentity = options.notifyIdentity;
   }
 
   readonly #platformPaths: VoxLoomPaths | undefined;
   readonly #registrationClosed: boolean;
+  readonly #refuseLogin: ((username: string) => boolean) | undefined;
   readonly #robotNames: (() => string[]) | undefined;
   readonly #notifyIdentity: ((identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string) => boolean) | undefined;
 
@@ -243,6 +247,7 @@ export class AccountHttp {
       const registering = path === "/api/auth/v1/register";
       if (registering && this.#registrationClosed) throw new AccountHttpError(403, "registration_closed", "Registration is closed while VoxLoom runs in personal mode.");
       const parsed = registering ? registerSchema.parse(body) : loginSchema.parse(body);
+      if (this.#refuseLogin?.(parsed.username) === true) throw new AccountHttpError(403, "visitor", "A visitor account cannot sign in here. Use Flybots.");
       const key = `${registering ? "register" : "login"}:${parsed.username.toLowerCase()}`;
       if (!this.#admit(key)) {
         return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });

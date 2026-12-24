@@ -108,6 +108,11 @@ function groupLinkRef(groupId: string): string {
   return `group-link:${groupId}`;
 }
 
+function teamCodeRef(teamId: string): string {
+  if (!/^tm_[A-Za-z0-9_-]{16}$/u.test(teamId)) throw new Error("team id is invalid");
+  return `team-code:${teamId}`;
+}
+
 function knowledgeSourceRef(sourceId: string): string {
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(sourceId)) {
     throw new Error("knowledge source id is invalid");
@@ -698,6 +703,27 @@ export class CredentialStore {
   getGroupLinkToken(groupId: string): string | null { return this.read().values[groupLinkRef(groupId)]?.value ?? null; }
   deleteGroupLinkToken(groupId: string): void {
     const key = groupLinkRef(groupId);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** The current code of a team (`team-code:<teamId>`), so an admin can copy it again; the team database keeps only its digest. */
+  putTeamCode(teamId: string, code: string): void {
+    const key = teamCodeRef(teamId);
+    if (!/^vxt1_[A-Za-z0-9_-]{32}$/u.test(code)) throw new Error("team code is invalid");
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      document.values[key] = { value: code, generation: (document.values[key]?.generation ?? 0) + 1 };
+      this.writeDocument(document);
+    });
+  }
+  getTeamCode(teamId: string): string | null { return this.read().values[teamCodeRef(teamId)]?.value ?? null; }
+  deleteTeamCode(teamId: string): void {
+    const key = teamCodeRef(teamId);
     withCredentialLock(this.path, () => {
       const document = this.read();
       if (!(key in document.values)) return;

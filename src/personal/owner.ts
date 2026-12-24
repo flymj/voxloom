@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { userInfo } from "node:os";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSettings, writeSettings } from "../config/settings.ts";
+import { Visitors } from "../account-server/visitors.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 
@@ -20,9 +21,11 @@ export function usernameFromOs(name: string = userInfo().username): string {
 /**
  * None: create one account (random password, never printed or stored) and list it in `operatorAccounts`. Exactly one
  * enabled account: that one, untouched. More: refuse, because a multi-account data directory is a server.
+ * Visitors are not counted: they own nothing here (`account-server/visitors.ts`).
  */
 export async function resolveOwner(paths: VoxLoomPaths, accounts: AccountStore, osUsername?: string): Promise<PersonalOwner> {
-  const users = accounts.listUsers().filter(user => user.enabled && !accounts.isLinkedHistoryAccount(user.userId));
+  const visitors = new Visitors(paths.root);
+  const users = accounts.listUsers().filter(user => user.enabled && !accounts.isLinkedHistoryAccount(user.userId) && !visitors.has(user.username));
   if (users.length > 1) {
     throw new OwnerRefused("multiple_accounts", `this data directory has ${users.length} enabled accounts; personal mode needs exactly one. Use \`voxloom serve\`/\`console\` with an isolated executor for a multi-account server, or a fresh --data-dir.`);
   }

@@ -24,11 +24,11 @@ function harness(script: Script = () => null, kinds: Record<string, string> = {}
     accountEnabled: () => true,
   };
   const runs = new Map<string, { agent: AgentRef; text: string | null | Error | "hold" | "wait-approval" | "wait-input" | "rejected"; cancelled: boolean }>();
-  const started: Array<{ agent: string; input: string; key: string; conversation: string; groupId: string; agentKind?: string; images: number; files: number }> = [];
+  const started: Array<{ agent: string; input: string; key: string; conversation: string; groupId: string; ownerOnly?: true; agentKind?: string; images: number; files: number }> = [];
   const calls = new Map<string, number>();
   const turns: GroupTurnPort = {
     async start(input) {
-      started.push({ agent: input.agent.agentId, input: input.input, key: input.idempotencyKey, conversation: input.conversation, groupId: input.groupId, images: input.images?.length ?? 0, files: input.files?.length ?? 0, ...(input.agentKind === undefined ? {} : { agentKind: input.agentKind }) });
+      started.push({ agent: input.agent.agentId, input: input.input, key: input.idempotencyKey, conversation: input.conversation, groupId: input.groupId, images: input.images?.length ?? 0, files: input.files?.length ?? 0, ...(input.agentKind === undefined ? {} : { agentKind: input.agentKind }), ...(input.ownerOnly === undefined ? {} : { ownerOnly: input.ownerOnly }) });
       const existing = [...runs.entries()].find(([, run]) => (run as { key?: string }).key === input.idempotencyKey);
       if (existing !== undefined) return { runId: existing[0] };
       const n = (calls.get(input.agent.agentId) ?? 0) + 1;
@@ -117,7 +117,7 @@ test("a mention grants the turn, the reply is committed once, and the turn ends:
   expect(events[3]).toMatchObject({ body: { agent: BUILDER, outcome: "replied", grantSeq: 6, messageSeq: 7 } });
   expect(h.started).toHaveLength(1);
   expect(h.started[0]).toMatchObject({ agent: "builder", key: `group:${groupId}:6`, groupId });
-  expect(h.started[0]!.conversation).toMatch(/^group\.[0-9A-Z]{26}\.[0-9a-f]{8}$/u);
+  expect(h.started[0]!.conversation).toMatch(/^group\.[0-9A-Z]{26}\.[0-9a-f]{8}\.own$/u);
   expect(h.started[0]!.input).toContain("#5 alice: @Builder please fix the bug");
   expect(h.service.get(ALICE, groupId).activeTurns).toEqual([]);
 });
@@ -897,4 +897,76 @@ test("turn.typing carries deduplicated rolling monologue until answer deltas beg
     ["先看下失败用例范围。", "确认是公共基线问题，准备整理结论。"],
   ]);
   expect(liveFrames.filter(f => f.type === "message.delta").map(f => f.delta)).toEqual(["最终结论：", "公共基线回归。"]);
+});
+
+const human = (accountId: string) => ({ kind: "human" as const, accountId });
+/** Somebody else is in the group from now on (what an accepted invitation or their Agent does to the log). */
+const joins = (h: ReturnType<typeof harness>, groupId: string) => h.store.append(groupId, () => [{ eventId: `join-bob-${h.store.head(groupId)}`, author: human(ALICE), at: Date.now(),
+  event: { type: "member.joined", body: { member: human(BOB), role: "member", handle: "bob", displayName: "bob", own: true } } }]);
+const idle = async (h: ReturnType<typeof harness>, groupId: string, count: number) => {
+  for (let i = 0; i < 400 && h.types(groupId).filter(type => type === "turn.ended").length < count; i += 1) await Bun.sleep(5);
+  expect(h.types(groupId).filter(type => type === "turn.ended").length).toBe(count);
+};
+
+test("a group of its owner alone runs its Agents as the owner's; from the moment somebody else was in it they only talk, in another conversation", async () => {
+  const h = harness(() => "ok");
+  const { groupId } = h.create([BUILDER]);
+  h.service.post(ALICE, groupId, { eventId: say(1), text: "@Builder one" });
+  await idle(h, groupId, 1);
+  expect(h.started[0]).toMatchObject({ ownerOnly: true });
+  joins(h, groupId);
+  h.service.post(ALICE, groupId, { eventId: say(2), text: "@Builder two" });
+  await idle(h, groupId, 2);
+  expect(h.started[1]!.ownerOnly).toBeUndefined();
+  expect(h.started[1]!.conversation).not.toBe(h.started[0]!.conversation);
+  // Their words stay in the transcript after they left.
+  h.store.append(groupId, () => [{ eventId: "leave-bob", author: human(BOB), at: Date.now(), event: { type: "member.left", body: { member: human(BOB), reason: "left" } } }]);
+  expect(h.service.get(ALICE, groupId).members.map(member => member.ref.kind)).toEqual(["human", "agent"]);
+  h.service.post(ALICE, groupId, { eventId: say(3), text: "@Builder three" });
+  await idle(h, groupId, 3);
+  expect(h.started[2]!.ownerOnly).toBeUndefined();
+  expect(h.started[2]!.conversation).toBe(h.started[1]!.conversation);
+});
+
+test("somebody else joining stops a turn that runs, or waits for its owner, with all of the Agent's tools; a turn that only talks goes on", async () => {
+  for (const state of ["hold", "wait-approval"] as const) {
+    const h = harness(() => state);
+    const { groupId } = h.create([BUILDER]);
+    h.service.post(ALICE, groupId, { eventId: say(1), text: "@Builder go" });
+    for (let i = 0; i < 200 && h.started.length === 0; i += 1) await Bun.sleep(5);
+    await Bun.sleep(30);
+    expect(h.types(groupId)).not.toContain("turn.ended");
+    joins(h, groupId);
+    await idle(h, groupId, 1);
+    expect(h.log(groupId).find(event => event.type === "turn.ended")).toMatchObject({ body: { outcome: "cancelled", reason: "members_changed" } });
+    expect([...h.runs.values()][0]!.cancelled).toBe(true);
+    h.service.close();
+  }
+  const h = harness((_agent, _input, call) => call === 1 ? "hold" : null);
+  const { groupId } = h.create([BUILDER]);
+  joins(h, groupId);
+  h.service.post(ALICE, groupId, { eventId: say(1), text: "@Builder go" });
+  for (let i = 0; i < 200 && h.started.length === 0; i += 1) await Bun.sleep(5);
+  h.store.append(groupId, () => [{ eventId: "join-carol", author: human(ALICE), at: Date.now(), event: { type: "member.joined", body: { member: human("carol"), role: "member", handle: "carol", displayName: "carol", own: true } } }]);
+  await Bun.sleep(40);
+  expect(h.types(groupId)).not.toContain("turn.ended");
+  h.service.close();
+});
+
+test("a turn picked up after a restart starts as the same run; an imported A2A Agent in the group makes its Agents only talk", async () => {
+  const h = harness(() => "hold", { imported: "a2a" });
+  const { groupId } = h.create([BUILDER]);
+  h.service.post(ALICE, groupId, { eventId: say(1), text: "@Builder go" });
+  for (let i = 0; i < 200 && h.started.length === 0; i += 1) await Bun.sleep(5);
+  h.service.close();
+  const again = h.open();
+  again.resume();
+  for (let i = 0; i < 200 && h.started.length === 1; i += 1) await Bun.sleep(5);
+  expect(h.started[1]).toEqual(h.started[0]!);
+  again.close();
+  const other = harness(() => "ok", { imported: "a2a" });
+  const mixed = other.create([BUILDER, agent(ALICE, "imported")]);
+  other.service.post(ALICE, mixed.groupId, { eventId: say(1), text: "@Builder go" });
+  await idle(other, mixed.groupId, 1);
+  expect(other.started[0]!.ownerOnly).toBeUndefined();
 });

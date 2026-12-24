@@ -12,7 +12,7 @@ import type { AgentRef, GroupEvent, GroupPresence } from "../src/groups/model.ts
 import { foldGroup } from "../src/groups/rules.ts";
 import { eventSignerOf, GroupService, TurnRefused, type GroupDirectory, type GroupTurnPort, type TurnPoll } from "../src/groups/service.ts";
 import { GroupStore } from "../src/groups/store.ts";
-import { verifyLoggedEvent } from "../src/groups/verify.ts";
+import { onlyOwnerEver, verifyLoggedEvent } from "../src/groups/verify.ts";
 
 setDefaultTimeout(30_000);
 const dirs: string[] = [];
@@ -27,7 +27,7 @@ const ref = (owner: string, id: string): AgentRef => ({ ownerAccountId: owner, a
 const people = { a: "acct-a1", b: "acct-b1" };
 
 interface Engine {
-  name: string; identity: EngineIdentity; store: GroupStore; service: GroupService; started: Array<{ agent: string; key: string; input: string }>;
+  name: string; identity: EngineIdentity; store: GroupStore; service: GroupService; started: Array<{ agent: string; key: string; input: string; ownerOnly?: true }>;
   secrets: Map<string, string>; down: { value: boolean }; wire: { alter: ((text: string) => string) | null }; handler: ReturnType<typeof createGroupLinkHandler>; file: string;
   reopen(): Engine;
 }
@@ -48,7 +48,7 @@ function engine(name: string, accountId: string, agents: Record<string, string>,
   const runs = new Map<string, string | null>();
   const turns: GroupTurnPort = {
     async start(input) {
-      started.push({ agent: input.agent.agentId, key: input.idempotencyKey, input: input.input });
+      started.push({ agent: input.agent.agentId, key: input.idempotencyKey, input: input.input, ...(input.ownerOnly === undefined ? {} : { ownerOnly: input.ownerOnly }) });
       const runId = `${name}-run-${input.idempotencyKey}`;
       if (!runs.has(runId)) runs.set(runId, shared.script?.(input.agent.agentId, input.input) ?? `${agents[input.agent.agentId]} here`);
       return { runId };
@@ -532,4 +532,25 @@ test("version skew: an engine without the capability refuses the a2a Agent, its 
   expect(sent.state).toBe("pending");
   await until(() => oldHome.b.service.get(people.b, oldHome.groupId).pending.length === 0 && oldHome.b.store.outbox(oldHome.groupId).length === 0);
   expect(oldHome.a.service.get(people.a, oldHome.groupId).members.some(member => member.agentKind === "a2a")).toBe(false);
+});
+
+test("one person's Agents on two engines keep all they can do in their group; without a person link this engine signed, the other account is somebody else", async () => {
+  const { a, b, groupId } = await pair();
+  await until(() => same(a, b, groupId));
+  a.service.post(people.a, groupId, { eventId: "evt-own-000001", text: "@Builder @Scribe hello" });
+  await until(() => a.store.events(groupId).filter(event => event.type === "turn.ended").length === 2);
+  expect(a.started).toEqual([expect.objectContaining({ agent: "builder", ownerOnly: true })]);
+  expect(b.started).toEqual([expect.objectContaining({ agent: "scribe", ownerOnly: true })]);
+  const events = a.store.events(groupId);
+  const key = (engine: Engine) => ({ id: engine.identity.id, publicKey: engine.identity.publicKey });
+  const verdict = (log: GroupEvent[], who = { accountId: people.a, engine: key(a) }) => onlyOwnerEver(foldGroup(log)!, log, who);
+  expect(verdict(events)).toBe(true);
+  expect(verdict(events, { accountId: people.b, engine: key(b) })).toBe(true);
+  expect(verdict(events, { accountId: people.a, engine: key(b) })).toBe(false);
+  const altered = (change: (body: Record<string, any>) => void): GroupEvent[] => { const copy = structuredClone(events); for (const event of copy) if (event.type === "member.joined" && event.body.sameAs !== undefined) change(event.body); return copy; };
+  expect(verdict(altered(body => { delete body.sameAs; delete body.personLink; }))).toBe(false);
+  // The first part of a log is unsigned: a home that writes a person link of its own there makes nobody the same person.
+  expect(verdict(altered(body => { body.personLink.signatures[0].signature = body.personLink.signatures[1].signature; }))).toBe(false);
+  const evil = createEngineIdentity();
+  expect(verdict(events, { accountId: people.a, engine: { id: a.identity.id, publicKey: evil.publicKey } })).toBe(false);
 });

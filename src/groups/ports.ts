@@ -222,7 +222,7 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
       if (agents.get(input.accountId, input.agent) === null && service.qcaGroupTarget(input.accountId, input.agent) !== null) return await qcaStart(input);
       try {
         const view = await submitTask(service, agents, { userId: input.accountId }, {
-          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: input.files ?? [], conversation: input.conversation, groupChat: { groupId: input.groupId, grantSeq: input.grantSeq },
+          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: input.files ?? [], conversation: input.conversation, groupChat: { groupId: input.groupId, grantSeq: input.grantSeq, ...(input.ownerOnly === true ? { ownerOnly: true as const } : {}) },
           ...(input.images === undefined ? {} : { images: input.images }),
         });
         return { runId: view.request.requestId };

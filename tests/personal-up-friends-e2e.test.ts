@@ -1,0 +1,99 @@
+// Friends end to end: one person's `up` with an open account server, and two other people with an `up` of their own that has no address.
+// Run alone (it spawns three executors): bun test tests/personal-up-friends-e2e.test.ts
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:net";
+import { createAgentClient, supportsFriendLink, supportsFriends, type AgentBackend } from "../sdk/agent-client/src/index.ts";
+import { runAccountServer } from "../src/account-server/cli.ts";
+import { runEndpoint } from "../src/cli/endpoint.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { runUp, type UpReady } from "../src/personal/up.ts";
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
+import { makeShortTempDir } from "./support/temp.ts";
+
+setDefaultTimeout(180_000);
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+const freePort = () => new Promise<number>((done) => { const server = createServer(); server.listen(0, "127.0.0.1", () => { const { port } = server.address() as { port: number }; server.close(() => done(port)); }); });
+
+async function computer(prepare?: (command: (...args: string[]) => Promise<any>) => Promise<void>) {
+  const root = makeShortTempDir("vlupf-"), paths = resolvePaths(root);
+  cleanups.push(() => removeAccountTestRoot(root));
+  seedDefaultProviderSkills(root);
+  const command = async (...args: string[]) => JSON.parse((await runAccountServer(args, { paths, json: true })).stdout);
+  await prepare?.(command);
+  const stop = Promise.withResolvers<void>(), ready = Promise.withResolvers<UpReady>(), err: string[] = [];
+  // As Flybots starts it: with A2A sharing on, at an address the others cannot use.
+  execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=voxloom", "-keyout", `${root}/a2a.key`, "-out", `${root}/a2a.crt`], { stdio: "ignore" });
+  const env = { ...process.env, VOXLOOM_PERSONAL_A2A_ORIGIN: `https://192.0.2.2:${await freePort()}`, VOXLOOM_PERSONAL_A2A_CERT: `${root}/a2a.crt`, VOXLOOM_PERSONAL_A2A_KEY: `${root}/a2a.key` };
+  const finished = runUp({ paths, env, port: 0, json: true, shutdown: () => stop.promise, out: () => {}, err: text => err.push(text), onReady: value => ready.resolve(value) });
+  void finished.then(result => { if (result.code !== 0) ready.reject(new Error(`up exited ${result.code}: ${err.join("")}`)); });
+  cleanups.push(async () => { stop.resolve(); await finished; });
+  const value = await ready.promise;
+  const { token } = JSON.parse(runEndpoint(["--json", "--with-token"], { paths, json: false }).stdout) as { token: string };
+  return { command, username: value.owner.username, engine: createAgentClient({ origin: value.origin, token }) as Required<AgentBackend> };
+}
+const until = async <T>(what: () => Promise<T | undefined | false>): Promise<T> => {
+  for (let i = 0; i < 200; i += 1) { const value = await what(); if (value !== undefined && value !== false) return value; await Bun.sleep(50); }
+  throw new Error("timed out");
+};
+
+/** A person who just came in reads the group from its home first. */
+const say = (engine: Required<AgentBackend>, groupId: string, text: string) => until(async () => { try { return await engine.postGroupMessage(groupId, { eventId: randomUUID(), text }); } catch { return undefined; } });
+
+test("friends find each other by username, chat, and bring each other into groups over the server's relay", async () => {
+  const port = await freePort(), origin = `http://127.0.0.1:${port}`;
+  const [ann, bo, cy] = await Promise.all([computer(async command => { await command("open", "--origin", origin, "--port", String(port), "--registration", "code"); }), computer(), computer()]);
+  const signIn = async (who: typeof bo, username: string, pc: string) => {
+    const { code } = await ann.command("invite");
+    const answer = await fetch(`${origin}/api/auth/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      username, password: "Visitor-password-1", register: { code }, computer: { id: `pc-${pc.repeat(16)}`, name: "Laptop", platform: "darwin", arch: "arm64", hostname: "laptop.local", user: username, home: `/Users/${username}` } }) });
+    const { token } = await answer.json() as { token: string };
+    const server = createAgentClient({ origin, token, fetch: ((input, init) => fetch(input as string, { ...init, headers: { ...(init?.headers as Record<string, string>), authorization: `Bearer ${token}` } })) as typeof fetch }) as Required<AgentBackend>;
+    expect([supportsFriends(await server.meta()), supportsFriendLink(await who.engine.meta())]).toEqual([true, true]);
+    await expect(server.setFriendLink({ relayUrl: origin, name: "ann" })).rejects.toMatchObject({ toolCode: "link_unavailable" });
+    const { name, relayUrl } = await server.friends();
+    const link = await who.engine.setFriendLink({ relayUrl, name });
+    await server.registerFriendEngine(link.engine!);
+    await until(async () => (await who.engine.meta() as { engine?: { relay?: { connected?: boolean } } }).engine?.relay?.connected);
+    return { ...who, server, engineId: link.engine!.engineId };
+  };
+  const b = await signIn(bo, "bob", "b"), c = await signIn(cy, "cyn", "c");
+  const a = { ...ann, server: ann.engine, engineId: (await ann.engine.meta() as { engine: { id: string } }).engine.id };
+  const befriend = async (asker: typeof a, name: string, other: typeof a) => {
+    const { code } = await asker.engine.createContactInvite({ friend: true });
+    await asker.server.requestFriend({ username: name, card: code });
+    const { requestId } = (await other.server.friends()).requests.find(item => item.direction === "in")!;
+    const { card } = await other.server.acceptFriend(requestId, other.engineId);
+    const contact = await other.engine.connectContact(card, { friend: true });
+    expect(contact.state).toBe("active");
+    await other.server.finishFriend(requestId);
+    return { mine: (await asker.engine.listContacts()).find(item => item.peer.displayName === name)!, theirs: contact };
+  };
+  const ab = await befriend(b, ann.username, a), bc = await befriend(b, "cyn", c), ac = await befriend(a, "cyn", c);
+  expect([ab.mine.state, ab.theirs.peer.displayName, bc.mine.state, ac.mine.state]).toEqual(["active", "bob", "active", "active"]);
+
+  // Two people who are both guests of Ann's server write to each other.
+  const chat = await b.engine.openContactChat(bc.mine.contactId);
+  expect(chat.pending).toBe(false);
+  await say(c.engine, chat.groupId, "hello bob");
+  const read = async (who: typeof b, groupId: string) => { const texts: string[] = []; const stop = AbortSignal.timeout(400); try { for await (const item of who.engine.groupEvents(groupId, { signal: stop })) texts.push(JSON.stringify(item)); } catch { /* ended */ } return texts.join("\n"); };
+  await until(async () => (await read(b, chat.groupId)).includes("hello bob"));
+
+  // Ann makes a group: her friends are in at once, under the names she knows, and do not see what was said before.
+  const group = await ann.engine.createGroup({ name: "Trip", agents: [] });
+  await say(ann.engine, group.groupId, "before they came");
+  for (const friend of [ab.theirs, ac.mine]) expect((await ann.engine.inviteContactToGroup(friend.contactId, { groupId: group.groupId })).state).toBe("accepted");
+  expect((await ann.engine.getGroup(group.groupId)).members.map(member => member.displayName).sort()).toEqual([ann.username, "bob", "cyn"].sort());
+  await say(b.engine, group.groupId, "I am in");
+  const seen = await until(async () => { const text = await read(c, group.groupId); return text.includes("I am in") && text; });
+  expect(seen).not.toContain("before they came");
+
+  // With the switch off, a group waits for an answer.
+  expect((await b.engine.contactGrants(ab.mine.contactId)).joinGroups).toBe(true);
+  await b.engine.setContactGrants(ab.mine.contactId, { joinGroups: false });
+  const second = await ann.engine.createGroup({ name: "Work", agents: [] });
+  expect((await ann.engine.inviteContactToGroup(ab.theirs.contactId, { groupId: second.groupId })).state).toBe("pending");
+});

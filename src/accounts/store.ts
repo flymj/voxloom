@@ -1176,6 +1176,14 @@ export class AccountStore {
     ).all() as UserRow[]).map(userFromRow));
   }
 
+  /** The account with exactly this username; letter case does not matter. */
+  userByUsername(username: string): AccountUser | null {
+    return guarded(() => {
+      const row = validUsername(username) ? this.db.query(`SELECT ${USER_COLUMNS} FROM app_users WHERE username=?`).get(username.toLowerCase()) as UserRow | null : null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
   getUser(userId: string): AccountUser | null {
     return guarded(() => {
       const row = this.db.query(`SELECT ${USER_COLUMNS} FROM app_users WHERE user_id=?`).get(identifier(userId)) as UserRow | null;
@@ -1183,7 +1191,8 @@ export class AccountStore {
     });
   }
 
-  async resetPassword(userId: string, password: string): Promise<void> {
+  /** Everything that was signed in with the old password ends, except the key of this computer itself when it is named. */
+  async resetPassword(userId: string, password: string, keepTokenId?: string): Promise<void> {
     try {
       identifier(userId);
       if (!validPassword(password)) throw new AccountError("INVALID_INPUT");
@@ -1193,7 +1202,7 @@ export class AccountStore {
         const result = this.db.query("UPDATE app_users SET password_hash=? WHERE user_id=?").run(passwordHash, userId);
         if (result.changes !== 1) throw new AccountError("USER_NOT_FOUND");
         this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
-        this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=?").run(userId);
+        this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=? AND token_id IS NOT ?").run(userId, keepTokenId ?? null);
       }).immediate();
     } catch (error) {
       throw safeError(error);
@@ -1494,6 +1503,9 @@ export class AccountStore {
     }
     throw new AccountError("ACCOUNT_OPERATION_FAILED");
   }
+
+  /** For features that keep their own tables (teams) and record who changed what here. */
+  recordAudit(event: string, userId: string, detail: Record<string, unknown>, now = Date.now()): void { guarded(() => { this.#audit(event, userId, detail, now); }); }
 
   #audit(event: string, userId: string | null, detail: Record<string, unknown>, at: number): void {
     this.db.query("INSERT INTO account_audit(audit_id,at,event,user_id,detail_json) VALUES(?,?,?,?,?)")

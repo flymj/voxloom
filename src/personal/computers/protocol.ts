@@ -1,10 +1,10 @@
 // The line protocol between the main voxloom's computer hub and the resident agent of another computer: one JSON
-// object per line, each way. The transport is the person's own ssh (`voxloom computer-link` on the main computer), so
-// the protocol carries no credential; both ends still validate every frame and bound every line.
+// object per line, each way. The transport is the person's own ssh (`voxloom computer-link` on the main computer) or a
+// WebSocket the computer opened with its own sign-in, so the protocol carries no credential; both ends still validate every frame and bound every line.
 import { z } from "zod";
 import { MACHINE_OUTPUT_MAX_BYTES, machineExecResultSchema } from "../../accounts/machine-protocol.ts";
 
-export const COMPUTER_PROTOCOL_VERSION = 1;
+export const COMPUTER_PROTOCOL_VERSION = 2;
 /** A command result is at most 64 KiB of JSON; anything longer than this is not a frame of ours. */
 export const COMPUTER_LINE_MAX_BYTES = 256 * 1024;
 export const COMPUTER_PING_MS = 15_000;
@@ -13,6 +13,10 @@ export const COMPUTER_SILENCE_MS = 45_000;
 export const COMPUTER_DEFAULT_TIMEOUT_MS = 600_000;
 export const COMPUTER_MAX_TIMEOUT_MS = 3_600_000;
 export const COMPUTER_MAX_CONCURRENT = 8;
+/** A file crosses in pieces, a few of them on their way at a time; a piece in base64 stays well inside one line. */
+export const COMPUTER_FILE_CHUNK_BYTES = 128 * 1024;
+export const COMPUTER_FILE_WINDOW = 8;
+export const COMPUTER_FILE_MAX_BYTES = 4 * 1024 ** 3;
 export { MACHINE_OUTPUT_MAX_BYTES as COMPUTER_OUTPUT_MAX_BYTES };
 
 export const COMPUTER_ID = /^pc-[a-z0-9]{8,40}$/u;
@@ -23,21 +27,38 @@ export const computerDescriptionSchema = z.object({
 }).strict();
 export type ComputerDescription = z.output<typeof computerDescriptionSchema>;
 
+const path = z.string().min(1).max(4_096);
+const offset = z.number().int().min(0).max(COMPUTER_FILE_MAX_BYTES);
+const data = z.string().max(Math.ceil(COMPUTER_FILE_CHUNK_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/u);
+const transfer = z.string().regex(/^[0-9a-f]{16}$/u);
+export const COMPUTER_FILE_ERRORS = ["machine_file_not_found", "machine_file_exists", "machine_file_unusable", "machine_file_changed"] as const;
+export type ComputerFileError = (typeof COMPUTER_FILE_ERRORS)[number];
+
 const requestId = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 /** Resident agent to hub. `hello` is the first frame and never repeats. */
 export const computerUpFrameSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("hello"), v: z.number().int().min(1), computer: computerDescriptionSchema }).strict(),
   z.object({ type: z.literal("pong") }).strict(),
   z.object({ type: z.literal("result"), id: requestId, result: machineExecResultSchema }).strict(),
-  z.object({ type: z.literal("failed"), id: requestId }).strict(),
+  z.object({ type: z.literal("failed"), id: requestId, code: z.enum(COMPUTER_FILE_ERRORS).optional() }).strict(),
+  /** One piece of a file. `version` changes when the file does. */
+  z.object({ type: z.literal("piece"), id: requestId, data, size: z.number().int().min(0), mode: z.number().int().min(0).max(0o777), version: z.string().max(100) }).strict(),
+  z.object({ type: z.literal("wrote"), id: requestId, path }).strict(),
 ]);
 /** Hub to resident agent. */
 export const computerDownFrameSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready"), v: z.number().int().min(1) }).strict(),
-  z.object({ type: z.literal("refused"), reason: z.enum(["version", "invalid", "limit", "replaced"]) }).strict(),
+  z.object({ type: z.literal("refused"), reason: z.enum(["version", "invalid", "limit", "replaced", "signed_out"]) }).strict(),
   z.object({ type: z.literal("ping") }).strict(),
   z.object({ type: z.literal("exec"), id: requestId, command: z.string().min(1).max(16_384), timeoutMs: z.number().int().min(1).max(COMPUTER_MAX_TIMEOUT_MS) }).strict(),
   z.object({ type: z.literal("cancel"), id: requestId }).strict(),
+  z.object({ type: z.literal("read"), id: requestId, path, offset }).strict(),
+  /** Pieces arrive in order. Nothing is at `path` before `end`, which carries what the whole file must be. */
+  z.object({
+    type: z.literal("write"), id: requestId, transfer, path, name: z.string().min(1).max(255), overwrite: z.boolean(), offset, data,
+    end: z.object({ sha256: z.string().regex(/^[0-9a-f]{64}$/u), mode: z.number().int().min(0).max(0o777) }).strict().optional(),
+  }).strict(),
+  z.object({ type: z.literal("drop"), transfer }).strict(),
 ]);
 export type ComputerUpFrame = z.output<typeof computerUpFrameSchema>;
 export type ComputerDownFrame = z.output<typeof computerDownFrameSchema>;
