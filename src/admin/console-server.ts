@@ -237,6 +237,7 @@ import { TeamStore } from "../teams/store.ts";
 import { createP2pRelay, type P2pRelayCore } from "../p2p/relay-server.ts";
 import { P2pTransport, advertiseDirectOrigin, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
 import { DingTalkBotService } from "../channels/dingtalk-bots/service.ts";
+import { FriendDesk } from "../friends/desk.ts";
 import { DingTalkBotStore } from "../channels/dingtalk-bots/store.ts";
 import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import type { GroupDreamPorts } from "../dream/group-dream.ts";
@@ -2154,6 +2155,7 @@ export async function startAdminConsole(options: {
         },
       };
       let dingtalkBots: DingTalkBotService | null = null;
+      const friendDesk = new FriendDesk({ publish: (accountId, askId) => agentEvents.publish(accountId, { type: "friend.asked", askId }) });
       /** One ControlContext per call, shared by the MCP surface and the in-conversation voxloom_admin entry. */
       const baseContextFor = (principal: McpPrincipal): ControlContext => ({
             principal, service,
@@ -2179,6 +2181,7 @@ export async function startAdminConsole(options: {
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
             // Read at call time: the robots start after this closure.
             ...(principal.anonymous === true || principal.guest === true || dingtalkBots === null ? {} : { dingtalkBots }),
+            ...(principal.anonymous === true || principal.guest === true ? {} : { friends: friendDesk }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId, hostAcpPresets()), knowledge: {
               list: async (userId: string) => await listVisibleKnowledge(visibleKnowledgeContextFor(userId)),
               query: async (userId: string, ref: string, question: string) =>
@@ -2987,6 +2990,7 @@ export async function startAdminConsole(options: {
         teams,
         ...(friends === undefined ? {} : { friends }),
         ...(friendLink === undefined ? {} : { friendLink }),
+        friendDesk,
         ...(teamAgents === undefined ? {} : { teamRemote: { relay: teamRelay, away: awayTeams } }),
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),
         ...(watchHost === null ? {} : {

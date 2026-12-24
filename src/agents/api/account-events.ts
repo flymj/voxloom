@@ -48,6 +48,8 @@ export type AccountEventBody =
   | { type: "contact.changed"; contactId: string }
   /** `capabilities.friends`: a friend request of this account came, was answered or ended: re-read `GET /friends`. */
   | { type: "friend.changed" }
+  /** `capabilities.friendAsks`: an Agent wants something done with the account's friends; the first app that takes it (`POST /friends/asks/:id/take`) does it. */
+  | { type: "friend.asked"; askId: string }
   /** `capabilities.teams`: a team of this account changed (members, opened Agents, its code), or the account is no longer in it: re-read `GET /teams`. */
   | { type: "team.changed"; teamId: string }
   | { type: "watch.changed"; watchId: string; status: string }

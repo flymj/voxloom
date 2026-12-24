@@ -12,6 +12,11 @@ when `--notes` is omitted.
   server and in each account's executor alike. A conversation goes on as before: files come back when something needs them. What was asked, answered and done stays
   searchable in `history.sqlite3` beside the Runtime's database. Nothing changes in what Agents learn: they do that after every task, per account and Agent.
   See `docs/operators/history-archive.md`, also before going back to an older version.
+- New: an Agent adds friends for its owner. In any conversation, "add ann as a friend" is enough: the Agent calls `add_friend` with the username (or `username@address`),
+  the owner approves it once, and the request goes out. `list_friends` and `answer_friend_request` read and answer what others asked. The engine does not know where its
+  owner's friends are, so it hands each ask to the owner's app (`friend.asked`, `POST /friends/asks/:id/take` and `/answer`, capability `friendAsks`, SDK 1.5.14), and
+  works the same for an Agent on the owner's own computer and one on the server they signed in to. The builtin Skill `voxloom-friends` has the steps.
+- Fixed: when the owner had approved a call, the Agent was told only that it was applied or had failed. It now also gets what came of it, in the tool's own words.
 - New: DingTalk conversation robots answer when somebody @-mentions them in a group. The owner names one of their own Agents (its model is used) and types the app's
   Client ID and Client Secret into the approval form (`add_dingtalk_chat_robot`); DingTalk confirms them before anything is stored. The engine itself keeps the Stream
   connection, on the owner's computer and on an account server alike. One robot serves any number of groups. Every group is a chat-only group conversation of the task

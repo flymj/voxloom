@@ -213,6 +213,11 @@ export function supportsFriendLink(meta: Meta): boolean {
   return meta?.capabilities?.friendLink === true;
 }
 
+/** True when this server hands what an Agent asks of its owner's friends to the owner's client (`friendAsks`, SDK 1.5.14). */
+export function supportsFriendAsks(meta: Meta): boolean {
+  return meta?.capabilities?.friendAsks === true;
+}
+
 /** True when accounts on this server can form teams and open their Agents to them (`teams`, SDK 1.5.8). */
 export function supportsTeams(meta: Meta): boolean {
   return meta?.capabilities?.teams === true;

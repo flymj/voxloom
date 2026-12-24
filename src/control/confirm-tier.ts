@@ -17,6 +17,7 @@ import {
   mcpUpdateWideningReasons,
 } from "./mcp-chat-tools.ts";
 import { CHAT_ROBOTS_UNAVAILABLE, chatRobotContext, removeDingTalkChatRobotProposal, setDingTalkChatRobotAgentProposal } from "./dingtalk-chat-robot-tool.ts";
+import { addFriendProposal, answerFriendRequestProposal, friendContext, FRIENDS_UNAVAILABLE } from "./friend-tools.ts";
 import { removeDingTalkWebhookProposal, sendDingTalkWebhookProposal } from "./dingtalk-webhook-tool.ts";
 import { fingerprintOwnedAgent } from "./agent-definition.ts";
 import { checkCreateScheduleArgs, createScheduleProposal } from "./schedule-tools.ts";
@@ -37,6 +38,7 @@ export const GATED_TOOLS: ReadonlySet<string> = new Set([
   "import_a2a_agent", "revoke_a2a_invite",
   "set_conversation_state", "control_loop", "connect_account",
   "propose_channel_bind", "send_dingtalk_webhook_message", "remove_dingtalk_webhook_robot", "set_dingtalk_chat_robot_agent", "remove_dingtalk_chat_robot",
+  "add_friend", "answer_friend_request",
   "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now", "set_memory_shareable", "set_group_memory", "forget_group",
   "update_group", "reject_agent_export",
 ]);
@@ -185,6 +187,12 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
       const robots = chatRobotContext(context);
       if (robots === null) return CHAT_ROBOTS_UNAVAILABLE;
       return name === "set_dingtalk_chat_robot_agent" ? setDingTalkChatRobotAgentProposal(args, robots) : removeDingTalkChatRobotProposal(args, robots);
+    }
+    case "add_friend":
+    case "answer_friend_request": {
+      const friends = friendContext(context);
+      if (friends === null) return FRIENDS_UNAVAILABLE;
+      return name === "add_friend" ? addFriendProposal(args) : answerFriendRequestProposal(args, friends);
     }
     case "set_conversation_state": {
       if (args.action !== "unbind") return null;

@@ -3,6 +3,7 @@
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
 import { CONTACT_CODE_PREFIX, CONTACT_GROUP_INVITE_KINDS, CONTACT_GROUP_INVITE_STATES, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
+import { FRIEND_DESK_LIMITS } from "../../friends/desk.ts";
 import { FRIEND_LIMITS, FRIEND_REASONS } from "../../friends/model.ts";
 import { TEAM_CODE_PREFIX, TEAM_LIMITS, TEAM_REASONS, TEAM_ROLES } from "../../teams/model.ts";
 import { TEAM_RELAY } from "../../teams/relay.ts";
@@ -105,6 +106,8 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/friends/requests/:id/finish", auth: true },
   { method: "PUT", path: "/friends/blocks/:username", auth: true },
   { method: "DELETE", path: "/friends/blocks/:username", auth: true },
+  { method: "POST", path: "/friends/asks/:id/take", auth: true },
+  { method: "POST", path: "/friends/asks/:id/answer", auth: true },
   { method: "GET", path: "/friends/link", auth: true },
   { method: "PUT", path: "/friends/link", auth: true },
   { method: "GET", path: "/teams", auth: true },
@@ -429,10 +432,10 @@ export const AGENT_API_PEER_REPLIES = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  eventTypes: ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.asked", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
-  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "friend.changed": [], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "team.changed": ["teamId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
+  managementOnly: ["a2a.approval", "a2a.inbound", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.asked", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"],
+  keys: { "a2a.approval": ["approvals", "ownerAccountId", "taskId"], "a2a.inbound": ["agentId", "ownerAccountId", "state", "taskId"], "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "contact.changed": ["contactId"], "conversation.run_started": ["agentId", "conversationId", "origin", "ownerAccountId", "runId"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "friend.asked": ["askId"], "friend.changed": [], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "team.changed": ["teamId"], "twin.draft": ["draftId", "status"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],
@@ -754,6 +757,16 @@ export const AGENT_API_FRIENDS = {
   requestFields: ["card", "note", "username"],
   acceptFields: ["engineId"],
   linkFields: ["name", "relayUrl"],
+  /** What an Agent asks of its owner's friends is done by the owner's app: `friend.asked` names the ask, the first app to take it does it and answers. */
+  asks: {
+    capability: "friendAsks",
+    actions: { add: ["note", "to"], answer: ["accept", "requestId"], list: [] },
+    answerFields: ["code", "list", "message", "name", "ok", "outcome"],
+    outcomes: ["connected", "connecting", "declined", "sent"],
+    listKeys: ["address", "friends", "problem", "requests"],
+    requestKeys: ["direction", "name", "note", "requestId", "state"],
+    limits: { ...FRIEND_DESK_LIMITS },
+  },
   viewKeys: ["blocked", "name", "relayUrl", "requests"],
   requestKeys: ["createdAt", "direction", "name", "requestId", "state"],
   requestOptionalKeys: ["inviteId", "note"],

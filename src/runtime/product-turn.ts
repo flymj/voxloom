@@ -45,6 +45,9 @@ const PRODUCT_OPERATIONS: readonly RegExp[] = [
   /(?:钉钉|群|推送|webhook)\s*(?:的)?\s*(?:推送|对话|自定义|webhook)?\s*机器人/iu,
   /机器人.{0,12}(?:webhook|加签|钉钉)/iu,
   /\bdingtalk\b[^.?!]{0,40}\b(?:robot|bot|webhook)\b|\b(?:robot|bot|webhook)\b[^.?!]{0,40}\bdingtalk\b/iu,
+  // Friends: asking somebody, and what others asked.
+  /(?:加|添加|新增|查看|处理|接受|同意|通过|拒绝|列出)[^，。,!？?\n]{0,40}好友|好友(?:申请|请求|列表|地址)|(?:有|是)(?:哪些|谁|什么人).{0,6}好友|加(?:一[个下])?(?:他|她|ta|对方)(?:为|成|做)?好友/iu,
+  /\b(?:add|accept|decline|list|show|send)\b[^.?!]{0,40}\bfriends?(?:\s+requests?)?\b|\bfriend\s+requests?\b/iu,
   // Capabilities of this Agent.
   /你(?:能|可以|会)(?:做|干|帮我做|帮我干)?(?:什么|哪些|啥)/,
   /你有(?:哪些|什么)(?:能力|功能|技能)/,
