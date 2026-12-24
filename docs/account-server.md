@@ -66,7 +66,7 @@ console's own port (47821) behind the proxy.
 - Sign-in attempts are limited per name and address (10 in 15 minutes), per address (40) and per name (60).
 - New accounts: none by default. `open --registration code` and `voxloom account-server invite` make one-time codes.
 - Several full accounts need `voxloom console` or `serve` with an isolated executor. `voxloom up` runs as you and has one full account.
-- With `voxloom up`, an invitation code, or the code of a team on this voxloom, makes a **visitor**. A visitor has no Agents here and runs nothing: they join a team with its code and
+- The code of a team on this voxloom makes a **visitor**, and with `voxloom up` an invitation code does too. A visitor has no Agents here and runs nothing: they join a team with its code and
   chat with the Agents that were opened to it, in runs without files, commands or your accounts. They reach `/teams…`, `/friends…`, `/events` and a short
   `/meta`, and nothing else; not the console either. `voxloom account-server visitors` lists them, `remove-visitor --username USER` ends one at once.
 - A visitor can open Agents of their own computer to a team. Their Flybots carries the requests there and has to be running. The computer that keeps the

@@ -349,6 +349,15 @@ export class GroupService implements BlobService {
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt || (a.groupId < b.groupId ? -1 : 1));
   }
 
+  /** A group of this home that a direct chat made (`namedBy`: how its name starts) and in which there is nobody but this person and `peer`, or null. */
+  directGroupWith(accountId: string, peer: { engineId: string; accountId: string }, namedBy: string): string | null {
+    return this.list(accountId).find(row => {
+      const state = this.#store.state(row.groupId);
+      return state !== null && this.isHome(state) && row.name.startsWith(namedBy) && state.members.length === 2 && humanHolder(state.members, accountId) !== undefined
+        && state.members.some(({ ref }) => ref.kind === "human" && ref.accountId === peer.accountId && (ref.engineId ?? this.#options.engine?.identity.id) === peer.engineId);
+    })?.groupId ?? null;
+  }
+
   get(accountId: string, groupId: string): GroupView {
     const state = this.#own(accountId, groupId);
     const events = this.#store.events(groupId);
@@ -3264,6 +3273,17 @@ export class GroupService implements BlobService {
     this.#store.markRead(code.groupId, accountId, answer.joinSeq);
     this.#manager?.start(code.groupId);
     return { groupId: code.groupId, joinSeq: answer.joinSeq, history: answer.history === "all" ? "all" : "from_join", home: this.linkView(code.groupId) };
+  }
+
+  /**
+   * Waits until a group just joined can be read here: the first sync brings its log, and until then `get` says there is no such group, so a window
+   * that opens it at once would lose it. Gives up quietly after `ms` when the home is slow; the copy comes later.
+   */
+  async arrived(accountId: string, groupId: string, ms = 10_000): Promise<void> {
+    for (const until = Date.now() + ms; Date.now() < until; await new Promise(done => setTimeout(done, 50))) {
+      const state = this.#store.state(groupId);
+      if (state !== null && this.#hereAs(state, accountId)) return;
+    }
   }
 
   // ---- other people: roles, leaving, removing, one's own Agents (G5) --------------------------------------------------------------

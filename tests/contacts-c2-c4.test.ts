@@ -403,7 +403,9 @@ test("C4 group invitations from contact list + allowGroupInvites gate + automati
   await expect(alice.contacts.inviteToGroup(alice.accountId, ab.aToB, { groupId: team.groupId, note: "Join us" })).rejects.toMatchObject({ reason: "group_invites_disabled" });
 
   // Bob re-enables `allowGroupInvites`; Alice invites both Bob and Carol directly from contacts!
-  bob.contacts.setGrants(bob.accountId, ab.bToA, { allowGroupInvites: true });
+  // They want to be asked first.
+  bob.contacts.setGrants(bob.accountId, ab.bToA, { allowGroupInvites: true, joinGroups: false });
+  carol.contacts.setGrants(carol.accountId, ac.bToA, { joinGroups: false });
   const invB = await alice.contacts.inviteToGroup(alice.accountId, ab.aToB, { groupId: team.groupId, note: "Welcome Bob" });
   const invC = await alice.contacts.inviteToGroup(alice.accountId, ac.aToB, { groupId: team.groupId, note: "Welcome Carol" });
   expect(invB.groupName).toBe("P2P War Room");
@@ -455,6 +457,7 @@ test("C4 group invitations from contact list + allowGroupInvites gate + automati
   // Verify decline flow on a separate group.
   const sideGroup = newHome.groups.create(newHome.accountId, { name: "Side Room", agents: [] });
   const bc = await pairOverRelay(newHome, follower);
+  follower.contacts.setGrants(follower.accountId, bc.bToA, { joinGroups: false });
   await newHome.contacts.inviteToGroup(newHome.accountId, bc.aToB, { groupId: sideGroup.groupId });
   const sidePending = follower.contacts.listGroupInvites(follower.accountId).find(i => i.groupId === sideGroup.groupId && i.state === "pending")!;
   const declined = await follower.contacts.declineGroupInvite(follower.accountId, sidePending.inviteId);
@@ -524,7 +527,8 @@ test("Agent API SDK 1.5.4 methods round-trip DM, C2 grants, peer agents, and C4 
   });
   expect(await rpcRes.text()).toContain("reply:Helper:hello via sdk");
 
-  // SDK C4 group invite
+  // SDK C4 group invite, for somebody who wants to be asked
+  await clientB.setContactGrants!(bToA, { joinGroups: false });
   const g = alice.groups.create(alice.accountId, { name: "SDK Group", agents: [] });
   await clientA.inviteContactToGroup!(aToB, { groupId: g.groupId });
   const bInvites = await clientB.contactGroupInvites!();
