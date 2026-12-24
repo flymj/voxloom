@@ -3358,7 +3358,7 @@ export async function runCli(
       const a2aIngress = consoleA2aIngress(process.env, hostname ?? "127.0.0.1");
       const console = await startAdminConsole({
         paths: invocation.paths,
-        port: integer(options, "--port", false) ?? 47_821,
+        port: options.values.get("--port") === "0" ? 0 : integer(options, "--port", false) ?? 47_821,
         ...(hostname === undefined ? {} : { hostname }),
         ...(publicOrigin === undefined ? {} : { publicOrigin }),
         ...(a2aIngress === undefined ? {} : { a2aIngress }),

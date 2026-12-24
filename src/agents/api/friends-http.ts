@@ -53,7 +53,7 @@ async function route({ request, url, rest, accountId, directory, link, body }: F
   if (part === "requests") {
     if (id === undefined) { only("POST"); return json(directory.request(accountId, await body(fields.requestFields)), 201); }
     if (action === undefined) { only("DELETE"); return json(directory.remove(accountId, id)); }
-    if (rest.length === 4 && action === "accept") { only("POST"); return json(directory.accept(accountId, id, await body(fields.acceptFields))); }
+    if (rest.length === 4 && action === "accept") { only("POST"); await body(fields.acceptFields); return json(directory.accept(accountId, id)); }
     if (rest.length === 4 && action === "finish") { only("POST"); return json(directory.finish(accountId, id)); }
   }
   if (part === "blocks" && id !== undefined && rest.length === 3) { only("PUT", "DELETE"); return json(request.method === "PUT" ? directory.block(accountId, id) : directory.unblock(accountId, id)); }

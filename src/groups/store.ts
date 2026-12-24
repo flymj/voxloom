@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS known_engines(engine_id TEXT PRIMARY KEY, public_key 
 CREATE TABLE IF NOT EXISTS group_invitation_secrets(invitation_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, secret_digest TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 -- G5. The home's record of a member engine: whether its person is another person than the creator, and from which seq it may read messages.
 CREATE TABLE IF NOT EXISTS group_member_engines(group_id TEXT NOT NULL, engine_id TEXT NOT NULL, foreign_person INTEGER NOT NULL, visible_from_seq INTEGER NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY(group_id, engine_id));
+-- People of this engine who came into a group by an invitation, beside the account the group is kept for (groups.creator_account_id), and from which
+-- seq each may read messages. Written only when the person accepts here: a log that merely names an account of this engine admits nobody.
+CREATE TABLE IF NOT EXISTS group_local_people(group_id TEXT NOT NULL, account_id TEXT NOT NULL, visible_from_seq INTEGER NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY(group_id, account_id));
+CREATE INDEX IF NOT EXISTS group_local_people_account ON group_local_people(account_id);
 -- G5. The owner's own settings for their Agent in one group: on the Agent's engine, never in the log.
 CREATE TABLE IF NOT EXISTS group_agent_controls(group_id TEXT NOT NULL, agent_key TEXT NOT NULL, controls_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, agent_key));
 CREATE TABLE IF NOT EXISTS group_budget(day INTEGER NOT NULL, group_id TEXT NOT NULL, agent_key TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0, foreign_runs INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, group_id, agent_key));
@@ -119,9 +123,16 @@ export class GroupStore {
 
   close(): void { try { this.#db.close(); } catch { /* already closed */ } }
 
-  /** Group ids of an account's live groups, newest activity first is the caller's job; here by creation. */
+  /** Group ids of an account's live groups, those it accepted an invitation to on this engine included; the caller checks it is still a member. By creation. */
   groupIdsOf(accountId: string): string[] {
-    return (this.#db.query("SELECT group_id FROM groups WHERE creator_account_id=? AND deleted=0 ORDER BY created_at, group_id").all(accountId) as { group_id: string }[]).map(row => row.group_id);
+    return (this.#db.query("SELECT group_id FROM groups WHERE deleted=0 AND (creator_account_id=?1 OR group_id IN (SELECT group_id FROM group_local_people WHERE account_id=?1)) ORDER BY created_at, group_id").all(accountId) as { group_id: string }[]).map(row => row.group_id);
+  }
+  putLocalPerson(groupId: string, accountId: string, visibleFromSeq: number, now: number): void {
+    this.#db.query("INSERT INTO group_local_people(group_id, account_id, visible_from_seq, joined_at) VALUES(?,?,?,?) ON CONFLICT(group_id, account_id) DO UPDATE SET visible_from_seq=excluded.visible_from_seq, joined_at=excluded.joined_at").run(groupId, accountId, visibleFromSeq, now);
+  }
+  /** The people of this engine who accepted an invitation to the group, with the seq they may read messages from. */
+  localPeople(groupId: string): Map<string, number> {
+    return new Map((this.#db.query("SELECT account_id, visible_from_seq FROM group_local_people WHERE group_id=?").all(groupId) as Array<{ account_id: string; visible_from_seq: number }>).map(row => [row.account_id, row.visible_from_seq]));
   }
   allOpenGroupIds(): string[] {
     return (this.#db.query("SELECT group_id FROM groups WHERE deleted=0 ORDER BY created_at, group_id").all() as { group_id: string }[]).map(row => row.group_id);

@@ -1,22 +1,23 @@
-// The only door other computers have to this voxloom: a loopback listener of its own, behind the person's HTTPS proxy or
-// tunnel. It answers the paths a signed-in Flybots needs and nothing else. The console, its operator token, web registration,
+// The only door other computers have to this voxloom: a listener of its own, on loopback behind the person's HTTPS proxy or
+// tunnel, and with a plain http address of the internal network also on that address. It answers the paths a signed-in Flybots needs and nothing else. The console, its operator token, web registration,
 // MCP and A2A are not here, so a mistake in the proxy cannot open them.
-import type { ServerWebSocket } from "bun";
+import { networkInterfaces } from "node:os";
+import type { Server, ServerWebSocket } from "bun";
 import { AGENT_API_PATH } from "../agents/api/contract.ts";
 import { accountJson } from "../accounts/http.ts";
 import { P2P_RELAY_CONNECT_PATH, P2P_RELAY_MESSAGE_MAX_BYTES, type P2pRelayCore, type RelaySocketData } from "../p2p/relay-server.ts";
 import type { ComputerConnection, ComputerPeer } from "../personal/computers/hub.ts";
 import type { ComputerHubs } from "../personal/computers/hubs.ts";
 import { COMPUTER_LINE_MAX_BYTES } from "../personal/computers/protocol.ts";
-import type { AccountServerConfig } from "./config.ts";
+import { lanHost, type AccountServerConfig } from "./config.ts";
 import type { DeviceAuth } from "./devices.ts";
 import { VISITOR_REFUSAL } from "./visitors.ts";
 
 export const COMPUTER_LINK_PATH = `${AGENT_API_PATH}/computers/link`;
 const WAKE = new RegExp(`^${AGENT_API_PATH}/watches/wake/[^/]+$`, "u");
 
-/** Whose request this is, for counting attempts. Only the proxy on this computer can reach us, and the last address is the one it saw. */
-export const clientAddress = (request: Request): string => (request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || "local").slice(0, 64);
+/** Whose request this is, for counting attempts: the computer that connected or, behind the proxy on this computer, the last address that one saw. */
+export const clientAddress = (request: Request, from?: string): string => (from !== undefined && !/^(?:::ffff:)?127\.|^::1$/u.test(from) ? from : request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || "local").slice(0, 64);
 
 interface Link { kind: "computer"; userId: string; tokenId: string; computerId: string; connection?: ComputerConnection }
 type RelaySocket = ServerWebSocket<RelaySocketData>;
@@ -33,16 +34,16 @@ export function startAccountServer(options: {
   agentApi(request: Request): Promise<Response>;
 }): { port: number; stop(): Promise<void> } {
   const { config, devices, hubs, relay } = options;
-  const server = Bun.serve<Link | RelaySocketData>({
-    hostname: "127.0.0.1", port: config.port, idleTimeout: 120, maxRequestBodySize: options.maxRequestBodySize,
+  const listen = (hostname: string, port: number): Server<Link | RelaySocketData> => Bun.serve<Link | RelaySocketData>({
+    hostname, port, idleTimeout: 120, maxRequestBodySize: options.maxRequestBodySize,
     async fetch(request, bunServer) {
       const { pathname } = new URL(request.url);
       // No browser page has business here.
       if (request.headers.has("origin")) return accountJson(403, { code: "origin_rejected", message: "Browser requests are not accepted here." });
       if (pathname === P2P_RELAY_CONNECT_PATH) {
-        return bunServer.upgrade(request, { data: relay.accept(clientAddress(request)) }) ? undefined : accountJson(426, { code: "upgrade_required", message: "This address is for an engine's connection." });
+        return bunServer.upgrade(request, { data: relay.accept(clientAddress(request, bunServer.requestIP(request)?.address)) }) ? undefined : accountJson(426, { code: "upgrade_required", message: "This address is for an engine's connection." });
       }
-      const auth = await devices.handle(request, clientAddress(request));
+      const auth = await devices.handle(request, clientAddress(request, bunServer.requestIP(request)?.address));
       if (auth !== null) return auth;
       if (pathname === COMPUTER_LINK_PATH) {
         const computer = devices.computer(request);
@@ -78,5 +79,15 @@ export function startAccountServer(options: {
       close(socket) { if (socket.data.kind === "relay") relay.close(socket as RelaySocket); else socket.data.connection?.closed(); },
     },
   });
-  return { port: server.port!, stop: async () => { await server.stop(true); } };
+  // Only the address people were given, so another network this computer is in does not get plain http. A name, or an address that is not an
+  // interface here (a container, a forwarded port), says nothing about the interface: then all of them.
+  const lan = lanHost(config);
+  if (lan !== null && !Object.values(networkInterfaces()).some((all) => all?.some(({ address }) => address === lan))) {
+    const server = listen("0.0.0.0", config.port);
+    return { port: server.port!, stop: async () => { await server.stop(true); } };
+  }
+  const server = listen("127.0.0.1", config.port);
+  let direct: typeof server | null = null;
+  try { direct = lan === null ? null : listen(lan, server.port!); } catch (error) { void server.stop(true); throw error; }
+  return { port: server.port!, stop: async () => { await Promise.all([server.stop(true), direct?.stop(true)]); } };
 }

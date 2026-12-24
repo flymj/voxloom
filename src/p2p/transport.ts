@@ -57,6 +57,7 @@ export interface P2pTransportOptions {
 }
 
 const DEFAULT_DIRECT_FALLBACK_TIMEOUT_MS = 4_000;
+const OLD_RELAY_WAIT_MS = 3_000;
 
 /** Reads C3 relay configuration from process environment (`VOXLOOM_P2P_RELAY_URL`, `VOXLOOM_P2P_RELAY_CERT_PIN`). */
 export function p2pRelayConfigFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): P2pRelayConfig | undefined {
@@ -192,7 +193,15 @@ export class P2pTransport {
     }
     if (!hasDirect && canRelay) {
       const client = this.#relayClientFor(relayUrl, relayCertPin);
-      return client.dialFetch(target.engineId!, target.publicKey!);
+      const dial = client.dialFetch(target.engineId!, target.publicKey!);
+      const own = this.#primary;
+      if (own === null || client === own) return dial;
+      // The address a peer gave long ago may be one its account server no longer has (it moved from http to https, say): both are then on ours.
+      const viaOwn = own.dialFetch(target.engineId!, target.publicKey!);
+      return Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
+        const there = own.connected ? await client.waitConnected(OLD_RELAY_WAIT_MS).then(() => true, () => false) : true;
+        return await (there ? dial : viaOwn)(input, init);
+      }, { preconnect: () => {} }) as typeof fetch;
     }
     if (!hasDirect && !canRelay) {
       return Object.assign(async () => { throw new Error("p2p_no_route"); }, { preconnect: () => {} }) as typeof fetch;

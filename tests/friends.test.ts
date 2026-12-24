@@ -47,10 +47,10 @@ test("a request hands the asker's card to the person who accepts, and a refusal 
   expect(waiting).not.toHaveProperty("inviteId");
   // Ann asks Bo meanwhile: his request is the answer.
   expect(directory.request("ann", { username: "bo", card: cardOf(home, "a") }).crossed).toBe(waiting!.requestId);
-  expect(() => directory.accept("cy", waiting!.requestId, { engineId: cy.id })).toThrow("not there");
+  expect(() => directory.accept("cy", waiting!.requestId)).toThrow("not there");
   // Bo's computer may be off: the card stays until the two are connected.
-  expect(directory.accept("ann", waiting!.requestId, { engineId: home.id })).toEqual({ card, name: "bo" });
-  expect(directory.accept("ann", waiting!.requestId, { engineId: home.id }).card).toBe(card);
+  expect(directory.accept("ann", waiting!.requestId)).toEqual({ card, name: "bo" });
+  expect(directory.accept("ann", waiting!.requestId).card).toBe(card);
   expect(directory.view("bo").requests[0]!.state).toBe("accepted");
   expect(directory.finish("ann", waiting!.requestId).requests).toEqual([]);
   expect(directory.view("bo").requests).toEqual([]);
@@ -65,7 +65,8 @@ test("a request hands the asker's card to the person who accepts, and a refusal 
   expect([directory.view("ann").requests, directory.unblock("ann", "cy").blocked]).toEqual([[], []]);
 
   // Two accounts whose Agents are on the server itself share one engine.
-  expect(() => directory.request("ann", { username: "dee", card: cardOf(home, "a") })).toThrow("this very server");
+  expect(directory.request("ann", { username: "dee", card: cardOf(home, "a") }).requests).toMatchObject([{ direction: "out", name: "dee", state: "pending" }]);
+  expect(directory.accept("dee", directory.view("dee").requests[0]!.requestId).name).toBe("ann");
   clock.now += FRIEND_LIMITS.requestMs + 1;
   expect(directory.view("cy").requests).toEqual([]);
   for (let i = 0; i < FRIEND_LIMITS.triesMax; i += 1) expect(() => directory.request("cy", { username: "nobody", card: cardOf(cy, "c") })).toThrow("Nobody here");

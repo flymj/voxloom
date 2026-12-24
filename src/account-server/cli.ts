@@ -8,12 +8,13 @@ import { readMaskedSecret } from "../cli/prompt.ts";
 import { readEndpointFile } from "../admin/endpoint-file.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import { Registry } from "../storage/registry.ts";
-import { accountServerOrigin, readAccountServer, writeAccountServer, type AccountServerConfig } from "./config.ts";
+import { accountServerOrigin, DEFAULT_ACCOUNT_SERVER_PORT, lanHost, readAccountServer, writeAccountServer, type AccountServerConfig } from "./config.ts";
+import { isLanHost } from "./lan.ts";
 import { createInvite } from "./invites.ts";
 import { Visitors } from "./visitors.ts";
 
 export const ACCOUNT_SERVER_HELP = `account-server [status] [--json]  # whether other computers can sign in to this voxloom with an account, and where
-  voxloom [--data-dir PATH] account-server open --origin https://HOST [--port N] [--name TEXT] [--registration closed|code]  # listens on 127.0.0.1:47825 (or N) for the HTTPS proxy or tunnel of HOST, from the next start of up, console or serve; only sign-in and the Agent API are served there (docs/account-server.md)
+  voxloom [--data-dir PATH] account-server open --origin https://HOST|http://LAN-ADDRESS [--port N] [--name TEXT] [--registration closed|code]  # listens on 127.0.0.1:47825 (or N) for the HTTPS proxy or tunnel of HOST, from the next start of up, console or serve; only sign-in and the Agent API are served there (docs/account-server.md)
   voxloom [--data-dir PATH] account-server close  # nobody signs in from other computers any more, from the next start
   voxloom [--data-dir PATH] account-server password [--username USER] [--password-stdin]  # sets an account's password; computers signed in with the old one are signed out. Personal mode's only account needs no --username
   voxloom [--data-dir PATH] account-server invite [--days N]  # one code for one new account (registration: code), valid for 7 days unless N says otherwise. With voxloom up the account is a visitor: it uses the Agents opened to its teams and has none of its own
@@ -76,7 +77,7 @@ export async function runAccountServer(args: readonly string[], context: { paths
   const describe = (config: AccountServerConfig | null, note = "", state: { listening?: boolean } = {}): CliResult => answer(
     config === null ? { open: false, ...signInAs } : { open: config.publicOrigin !== null, ...config, ...signInAs, ...state },
     config === null || config.publicOrigin === null ? `Other computers cannot sign in to this voxloom.${note}`
-      : `Other computers sign in at ${config.publicOrigin}${username === undefined ? "" : `\n  username:     ${username}`}\n  name:         ${config.name}\n  proxy target: http://127.0.0.1:${config.port}\n  new accounts: ${config.registration === "code" ? "with an invitation code" : "no"}\n  server id:    ${config.serverId}${note}`,
+      : `Other computers sign in at ${config.publicOrigin}${username === undefined ? "" : `\n  username:     ${username}`}\n  name:         ${config.name}\n  ${lanHost(config) === null ? `proxy target: http://127.0.0.1:${config.port}` : `plain http:   other computers reach port ${config.port} directly; open it in the firewall if there is one`}\n  new accounts: ${config.registration === "code" ? "with an invitation code" : "no"}\n  server id:    ${config.serverId}${note}`,
   );
 
   if (verb === "status") {
@@ -89,9 +90,16 @@ export async function runAccountServer(args: readonly string[], context: { paths
   if (verb === "open") {
     const current = readAccountServer(root);
     const given = values.get("--origin") ?? current?.publicOrigin ?? null;
-    const publicOrigin = given === null ? null : accountServerOrigin(given);
-    if (publicOrigin === null) throw new Error("--origin must be https://HOST without a path (http only for this computer itself)");
-    const port = values.get("--port"), registration = values.get("--registration"), name = values.get("--name");
+    let publicOrigin = given === null ? null : accountServerOrigin(given);
+    if (publicOrigin === null) throw new Error("--origin must be https://HOST without a path. http://ADDRESS works for this computer itself and for an address of the internal network");
+    let port = values.get("--port");
+    // Other computers connect to a plain http address of the internal network directly, so its port is the one to listen on.
+    const direct = new URL(publicOrigin);
+    if (values.has("--origin") && port === undefined && direct.protocol === "http:" && isLanHost(direct.hostname)) {
+      if (direct.port === "") direct.port = String(current?.port ?? DEFAULT_ACCOUNT_SERVER_PORT);
+      publicOrigin = direct.origin; port = direct.port;
+    }
+    const registration = values.get("--registration"), name = values.get("--name");
     if (port !== undefined && (!/^\d{1,5}$/u.test(port) || Number(port) < 1 || Number(port) > 65_535)) throw new Error("--port must be from 1 to 65535");
     if (registration !== undefined && registration !== "closed" && registration !== "code") throw new Error("--registration must be closed or code");
     if (name !== undefined && (name.trim() === "" || name.length > 80)) throw new Error("--name must have 1 to 80 characters");

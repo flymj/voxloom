@@ -24,7 +24,8 @@ test("p2p crypto helpers normalize relay URLs, key-dialed origins, and reject ta
   expect(normalizeRelayUrl("https://relay.example.com")).toBe("https://relay.example.com");
   expect(normalizeRelayUrl("http://127.0.0.1:47830")).toBe("http://127.0.0.1:47830");
   expect(normalizeRelayUrl("ws://127.0.0.1:47830")).toBe("http://127.0.0.1:47830");
-  expect(normalizeRelayUrl("http://relay.example.com")).toBeNull(); // non-loopback plaintext HTTP rejected
+  expect(normalizeRelayUrl("http://relay.example.com")).toBeNull(); // plaintext HTTP outside the internal network rejected
+  expect(normalizeRelayUrl("http://192.168.1.20:47825")).toBe("http://192.168.1.20:47825");
   expect(normalizeRelayUrl("https://user:pass@relay.example.com")).toBeNull();
   expect(normalizeRelayUrl("https://relay.example.com/extra")).toBeNull();
 
@@ -168,6 +169,10 @@ test("relay dial refuses wrong peer publicKey (MITM protection), reports offline
   });
   const fallbackRes = await fallbackFetcher("https://unreachable.test/api/test");
   expect(await fallbackRes.json()).toEqual({ ok: true, via: "relay" });
+
+  // The peer's account server got another address since the card was made: both are on the relay at the new one.
+  const movedFetcher = tA.fetchFor({ engineId: idB.id, publicKey: idB.publicKey, origin: p2pOriginOf(idB.id), relayUrl: "http://127.0.0.1:1" });
+  expect(await (await movedFetcher(`${p2pOriginOf(idB.id)}/api/test`)).json()).toEqual({ ok: true, via: "relay" });
 
   // Direct TLS pin mismatch (A2aTlsError) NEVER falls back to relay!
   const pinMismatchFetcher = tA.fetchFor({

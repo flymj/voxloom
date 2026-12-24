@@ -8,6 +8,13 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: several accounts of one voxloom (`voxloom console` or `serve`) can be friends, write to each other and be in one group. Their calls stay inside the process: no
+  relay, no address and no second copy of the group. The rules are those between two engines: an Agent runs as its owner, somebody who came later does not read what
+  was said before, and a friend reaches only the Agents that were opened to them. Two people of one engine can also be in a group that another engine keeps.
+- New: `account-server open --origin http://ADDRESS` for a server inside an internal network, where there is no certificate to have. Other computers then reach the port
+  directly at that address, without a proxy. The internet still needs https. Going over to https later is one `open` and one sign-in per computer; accounts and data
+  stay. Contacts that know the old address are reached through the new one.
+- New: an account that is made with an invitation code comes with an Agent, as `voxloom up` makes one for its owner. `console --port 0` picks a free port.
 - New: before `voxloom up` opens data that another build used last, it copies everything but the Agents' own files to `<data>/backups/` and prints `backup` events
   with `--json`. `voxloom backup list|restore|delete` (docs/operators/upgrade-backups.md). Backups do not move with `voxloom migrate`.
 - New: a person's Agents move with their conversations and memory from one of their engines to another one that already has Agents (`capabilities.transfer`,
