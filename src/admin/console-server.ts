@@ -2718,12 +2718,14 @@ export async function startAdminConsole(options: {
           },
           groupName: (accountId, groupId) => { try { return groups.get(accountId, groupId).name; } catch { return null; } },
           createDmGroup: (accountId, name) => ({ groupId: groups.create(accountId, { name, agents: [], history: "all" }).groupId }),
+          directGroupWith: (accountId, peer, namedBy) => groups.directGroupWith(accountId, peer, namedBy),
           createInvitation: (accountId, groupId, input, relayUrl) => groups.createInvitation(accountId, groupId, input, relayUrl),
           revokeInvitation: (accountId, groupId, invitationId) => { groups.revokeInvitation(accountId, groupId, invitationId); },
           acceptInvitation: async (accountId, input) => {
             const joined = await groups.acceptInvitation(accountId, input);
             return { groupId: joined.groupId, joinSeq: joined.joinSeq, history: joined.history };
           },
+          arrived: async (accountId, groupId) => await groups.arrived(accountId, groupId),
           declineInvitation: async (accountId, input) => await groups.declineInvitation(accountId, input),
         },
         ...(accountContext.a2a === undefined ? {} : {

@@ -117,24 +117,33 @@ test("somebody with only their own engine adds a person of an account server by 
 
   // Nothing here asks for a sync: what one side does is on the other at once.
   await accept();
-  const chat = await ann.engine.openContactChat(await current(ann));
+  const chat = await bo.engine.openContactChat(await current(bo));
   expect(chat.pending).toBe(false);
-  expect((await bo.engine.openContactChat(await current(bo))).groupId).toBe(chat.groupId);
+  // The group is on Ann's server, and it is there to be shown on Bo's as soon as the call is answered.
+  expect((await bo.engine.getGroup(chat.groupId)).members).toHaveLength(2);
+  expect((await ann.engine.openContactChat(await current(ann))).groupId).toBe(chat.groupId);
   await say(bo.engine, chat.groupId, "hello from Bo");
   await say(ann.engine, chat.groupId, "hello from Ann");
   await until(async () => (await read(ann, chat.groupId)).includes("hello from Bo") && (await read(bo, chat.groupId)).includes("hello from Ann"));
   // Bo's own group, which Ann's server reaches the same way.
   const group = await bo.engine.createGroup({ name: "Trip", agents: [] });
   await bo.engine.inviteContactToGroup(await current(bo), { groupId: group.groupId });
-  const { inviteId } = await until(async () => (await ann.engine.contactGroupInvites()).find(item => item.kind === "group" && item.direction === "in"));
-  await ann.engine.acceptContactGroupInvite(inviteId, { asHumanOnly: true });
+  // A friend is in it at once, without being asked.
+  await until(async () => (await ann.engine.listGroups()).find(item => item.groupId === group.groupId));
   await say(ann.engine, group.groupId, "I am in");
   await until(async () => (await read(bo, group.groupId)).includes("I am in"));
+
+  // Bo joins the server's team later: Ann's friend is then shown by the name everybody there sees.
+  await bo.engine.setFriendLink({ relayUrl: origin, name: "bo-the-guest" });
+  await until(async () => (await ann.engine.syncContacts()).some(item => item.state === "active" && item.peer.displayName === "bo-the-guest"));
 
   // Either one ends it: gone on both, and they can start again.
   await ann.engine.removeContact(await current(ann));
   await until(async () => (await states(bo))[0] === "removed");
   await ask(); await accept(); await current(bo);
+  // Their direct chat goes on where it was: no second one.
+  expect((await bo.engine.openContactChat(await current(bo))).groupId).toBe(chat.groupId);
+  expect((await ann.engine.openContactChat(await current(ann))).groupId).toBe(chat.groupId);
   await bo.engine.removeContact(await current(bo));
   await until(async () => !(await states(ann)).includes("active"));
   await ask(); await accept(); await current(bo);

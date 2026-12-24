@@ -167,7 +167,9 @@ async function handlePeopleRoutes(context: GroupsRouteContext): Promise<Response
     if (action === "decline") return json(await service.declineInvitation(accountId, { code: body.code }));
     const asHumanOnly = body.asHumanOnly === true;
     if (body.asHumanOnly !== undefined && typeof body.asHumanOnly !== "boolean") throw invalid("asHumanOnly must be a boolean.");
-    return json({ joined: await service.acceptInvitation(accountId, { code: body.code, agents: agentListOf(body.agents ?? [], 0), asHumanOnly }) }, 201);
+    const joined = await service.acceptInvitation(accountId, { code: body.code, agents: agentListOf(body.agents ?? [], 0), asHumanOnly });
+    await service.arrived(accountId, joined.groupId);
+    return json({ joined }, 201);
   }
   if (rest[0] === "agents" && rest[3] === "groups" && typeof rest[4] === "string") {
     const agent = agentRefOf({ ownerAccountId: rest[1], agentId: rest[2] }, "agent");

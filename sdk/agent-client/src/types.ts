@@ -711,7 +711,7 @@ export interface ContactView {
 export interface ContactChatResult { groupId: string; created: boolean; pending: boolean }
 export interface ContactAgentGrantInput { ownerAccountId: string; agentId: string; dailyRuns?: number | null }
 export interface ContactAgentGrantView { agent: AgentRef; name: string; dailyRuns: number | null; usedToday: number }
-export interface ContactGrantsView { contactId: string; allowGroupInvites: boolean; /** SDK 1.5.10: their group invitations are accepted at once, without any Agent (friends start with this on). */ joinGroups?: boolean; agents: ContactAgentGrantView[]; updatedAt: number }
+export interface ContactGrantsView { contactId: string; allowGroupInvites: boolean; /** SDK 1.5.10: their group invitations are accepted at once, without any Agent (on until this person turns it off). */ joinGroups?: boolean; agents: ContactAgentGrantView[]; updatedAt: number }
 export interface ContactPeerAgentView { agentId: string; name: string; description: string; streaming: boolean; dailyRuns: number | null; usedToday: number }
 /**
  * SDK 1.5.10 (`capabilities.friends`): requests by username on an account server. `name` of a request is the other person. `accepted`: agreed, the
