@@ -18,7 +18,7 @@ waits for `ready` should wait longer after each of them.
 ## Go back
 
 First try the older version on the data as it is. It refuses if the newer one changed the format (`unsupported registry schema
-version`); 0.1.7 builds since 10 December 2026 read what today's build leaves. Nothing is lost that way.
+version`); 0.1.7 builds since 10 December 2026 read what 0.1.8 leaves. Nothing is lost that way.
 
 To get the data back as it was before the upgrade, stop voxloom, then:
 

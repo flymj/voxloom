@@ -8,6 +8,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+## 0.1.8 - 2026-12-24
+
 - New: several accounts of one voxloom (`voxloom console` or `serve`) can be friends, write to each other and be in one group. Their calls stay inside the process: no
   relay, no address and no second copy of the group. The rules are those between two engines: an Agent runs as its owner, somebody who came later does not read what
   was said before, and a friend reaches only the Agents that were opened to them. Two people of one engine can also be in a group that another engine keeps.
