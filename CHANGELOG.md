@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: DingTalk push robots (a group's custom robot) are set up in a conversation. The Agent calls `add_dingtalk_webhook_robot` with a name; the owner types the Webhook
+  address and the signing secret into the approval form, a test message goes to the group, and the robot is stored only if it arrives. One robot serves one group; an
+  account keeps several and the Agent sends by name (`send_dingtalk_webhook_message`), each message after the owner read it. The builtin Skill `dingtalk-robots` has the
+  steps, so an Agent no longer works them out or falls back to a command line. The operator's own `voxloom robot` targets are unchanged.
 - New: somebody whose engine is their own adds a person of an account server by `username@address`, without a contact card and without an account there. The person
   is asked as before. From then on the server reaches that engine through the connection it opened, so a message, an invitation or the end of the contact arrives at once.
 - Fixed: a contact that one side had ended stayed on the other side, which then could not add the person again: the news was taken as delivered when the other engine

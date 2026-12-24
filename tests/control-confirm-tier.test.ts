@@ -1,5 +1,10 @@
 // V3 part A: every catalog write offered in chat or as a Change declares an inverse, the confirm tier or the create exception.
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { CONTROL_TOOLS, chatControlTools, chatOperatorTools, inverseOf, reversalViolations, ok, type ControlPrincipal, type ControlToolSpec } from "../src/control/catalog.ts";
 import { dispatchChangeTool } from "../src/control/change-tools.ts";
 import { describeApplied, inverseCall } from "../src/control/change-receipts.ts";
@@ -79,11 +84,15 @@ describe("the confirm tier gate", () => {
     publish_agent: { ref: "alice/x", expectedRevision: 1, audience: "granted", plugins: [{ pluginId: "p", level: "read" }] },
     import_a2a_agent: { name: "Peer", cardUrl: "https://peer.example.com/.well-known/agent-card.json", allowPrivate: false },
     revoke_a2a_invite: { tokenId: "tok-1" },
+    send_dingtalk_webhook_message: { robot: "项目群", title: "t", text: "x" }, remove_dingtalk_webhook_robot: { robot: "项目群" },
   };
+  const settingsPaths = resolvePaths(mkdtempSync(join(tmpdir(), "confirm-tier-")));
+  afterAll(() => rmSync(settingsPaths.root, { recursive: true, force: true }));
+  CredentialStore.open(settingsPaths.credentialsFile).putDingTalkWebhook("robot-0001", JSON.stringify({ schemaVersion: 1, name: "项目群", accessToken: "token-0123456789" }));
   const principal = (channel?: "chat" | "app") => ({ userId: "alice", displayName: "a", preset: "management" as const, ...(channel === undefined ? {} : { channel }) });
   const context = (channel?: "chat" | "app", extra: Partial<ControlContext> = {}) => ({
     principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }],
-    allowStdioMcp: true,
+    allowStdioMcp: true, settingsPaths,
     agents: { get: () => ({ name: "Xavier" }) },
     service: {
       mcpEntry: () => ({ audience: "granted", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [] }),

@@ -132,6 +132,8 @@ export interface KnowledgeShareCredential {
 
 const SHARE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const SHARE_REF = "knowledge-share:";
+const DINGTALK_WEBHOOK_REF = "dingtalk-webhook:";
+const DINGTALK_WEBHOOK_ID = /^[a-z0-9-]{8,64}$/u;
 
 function parseKnowledgeShareCredential(raw: string): KnowledgeShareCredential | null {
   try {
@@ -396,6 +398,7 @@ export class CredentialStore {
         const share = parseKnowledgeShareCredential(raw);
         if (share !== null) { add(share.token); continue; }
       }
+      if (ref.startsWith(DINGTALK_WEBHOOK_REF)) for (const field of structuredSecretFields(raw)) add(field);
       add(raw);
     }
     return [...out];
@@ -463,6 +466,22 @@ export class CredentialStore {
       delete document.values[normalizedRef];
       this.writeDocument(document);
     });
+  }
+
+  /** An account's DingTalk push robots (a JSON document each, see `control/dingtalk-webhook-tool.ts`) live under `dingtalk-webhook:<id>`. */
+  putDingTalkWebhook(id: string, document: string): void {
+    if (!DINGTALK_WEBHOOK_ID.test(id)) throw new Error("DingTalk webhook id is invalid");
+    this.putDingTalkSecret(`${DINGTALK_WEBHOOK_REF}${id}`, document);
+  }
+
+  listDingTalkWebhooks(): Map<string, string> {
+    return new Map(Object.entries(this.read().values)
+      .filter(([ref]) => ref.startsWith(DINGTALK_WEBHOOK_REF))
+      .map(([ref, entry]) => [ref.slice(DINGTALK_WEBHOOK_REF.length), entry.value]));
+  }
+
+  deleteDingTalkWebhook(id: string): void {
+    if (DINGTALK_WEBHOOK_ID.test(id)) this.deleteDingTalkSecret(`${DINGTALK_WEBHOOK_REF}${id}`);
   }
 
   /** Per-source KB MCP bearer tokens live under `knowledge-source:<sourceId>`. */
