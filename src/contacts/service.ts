@@ -27,6 +27,7 @@ import {
   type ContactGroupInviteState, type ContactGroupInviteView, type ContactInviteCreated, type ContactInviteView, type ContactPeerAgentView,
   type ContactState, type ContactView, type PeerState,
 } from "./model.ts";
+import { createContactLinkHandler } from "./link-server.ts";
 import { utcDayKey, type ContactGroupInviteRow, type ContactRow, type ContactStore, type StoredAgentGrant } from "./store.ts";
 
 const DAY_MS = 86_400_000;
@@ -1008,6 +1009,12 @@ export class ContactService {
   // ---- calling another engine -----------------------------------------------------------------------------------------------
 
   #fetcherFor(peer: ContactPeerAddress): typeof fetch {
+    // Somebody of this very engine: the same signed call and the same checks, without leaving the process.
+    if (peer.engineId === this.#options.engine?.identity.id) {
+      const answer = createContactLinkHandler(this);
+      return Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+        await answer(new Request(`http://engine.invalid${String(input).slice(peer.origin.length)}`, init)) ?? new Response(null, { status: 404 }), { preconnect: () => {} }) as typeof fetch;
+    }
     if (this.#options.transport !== undefined) return this.#options.transport(peer);
     if (isP2pOrigin(peer.origin) || typeof peer.certPin !== "string" || peer.certPin === "") {
       throw new ContactError("unavailable", "peer_unreachable", "Reaching this contact requires a P2P relay transport.");

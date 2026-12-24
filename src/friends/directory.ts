@@ -105,7 +105,6 @@ export class FriendDirectory {
     const to = this.#o.accounts.find(input.username.trim());
     if (to === null || !this.#o.accounts.enabled(to)) throw new FriendError("not_found", "user_not_found", "Nobody here has this username.");
     if (to === accountId) throw new FriendError("invalid_request", "friend_yourself", "This is your own username.");
-    if (card.engineId === this.#o.engine.id && !this.#o.accounts.visitor(to)) throw new FriendError("unavailable", "same_engine", "Both accounts keep their Agents on this very server; that is not supported yet.");
     const theirs = this.#db.query<RequestRow, [string, string]>(`SELECT ${REQUEST} FROM friend_requests WHERE from_id=? AND to_id=? AND state<>'refused'`).get(to, accountId);
     if (theirs !== null) return { ...this.view(accountId), crossed: theirs.requestId };
 
@@ -128,10 +127,9 @@ export class FriendDirectory {
   }
 
   /** The card, for the engine that will connect. It can be asked for again until `finish`, because the asker's computer may be off now. */
-  accept(accountId: string, requestId: string, input: { engineId?: unknown }): { card: string; name: string } {
+  accept(accountId: string, requestId: string): { card: string; name: string } {
     const row = this.#incoming(accountId, requestId), name = this.#name(row.fromId);
     if (name === null) throw new FriendError("not_found", "request_not_found", "This request is not there any more.");
-    if (decodeContactCode(row.card).engineId === input.engineId) throw new FriendError("unavailable", "same_engine", "Both accounts keep their Agents on the same engine; that is not supported yet.");
     if (row.state === "pending") { this.#db.query("UPDATE friend_requests SET state='accepted' WHERE request_id=?").run(requestId); this.#changed(row.fromId, accountId); }
     return { card: row.card, name };
   }

@@ -64,7 +64,7 @@ person confirmed it (`allowPrivate: true`). Link-local and special addresses are
 
 **Refusals** (`details.toolCode`; all distinct): `invalid_code` (damaged, cut, not a code: nothing is sent), `invitation_invalid` (wrong secret; ten wrong
 attempts → `invitation_locked`), `invitation_expired`, `invitation_used`, `invitation_revoked`, `invitation_declined`, `no_public_origin`, `home_unreachable`
-(`unavailable`), `already_member`, `same_engine`, `not_owner`, `invalid_consent`, `member_limit`.
+(`unavailable`), `already_member`, `same_engine` (an engine from before several people of one engine could share a group), `not_owner`, `invalid_consent`, `member_limit`.
 
 ## 3. Members, roles, leaving, removing (and "what removal cannot do")
 

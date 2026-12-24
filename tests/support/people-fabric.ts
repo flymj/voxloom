@@ -17,7 +17,7 @@ export const ref = (owner: string, id: string): AgentRef => ({ ownerAccountId: o
 export interface AgentSpec { name: string; kind?: string; /** An `a2a` Agent: false when its import has no card address (default: it has one). */ card?: boolean }
 export interface PeopleEngine {
   name: string; accountId: string; origin: string; identity: EngineIdentity; store: GroupStore; service: GroupService; handler: ReturnType<typeof createGroupLinkHandler>;
-  started: Array<{ agent: string; input: string; files: number; images: number; agentKind?: string }>; secrets: Map<string, string>; clock: { t: number }; down: { value: boolean };
+  started: Array<{ account: string; agent: string; input: string; files: number; images: number; agentKind?: string; ownerOnly?: boolean }>; secrets: Map<string, string>; clock: { t: number }; down: { value: boolean };
   /** While set, this engine's runs do not finish (a turn in flight). */ hold: { value: boolean }; /** The state its directory reports for its Qoder Cloud Agents. */ qca: { value: "online" | "offline" | "unknown" };
   /** What an Agent of this engine answers (by agent id, input); `null`: "<name> here". */
   script: { fn: ((agent: string, input: string) => string | null) | null };
@@ -28,7 +28,7 @@ export interface Fabric { engines: Map<string, PeopleEngine>; closers: Array<() 
 export const newFabric = (): Fabric => ({ engines: new Map(), closers: [] });
 export const closeFabric = (fabric: Fabric): void => { for (const close of fabric.closers.splice(0).reverse()) close(); fabric.engines.clear(); };
 
-export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; qca?: boolean; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined; ownerTimeoutMs?: number | undefined; /** false: an engine without `capabilities.groupA2aMembers` (version skew). */ a2aMembers?: boolean | undefined } = {}): PeopleEngine {
+export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; qca?: boolean; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined; /** Other accounts of this engine, with the Agents each owns. */ others?: Record<string, Record<string, AgentSpec>>; ownerTimeoutMs?: number | undefined; /** false: an engine without `capabilities.groupA2aMembers` (version skew). */ a2aMembers?: boolean | undefined } = {}): PeopleEngine {
   const origin = `https://${name.toLowerCase()}.example:4430`;
   const identity = createEngineIdentity();
   const store = new GroupStore(new Database(":memory:"), { signer: eventSignerOf(identity), blobRoot: makeTempDir(`vox-people-${name}-`) });
@@ -40,8 +40,11 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
   const hold = { value: false };
   const qca: PeopleEngine["qca"] = { value: "online" };
   const directory: GroupDirectory = {
-    agent: (account, r) => account === accountId && agents[r.agentId] !== undefined ? { ref: r, name: agents[r.agentId]!.name, kind: agents[r.agentId]!.kind ?? "local", enabled: true, ...(agents[r.agentId]!.kind === "a2a" ? { hasCard: agents[r.agentId]!.card !== false } : {}) } : null,
-    accountLabel: id => id === accountId ? options.label ?? accountId.replace(/^acct-/u, "") : id,
+    agent: (account, r) => {
+      const spec = r.ownerAccountId !== account ? undefined : (account === accountId ? agents : options.others?.[account] ?? {})[r.agentId];
+      return spec === undefined ? null : { ref: r, name: spec.name, kind: spec.kind ?? "local", enabled: true, ...(spec.kind === "a2a" ? { hasCard: spec.card !== false } : {}) };
+    },
+    accountLabel: id => id === accountId ? options.label ?? accountId.replace(/^acct-/u, "") : options.others?.[id] === undefined ? id : id.replace(/^acct-/u, ""),
     accountEnabled: () => true,
     qcaState: () => qca.value,
   };
@@ -49,7 +52,7 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
   const turns: GroupTurnPort = {
     supportsImages: () => options.vision === true,
     async start(input) {
-      started.push({ agent: input.agent.agentId, input: input.input, files: input.files?.length ?? 0, images: input.images?.length ?? 0, ...(input.agentKind === undefined ? {} : { agentKind: input.agentKind }) });
+      started.push({ account: input.accountId, agent: input.agent.agentId, input: input.input, files: input.files?.length ?? 0, images: input.images?.length ?? 0, ...(input.agentKind === undefined ? {} : { agentKind: input.agentKind }), ...(input.ownerOnly === true ? { ownerOnly: true } : {}) });
       const runId = `${name}-run-${input.idempotencyKey}`;
       if (!runs.has(runId)) runs.set(runId, script.fn?.(input.agent.agentId, input.input) ?? `${agents[input.agent.agentId]?.name ?? "Agent"} here`);
       return { runId };

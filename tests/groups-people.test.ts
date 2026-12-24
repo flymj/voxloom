@@ -65,14 +65,14 @@ test("invite, preview, accept: the card shows the facts, nothing is joined by re
   expect(b.service.get(b.accountId, group.groupId).unread).toBe(0);
 });
 
-test("a home without a public address cannot invite people, and says why; a group of people refuses an invitation made by the invitee's own engine", async () => {
+test("a home without a public address cannot invite people, and says why; nobody accepts an invitation to a group they are in", async () => {
   const a = peopleEngine(fabric, "A", "acct-alice", { builder: { name: "Builder" } }, { public: false });
   const group = a.service.create(a.accountId, { name: "Crew", agents: [ref(a.accountId, "builder")] });
   expect(await caught(() => a.service.createInvitation(a.accountId, group.groupId, {}))).toEqual({ code: "unavailable", reason: "no_public_origin" });
   const home = peopleEngine(fabric, "H", "acct-hana", { x: { name: "X" } });
   const g2 = home.service.create(home.accountId, { name: "Mine", agents: [ref(home.accountId, "x")] });
   const code = home.service.createInvitation(home.accountId, g2.groupId, {}).code;
-  expect(await caught(() => home.service.acceptInvitation(home.accountId, { code, agents: [ref(home.accountId, "x")] }))).toEqual({ code: "invalid_request", reason: "same_engine" });
+  expect(await caught(() => home.service.acceptInvitation(home.accountId, { code, agents: [ref(home.accountId, "x")] }))).toEqual({ code: "revision_conflict", reason: "already_member" });
 });
 
 test("a code is one-time, expires, can be revoked, declined, tampered with or guessed: each refusal has its own reason", async () => {
