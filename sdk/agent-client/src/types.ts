@@ -403,8 +403,8 @@ export interface DingTalkRobot {
   connection: { state: "connected" | "connecting" | "failed"; detail: string | null; since: number };
   chats: DingTalkRobotChat[];
 }
-/** A message somebody wrote to the robot. `run` is the run that answered it; `reason` is a code and `detail` the same in words when there was no answer. */
-export interface DingTalkRobotMessage { id: string; at: number; sender: string; text: string; status: "queued" | "running" | "answered" | "failed"; reason: string | null; detail: string | null; run: string | null; endedAt: number | null }
+/** A message somebody wrote to the robot. `run` is the run that answered it and `model` the model it used; `reason` is a code and `detail` the same in words when there was no answer. */
+export interface DingTalkRobotMessage { id: string; at: number; sender: string; text: string; status: "queued" | "running" | "answered" | "failed"; reason: string | null; detail: string | null; run: string | null; model: string | null; endedAt: number | null }
 export interface DingTalkRobotChatDetail {
   robot: { robotId: string; name: string; removed: boolean }; chat: DingTalkRobotChat;
   /** Oldest first, the newest 100. */ messages: DingTalkRobotMessage[];

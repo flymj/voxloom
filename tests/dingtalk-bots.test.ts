@@ -17,7 +17,7 @@ function rig(options: { answer?: (input: string) => Awaited<ReturnType<GroupTurn
   const clients = new Map<string, { frame(data: unknown): void; acks: unknown[]; closed: boolean }>();
   const started: Parameters<GroupTurnPort["start"]>[0][] = [], cancelled: string[] = [], sent: Array<{ url: string; text: string }> = [], forgotten: string[] = [];
   const secrets = new Map<string, string>();
-  const agents = new Map<string, { name: string; localCli?: boolean }>([["agent-a", { name: "小助手" }], ["agent-b", { name: "分析师" }]]);
+  const agents = new Map<string, { name: string; model?: string; localCli?: boolean }>([["agent-a", { name: "小助手", model: "模型甲" }], ["agent-b", { name: "分析师" }]]);
   let replyAnswer = { status: 200, body: '{"errcode":0}' };
   const service = new DingTalkBotService({
     store, pollMs: 2, connectWaitMs: 50,
@@ -107,7 +107,7 @@ test("the reason for a missing answer is kept for the owner; the group reads onl
   expect(failing.sent[0]!.text).toContain("这次没能回答");
   expect(failing.sent[0]!.text).not.toContain("provider");
   const [chat] = chats(failing);
-  expect(failing.service.detail(OWNER, chat!.conversation).messages[0]).toMatchObject({ sender: "小王", text: "你好", status: "failed", reason: "provider_secret_detail", run: "run-1" });
+  expect(failing.service.detail(OWNER, chat!.conversation).messages[0]).toMatchObject({ sender: "小王", text: "你好", status: "failed", reason: "provider_secret_detail", run: "run-1", model: "模型甲" });
   expect(chat!.problem).not.toBeNull();
   failing.service.close();
 

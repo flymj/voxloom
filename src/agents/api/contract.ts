@@ -21,7 +21,7 @@ export const AGENT_API_DINGTALK_ROBOTS = {
   capability: "dingTalkRobots", scope: "management", conversationPattern: "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
   robotKeys: ["agent", "chats", "connection", "name", "robotId"], connectionStates: ["connected", "connecting", "failed"],
   chatKeys: ["agentId", "conversation", "current", "kind", "lastMessageAt", "messageCount", "problem", "title"], chatKinds: ["direct", "group"],
-  detailKeys: ["chat", "messages", "notes", "robot"], messageKeys: ["at", "detail", "endedAt", "id", "reason", "run", "sender", "status", "text"], messageStatuses: ["answered", "failed", "queued", "running"],
+  detailKeys: ["chat", "messages", "notes", "robot"], messageKeys: ["at", "detail", "endedAt", "id", "model", "reason", "run", "sender", "status", "text"], messageStatuses: ["answered", "failed", "queued", "running"],
 } as const;
 /** The caller's own computers behind one Agent. `computer` null is the main computer, where the Agent itself runs. */
 export const AGENT_API_COMPUTERS = {

@@ -2649,7 +2649,15 @@ export async function startAdminConsole(options: {
           const view = groupAgents.get(accountId, { ownerAccountId: accountId, agentId });
           if (view === null || view.kind !== "local") return null;
           const modelId = loadTenantAgentDefinition(options.paths, { ownerAccountId: accountId, agentId, revision: 0 })?.modelId;
-          return { name: view.name, localCli: typeof modelId === "string" && isAcpModelId(modelId) };
+          if (typeof modelId !== "string") return { name: view.name };
+          if (isAcpModelId(modelId)) return { name: view.name, localCli: true };
+          let model: string | null = null;
+          // For the owner's record only; a model that cannot be named is refused by the run itself.
+          try {
+            const resolved = resolveAgentRuntimeModel(options.paths, { ownerAccountId: accountId, agentId }, modelId);
+            model = String(listTenantModels(options.paths, accountId).find(row => row.modelId === resolved)?.label ?? resolved);
+          } catch { model = null; }
+          return { name: view.name, model };
         },
         accountEnabled: id => registry.accounts().getUser(id)?.enabled === true,
         notes: {

@@ -814,6 +814,7 @@
       "detail",
       "endedAt",
       "id",
+      "model",
       "reason",
       "run",
       "sender",

@@ -16,7 +16,7 @@ export interface ChatRecord { chatId: string; botId: string; dingtalkId: string;
 /** The Agent API conversation in which one Agent answers one chat, between two clearings. */
 export interface ContextRecord { conversation: string; chatId: string; agentId: string; groupId: string; epoch: number; createdAt: number }
 export type MessageStatus = "queued" | "running" | "answered" | "failed";
-export interface MessageRecord { n: number; botId: string; messageId: string; conversation: string; sender: string; text: string; receivedAt: number; status: MessageStatus; reason: string | null; runId: string | null; endedAt: number | null }
+export interface MessageRecord { n: number; botId: string; messageId: string; conversation: string; sender: string; text: string; receivedAt: number; status: MessageStatus; reason: string | null; runId: string | null; /** The model the answering Agent had then, by the name its owner sees. */ model: string | null; endedAt: number | null }
 
 /** The messages kept per chat context; the runs behind them are kept by the task store. */
 const MESSAGES_KEPT = 500;
@@ -27,19 +27,19 @@ CREATE TABLE IF NOT EXISTS chats(chat_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS contexts(conversation TEXT PRIMARY KEY, chat_id TEXT NOT NULL, agent_id TEXT NOT NULL, group_id TEXT NOT NULL, epoch INTEGER NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS contexts_chat ON contexts(chat_id);
 CREATE TABLE IF NOT EXISTS messages(n INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, message_id TEXT NOT NULL, conversation TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL, received_at INTEGER NOT NULL,
-  status TEXT NOT NULL, reason TEXT, run_id TEXT, ended_at INTEGER, UNIQUE(bot_id, message_id));
+  status TEXT NOT NULL, reason TEXT, run_id TEXT, model TEXT, ended_at INTEGER, UNIQUE(bot_id, message_id));
 CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation, n);
 `;
 
 interface BotRow { bot_id: string; account_id: string; name: string; client_id: string; agent_id: string; created_at: number; removed: number }
 interface ChatRow { chat_id: string; bot_id: string; dingtalk_id: string; kind: ChatKind; title: string; epoch: number; created_at: number }
 interface ContextRow { conversation: string; chat_id: string; agent_id: string; group_id: string; epoch: number; created_at: number }
-interface MessageRow { n: number; bot_id: string; message_id: string; conversation: string; sender: string; text: string; received_at: number; status: MessageStatus; reason: string | null; run_id: string | null; ended_at: number | null }
+interface MessageRow { n: number; bot_id: string; message_id: string; conversation: string; sender: string; text: string; received_at: number; status: MessageStatus; reason: string | null; run_id: string | null; model: string | null; ended_at: number | null }
 
 const toBot = (row: BotRow): BotRecord => ({ botId: row.bot_id, accountId: row.account_id, name: row.name, clientId: row.client_id, agentId: row.agent_id, createdAt: row.created_at, removed: row.removed === 1 });
 const toChat = (row: ChatRow): ChatRecord => ({ chatId: row.chat_id, botId: row.bot_id, dingtalkId: row.dingtalk_id, kind: row.kind, title: row.title, epoch: row.epoch, createdAt: row.created_at });
 const toContext = (row: ContextRow): ContextRecord => ({ conversation: row.conversation, chatId: row.chat_id, agentId: row.agent_id, groupId: row.group_id, epoch: row.epoch, createdAt: row.created_at });
-const toMessage = (row: MessageRow): MessageRecord => ({ n: row.n, botId: row.bot_id, messageId: row.message_id, conversation: row.conversation, sender: row.sender, text: row.text, receivedAt: row.received_at, status: row.status, reason: row.reason, runId: row.run_id, endedAt: row.ended_at });
+const toMessage = (row: MessageRow): MessageRecord => ({ n: row.n, botId: row.bot_id, messageId: row.message_id, conversation: row.conversation, sender: row.sender, text: row.text, receivedAt: row.received_at, status: row.status, reason: row.reason, runId: row.run_id, model: row.model, endedAt: row.ended_at });
 
 /** 26 URL-safe characters (156 bits): the shape a group id of this engine has, so the group conversation and notebook take it as it is. */
 const digestId = (...parts: Array<string | number>): string => createHash("sha256").update(JSON.stringify(["dingtalk-bot", ...parts])).digest("base64url").slice(0, 26);
@@ -107,9 +107,9 @@ export class DingTalkBotStore {
     this.#db.query("DELETE FROM messages WHERE conversation=? AND n<=(SELECT n FROM messages WHERE conversation=? ORDER BY n DESC LIMIT 1 OFFSET ?)").run(input.conversation, input.conversation, MESSAGES_KEPT);
     return toMessage(row);
   }
-  updateMessage(n: number, patch: { status: MessageStatus; reason?: string | null; runId?: string; conversation?: string; endedAt?: number }): void {
-    this.#db.query("UPDATE messages SET status=?, reason=?, run_id=COALESCE(?,run_id), conversation=COALESCE(?,conversation), ended_at=? WHERE n=?")
-      .run(patch.status, patch.reason ?? null, patch.runId ?? null, patch.conversation ?? null, patch.endedAt ?? null, n);
+  updateMessage(n: number, patch: { status: MessageStatus; reason?: string | null; runId?: string; model?: string | null; conversation?: string; endedAt?: number }): void {
+    this.#db.query("UPDATE messages SET status=?, reason=?, run_id=COALESCE(?,run_id), model=COALESCE(?,model), conversation=COALESCE(?,conversation), ended_at=? WHERE n=?")
+      .run(patch.status, patch.reason ?? null, patch.runId ?? null, patch.model ?? null, patch.conversation ?? null, patch.endedAt ?? null, n);
   }
   messages(conversation: string, limit: number): MessageRecord[] {
     return (this.#db.query("SELECT * FROM messages WHERE conversation=? ORDER BY n DESC LIMIT ?").all(conversation, limit) as MessageRow[]).map(toMessage).reverse();

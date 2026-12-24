@@ -28,7 +28,7 @@ export interface DingTalkBotOptions {
   secrets: BotSecrets;
   turns: GroupTurnPort;
   /** The owner's own local Agent by this id, or null when it is gone. */
-  agent(accountId: string, agentId: string): { name: string; /** Its model is a coding CLI of the machine, which brings tools of its own: such an Agent is never run for other people. */ localCli?: boolean } | null;
+  agent(accountId: string, agentId: string): { name: string; /** By the name its owner sees. */ model?: string | null; /** Its model is a coding CLI of the machine, which brings tools of its own: such an Agent is never run for other people. */ localCli?: boolean } | null;
   accountEnabled(accountId: string): boolean;
   notes: BotNotes;
   clientFactory?: (clientId: string, clientSecret: string) => DingTalkStreamClient;
@@ -40,7 +40,7 @@ export interface DingTalkBotOptions {
 }
 
 export type BotConnection = { state: "connected" | "connecting" | "failed"; detail: string | null; since: number };
-export interface BotMessageView { id: string; at: number; sender: string; text: string; status: MessageStatus; reason: string | null; detail: string | null; run: string | null; endedAt: number | null }
+export interface BotMessageView { id: string; at: number; sender: string; text: string; status: MessageStatus; reason: string | null; detail: string | null; run: string | null; model: string | null; endedAt: number | null }
 export interface BotChatView {
   conversation: string; kind: ChatKind; title: string; agentId: string; messageCount: number; lastMessageAt: number | null;
   /** False for a conversation from before the chat was cleared, or with an Agent the robot no longer uses. */
@@ -292,7 +292,7 @@ export class DingTalkBotService {
     const agent = this.#o.accountEnabled(bot.accountId) ? this.#o.agent(bot.accountId, bot.agentId) : null;
     if (agent === null || agent.localCli === true) { await this.#refuse(job, agent === null ? "agent_unavailable" : "agent_local_cli", ANSWER_FAILED); return; }
     const context = this.#o.store.contextOf(chat, bot.accountId, bot.agentId, this.#now());
-    this.#o.store.updateMessage(job.n, { status: "running", conversation: context.conversation });
+    this.#o.store.updateMessage(job.n, { status: "running", conversation: context.conversation, model: agent.model ?? null });
     const outcome = await this.#run(lane, job, bot, context);
     if (this.#closed) return;
     if ("reason" in outcome) {
@@ -401,7 +401,7 @@ export class DingTalkBotService {
     const { bot, chat, context } = found;
     return {
       robot: { robotId: bot.botId, name: bot.name, removed: bot.removed }, chat: this.#chatView(bot, chat, context),
-      messages: this.#o.store.messages(conversation, limit).map(item => ({ id: String(item.n), at: item.receivedAt, sender: item.sender, text: item.text, status: item.status, reason: item.reason, detail: item.reason === null ? null : botReasonText(item.reason), run: item.runId, endedAt: item.endedAt })),
+      messages: this.#o.store.messages(conversation, limit).map(item => ({ id: String(item.n), at: item.receivedAt, sender: item.sender, text: item.text, status: item.status, reason: item.reason, detail: item.reason === null ? null : botReasonText(item.reason), run: item.runId, model: item.model, endedAt: item.endedAt })),
       notes: this.#o.notes.list(accountId, context.agentId, context.groupId),
     };
   }
