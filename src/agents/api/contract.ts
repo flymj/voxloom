@@ -9,7 +9,7 @@ import { TEAM_RELAY } from "../../teams/relay.ts";
 
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true, transfer: true } as const;
 
 export const AGENT_API_DINGTALK_DUTIES = { capability: "dingTalkDuties", profileCapability: "dingTalkDutyProfiles", organizationCapability: "dingTalkDutyOrganizations", recoveryCapability: "dingTalkDutyRecovery", scope: "management", actions: ["list", "create", "search", "bind", "toggleTwin", "configure", "diagnose", "login", "loginStatus", "cancelLogin"] } as const;
 /** The caller's own computers behind one Agent. `computer` null is the main computer, where the Agent itself runs. */
@@ -184,6 +184,11 @@ export const AGENT_API_ROUTES = [
   { method: "PATCH", path: "/a2a-inbound-policy", auth: true },
   { method: "POST", path: "/bundles/preview", auth: true },
   { method: "POST", path: "/bundles/import", auth: true },
+  { method: "POST", path: "/transfer/agents", auth: true },
+  { method: "GET", path: "/transfer/agents/:agentId/runs", auth: true },
+  { method: "GET", path: "/transfer/runs/:id/files/:index", auth: true },
+  { method: "POST", path: "/transfer/runs", auth: true },
+  { method: "POST", path: "/transfer/runs/missing", auth: true },
   { method: "POST", path: "/changes", auth: true },
   { method: "GET", path: "/changes", auth: true },
   { method: "GET", path: "/changes/tools", auth: true },

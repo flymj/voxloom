@@ -24,6 +24,7 @@ import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, re
 import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseRunImages, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
 import type { ModelCapabilitiesView, ModelContextWindowSource, ModelReasoningInfo } from "../../mcp/inbound/models.ts";
+import { RUN_TRANSFER_LIMITS, transferRunIdsSchema, transferRunSchema } from "../../accounts/personal-tools/run-transfer.ts";
 import { apiThreadOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
 import { createScheduleDeliveryAdapter } from "../../accounts/personal-tools/schedule-delivery-adapter.ts";
 import { describeSchedule, isoWithZone, scheduleDestinationView, type ScheduleDestinationView } from "../../accounts/personal-tools/schedule-store.ts";
@@ -279,7 +280,11 @@ export interface AgentApiOptions {
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
 export const isAgentBundleUpload = (request: Request, pathname: string): boolean =>
-  request.method === "POST" && (pathname === `${AGENT_API_PATH}/bundles/preview` || pathname === `${AGENT_API_PATH}/bundles/import`);
+  request.method === "POST" && (pathname === `${AGENT_API_PATH}/bundles/preview` || pathname === `${AGENT_API_PATH}/bundles/import` || pathname === `${AGENT_API_PATH}/transfer/agents`);
+
+/** A transferred run carries its whole text; its files are uploaded beforehand (`POST /uploads`). Read up to {@link RUN_REQUEST_MAX_BYTES}. */
+export const isRunTransfer = (request: Request, pathname: string): boolean =>
+  request.method === "POST" && pathname === `${AGENT_API_PATH}/transfer/runs` && /^Bearer\s+\S/iu.test(request.headers.get("authorization") ?? "");
 
 /**
  * `POST /runs` may carry images (`runImages`): 8 of 8 MiB, 20 MiB in all, as base64 in JSON. That larger cap is for a
@@ -340,7 +345,7 @@ export function toAgentApiError(error: unknown): AgentApiError {
   if (error instanceof RunUploadError) {
     return new AgentApiError(error.code, error.message);
   }
-  if (error instanceof BundleServiceError) return new AgentApiError(error.code, error.message);
+  if (error instanceof BundleServiceError) return new AgentApiError(error.code, error.message, error.toolCode);
   if (error instanceof McpToolError) {
     const codes = new Set<string>(AGENT_API_ERRORS.map(item => item.code));
     if (error.code === "invalid_arguments") return new AgentApiError("invalid_request", error.message);
@@ -1227,6 +1232,7 @@ export class AgentApiHttp {
         }
       }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }
+      if (head === "transfer") return await this.transfer(request, principal, rest.slice(1), url);
       if (head === "conversations" && rest.length === 1) { allow("GET"); return await this.conversations(principal, url); }
       if (head === "computers" && rest.length === 2) { allow("DELETE"); return this.forgetComputer(principal, id ?? "", url); }
       if ((head === "computers" && rest.length === 1) || (head === "conversations" && rest.length === 3 && action === "computer")) {
@@ -1667,6 +1673,82 @@ export class AgentApiHttp {
     if (action === "preview") return json({ plan: await service.preview(principal.userId, bytes, options) });
     if (confirm !== undefined && !/^[0-9a-f]{64}$/u.test(confirm)) throw new AgentApiError("confirmation_mismatch", "confirm does not match the previewed plan.");
     return json({ imported: await service.import(principal, bytes, { ...options, confirm }) }, 201);
+  }
+
+  /**
+   * `/transfer…`: the same person's other VoxLoom hands over its Agents and their conversations. The client reads there and writes here
+   * with two credentials of its own; the engines never talk to each other. Management preset only, own Agents only.
+   */
+  private async transfer(request: Request, principal: McpPrincipal, rest: string[], url: URL): Promise<Response> {
+    const bundles = this.bundleService(principal);
+    const { service } = this.options;
+    const [kind, id, action, index] = rest;
+    const need = (method: string): void => { if (request.method !== method) throw new AgentApiError("method_not_allowed", `${method} is required.`); };
+    const label = (value: unknown, name: string, max = 200): string => {
+      if (typeof value !== "string" || value.trim() === "" || value.length > max || /[\u0000-\u001f\u007f]/u.test(value) || !value.isWellFormed()) throw new AgentApiError("invalid_request", `${name} must be a single line of 1-${max} characters.`);
+      return value;
+    };
+    if (kind === "agents" && rest.length === 1) {
+      need("POST");
+      const query = queryOf(url, ["account", "agent", "computer", "model"]).values;
+      const from = { accountId: label(query.get("account"), "account"), agentId: label(query.get("agent"), "agent"), label: label(query.get("computer"), "computer", 100) };
+      const model = query.get("model");
+      if (model !== undefined) label(model, "model");
+      const bytes = await readBoundedBody(request, AGENT_API_BUNDLE.maxBytes);
+      if (bytes === null) throw new AgentApiError("payload_too_large", "The bundle is too large.");
+      if (bytes.length === 0) throw new AgentApiError("invalid_request", "The request body must be a bundle file.");
+      return json({ transferred: await bundles.transfer(principal, bytes, from, { model }) });
+    }
+    if (kind === "agents" && rest.length === 3 && action === "runs") {
+      need("GET");
+      const query = queryOf(url, ["after"]).values;
+      // Another account's Agent is not found, like everywhere; an Agent that was deleted keeps its conversations readable.
+      return json(service.transferRunsPage(principal.userId, label(id, "agent"), query.get("after") ?? null, RUN_TRANSFER_LIMITS.page));
+    }
+    if (kind === "runs" && rest.length === 4 && action === "files") {
+      need("GET");
+      queryOf(url, []);
+      if (id === undefined || !/^\d{1,2}$/u.test(index ?? "")) throw new AgentApiError("not_found", "File not found.");
+      const file = service.transferFile(principal.userId, id, Number(index));
+      if (file === null) throw new AgentApiError("not_found", "File not found.");
+      return new Response(file.bytes as Uint8Array<ArrayBuffer>, { headers: { ...SECURITY_HEADERS, "content-type": "application/octet-stream", "content-length": String(file.bytes.byteLength) } });
+    }
+    if (kind === "runs" && (rest.length === 1 || (rest.length === 2 && id === "missing"))) {
+      need("POST");
+      queryOf(url, []);
+      const missing = rest.length === 2;
+      const body = await this.body(request, missing ? ["account", "agent", "runs"] : ["account", "agent", "run", "files", "artifacts"], missing ? MCP_MAX_REQUEST_BYTES : RUN_REQUEST_MAX_BYTES);
+      const from = { accountId: label(body.account, "account"), agentId: label(body.agent, "agent") };
+      if (from.accountId === principal.userId) throw new AgentApiError("invalid_request", "These conversations already belong to this account.");
+      const known = service.transfers().agent(principal.userId, from);
+      const target = known?.state !== "ready" ? undefined : listAgentPayloads(this.options.context(principal), principal).find(row => row.ownerAccountId === principal.userId && row.agentId === known.agentId);
+      if (known === null || target === undefined) throw new AgentApiError("not_found", "Bring the Agent over first.");
+      if (missing) {
+        const runs = transferRunIdsSchema.safeParse(body.runs);
+        if (!runs.success) throw new AgentApiError("invalid_request", "runs is invalid.");
+        return json({ missing: runs.data.filter(run => !service.hasTransferredRun(principal.userId, known.agentId, run.first ?? { accountId: from.accountId, runId: run.runId })).map(run => run.runId) });
+      }
+      const run = transferRunSchema.safeParse(body.run);
+      if (!run.success) throw new AgentApiError("invalid_request", `run is invalid: ${run.error.issues[0]?.path.join(".") ?? ""} ${run.error.issues[0]?.message ?? ""}`.slice(0, 300));
+      const bytes = {
+        files: this.transferUploads(principal.userId, body.files, run.data.files, "files"),
+        artifacts: this.transferUploads(principal.userId, body.artifacts, run.data.artifacts, "artifacts"),
+      };
+      return json({ run: service.importTransferRun(principal.userId, { ownerAccountId: principal.userId, agentId: known.agentId, revision: typeof target.revision === "number" ? target.revision : 1 }, from, run.data, bytes) });
+    }
+    throw new AgentApiError("not_found", "Unknown route.");
+  }
+
+  /** The uploaded bytes behind the files a transferred run lists, in its order; an upload that is not the listed file is refused. */
+  private transferUploads(userId: string, value: unknown, listed: ReadonlyArray<{ sha256: string; sizeBytes: number }>, name: string): Uint8Array[] {
+    if (!Array.isArray(value) || value.length !== listed.length) throw new AgentApiError("invalid_request", `${name} must name one upload for each file of the run.`);
+    return listed.map((item, index) => {
+      if (item.sizeBytes === 0) return new Uint8Array(0); // an empty file cannot be uploaded, and needs not be
+      if (this.options.uploads === undefined) throw new AgentApiError("unavailable", "File uploads are unavailable on this VoxLoom.");
+      const uploaded = this.options.uploads.read(userId, String(value[index]));
+      if (uploaded.meta.sha256 !== item.sha256) throw new AgentApiError("invalid_request", `${name}[${index}] is not the file the run lists.`);
+      return uploaded.bytes;
+    });
   }
 
   /** The caller's conversations, most recently active first, derived from the task records (no table of its own). */

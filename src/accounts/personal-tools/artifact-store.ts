@@ -36,6 +36,8 @@ export interface ArtifactExternalOrigin { remoteTaskId: string; remoteArtifactId
 export interface ArtifactPublishInput {
   userId: string; producerRequestId: string; callId?: string | null; kind: AgentArtifactKind; name: string; description?: string; mediaType: string;
   content: ArtifactContent; source?: Record<string, unknown>; supersedesRevisionId?: string; derivedFromRevisionId?: string; now: number;
+  /** When it was first made, for a revision that arrives from another installation; retention still counts from `now`. */
+  createdAt?: number;
   /** Set only by the A2A client for content a remote peer returned; it can never be supplied by a model. */
   external?: ArtifactExternalOrigin;
 }
@@ -126,7 +128,7 @@ export class ArtifactStore {
         this.#db.query(`INSERT INTO agent_artifacts(artifact_id,revision_id,user_id,producer_request_id,call_id,kind,name,description,media_type,size_bytes,sha256,
           storage_ref,source_json,supersedes_revision_id,derived_from_revision_id,state,retention_until,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)`)
           .run(artifactId, revisionId, userId, producerRequestId, callId, input.kind, input.name, input.description ?? "", input.mediaType, bytes.byteLength, sha256,
-            revisionId, this.#sourceJson(input), supersedes?.revisionId ?? null, derived?.revisionId ?? null, now + this.#retentionMs, now);
+            revisionId, this.#sourceJson(input), supersedes?.revisionId ?? null, derived?.revisionId ?? null, now + this.#retentionMs, input.createdAt ?? now);
         this.#grantRow(revisionId, producerRequestId, "producer", null, now);
       }).immediate();
       inserted = true;

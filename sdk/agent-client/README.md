@@ -61,6 +61,33 @@ if (supportsBundles(await client.meta())) {                       // needs a man
 A bundle is integrity-checked (sha256-pinned) but not signed; it never contains credentials. See the VoxLoom README, "Moving an
 Agent between machines".
 
+## Moving Agents to the same person's other engine (1.5.11)
+
+`supportsTransfer(meta)` on both sides. The client reads from one engine and writes to the other, each with its own management-preset
+key; the engines never talk to each other. For each owned local Agent:
+
+```ts
+const from = { accountId: agent.ownerAccountId, agentId: agent.agentId };
+const file = await here.exportBundle!(agent, { memory: "agent+person", knowledge: "describe" });
+const moved = await there.transferAgent!(file.bytes, { ...from, computer: "MacBook" });   // state: "created" | "existing"
+for (let after: string | undefined; ;) {
+  const page = await here.transferRuns!(agent.agentId, after === undefined ? {} : { after });   // oldest first, ended turns only
+  const missing = new Set(await there.missingTransferRuns!(from, page.runs));
+  for (const run of page.runs.filter(item => missing.has(item.runId))) {
+    // upload run.files (transferRunFile) and run.artifacts (getRunArtifactContent) with uploadFile, then:
+    await there.transferRun!(from, run, { files: uploadIds, artifacts: artifactUploadIds });
+  }
+  if (page.next === null) break;
+  after = page.next;
+}
+```
+
+The source is only read. Nothing there is replaced: a name that is taken gets the computer's name behind it, and every call can be repeated
+(an interrupted transfer simply runs again), because Agents, turns and memories are recognised by where they came from. The Agent's long-term
+conversation continues in the new Agent's long-term conversation, and the first new turn hands the model a bounded transcript of what came
+before. Credentials, model keys, knowledge content, workspace files, schedules, groups and tool steps do not travel. `transferAgent` fails with
+`toolCode: "model_missing"` when the account has neither the Agent's model nor a default one.
+
 ## Managing VoxLoom from a conversation (revision 4)
 
 `management: true` on a run asks for the in-conversation control plane (`voxloom_admin`). It needs a management-preset key
@@ -204,6 +231,7 @@ for await (const { event } of handle.events) {
 | Files | `files` on `startRun` | not in v1: `startRun` with `files` throws `unsupported` |
 | Conversations | shared Agent session, `conversations()` | `conversation` is the A2A `contextId`: it groups tasks (`conversationRuns` uses `ListTasks`); whether the peer remembers earlier turns is up to the peer (VoxLoom's A2A door does not: each task is a fresh run); `conversations()` throws `unsupported` |
 | Bundles | `exportBundle` / `previewBundle` / `importBundle` | absent |
+| Transfer | `transferAgent` / `transferRuns` / `transferRunFile` / `missingTransferRuns` / `transferRun` | absent |
 | Events | SSE, resumable with `Last-Event-ID` | SSE via `SubscribeToTask`, re-subscribed after a drop and de-duplicated; polls `GetTask` when the card does not advertise streaming |
 
 Notes: `readSeq` is assigned by the client (A2A has no event log), so `after` is best effort across processes. `revision`

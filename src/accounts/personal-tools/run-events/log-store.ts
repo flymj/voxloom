@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { LoggedEvent, SourceIdentity, UserRunEvent } from "./model.ts";
 
@@ -113,6 +113,34 @@ export class RunEventLog {
     const last = page[page.length - 1];
     const next = remaining.length > page.length && last !== undefined ? last.readSeq : null;
     return { events: page, next, expired: false };
+  }
+
+  /** Every event the log still holds, oldest first; empty when it is gone. */
+  events(taskId: string): LoggedEvent[] {
+    const jsonl = this.jsonlPath(taskId);
+    return jsonl === null ? [] : this.readEvents(jsonl);
+  }
+
+  /**
+   * Writes the whole log of a run that ended elsewhere (a transferred conversation), with the times it had there. Replaces what an
+   * interrupted earlier attempt left; the caller makes sure that no run of this service owns the id.
+   */
+  restore(taskId: string, userId: string, log: { createdAt: number; status: TaskFinal; events: ReadonlyArray<{ at: number; event: UserRunEvent }> }): void {
+    const dir = join(this.base, userId);
+    const lines = log.events.map(({ at, event }, index) => JSON.stringify({ readSeq: index + 1, source: { taskId, runRound: 0, sourceSeq: 0 }, event, at } satisfies LoggedEvent));
+    const endedAt = log.events.at(-1)?.at ?? log.createdAt;
+    const meta: TaskMeta = { userId, createdAt: log.createdAt, updatedAt: endedAt, terminalAt: endedAt, taskStatus: log.status };
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      for (const [name, text] of [[`${taskId}.jsonl`, `${lines.join("\n")}\n`], [`${taskId}.meta.json`, `${JSON.stringify(meta)}\n`]] as const) {
+        writeFileSync(join(dir, `${name}.tmp`), text, { mode: 0o600 });
+        renameSync(join(dir, `${name}.tmp`), join(dir, name));
+      }
+    } catch (cause) {
+      throw new RunEventLogWriteError(`restore failed for task ${taskId}: ${String(cause)}`);
+    }
+    this.seqs.delete(taskId);
+    this.seen.delete(taskId);
   }
 
   finalBody(taskId: string): string | null {

@@ -252,6 +252,8 @@ export interface CreateMemoryInput {
   learning: LearningGate | null;
   /** Automatic activation (Dream observation) or operator activation. */
   activate?: { tier: "observation" | "confirmed"; actor?: MemoryActor; use?: MemoryUse };
+  /** An observation that was already active in this account owner's own store on another machine: its provenance stayed there with the messages. */
+  provenElsewhere?: true;
   /** Content-gate verdict of an automatic-observation cell, recorded in the create audit. */
   autoSediment?: string;
   /** Explicit restore of a tombstoned body (human origins only). */
@@ -1110,7 +1112,7 @@ export class MemoryLifecycleService {
       // An automatic observation must carry human inbound provenance unless it
       // is a Dream entry (validated against host handles) or an operator write.
       const wantsActivation = input.activate;
-      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && input.origin !== EXTRACTOR_ORIGIN && !(isGroupOrigin(input.origin) && this.#personal()) && !(input.origin === "a2a_dream" && this.#personal()) && humanActors.length === 0
+      const activate = wantsActivation?.tier === "observation" && !(input.provenElsewhere === true && this.#personal()) && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && input.origin !== EXTRACTOR_ORIGIN && !(isGroupOrigin(input.origin) && this.#personal()) && !(input.origin === "a2a_dream" && this.#personal()) && humanActors.length === 0
         ? undefined : wantsActivation;
       const claimedBy = humanActors[0] ?? null;
       const verified = humanActors.length >= 2 ? "multi_source" : null;

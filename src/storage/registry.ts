@@ -3590,12 +3590,11 @@ export class Registry {
     return Number(row.count);
   }
 
-  createAgent(input: AgentCreateInput): AgentDefinition {
+  createAgent(input: AgentCreateInput, agentId: string = crypto.randomUUID()): AgentDefinition {
     const parsed = agentCreateSchema.parse(input);
     if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
       throw new Error("only Agents that can front a conversation may publish chat access");
     }
-    const agentId = crypto.randomUUID();
     const now = Date.now();
     this.db.transaction(() => {
       assertManagedModelSelection(dirname(this.filePath),parsed);

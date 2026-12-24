@@ -16,6 +16,7 @@ import { historyArgv } from './digital-twin/history-parser.ts';
 import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
 import { LoopStore } from "../../loops/store.ts";
 import { TaskParkStore } from "./park-store.ts";
+import { TransferStore, type TransferredRun } from "./transfer-store.ts";
 import { ChangeStore } from "./change-store.ts";
 import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TWIN_DELIVERY_SCHEMA, TWIN_NOTICE_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { groupSearchArgv, validGroupSearchCursor } from "./digital-twin/group-search-page.ts";
@@ -858,6 +859,7 @@ export class PersonalControlStore {
   #wakes: PersonalWakeStore | null = null;
   #loops: LoopStore | null = null;
   #parks: TaskParkStore | null = null;
+  #transfers: TransferStore | null = null;
   #changes: ChangeStore | null = null;
   #plugins: PluginRegistryStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
@@ -1349,6 +1351,13 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#parks ??= new TaskParkStore(this.#db);
+    });
+  }
+  /** What the account took over from another VoxLoom of the same person; same database, additive tables. */
+  transfers(): TransferStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly || this.#rehearsal) fail("UNAVAILABLE");
+      return this.#transfers ??= new TransferStore(this.#db);
     });
   }
   /** Durable records of the owner's Changes (pending and recently ended); same database, additive table. */
@@ -2722,7 +2731,7 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; watch?: NonNullable<PersonalRequestSource["watch"]>; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; allowEmptyPolicy?: boolean; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null} }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; watch?: NonNullable<PersonalRequestSource["watch"]>; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; allowEmptyPolicy?: boolean; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; /** The run ended on another installation and only its record is taken over. */ transferred?: TransferredRun }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined || options?.allowEmptyPolicy === true });
@@ -2748,6 +2757,7 @@ export class PersonalControlStore {
         .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.digitalTwin === undefined ? {} : { digitalTwin: options.digitalTwin }), ...(options?.publicConversation === undefined ? {} : { publicConversation: publicConversationSchema.parse(options.publicConversation) }), ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.watch === undefined ? {} : { watch: options.watch }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
       if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, requestId, time,options?.twinInstanceClaim);
+      if (options?.transferred !== undefined) this.transfers().recordRun(userId, requestId, options.transferred);
       const slots = new Map(providers.map(p => [p, this.pluginCredentialProvider(userId, requestId, p)]));
       const accounts = [...slots.values()].map(slot => this.#ensureAccount(userId, slot));
       if (!this.#rehearsal && accounts.some(account => account.state === "revoking")) fail("CONFLICT");
@@ -2856,6 +2866,21 @@ export class PersonalControlStore {
         AND json_extract(source_json,'$.conversationId') ${match}
         ORDER BY created_at DESC,rowid DESC LIMIT ?`).all(userId, `mcp:${userId}`, ...params, limit).map((row) => this.#requestView(row));
     });
+  }
+  /**
+   * The runs of one owned Agent's own conversations, oldest first, from behind `after` (`<createdAt>.<rowid>`): what a transfer to
+   * another VoxLoom carries. Group turns are not the Agent's own conversation.
+   */
+  listTransferRequests(userId: string, agentId: string, after: { createdAt: number; row: number } | null, limit: number): Array<{ request: PersonalAdmittedRequest; cursor: { createdAt: number; row: number } }> {
+    return this.#decision(userId, undefined, () => this.#db.query<RequestRow & { row: number }, [string, string, string, string, number, number, number, number]>(
+      `SELECT *,rowid AS row FROM personal_requests WHERE user_id=? AND json_extract(agent_json,'$.ownerAccountId')=? AND json_extract(agent_json,'$.agentId')=?
+        AND json_extract(requester_json,'$.delegated_for') IS NULL AND json_extract(source_json,'$.groupChat') IS NULL
+        AND ((json_extract(source_json,'$.provider')='mcp' AND json_extract(source_json,'$.connectionScope')=?) OR json_extract(source_json,'$.provider')='routine')
+        AND json_extract(source_json,'$.conversationId') LIKE 'api:%' AND json_extract(source_json,'$.conversationId') NOT LIKE 'api:group.%'
+        AND (created_at>? OR (created_at=? AND rowid>?))
+        ORDER BY created_at,rowid LIMIT ?`)
+      .all(userId, userId, text(agentId), `mcp:${userId}`, after?.createdAt ?? -1, after?.createdAt ?? -1, after?.row ?? 0, integer(limit, 1))
+      .map(row => ({ request: this.#requestView(row), cursor: { createdAt: row.created_at, row: row.row } })));
   }
   authoritativeRequest(userId: string, requestId: string): PersonalAuthoritativeRequest {
     return this.#decision(userId, undefined, () => {
