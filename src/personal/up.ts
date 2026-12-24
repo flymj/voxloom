@@ -2,6 +2,7 @@
 // console server on loopback, the owner's account and local key, a supervised same-user executor, a default Agent.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { backupBeforeUpgrade, stampBuild } from "../backup/store.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { readSettings } from "../config/settings.ts";
@@ -191,6 +192,14 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
   const stdinLifeline = options.exitWithParent === true ? watchStdinEof() : null;
   const shutdown = stdinLifeline !== null ? Promise.race([options.shutdown(), stdinLifeline.promise]) : options.shutdown();
   try {
+    // Before anything is opened: what another version left is copied, so that one can go back to it. Whoever waits for `ready` hears that it takes a while.
+    let told = 0;
+    const backup = await backupBeforeUpgrade(paths.root, { onProgress: (bytes, total) => {
+      if (options.json !== true || Date.now() - told < 1_000) return;
+      told = Date.now();
+      out(`${JSON.stringify({ event: "backup", bytes, total })}\n`);
+    } });
+    if (backup !== null) err("id" in backup ? `voxloom up: another version used this data last; backup ${backup.id} made\n` : "voxloom up: not enough disk space for a backup before the upgrade; went on without one\n");
     // 5. The executor: an installed one (link configured by options/env) wins; otherwise ours, never beside dedicated isolation.
     const external = resolveExecutorConfig(undefined, env) !== null;
     let layout: LocalExecutorLayout | null = null;
@@ -277,6 +286,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       const registry = Registry.open(paths.registryDb);
       try { key = rotateLocalKey(paths, registry.accounts(), { accountId: owner.accountId, origin }); } finally { registry.close(); }
     }
+    stampBuild(paths.root);
 
     // 7. Readiness, bounded: the executor connects (or fails), the model resolves (a short grace, then "missing").
     const started = Date.now();
