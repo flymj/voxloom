@@ -13,7 +13,7 @@ import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { COMPUTERS_HELP } from "./personal/computers/cli.ts";
 import { MIGRATE_HELP, MOVED_EXIT } from "./migrate/cli.ts";
-import { migrationRefusal } from "./migrate/state.ts";
+import { commandRefusal } from "./migrate/state.ts";
 import { ACCOUNT_SERVER_HELP } from "./account-server/cli.ts";
 import { installProcessLogMirror } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
@@ -3115,7 +3115,7 @@ export async function runCli(
       process.exit(await runMigrate(invocation.paths.root, [...args, ...(invocation.json ? ["--json"] : [])]));
     }
     // Two servers on copies of the same data would both answer for the same accounts. The computer agent only keeps its id here.
-    const moved = command === "computer-agent" ? null : migrationRefusal(invocation.paths.root);
+    const moved = command === "computer-agent" ? null : commandRefusal(invocation.paths.root, command, args);
     if (moved !== null) return { code: MOVED_EXIT, stdout: "", stderr: `voxloom ${command}: ${moved}` };
     const gatedFeature = cliCommandFeatures(command, args).find((feature) => !featureEnabled(feature));
     if (gatedFeature !== undefined) {
