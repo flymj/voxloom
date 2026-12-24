@@ -749,7 +749,7 @@ const PREFIX_BLOCK_ORDER = [
 ] as const;
 const SUFFIX_BLOCK_ORDER = [
   "sender_identity", "recent_conversation", "coding_context", "unanswered_requests", "memory_sections_slot", "memory_profile", "memory_retrieval", "memory_outcomes", "memory_person", "memory_skill_drafts",
-  "member_settings", "foreground_attachments_note", "inbound_files",
+  "member_settings", "foreground_attachments_note", "inbound_files", "better_candidate",
 ] as const;
 
 /** Stability of a block by name; unknown names (a caller's `instruction_<i>`) are stable prefix. */

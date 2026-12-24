@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { llmGateway } from "@aerie/agent-core";
+import { peerCardOf, type PeerCardProfile } from "../src/accounts/agent-capability.ts";
 import { narrowCallables } from "../src/accounts/agent-teams.ts";
 import { PersonalControlError } from "../src/accounts/personal-tools/control-store.ts";
 import { buildTeamSnapshot } from "../src/accounts/personal-tools/team-snapshot.ts";
@@ -81,6 +82,13 @@ async function fixture() {
   const released = new Set<Name>();
   const requests = new Map<Name, llmGateway.ModelRequest[]>();
   const callable = { excluded: new Set<Name>(), entryOnly: new Set<Name>() };
+  /** Owner-written cards; set one with `describeAs`. */
+  const profiles: Partial<Record<Name, PeerCardProfile>> = {};
+  const describeAs = (name: Name, profile: PeerCardProfile) => {
+    profiles[name] = profile;
+    const current = registry.getAgent(agents[name].agentId)!;
+    agents[name].revision = registry.updateAgent(agents[name].agentId, current.revision, { serviceProfile: { ...current.serviceProfile, ...profile } as typeof current.serviceProfile }).revision;
+  };
   const owners = Object.fromEntries(NAMES.map(name => [name, USER])) as Record<Name, string>;
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
@@ -143,7 +151,8 @@ async function fixture() {
     },
     collaborationLink: id => `https://vox.example/#tasks/${id}/collab`,
     agentCalls: { callableAgents: (_userId, parent) => narrowCallables(NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
-      ownerAccountId: owners[n], agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })),
+      ownerAccountId: owners[n], agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300,
+      ...(profiles[n] === undefined ? {} : { card: () => peerCardOf({ ownerAccountId: owners[n], agentId: agents[n].agentId, name: n, serviceProfile: profiles[n] }, { ownerDisplayName: "", viewer: "other" }) }) })),
       { ref: parent.agent, team: parent.team, role: parent.role }) },
     execution: {
       paths,
@@ -165,8 +174,8 @@ async function fixture() {
   cleanups.push(() => { for (const n of NAMES) released.add(n); }, () => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   /** `team` runs the task under that team revision (explicit reference); omitted lets the host resolve a lone coordinated team. */
-  const start = (name: Name, options: { team?: AgentTeam; conversation?: string } = {}) => {
-    const input = { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision }, input: `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID(),
+  const start = (name: Name, options: { team?: AgentTeam; conversation?: string; input?: string } = {}) => {
+    const input = { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision }, input: options.input ?? `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID(),
       ...(options.team === undefined ? {} : { team: { teamId: options.team.teamId, revision: options.team.revision } }) };
     return options.conversation === undefined ? service.createTask(USER, input) : service.createTask(USER, input, "mcp", { conversation: options.conversation });
   };
@@ -187,7 +196,7 @@ async function fixture() {
   const makeTeam = (coordinator: Name, members: Name[], policy: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => registry.createTeam({
     name: "PM 团队", coordinator: { ownerAccountId: USER, agentId: agents[coordinator].agentId }, policy,
     members: members.map(n => ({ ref: { ownerAccountId: USER, agentId: agents[n].agentId }, role: `角色${n}`, brief: `职责${n}`, whenToCall: `何时${n}`, expectedOutputs: `产出${n}` })), ...extra } as never);
-  return { root, registry, paths, prepared, service, side, agents, owners, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
+  return { root, describeAs, registry, paths, prepared, service, side, agents, owners, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
 }
 
 const target = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -1025,4 +1034,62 @@ test("D5 the model is told the rule: instruction and call schema carry reply", a
   expect(JSON.stringify(call)).toContain("direct");
   expect(JSON.stringify(call)).toContain("private");
   expect(request.messages.map(message => String(message.content)).join("\n")).toContain('reply:"direct"');
+}, 60_000);
+
+const NOTES_CARD = { specialty: "会议纪要", strengths: ["会议整理", "待办跟进"], whenToCall: "整理会议录音和待办", notFor: "数据库和代码" };
+const SQL_CARD = { specialty: "数据库", strengths: ["SQL 调优", "慢查询诊断"], whenToCall: "查询变慢、索引设计" };
+const SQL_REQUEST = "帮我看看这条慢查询，数据库索引应该怎么设计";
+const NOTE = "本次请求的分工提示";
+const promptOf = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => f.requests.get(name)![0]!.messages.map(m => String(m.content)).join("\n");
+
+test("a request outside the asked Agent's card names the better one; the Agent that asked is never proposed back", async () => {
+  const f = await fixture();
+  f.describeAs("ALPHA", NOTES_CARD); f.describeAs("BETA", SQL_CARD); f.describeAs("GAMMA", { ...SQL_CARD, strengths: ["慢查询诊断"] });
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "GAMMA"), message: "整理会议录音和待办，写成会议纪要" } }];
+  const lead = (await f.start("ALPHA", { input: SQL_REQUEST, conversation: randomUUID() })).request.requestId;
+  await f.until(lead, v => v.status === "completed");
+  const alpha = promptOf(f, "ALPHA");
+  expect(alpha.split(NOTE)).toHaveLength(2);
+  expect(alpha).toContain("你的名片：会议纪要；会议整理、待办跟进；不适合：数据库和代码");
+  expect(alpha).toContain(`"BETA"（agent_id=${f.agents.BETA.agentId}`);
+  expect(alpha).toContain("最多转交一次");
+  // GAMMA was handed notes work, which fits ALPHA best: the Agent that asked is never proposed back.
+  expect(promptOf(f, "GAMMA")).not.toContain(NOTE);
+}, 60_000);
+
+test("the Agent a task was handed to reports a better one instead of handing it on", async () => {
+  const f = await fixture();
+  f.describeAs("ALPHA", { specialty: "通用协调", strengths: ["任务拆分"] }); f.describeAs("BETA", NOTES_CARD); f.describeAs("GAMMA", SQL_CARD);
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: SQL_REQUEST } }];
+  const lead = (await f.start("ALPHA", { input: "分给他们处理", conversation: randomUUID() })).request.requestId;
+  await f.until(lead, v => v.status === "completed");
+  expect(promptOf(f, "ALPHA")).not.toContain(NOTE);
+  const beta = promptOf(f, "BETA");
+  expect(beta).toContain('"GAMMA"');
+  expect(beta).toContain("不要再转交给其他 Agent");
+}, 60_000);
+
+test("no hand-over note in scope, for another account's Agent, in a team or in a group", async () => {
+  const f = await fixture();
+  f.describeAs("ALPHA", NOTES_CARD); f.describeAs("BETA", SQL_CARD); f.describeAs("DELTA", NOTES_CARD);
+  const run = async (name: Name, start: Promise<PersonalTaskView>) => {
+    f.requests.delete(name);
+    await f.until((await start).request.requestId, v => v.status === "completed");
+    return promptOf(f, name);
+  };
+  expect(await run("ALPHA", f.start("ALPHA", { input: "整理今天的会议录音，列出待办" }))).not.toContain(NOTE);
+  expect(await run("ALPHA", f.start("ALPHA", { input: SQL_REQUEST }))).toContain(NOTE);
+  const group = { agent: { ownerAccountId: USER, agentId: f.agents.DELTA.agentId, revision: f.agents.DELTA.revision }, input: SQL_REQUEST, idempotencyKey: randomUUID() };
+  const groupId = randomUUID();
+  // A group turn does not carry the Agent's private text, so it is read from what the run was prepared with.
+  const turn = (await f.service.createTask(USER, group, "mcp", { conversation: `group.${groupId}.x`, groupChat: { groupId, grantSeq: 1 } })).request.requestId;
+  await f.until(turn, v => ["completed", "failed"].includes(v.status));
+  const prepared = f.prepared.filter(p => p.agentId === f.agents.DELTA.agentId);
+  expect(prepared).toHaveLength(1);
+  expect(prepared[0].instructions.join("\n")).not.toContain(NOTE);
+  f.owners.BETA = "33333333-3333-4333-8333-333333333333";
+  expect(await run("ALPHA", f.start("ALPHA", { input: SQL_REQUEST }))).not.toContain(NOTE);
+  f.owners.BETA = USER;
+  f.makeTeam("ALPHA", ["BETA"]);
+  expect(await run("ALPHA", f.start("ALPHA", { input: SQL_REQUEST }))).not.toContain(NOTE);
 }, 60_000);

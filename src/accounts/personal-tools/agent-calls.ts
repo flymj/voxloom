@@ -21,6 +21,7 @@ import type { ChildDelegation, ConsultTarget, DelegatedSurface } from "./delegat
 import { peerCardOf, type AgentPeerCard } from "../agent-capability.ts";
 import { AgentRecordReader, agentRecordLine } from "./agent-record.ts";
 import { rankPeers } from "../agent-peer-rank.ts";
+import { betterCandidates, renderBetterCandidates } from "./better-candidate.ts";
 import { DETACHED_PATH_MARKER, PersonalCollaborationError, type AgentCallRecord, type MessagePart, type PersonalCollaborationStore } from "./collaboration-store.ts";
 
 export interface CallableAgent {
@@ -142,6 +143,8 @@ export interface AgentCallCoordinatorOptions {
  * initiator could reach on that surface and the caller's team never applies.
  */
 export interface AgentCallParentIdentity { agent: AgentKey; team: TeamSnapshot | null; role: TeamRole | null; surface?: DelegatedSurface }
+/** What the directory needs to know about a caller. */
+type AgentCallScope = AgentCallParentIdentity & { userId: string; allowRemote?: boolean };
 export interface AgentCallParent extends AgentCallParentIdentity {
   /** A restricted ingress cannot be delegated to a peer that cannot attest the same policy. */
   allowRemote?: boolean;
@@ -262,7 +265,7 @@ export class AgentCallCoordinator {
   // ------------------------------------------------------------------ discovery
 
   /** Targets the caller may call, minus itself and members whose configuration changed since the task started (the call itself says why). */
-  #listable(parent: AgentCallParent): CallableAgent[] {
+  #listable(parent: AgentCallScope): CallableAgent[] {
     const self = keyOf(parent.agent);
     return this.#callable(parent).filter(agent => keyOf(agent) !== self && !changedMember(parent.team, agent));
   }
@@ -326,6 +329,16 @@ export class AgentCallCoordinator {
     }
     const result = agentCallListResultSchema.safeParse({ targets, ...(omitted === 0 ? {} : { omitted }) });
     return result.success ? result.data : fail("agent_call_failed");
+  }
+
+  /**
+   * The note for a request that one of the user's own Agents fits clearly better than the called one, or null. Only Agents of the same
+   * account that this run could call are considered. `askedBy`: the Agent that handed the task over; it is never proposed back.
+   */
+  betterCandidateNote(parent: AgentCallParentIdentity & { userId: string }, self: AgentPeerCard, request: string, askedBy: AgentKey | null): string | null {
+    const mine = this.#listable(parent).filter(agent => agent.ownerAccountId === parent.userId && (askedBy === null || keyOf(agent) !== keyOf(askedBy)));
+    const found = betterCandidates(request, self, mine.map(agent => this.#profileCardOf(agent)));
+    return found.length === 0 ? null : renderBetterCandidates(self, found, askedBy !== null);
   }
 
   /** Lexical ranking over the same set `list` shows; deterministic, no model call. */
@@ -574,7 +587,7 @@ export class AgentCallCoordinator {
   }
 
   /** The set this parent may call right now. A member without member-to-member permission and a temporary collaborator get none: the roster in their instructions is not a grant. */
-  #callable(parent: AgentCallParent): CallableAgent[] {
+  #callable(parent: AgentCallScope): CallableAgent[] {
     if (parent.role === "collaborator" || (parent.role === "member" && parent.team?.policy.allowMemberToMember === false)) return [];
     return this.#o.callableAgents(parent.userId, { agent: parent.agent, team: parent.team, role: parent.role, ...(parent.surface === undefined ? {} : { surface: parent.surface }) }).filter(agent => parent.allowRemote !== false || agent.kind !== "a2a");
   }
