@@ -1,7 +1,7 @@
 // What a data directory says about its own migration. Kept in `<root>/migration/`, which is never part of a transfer.
 import { randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { registerRelocatedRoot } from "@aerie/agent-core/storage";
 
 export const MIGRATION_DIR = "migration";
@@ -53,6 +53,23 @@ export function migrationRefusal(root: string): string | null {
     : `the data in ${root} is being moved to another server. Run the same \`voxloom migrate copy\` again to finish. ${undo}`;
 }
 
+/** The data directory that `dir` belongs to: itself, or one it is a direct part of, such as `local-executor` or `users/<id>`. */
+const holders = (dir: string): string[] => [dir, dirname(dir), dirname(dirname(dir))];
+
+/**
+ * The refusal for a command. The executor and `trial check` name their directory after the command word; then that one
+ * counts, and the default data directory has nothing to do with them.
+ */
+export function commandRefusal(root: string, command: string | undefined, args: readonly string[]): string | null {
+  const at = command === "agent-executor" || command === "trial" ? args.indexOf("--data-dir") : -1, named = at < 0 ? undefined : args[at + 1];
+  if (named === undefined) return migrationRefusal(root);
+  for (const holder of holders(resolve(named))) {
+    const refusal = migrationRefusal(holder);
+    if (refusal !== null) return refusal;
+  }
+  return null;
+}
+
 export function readDataOrigin(root: string): string | null {
   const value = readJson<{ path?: unknown }>(join(root, DATA_ORIGIN_FILE));
   return typeof value?.path === "string" ? value.path : null;
@@ -63,7 +80,7 @@ export function readDataOrigin(root: string): string | null {
  * Runtime opens state in `dir`: the data directory itself, its `local-executor`, or an account's directory in `users`.
  */
 export function registerDataOrigin(dir: string): void {
-  for (const root of [dir, dirname(dir), dirname(dirname(dir))]) {
+  for (const root of holders(dir)) {
     const origin = readDataOrigin(root);
     if (origin !== null) { registerRelocatedRoot(realpathSync(root), origin); return; }
   }

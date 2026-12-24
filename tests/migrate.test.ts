@@ -211,6 +211,19 @@ test("a server that is in use, damaged or already filled is refused before anyth
   expect(readOutgoing(damaged)).toBeNull();
 });
 
+test("an executor is refused for the data directory it works in, not for the default one", () => {
+  const base = place(), home = join(base, "home"), moved = join(base, "moved"), other = join(base, "other");
+  for (const root of [join(home, ".voxloom"), moved]) {
+    mkdirSync(join(root, "migration"), { recursive: true });
+    writeFileSync(join(root, "migration/outgoing.json"), JSON.stringify({ v: 1, id: "0".repeat(32), state: "moved", at: 1 }));
+  }
+  const executor = (dir: string) => Bun.spawnSync([process.execPath, main, "agent-executor", "--data-dir", dir], { env: { ...process.env, HOME: home } });
+  const allowed = executor(join(other, "local-executor"));
+  expect(allowed.exitCode).not.toBe(8);
+  expect(allowed.stderr.toString()).toContain("executor_args_invalid"); // past the check, stopped by its own missing options
+  for (const dir of [moved, join(moved, "local-executor")]) expect(executor(dir).exitCode).toBe(8);
+});
+
 test("a list of files that points outside its directory is refused", () => {
   const good: Manifest = { v: 1, id: "0".repeat(32), version: "1.0.0", host: "h", root: "/a", origin: "/a", databases: {}, wal: [], entries: [{ path: "x", type: "dir", mode: 0o700 }] };
   expect(checkManifest(good)).toBe(good);
