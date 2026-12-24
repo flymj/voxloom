@@ -288,7 +288,7 @@ export class ContactStore {
 
   grants(contactId: string): ContactGrantRow {
     const raw = this.#db.query("SELECT * FROM contact_grants WHERE contact_id = ?").get(contactId) as Raw | null;
-    if (raw === null) return { contactId, allowGroupInvites: true, joinGroups: false, agents: [], updatedAt: 0 };
+    if (raw === null) return { contactId, allowGroupInvites: true, joinGroups: true, agents: [], updatedAt: 0 };
     let agents: StoredAgentGrant[] = [];
     try {
       const parsed = JSON.parse(String(raw.agents_json));
