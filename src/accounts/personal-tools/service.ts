@@ -4730,6 +4730,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (delegation === null && tracked.dryRun !== true) input = this.#withA2aInboxBriefing(tracked, ids, userId, request, input);
       if (delegation === null && tracked.dryRun !== true) input = this.#withPriorFailureContext(tracked, ids, userId, request, input);
       if (delegation === null && tracked.dryRun !== true) input = this.#withTransferredHistory(ids, userId, request, input);
+      if (delegation === null && tracked.dryRun !== true) input = this.#withBetterCandidate(tracked, ids, userId, request, message, input);
       if (tracked.dryRun === true) {
         input = {
           ...input,
@@ -6177,6 +6178,46 @@ export class PersonalToolsService implements PersonalHttpService {
       agent, input: run.input, policy: { revision: 1, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds: [] }, idempotencyKey: messageId,
     }, run.createdAt, { requestId, pluginIds: [], transferred: { agentId: agent.agentId, conversationId, sourceAccountId: first.accountId, sourceRunId: first.runId, wake: run.wake } }));
     return { runId: requestId, conversationId, state: "imported" };
+  }
+
+  /** The user's own words to one of their own Agents, in private: not a group, a schedule, a wake, an outside caller or a restricted ingress. */
+  #askedInPrivate(userId: string, requestId: string, source: PersonalRequestSource): boolean {
+    if (isGroupSourced(source, source.installation) || source.groupChat !== undefined || source.ingressContext !== undefined) return false;
+    if (source.schedule !== undefined || source.watch !== undefined || this.wakeOfRequest(userId, source) !== null) return false;
+    if (followupOfMessageId(source.messageId) !== null || this.#store.loops().byRequest(requestId) !== null) return false;
+    return source.provider === "web" || (source.provider === "dingtalk" && source.installation?.conversationKind === "direct") || (source.provider === "mcp" && apiConversationOf(source, userId) !== null);
+  }
+  /**
+   * Tells the run when another of the user's own Agents fits this request clearly better (see better-candidate.ts). Computed from the
+   * cards at start; silent for every other request, for teams (their own rules apply) and whenever the user's request is not private.
+   */
+  #withBetterCandidate(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest, message: string, input: GenericRunInput): GenericRunInput {
+    if (this.#rehearsal || this.#agentCalls === null || tracked.teamEnvelope === null || tracked.teamEnvelope.team !== null || !this.#agentCallsFor(tracked)) return input;
+    if (request.agent.ownerAccountId !== userId) return input;
+    try {
+      let askedBy: { ownerAccountId: string; agentId: string } | null = null;
+      if (request.source.provider === "agent") {
+        const caller = this.#store.readRequest(userId, request.source.conversationId);
+        if (!this.#askedInPrivate(userId, caller.requestId, caller.source)) return input;
+        askedBy = { ownerAccountId: caller.agent.ownerAccountId, agentId: caller.agent.agentId };
+      } else if (!this.#askedInPrivate(userId, request.requestId, request.source)) return input;
+      const agent = this.#execution!.loadAgent?.(this.#execution!.paths, request.agent) ?? loadTenantAgentDefinition(this.#execution!.paths, request.agent);
+      if (agent === null) return input;
+      const self = peerCardOf({ ...request.agent, name: agent.displayName, serviceProfile: agent.serviceProfile, facts: peerFactsOf(agent) }, { ownerDisplayName: "", viewer: "owner" });
+      const text = this.#agentCalls.betterCandidateNote({ userId, agent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }, team: null, role: null }, self,
+        stripRenderedContext(message).trim() || message, askedBy);
+      if (text === null) return input;
+      this.#note(ids, "agent_call.better_candidate", "已提示有更合适的 Agent", { asked_by_agent: askedBy !== null });
+      const instructionBlocks = orderInstructionBlocks([
+        ...(input.instructionBlocks !== undefined && input.instructionBlocks.length > 0 ? input.instructionBlocks
+          : input.instructions.map((line, index) => ({ name: `instruction_${index}`, text: line, stability: "prefix" as const }))),
+        { name: "better_candidate", text, stability: "suffix" as const },
+      ]);
+      return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
+    } catch (error) {
+      this.#noteFailure(ids, "agent_call.better_candidate_error", "Agent 分工提示生成失败，本次运行不附带", error, "warn");
+      return input;
+    }
   }
 
   /**
