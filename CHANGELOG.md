@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: the data folder stops growing without end. In the background, the files of Runs that finished more than 7 days ago are packed, on the owner's computer, on a
+  server and in each account's executor alike. A conversation goes on as before: files come back when something needs them. What was asked, answered and done stays
+  searchable in `history.sqlite3` beside the Runtime's database. Nothing changes in what Agents learn: they do that after every task, per account and Agent.
+  See `docs/operators/history-archive.md`, also before going back to an older version.
 - New: an Agent adds friends for its owner. In any conversation, "add ann as a friend" is enough: the Agent calls `add_friend` with the username (or `username@address`),
   the owner approves it once, and the request goes out. `list_friends` and `answer_friend_request` read and answer what others asked. The engine does not know where its
   owner's friends are, so it hands each ask to the owner's app (`friend.asked`, `POST /friends/asks/:id/take` and `/answer`, capability `friendAsks`, SDK 1.5.14), and
