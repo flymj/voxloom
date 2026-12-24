@@ -6,6 +6,7 @@
  *   GET    /contacts                                       this account's contacts and requests, newest change first
  *   POST   /contacts/preview                               {code, allowPrivate?}   what a card says (nothing is sent)
  *   POST   /contacts/connect                               {code, allowPrivate?}   use a card: a request to its owner
+ *   POST   /contacts/request                               {server, username, note?} ask a person of an account server by username
  *   POST   /contacts/sync                                  ask other engines now; answers the list
  *   GET    /contacts/invites · POST /contacts/invites · DELETE /contacts/invites/:id
  *   GET    /contacts/group-invites                         C4 incoming & outgoing group invitations via contacts
@@ -23,7 +24,7 @@
 import { checkOutboundUrl } from "../../accounts/personal-tools/net-policy.ts";
 import { ContactError } from "../../contacts/model.ts";
 import type { ContactService } from "../../contacts/service.ts";
-import { isP2pOrigin } from "../../p2p/crypto.ts";
+import { isP2pOrigin, normalizeRelayUrl } from "../../p2p/crypto.ts";
 import { AGENT_API_CONTACTS, AgentApiError } from "./contract.ts";
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
@@ -105,6 +106,14 @@ async function route(context: ContactsRouteContext): Promise<Response> {
     if (address === "private" && body.allowPrivate !== true) throw new AgentApiError("invalid_request", "The card's address is on a private network. If you trust it, connect with allowPrivate: true.", "private_address");
     if (body.friend !== undefined && typeof body.friend !== "boolean") throw new AgentApiError("invalid_request", "friend must be a boolean.");
     return json({ contact: await service.connect(accountId, body.code, body.friend === true) }, 201);
+  }
+  if (rest.length === 2 && second === "request") {
+    only("POST");
+    const body = await context.body(AGENT_API_CONTACTS.requestFields);
+    // The person typed this address, so a private one needs no second question.
+    const server = normalizeRelayUrl(body.server);
+    if (server !== null && await check(new URL(server), { allowPrivate: true }) !== "ok") forbidden();
+    return json({ contact: await service.request(accountId, body) }, 201);
   }
   if (rest.length === 2 && second === "sync") {
     only("POST");

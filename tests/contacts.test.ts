@@ -115,11 +115,10 @@ describe("contacts between two engines", () => {
     expect(bo.service.get("bo", sent.contactId).state).toBe("pending_out");
     await bo.service.sync();
     expect(bo.service.get("bo", sent.contactId).state).toBe("active");
-    // Ada cannot reach Bo, so a removal by Ada reaches Bo when Bo looks: the background pass does not poll active rows, a refresh does.
+    // Ada cannot reach Bo, so a removal by Ada reaches Bo with the next background pass.
     await ada.service.remove("ada", request!.contactId);
-    await bo.service.sync();
     expect(bo.service.get("bo", sent.contactId).state).toBe("active");
-    await bo.service.refresh("bo");
+    await bo.service.sync();
     expect(bo.service.get("bo", sent.contactId)).toMatchObject({ state: "removed", endedBy: "them" });
   });
 
@@ -204,6 +203,27 @@ describe("contacts between two engines", () => {
     await bo.service.sync();
     expect(bo.service.get("bo", sent.contactId).noticePending).toBeUndefined();
     expect(ada.service.list("ada")[0]).toMatchObject({ state: "removed", endedBy: "them" });
+  });
+
+  test("a notice waits while the other engine is connected but does not listen to contacts, and an old entry does not stop a new request", async () => {
+    const net = network();
+    const ada = net.make("ada", PIN_A, { ada: "Ada" });
+    const bo = net.make("bo", PIN_B, { bo: "Bo" });
+    const befriend = async () => { const sent = await bo.service.connect("bo", ada.service.createInvite("ada", {}).code); await ada.service.accept("ada", ada.service.list("ada").find(row => row.state === "pending_in")!.contactId); return sent.contactId; };
+    const first = await befriend(), listening = net.handlers.get(bo.origin)!;
+    net.handlers.set(bo.origin, { ...listening, handle: async () => Response.json({ code: "not_found", message: "Not found." }, { status: 404 }) });
+    expect(await ada.service.remove("ada", ada.service.list("ada")[0]!.contactId)).toMatchObject({ state: "removed", noticePending: true });
+    await ada.service.sync();
+    expect(bo.service.get("bo", first).state).toBe("active");
+    net.handlers.set(bo.origin, listening);
+    await ada.service.sync();
+    expect(bo.service.get("bo", first)).toMatchObject({ state: "removed", endedBy: "them" });
+
+    const second = await befriend();
+    const row = ada.store.live("ada", bo.id, "bo")!;
+    ada.store.update(row.contactId, row.revision, { state: "removed", endedBy: "you" }, Date.now()); // the news is lost
+    expect((await bo.service.connect("bo", ada.service.createInvite("ada", {}).code)).state).toBe("pending_out");
+    expect(bo.service.get("bo", second).state).toBe("removed");
   });
 
   test("both people asking: using the card of someone whose request waits accepts it", async () => {

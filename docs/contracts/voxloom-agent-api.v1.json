@@ -683,10 +683,19 @@
       "peer_unsupported",
       "pending_full",
       "private_address",
+      "server_unreachable",
       "signature_refused",
-      "state_conflict"
+      "state_conflict",
+      "tries_exceeded",
+      "user_not_found"
     ],
     "relayCapability": "p2pRelay",
+    "requestCapability": "contactRequests",
+    "requestFields": [
+      "note",
+      "server",
+      "username"
+    ],
     "setGrantsFields": [
       "agents",
       "allowGroupInvites",
@@ -2613,6 +2622,11 @@
     {
       "method": "POST",
       "path": "/contacts/preview",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/contacts/request",
       "auth": true
     },
     {

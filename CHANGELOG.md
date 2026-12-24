@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: somebody whose engine is their own adds a person of an account server by `username@address`, without a contact card and without an account there. The person
+  is asked as before. From then on the server reaches that engine through the connection it opened, so a message, an invitation or the end of the contact arrives at once.
+- Fixed: a contact that one side had ended stayed on the other side, which then could not add the person again: the news was taken as delivered when the other engine
+  was connected but not listening. It now waits until it arrives, both sides compare every minute (also what older versions left), and adding somebody asks their
+  engine first instead of trusting the old entry.
+
 ## 0.1.8 - 2026-12-24
 
 - New: several accounts of one voxloom (`voxloom console` or `serve`) can be friends, write to each other and be in one group. Their calls stay inside the process: no

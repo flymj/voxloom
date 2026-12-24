@@ -1,6 +1,7 @@
 // Friends end to end: one person's `up` with an open account server, and two other people with an `up` of their own that has no address.
 // Run alone (it spawns three executors): bun test tests/personal-up-friends-e2e.test.ts
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
@@ -33,7 +34,7 @@ async function computer(prepare?: (command: (...args: string[]) => Promise<any>)
   cleanups.push(async () => { stop.resolve(); await finished; });
   const value = await ready.promise;
   const { token } = JSON.parse(runEndpoint(["--json", "--with-token"], { paths, json: false }).stdout) as { token: string };
-  return { command, username: value.owner.username, engine: createAgentClient({ origin: value.origin, token }) as Required<AgentBackend> };
+  return { root, command, username: value.owner.username, engine: createAgentClient({ origin: value.origin, token }) as Required<AgentBackend> };
 }
 const until = async <T>(what: () => Promise<T | undefined | false>): Promise<T> => {
   for (let i = 0; i < 200; i += 1) { const value = await what(); if (value !== undefined && value !== false) return value; await Bun.sleep(50); }
@@ -96,4 +97,59 @@ test("friends find each other by username, chat, and bring each other into group
   await b.engine.setContactGrants(ab.mine.contactId, { joinGroups: false });
   const second = await ann.engine.createGroup({ name: "Work", agents: [] });
   expect((await ann.engine.inviteContactToGroup(ab.theirs.contactId, { groupId: second.groupId })).state).toBe("pending");
+});
+
+test("somebody with only their own engine adds a person of an account server by username, and both sides stay the same", async () => {
+  const port = await freePort(), origin = `http://127.0.0.1:${port}`;
+  const [ann, bo] = await Promise.all([computer(async command => { await command("open", "--origin", origin, "--port", String(port), "--registration", "code"); }), computer()]);
+  const states = async (who: typeof ann) => (await who.engine.listContacts()).map(item => item.state);
+  const ask = () => bo.engine.requestContact({ server: origin, username: ann.username, note: "It is Bo" });
+  const accept = async () => { const { contactId } = await until(async () => (await ann.engine.listContacts()).find(item => item.state === "pending_in")); await ann.engine.acceptContact(contactId); return contactId; };
+  const current = async (who: typeof ann) => (await until(async () => (await who.engine.listContacts()).find(item => item.state === "active"))).contactId;
+  const read = async (who: typeof ann, groupId: string) => { let all = ""; try { for await (const item of who.engine.groupEvents(groupId, { signal: AbortSignal.timeout(400) })) all += JSON.stringify(item); } catch { /* ended */ } return all; };
+
+  await expect(bo.engine.requestContact({ server: origin, username: "nobody" })).rejects.toMatchObject({ toolCode: "user_not_found" });
+  await expect(bo.engine.requestContact({ server: `http://127.0.0.1:${await freePort()}`, username: "ann" })).rejects.toMatchObject({ toolCode: "server_unreachable" });
+  await expect(ann.engine.requestContact({ server: origin, username: ann.username })).rejects.toMatchObject({ toolCode: "own_code" });
+  expect(await ask()).toMatchObject({ state: "pending_out", peer: { displayName: ann.username } });
+  expect((await ask()).state).toBe("pending_out"); // twice is one request
+  expect(await ann.engine.listContacts()).toMatchObject([{ state: "pending_in", note: "It is Bo" }]);
+
+  // Nothing here asks for a sync: what one side does is on the other at once.
+  await accept();
+  const chat = await ann.engine.openContactChat(await current(ann));
+  expect(chat.pending).toBe(false);
+  expect((await bo.engine.openContactChat(await current(bo))).groupId).toBe(chat.groupId);
+  await say(bo.engine, chat.groupId, "hello from Bo");
+  await say(ann.engine, chat.groupId, "hello from Ann");
+  await until(async () => (await read(ann, chat.groupId)).includes("hello from Bo") && (await read(bo, chat.groupId)).includes("hello from Ann"));
+  // Bo's own group, which Ann's server reaches the same way.
+  const group = await bo.engine.createGroup({ name: "Trip", agents: [] });
+  await bo.engine.inviteContactToGroup(await current(bo), { groupId: group.groupId });
+  const { inviteId } = await until(async () => (await ann.engine.contactGroupInvites()).find(item => item.kind === "group" && item.direction === "in"));
+  await ann.engine.acceptContactGroupInvite(inviteId, { asHumanOnly: true });
+  await say(ann.engine, group.groupId, "I am in");
+  await until(async () => (await read(bo, group.groupId)).includes("I am in"));
+
+  // Either one ends it: gone on both, and they can start again.
+  await ann.engine.removeContact(await current(ann));
+  await until(async () => (await states(bo))[0] === "removed");
+  await ask(); await accept(); await current(bo);
+  await bo.engine.removeContact(await current(bo));
+  await until(async () => !(await states(ann)).includes("active"));
+  await ask(); await accept(); await current(bo);
+
+  // What an older version left: Ann's side ended it and the news is lost. Adding her again asks her, and so does the next comparison.
+  const forget = () => { const db = new Database(`${ann.root}/contacts/contacts.db`); db.run("UPDATE contacts SET state='removed', ended_by='you', notice_pending=NULL WHERE state='active'"); db.close(); };
+  forget();
+  expect(await states(bo)).toContain("active");
+  expect((await ask()).state).toBe("pending_out");
+  await accept(); await current(bo);
+  forget();
+  const { code } = await ann.engine.createContactInvite({ friend: true });
+  await bo.engine.connectContact(code, { friend: true });
+  await current(ann); await current(bo);
+  forget();
+  await bo.engine.syncContacts();
+  expect(await states(bo)).not.toContain("active");
 });

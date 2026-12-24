@@ -443,6 +443,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     declineContact: async id => (await json<{ contact: ContactView }>(`/contacts/${encodeURIComponent(id)}/decline`, { method: "POST" })).contact,
     removeContact: async id => (await json<{ contact: ContactView }>(`/contacts/${encodeURIComponent(id)}`, { method: "DELETE" })).contact,
     syncContacts: async () => (await json<{ contacts: ContactView[] }>("/contacts/sync", { method: "POST" })).contacts,
+    requestContact: async input => (await json<{ contact: ContactView }>("/contacts/request", { method: "POST", body: input })).contact,
     friendCode: (action, code) => json("/contacts/friend-code", { method: "POST", body: { action, code } }),
     openContactChat: async id => (await json<{ chat: ContactChatResult }>(`/contacts/${encodeURIComponent(id)}/chat`, { method: "POST" })).chat,
     contactGrants: async id => (await json<{ grants: ContactGrantsView }>(`/contacts/${encodeURIComponent(id)}/grants`)).grants,
