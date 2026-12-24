@@ -241,7 +241,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] robot bindings [--agent ID] [--robot ID] [--json]
   voxloom [--data-dir PATH] robot policy|unbind --binding ID --expected-revision N [--confirm intent|always] [--hourly N] [--daily N] [--enable|--disable] [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
-  voxloom [--data-dir PATH] console [--port N|0] [--host ADDR] [--public-origin ORIGIN]
+  voxloom [--data-dir PATH] console [--port N] [--host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] up [--port N] [--exit-with-parent] [--json] [--host-env|--isolated-cli] [--native-dws-profiles] [--no-web-ui]  # personal mode: one owner on this machine. Starts the console on 127.0.0.1 (--port 0 = any free port), creates or reuses the single owner account, mints a local key for voxloom ask/endpoint, starts and supervises a same-user executor and creates a default Agent; prints endpoint, executor/model/agent state. Host environment sharing (--host-env) is on by default so shell/CLIs inherit your user env directly; pass --isolated-cli for legacy isolated plugin shims (multi-account servers always use the isolated executor). --no-web-ui (or VOXLOOM_NO_WEB_UI=1) disables the built-in browser Console UI while keeping /api/agent/v1/* and /api/mcp/v1 active. Registration is closed while it runs; one instance per data directory (exit 7 if running). --exit-with-parent stops when stdin closes (for apps that spawn it); --json prints one {"event":"ready",...} line
   voxloom [--data-dir PATH] ${COMPUTERS_HELP}
   voxloom [--data-dir PATH] ${MIGRATE_HELP}
