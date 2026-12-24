@@ -506,6 +506,8 @@ export type AccountEvent =
   | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> }
   /** SDK 1.5.1 (`capabilities.contacts`): a contact or contact request changed (a request arrived, was answered, or a contact ended); re-read `listContacts()`. */
   /** SDK 1.5.10 (`capabilities.friends`): a friend request came, was answered or ended; re-read `friends()`. */
+  /** SDK 1.5.14 (`capabilities.friendAsks`): an Agent wants something done with the account's friends; `takeFriendAsk` gets it. */
+  | { type: "friend.asked"; askId: string; seq: number; at: number }
   | { type: "friend.changed"; seq: number; at: number }
   /** SDK 1.5.8 (`capabilities.teams`): a team of this account changed, or the account is no longer in it; re-read `listTeams()`. */
   | { type: "team.changed"; seq: number; at: number; teamId: string }
@@ -721,6 +723,12 @@ export interface FriendRequest { requestId: string; direction: "in" | "out"; nam
 export interface FriendsView { name: string; relayUrl: string; requests: FriendRequest[]; blocked: string[] }
 /** What the person's own engine shows an account server to use its relay. */
 export interface FriendEngine { engineId: string; publicKey: string; proof: string }
+/** `to`: a username, or `username@server-address`. `requestId`: one of the ids the client gave with its last list. */
+export type FriendAsk = { askId: string } & ({ action: "list" } | { action: "add"; to: string; note?: string } | { action: "answer"; requestId: string; accept: boolean });
+export type FriendAskAnswer =
+  | { ok: true; list: { friends: string[]; requests: { requestId: string; name: string; direction: "in" | "out"; state: "pending" | "connecting"; note?: string }[]; address?: string; problem?: string } }
+  | { ok: true; outcome: "sent" | "connected" | "connecting" | "declined"; name: string }
+  | { ok: false; code: string; message: string };
 export interface FriendLinkView { link: { relayUrl: string; name: string } | null; engine: FriendEngine | null }
 /** SDK 1.5.8 (`capabilities.teams`): people with an account on this server, and the Agents their owners opened to the team. */
 export type TeamRole = "owner" | "admin" | "member";
@@ -1274,6 +1282,12 @@ export interface AgentBackend {
   blockFriend?(username: string): Promise<FriendsView>;
   unblockFriend?(username: string): Promise<FriendsView>;
   /** The person's own engine (`capabilities.friendLink`; see supportsFriendLink), SDK 1.5.10: how other people reach it. Null ends it. */
+  /**
+   * What an Agent asks of its owner's friends (`capabilities.friendAsks`; see supportsFriendAsks), SDK 1.5.14: this client does it, where the
+   * person's friends are. The first client to take an ask gets it; the others are refused with `not_found`.
+   */
+  takeFriendAsk?(askId: string): Promise<FriendAsk>;
+  answerFriendAsk?(askId: string, answer: FriendAskAnswer): Promise<void>;
   friendLink?(): Promise<FriendLinkView>;
   setFriendLink?(link: { relayUrl: string; name: string } | null): Promise<FriendLinkView>;
   /**

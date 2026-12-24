@@ -11,8 +11,12 @@
  *   PUT    /friends/blocks/:username · DELETE
  * On the person's own engine (`capabilities.friendLink`):
  *   GET    /friends/link · PUT {relayUrl, name}
+ * What an Agent asks of its owner's friends, done by the owner's app (`capabilities.friendAsks`):
+ *   POST   /friends/asks/:id/take       the ask, for the first app that wants it
+ *   POST   /friends/asks/:id/answer     {ok, list | outcome, name | code, message}
  */
 import type { FriendDirectory } from "../../friends/directory.ts";
+import type { FriendDesk } from "../../friends/desk.ts";
 import type { FriendLink } from "../../friends/link.ts";
 import { FriendError } from "../../friends/model.ts";
 import { AGENT_API_FRIENDS, AgentApiError } from "./contract.ts";
@@ -27,6 +31,7 @@ export interface FriendsRouteContext {
   accountId: string;
   directory?: FriendDirectory | undefined;
   link?: FriendLink | undefined;
+  desk?: FriendDesk | undefined;
   body(allowed: readonly string[]): Promise<Record<string, unknown>>;
 }
 
@@ -37,7 +42,7 @@ export async function handleFriendsRoute(context: FriendsRouteContext): Promise<
   }
 }
 
-async function route({ request, url, rest, accountId, directory, link, body }: FriendsRouteContext): Promise<Response> {
+async function route({ request, url, rest, accountId, directory, link, desk, body }: FriendsRouteContext): Promise<Response> {
   if (url.search !== "") throw new AgentApiError("invalid_request", "This route takes no query parameters.");
   const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
   const [, part, id, action] = rest, fields = AGENT_API_FRIENDS;
@@ -46,6 +51,13 @@ async function route({ request, url, rest, accountId, directory, link, body }: F
     only("GET", "PUT");
     if (link === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not take a friend link.");
     return json(request.method === "GET" ? link.view(accountId) : link.set(accountId, await body(fields.linkFields)));
+  }
+  if (part === "asks" && id !== undefined && rest.length === 4 && (action === "take" || action === "answer")) {
+    only("POST");
+    if (desk === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not hand over what Agents ask.");
+    if (action === "take") return json(desk.take(accountId, id));
+    desk.answer(accountId, id, await body(fields.asks.answerFields));
+    return json({ ok: true });
   }
   if (directory === undefined) throw new AgentApiError("unavailable", "Other people cannot sign in to this VoxLoom, so nobody can be found here.");
   if (rest.length === 1) { only("GET"); return json(directory.view(accountId)); }

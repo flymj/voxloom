@@ -98,6 +98,17 @@ test("Agent-definition tools go to the tenant client and the rest to the control
   expect(log.receipts.map(r => r.tool)).toEqual(["update_agent"]);
 });
 
+test("an approved call tells the Agent what came of it, in the tool's own words", async () => {
+  const friends = { request: () => null } as unknown as NonNullable<ControlContext["friends"]>;
+  for (const confirmed of [{ status: "applied" as const, report: "The request was sent." }, { status: "failed" as const, failureCode: "user_not_found", report: "没有找到这个用户名。" }]) {
+    const port = createAdminPort({
+      principal, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true, context: () => ({ ...fakeContext, friends }),
+      confirm: async () => ({ status: "applied" }), proposeControl: async proposal => { expect(proposal).toMatchObject({ tool: "add_friend", args: { friend: "ann" } }); return confirmed; }, receipt: () => undefined,
+    });
+    expect(await port.invoke("invoke", { tool: "add_friend", args: { friend: "ann" } }, signal())).toMatchObject({ ok: true, payload: { status: confirmed.status, message: CHANGE_DECIDED_MESSAGES[confirmed.status], result: confirmed.report } });
+  }
+});
+
 test("a widening update becomes an owner approval for the target Agent and never an error", async () => {
   const items = [{ key: "modelId", field: "modelId", tier: "confirm", before: "a", after: "b" }, { key: "displayName", field: "displayName", tier: "direct", before: "x", after: "y" },
     { key: "kb:1", field: "knowloomKbs", tier: "confirm", before: [], after: ["k"] }, { key: "kb:2", field: "knowloomKbs", tier: "confirm", before: [], after: ["j"] }];

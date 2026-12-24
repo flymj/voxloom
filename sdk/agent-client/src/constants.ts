@@ -17,7 +17,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal", "user.steer", "peer.reply"] as const;
 export const SSE_EVENT_NAMES = { run: "run", error: "error" } as const;
 /** Account event stream (`GET /events`, `capabilities.accountEvents`): frame types, as the server's contract lists them. */
-export const ACCOUNT_EVENT_TYPES = ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"] as const;
+export const ACCOUNT_EVENT_TYPES = ["a2a.approval", "a2a.inbound", "agent.changed", "change.pending", "change.settled", "contact.changed", "conversation.run_started", "dream.report", "friend.asked", "friend.changed", "group.activity", "group.changed", "models.changed", "pin.changed", "team.changed", "twin.draft", "watch.changed", "watch.triggered"] as const;
 export const ACCOUNT_EVENT_CONTROL_TYPES = ["ready", "reset"] as const;
 /** Conversation ids: the server refuses anything else with invalid_request. */
 export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;
@@ -71,7 +71,7 @@ export const CONTACT_REASONS = [
 ] as const;
 /** Friends by username (`capabilities.friends`, SDK 1.5.10): the values the server's contract lists. */
 export const FRIEND_REASONS = [
-  "card_invalid", "engine_refused", "engine_unknown", "friend_yourself", "link_unavailable", "request_not_found", "requests_full", "same_engine", "tries_exceeded", "user_not_found",
+  "answer_invalid", "card_invalid", "engine_refused", "engine_unknown", "friend_yourself", "link_unavailable", "request_not_found", "requests_full", "same_engine", "tries_exceeded", "user_not_found",
 ] as const;
 /** Teams of accounts on one server (`capabilities.teams`, SDK 1.5.8): the values the server's contract lists. */
 export const TEAM_CODE_PREFIX = "vxt1_";
