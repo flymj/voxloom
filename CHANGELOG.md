@@ -8,6 +8,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: `GET /agents/:owner/:agent/exchanges` tells the owner what an Agent was asked by another one, what it answered or asked back, and which run did the work
+  (`request`, `result`, `question`, `childRunId`; SDK 1.5.15). Before, an app could only say that a message had arrived. The 20 newest incoming calls carry text, shortened.
 - New: the data folder stops growing without end. In the background, the files of Runs that finished more than 7 days ago are packed, on the owner's computer, on a
   server and in each account's executor alike. A conversation goes on as before: files come back when something needs them. What was asked, answered and done stays
   searchable in `history.sqlite3` beside the Runtime's database. Nothing changes in what Agents learn: they do that after every task, per account and Agent.
