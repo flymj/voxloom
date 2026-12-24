@@ -2,7 +2,7 @@
 .vr-page > .message:empty { display: none; }
 .vr-body { display: flex; flex-direction: column; min-height: 0; }
 .vr-muted { color: var(--muted); }
-.vr-group { font-size: 11px; letter-spacing: .04em; color: var(--muted); }
+.vr-group { font-size: var(--text-label); letter-spacing: .04em; color: var(--muted); }
 .vr-status { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .personal-resources .vl-row .vr-muted { font-size: 12px; }
 .vs-content { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; min-width: 0; }

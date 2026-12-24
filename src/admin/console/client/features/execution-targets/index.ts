@@ -66,7 +66,7 @@ export function createExecutionTargetsPage(ctx: FeatureContext): FeaturePage {
   function render() {
     if (!live()) return;
     const add = addButton(); if (add) add.disabled = !loaded || stale || !!editor || loading || busy;
-    emptyBox.replaceChildren(!loaded ? el("p", "vl-empty-text", stale ? "无法读取机器，请稍后刷新。" : "正在读取机器…") : emptyState({ message: "还没有机器。添加一台可以通过 SSH 免密登录的机器，Agent 才能在上面执行任务。", action: { label: "添加机器", onClick: () => { if (!addButton().disabled) openEditor(null); } } }));
+    emptyBox.replaceChildren(!loaded ? el("p", "vl-empty-text", stale ? "无法读取机器，请稍后刷新。" : "正在读取机器…") : emptyState({ message: "还没有机器。添加一台可以通过 SSH 免密登录的机器，Agent 才能在上面执行任务。" }));
     errorHost.replaceChildren(...(stale ? [errorBar({ message: loaded ? "数据已过期，请刷新后再修改。" : "无法读取机器，请稍后刷新。", retry: () => { void refresh(); } })] : []));
     table.setRows(targets); if (selectedId !== null && !selected()) { selectedId = null; table.select(null); } else if (selectedId !== null) table.select(selectedId);
     shell.setSubtitle(loaded ? `${targets.length} 台机器` : ""); table.select(selectedId); paintDetail(); shell.tick();

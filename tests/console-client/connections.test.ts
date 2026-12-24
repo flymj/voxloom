@@ -105,8 +105,8 @@ test("the list shows 连接 · 渠道 · 状态 · 默认 Agent · 会话数 wit
 });
 test("an empty list explains connections in one sentence with one button; a failed read is not an empty list", async () => {
   const e = await setup("dingtalk", undefined, { "/channels": [] }); await e.page.refresh(); await flush();
-  expect(text(e)).toContain("连接让钉钉、飞书等渠道的消息进入 VoxLoom"); expect(e.page.node.querySelectorAll(".vl-empty")[0]!.querySelectorAll("button").map((b: TestNode) => b.textContent)).toEqual(["接入连接"]);
-  e.page.node.querySelectorAll(".vl-empty")[0]!.querySelectorAll("button")[0]!.click(); await flush(); expect(e.document.body.querySelectorAll(".vl-drawer")).toHaveLength(1); e.dispose();
+  expect(text(e)).toContain("连接让钉钉、飞书等渠道的消息进入 VoxLoom"); expect(e.page.node.querySelectorAll("button").filter((b: TestNode) => b.textContent === "接入连接")).toHaveLength(1);
+  e.button("接入连接").click(); await flush(); expect(e.document.body.querySelectorAll(".vl-drawer")).toHaveLength(1); e.dispose();
   const f = await setup("dingtalk", undefined, { "/channels": () => { throw Object.assign(new Error("Failed to fetch"), { status: 0 }); } }); await f.page.refresh(); await flush();
   expect(text(f)).toContain("读取失败"); expect(text(f)).toContain("操作失败，请重试"); expect(text(f)).not.toContain("Failed to fetch"); expect(text(f)).not.toContain("连接让钉钉"); f.dispose();
 });

@@ -16,7 +16,7 @@ import { BACKUP_HELP } from "./backup/cli.ts";
 import { MIGRATE_HELP, MOVED_EXIT } from "./migrate/cli.ts";
 import { commandRefusal } from "./migrate/state.ts";
 import { ACCOUNT_SERVER_HELP } from "./account-server/cli.ts";
-import { installProcessLogMirror } from "./observability/process-log.ts";
+import { installProcessLogMirror, monitorLaunchdLogs } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
 import { DEFAULT_GIT_HOSTS, MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import {
@@ -3086,6 +3086,7 @@ export async function runCli(
   argv: readonly string[],
   seams: { announcementDraft?: AnnouncementDraftPort } = {},
 ): Promise<CliResult> {
+  monitorLaunchdLogs();
   const knownSecrets = collectCliSecrets(argv, ["--api-key", "--password"]);
   try {
     const invocation = parseInvocation(argv);

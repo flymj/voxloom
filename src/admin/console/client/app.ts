@@ -26,6 +26,7 @@ import { createTeamsPage } from "./features/teams/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createAccessPage } from "./features/access/index.ts";
 import { createHealthPage } from "./features/health/index.ts";
+import { createLogMonitor } from "./features/health/logs.ts";
 import { createRoomsPage } from "./features/rooms/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
@@ -71,6 +72,7 @@ const features = {
   healthExceptions: { label: "需要处理", create: (ctx: FeatureContext) => createHealthPage(ctx, "exceptions"), operatorOnly: true },
   healthRuns: { label: "运行记录", create: (ctx: FeatureContext) => createHealthPage(ctx, "runs"), operatorOnly: true },
   healthDiagnostics: { label: "诊断", create: (ctx: FeatureContext) => createHealthPage(ctx, "diagnostics"), operatorOnly: true },
+  healthLogs: { label: "日志监控", create: createLogMonitor, operatorOnly: true },
   healthSchedules: { label: "定时任务", create: (ctx: FeatureContext) => createHealthPage(ctx, "schedules"), operatorOnly: true },
   healthAnnouncements: { label: "主动广播", create: (ctx: FeatureContext) => createHealthPage(ctx, "announcements"), operatorOnly: true },
 } satisfies Record<string, { label: string; operatorOnly: boolean; create(context: FeatureContext): FeaturePage }>;
@@ -357,7 +359,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       await request("/agents/" + encodeURIComponent(target.agentId), { method: "DELETE", body: { expectedRevision: target.revision } });
       if (!current(epoch) || action !== actionEpoch) return;
       records = records.filter(agent => agent.agentId !== target.agentId);
-      currentHash = listHash(null); replaceHash(currentHash); listMessage = "Agent 已删除。";
+      currentHash = canonical(listHash(null)); replaceHash(currentHash); listMessage = "Agent 已删除。";
     } catch (error) { if (current(epoch) && action === actionEpoch) listMessage = errorMessage(error) + " 请重新加载确认状态。"; }
     finally { if (current(epoch) && action === actionEpoch) { actionBusy = false; updateList(); } }
   }
@@ -371,7 +373,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   }
   function focusNavigationDestination() {
     const navigation = workspaceNavigation;
-    const selected = Array.from(navigation?.querySelectorAll("button") ?? []).find(control => control.getAttribute("aria-current") === "page");
+    const selected = Array.from(navigation?.querySelectorAll("button") ?? []).find(control => control.getAttribute("aria-current") === "page" || control.getAttribute("aria-selected") === "true");
     const target = selected ?? pageHost?.querySelector("h1");
     if (!target?.isConnected) return;
     if (!selected) target.tabIndex = -1;
@@ -564,7 +566,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     roomsBadge = null;
     const entries = participant
       ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["agents", "Agents", "model"], ["personal", "个人资源", "tool"], ["channels", workspaceRoutes.channels.label, "chat"], ["digital-twins", "数字分身", "model"], ["shares", "共享给群", "link"]] as const
-      : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"], ["config", operatorRoutes.config.label, "settings"]] as const;
+      : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"], ["config", operatorRoutes.config.label, "settings"], ["logs", operatorRoutes.logs.label, "pulse"]] as const;
     for (const [key, label, symbol] of entries) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); });
       control.prepend(icon(symbol));
@@ -586,7 +588,13 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       const trigger = el("button", "rail-person-trigger"); trigger.type = "button"; trigger.setAttribute("aria-haspopup", "menu"); trigger.setAttribute("aria-expanded", "false");
       trigger.append(el("span", "avatar", (name || "?").slice(0, 1)), who);
       const menu = el("div", "rail-menu"); menu.setAttribute("role", "menu"); menu.hidden = true;
-      const setMenu = (open: boolean) => { menu.hidden = !open; trigger.setAttribute("aria-expanded", String(open)); };
+      trigger.setAttribute("aria-label", "账号菜单 · " + name);
+      menu.setAttribute("aria-label", "账号");
+      const setMenu = (open: boolean) => {
+        menu.hidden = !open;
+        trigger.setAttribute("aria-expanded", String(open));
+        if (open) accountItem.focus();
+      };
       trigger.addEventListener("click", () => setMenu(menu.hidden));
       const accountItem = button("我的账号", () => { setMenu(false); if (current(epoch)) void navigate("#account"); }, "rail-menu-item");
       accountItem.dataset.base = "rail-menu-item"; accountItem.setAttribute("role", "menuitem"); navigationButtons.set("account", accountItem);
@@ -594,18 +602,25 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       const settingsItem = button("设置", () => { setMenu(false); if (current(epoch)) void navigate("#settings"); }, "rail-menu-item");
       settingsItem.dataset.base = "rail-menu-item"; settingsItem.setAttribute("role", "menuitem"); navigationButtons.set("settings", settingsItem);
       const logoutItem = button("退出登录", () => { setMenu(false); if (current(epoch)) void navigate(currentHash, true); }, "rail-menu-item"); logoutItem.setAttribute("role", "menuitem");
-      menu.append(accountItem, settingsItem, logoutItem); person.append(menu, trigger);
+      const items = [accountItem, settingsItem, logoutItem];
+      for (const item of items) item.tabIndex = -1;
+      menu.append(...items); person.append(trigger, menu);
+      person.addEventListener("keydown", event => {
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const index = items.indexOf(event.target as HTMLButtonElement);
+        const last = items.length - 1;
+        const next = event.key === "Home" ? 0 : event.key === "End" ? last
+          : event.key === "ArrowDown" ? (index + 1) % items.length : index <= 0 ? last : index - 1;
+        if (menu.hidden) setMenu(true);
+        items[next]!.focus();
+      });
+      person.addEventListener("focusout", event => {
+        if (!person.contains(event.relatedTarget as Node | null)) setMenu(false);
+      });
       app.addEventListener("click", (event: Event) => { let node = event.target as Node | null; while (node && node !== person) node = node.parentNode; if (!node) setMenu(false); });
       app.addEventListener("keydown", (event: KeyboardEvent) => { if (event.key === "Escape" && !menu.hidden) { setMenu(false); trigger.focus(); } });
       bottom.append(person); sidebar.append(help, bottom);
-    } else {
-      const bottom = el("div", "rail-bottom");
-      const switchBtn = button("切换到个人账号", () => {
-        if (!current(epoch)) return;
-        void session.switchToPersonal().then(url => { window.location.assign(url); }, error => { notice(errorMessage(error)); });
-      }, "button");
-      bottom.append(switchBtn);
-      sidebar.append(bottom);
     }
     const main = el("div", "shell"), topbar = el("header", "topbar");
     const identity = view.operator ? "平台操作者" : view.user?.displayName || view.user?.username || "";
@@ -614,6 +629,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const breadcrumbSlash = el("span", "slash", "/");
     breadcrumbPage = el("b");
     breadcrumb.append(breadcrumbRoot, breadcrumbSlash, breadcrumbPage);
+    if (!participant) breadcrumb.append(el("span", "compact-path"));
     const actions = el("span", "top-actions");
     const who = el("span", "identity");
     who.append(el("span", "avatar", (identity || "?").slice(0, 1)), document.createTextNode(identity));
@@ -759,7 +775,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     contextualEditor = overlay;
     let candidate: unknown, installed = false;
     try {
-      candidate = value.key === "personalTasks" && audience === "operator" && taskId !== undefined ? createPlatformTaskTracePage(context, taskId)
+      candidate = value.root === "config" && value.key === "settings"
+        ? createSettingsPage(context, value.view === "runtime" ? "settings" : value.view === "web" ? "web" : "models")
+        : value.key === "personalTasks" && audience === "operator" && taskId !== undefined ? createPlatformTaskTracePage(context, taskId)
         : value.key === "digitalTwins" ? createDigitalTwinsPage(context,{...("twinId" in value&&value.twinId?{twinId:value.twinId}:{}),...("tab" in value&&value.tab?{tab:value.tab}:{}),...("legacy" in value&&value.legacy?{legacy:true as const}:{})}) : value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
@@ -816,13 +834,19 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       control.className = ((control.dataset.base ?? "") + (active ? " active" : "")).trim();
       control.setAttribute("aria-current", active ? "page" : "false");
     }
-    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" && (value.root !== "teams" || !participant) ? groupOf(value.root === "teams" ? "access" : value.root) : null;
+    const platformAgent = audience === "operator" && (value.page === "list" || value.page === "new" || value.page === "edit");
+    const group = platformAgent ? operatorRoutes.access
+      : value.page === "feature" && value.root !== "account" && value.root !== "agents" && (value.root !== "teams" || !participant) ? groupOf(value.root === "teams" ? "access" : value.root) : null;
     if (participant) {
       if (breadcrumbPage) breadcrumbPage.textContent = participantPageName(value);
     } else {
-      if (breadcrumbRoot) breadcrumbRoot.textContent = "平台管理";
-      if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature"
-        ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentAssistant" ? "Agents" : features[value.key].label)
+      if (breadcrumbRoot) {
+        breadcrumbRoot.textContent = "平台管理";
+        const compact = breadcrumb?.querySelector(".compact-path");
+        if (compact) compact.textContent = group?.label ?? "平台管理";
+      }
+      if (breadcrumbPage) breadcrumbPage.textContent = platformAgent ? operatorRoutes.access.label + " / 平台 Agent" : value.page === "feature"
+        ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => value.root === "config" ? child.view === value.view : child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentAssistant" ? "Agents" : features[value.key].label)
         : value.page === "task" ? "运行与健康 / 任务执行过程" : value.page === "not-found" ? "未找到页面" : "平台管理";
     }
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
@@ -849,7 +873,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         ...(audience === "operator" ? { title: "平台 Agent", remove: (target: AgentRecord) => { if (activeList()) void removeAgent(target); } } : { sessionCount: (id: string) => sessionCounts?.get(id) ?? (sessionCounts ? 0 : null) }),
         create: () => { if (activeList()) openCreate(); },
         reload: () => { if (activeList()) void reloadList(); },
-        select: id => { if (activeList() && route(currentHash).page === "list") { currentHash = listHash(id); replaceHash(currentHash); updateList(); } },
+        select: id => { if (activeList() && route(currentHash).page === "list") { currentHash = canonical(listHash(id)); replaceHash(currentHash); updateList(); } },
         edit: id => { if (activeList()) void navigate(editHash(id)); },
         toggle: target => { if (activeList()) void toggle(target); },
         assistant: id => { if (activeList()) void navigate(assistantHash(id)); },
@@ -868,8 +892,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
 
       });
       listUI = list;
-      workspaceNavigation = null;
-      pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), list.node); updateList();
+      mountAgentPage(list.node); updateList();
       if (value.page === "new") openCreate(true);
       return;
     }
@@ -879,7 +902,13 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (editor) { renderEditor(editor); return; }
     const record = editId === null ? undefined : records.find(item => item.agentId === editId);
     if (record) { openEditor(record); return; }
-    const pending = el("section", "page"); pending.append(el("h1", "", "Agent 配置"), note(loading ? "正在读取配置…" : listMessage || (loaded ? "未找到这个 Agent，请重新加载或返回列表。" : "正在等待配置数据…")), button("返回列表", () => { void navigate("#agents"); }), button("重新加载", () => { void reloadList(); })); pageHost.replaceChildren(pending);
+    const pending = el("section", "page"); pending.append(el("h1", "", "Agent 配置"), note(loading ? "正在读取配置…" : listMessage || (loaded ? "未找到这个 Agent，请重新加载或返回列表。" : "正在等待配置数据…")), button("返回列表", () => { void navigate("#agents"); }), button("重新加载", () => { void reloadList(); })); mountAgentPage(pending);
+  }
+  function mountAgentPage(node: HTMLElement) {
+    workspaceNavigation = audience === "operator" ? createWorkspaceNavigation("access", "agents", hash => {
+      if (node.isConnected && node.parentNode === pageHost) void navigate(hash);
+    }) : null;
+    pageHost?.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), node);
   }
   /** The Agent create drawer. `deepLink` is the #agents/new route: closing it settles on the plain list. */
   function openCreate(deepLink = false) {
@@ -1096,8 +1125,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       },
     }, section);
     // The editor fills the page: only its own right column scrolls.
-    workspaceNavigation = null;
-    pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), editorUI.node);
+    mountAgentPage(editorUI.node);
     editorUI.update(instance.view(), editorReloading);
     void editorUI.load();
     if (agentId && participant && sessionCounts === null) void loadCounts();

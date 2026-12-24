@@ -11,12 +11,14 @@
  * Run standalone via `voxloom relay --host 0.0.0.0 --port 47830 [--tls-cert <pem> --tls-key <pem>]`.
  */
 import { randomBytes } from "node:crypto";
+import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import type { ServerWebSocket } from "bun";
 import { isEngineId, isPublicKey } from "../groups/identity.ts";
 import { P2P_AUTH_WINDOW_MS, P2P_MAX_FRAME_BYTES, P2P_STREAM_ID_PATTERN, verifyRelayRegister } from "./crypto.ts";
 
 export interface P2pRelayOptions {
+  directoryPath?: string;
   host?: string;
   port?: number;
   tls?: { cert: string; key: string };
@@ -76,6 +78,25 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
   const maxEngines = options.maxEngines ?? DEFAULT_MAX_ENGINES;
   const maxMessageBytes = options.maxMessageBytes ?? P2P_RELAY_MESSAGE_MAX_BYTES;
   const now = options.now ?? Date.now;
+  const db = new Database(options.directoryPath ?? ":memory:", { create: true });
+  db.exec(`CREATE TABLE IF NOT EXISTS friends(engine TEXT PRIMARY KEY, publicKey TEXT UNIQUE NOT NULL, code TEXT UNIQUE NOT NULL);
+    CREATE TABLE IF NOT EXISTS retired(code TEXT PRIMARY KEY)`);
+  const owner = db.query<{ publicKey: string; code: string }, [string]>("SELECT publicKey,code FROM friends WHERE engine=?");
+  const lookup = db.query<{ engine: string; publicKey: string }, [string]>("SELECT engine,publicKey FROM friends WHERE code=?");
+  const assign = db.transaction((engine: string, key: string, rotate: boolean) => {
+    const current = owner.get(engine);
+    if (current && current.publicKey !== key) throw new Error("Identity changed");
+    if (current && !rotate) return current.code;
+    if (current) db.run("INSERT INTO retired VALUES (?)", [current.code]);
+    for (;;) {
+      const code = Array.from(randomBytes(8), byte => "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"[byte & 31]).join("");
+      if (lookup.get(code) || db.query("SELECT 1 FROM retired WHERE code=?").get(code)) continue;
+      db.run("INSERT INTO friends VALUES (?,?,?) ON CONFLICT(engine) DO UPDATE SET code=excluded.code", [engine, key, code]);
+      return code;
+    }
+  });
+  const rates = new Map<string, number>();
+  let reset = now() + 60000;
 
   /** Active socket per registered engineId, plus pinned public key for the active session. */
   const connected = new Map<string, { ws: ServerWebSocket<RelaySocketData>; publicKey: string }>();
@@ -116,6 +137,7 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
       }
 
       if (msg.type === "register") {
+        if (ws.data.engineId !== null) return;
         const { engineId, publicKey, at, signature } = msg;
         if (!isEngineId(engineId) || !isPublicKey(publicKey) || typeof at !== "number" || !Number.isFinite(at) || typeof signature !== "string") {
           send(ws, { type: "error", code: "invalid_register", message: "Malformed register frame." });
@@ -134,7 +156,7 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
         }
         const existing = connected.get(engineId);
         const known = access?.keyOf(engineId) ?? null;
-        if ((existing !== undefined && existing.publicKey !== publicKey) || (known !== null && known !== publicKey)) {
+        if ((owner.get(engineId)?.publicKey ?? publicKey) !== publicKey || (existing !== undefined && existing.publicKey !== publicKey) || (known !== null && known !== publicKey)) {
           send(ws, { type: "error", code: "engine_key_conflict", message: "Another public key is already active for this engineId." });
           ws.close(4005, "engine_key_conflict");
           return;
@@ -164,6 +186,26 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
       if (from === null) {
         send(ws, { type: "error", code: "unauthenticated", message: "Register before forwarding." });
         return;
+      }
+
+      if (msg.type === "friend" && connected.get(from)?.ws === ws && typeof msg.id === "string" && msg.id.length <= 64) {
+        const reply = (data: Record<string, unknown>) => send(ws, { type: "friend", id: msg.id, ...data });
+        if (now() >= reset) { rates.clear(); reset = now() + 60000; }
+        const key = `${ws.data.remoteAddress}:${msg.action === "rotate" ? "rotate" : "read"}`;
+        const count = (rates.get(key) ?? 0) + 1;
+        rates.set(key, count);
+        if (count > (msg.action === "rotate" ? 10 : 240)) return reply({ error: "rate_limit" });
+        try {
+          if (msg.action === "get" || msg.action === "rotate") return reply({ code: assign(from, ws.data.publicKey!, msg.action === "rotate") });
+          if (msg.action === "lookup" && typeof msg.code === "string" && /^[2-9A-HJ-NP-Z]{8}$/.test(msg.code)) {
+            const target = lookup.get(msg.code);
+            if (!target) return reply({ state: "missing" });
+            if (target.engine === from) return reply({ state: "self" });
+            if (!connected.has(target.engine)) return reply({ state: "offline" });
+            return reply({ engineId: target.engine, publicKey: target.publicKey });
+          }
+        } catch { return reply({ error: "directory_unavailable" }); }
+        return reply({ error: "invalid_request" });
       }
 
       if (msg.type === "open" || msg.type === "accept" || msg.type === "data" || msg.type === "close") {
@@ -205,6 +247,7 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
         try { entry.ws.close(1001, "relay_shutdown"); } catch { /* closing */ }
       }
       connected.clear();
+      db.close();
     },
   };
 }
@@ -293,6 +336,7 @@ export async function runRelayCommand(args: readonly string[]): Promise<number> 
     ? { cert: readFileSync(tlsCertPath, "utf8"), key: readFileSync(tlsKeyPath, "utf8") }
     : undefined;
   const relay = startP2pRelay({
+    directoryPath: process.env.VOXLOOM_RELAY_DIRECTORY ?? "friends.sqlite",
     host, port,
     ...(tls === undefined ? {} : { tls }),
     ...(maxEngines !== undefined && Number.isInteger(maxEngines) && maxEngines > 0 ? { maxEngines } : {}),

@@ -95,7 +95,20 @@ export const operatorRoutes = {
     ],
   },
   // R9: the platform's own models, runtime parameters and integrations (they left the participant 设置 page).
-  config: { label: "平台设置", defaultView: "settings", views: [{ view: "settings", key: "settings", label: "平台设置" }] },
+  config: {
+    label: "平台设置", defaultView: "settings",
+    views: [
+      { view: "settings", key: "settings", label: "模型与供应商" },
+      { view: "runtime", key: "settings", label: "运行设置" },
+      { view: "web", key: "settings", label: "网页访问" },
+    ],
+  },
+  logs: {
+    label: "日志监控", defaultView: "overview",
+    views: [
+      { view: "overview", key: "healthLogs", label: "日志监控" },
+    ],
+  },
 } as const;
 export type OperatorRoot = keyof typeof operatorRoutes;
 export type OperatorRoute = {
@@ -141,6 +154,7 @@ const sameWorkspaceView = (hash: string, root: "tasks", views: Record<string, Op
 };
 /** Operator audience: new roots, plus the deterministic mapping of every old operator spelling (spec §4.6). */
 function parseOperatorRoute(hash: string): Route {
+  if (hash === "#health/logs" || hash === "#config/logs") return operatorTarget("logs", "overview");
   const task = /^#tasks\/([^/?#]+)(\/(?:collab|telemetry))?$/.exec(hash);
   if (task && privateTaskId.test(task[1]!)) return { page: "task", id: task[1]!, ...(task[2] ? { tab: task[2] === "/telemetry" ? "telemetry" as const : "collab" as const } : {}) };
   if (hash === "#agents" || hash === "#access/agents") return { page: "list", selected: null };
@@ -274,7 +288,7 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "edit": return agentEditHash(route.id);
     case "feature": if(route.root==="digital-twins")return "legacy" in route&&route.legacy?"#personal/digital-twin":"#digital-twins"+("twinId" in route&&route.twinId?"/"+route.twinId:"")+("tab" in route&&route.tab&&route.twinId?"/"+route.tab:"");
       if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
-      if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : (root === "supply" && route.view === "offer") || (root === "rooms" && route.view === "manage") || root === "config" ? "#" + root : root === "access" && route.view === "teams" ? "#teams" : `#${root}/${route.view}`; }
+      if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "logs" ? "#logs" : root === "health" && route.view === "exceptions" ? "#health" : (root === "supply" && route.view === "offer") || (root === "rooms" && route.view === "manage") || (root === "config" && route.view === "settings") ? "#" + root : root === "access" && route.view === "teams" ? "#teams" : `#${root}/${route.view}`; }
       if (route.root === "channels" && "view" in route && route.view === "sessions" && "agent" in route && route.agent) return "#channels/sessions?agent=" + encodeURIComponent(route.agent);
       return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? agentAssistantHash(route.id) : bareRoots.has(route.root) ? "#" + route.root : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id + (route.tab ? "/"+route.tab : "");

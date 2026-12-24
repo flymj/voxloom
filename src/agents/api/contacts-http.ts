@@ -87,6 +87,11 @@ async function route(context: ContactsRouteContext): Promise<Response> {
     return json({ contacts: service.list(accountId) });
   }
   const [, second, third, fourth, fifth] = rest;
+  if (rest.length === 2 && second === "friend-code") {
+    only("POST");
+    const body = await context.body(["action", "code"]);
+    return json(await service.friendCode(accountId, body.action, body.code));
+  }
   if (rest.length === 2 && second === "preview") {
     only("POST");
     const { preview, address } = await readCard(AGENT_API_CONTACTS.previewFields);

@@ -93,13 +93,13 @@ describe("participant shell", () => {
     h.location.hash = "#nowhere"; await tick(); expect(crumb(h)).toBe("个人工作空间/未找到页面");
   });
 
-  test("operator gets the operator shell: five entries, 平台管理 breadcrumb and the personal-account switch", async () => {
+  test("operator gets the operator shell: six entries, 平台管理 breadcrumb and the personal-account switch", async () => {
     const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
-    expect(h.location.hash).toBe("#health"); expect(primary(h)).toEqual(["用户与授权", "供给", "群接入", "运行与健康", "平台设置"]);
+    expect(h.location.hash).toBe("#health"); expect(primary(h)).toEqual(["用户与授权", "供给", "群接入", "运行与健康", "平台设置", "日志监控"]);
     expect(crumb(h)).toBe("平台管理/运行与健康 / 需要处理");
     expect(topbar(h).querySelectorAll("button").map(node => node.textContent)).toEqual(["切换到个人账号", "退出登录"]);
-    expect(h.root.querySelectorAll("*").some(node => node.className === "rail-bottom")).toBe(true);
+    expect(h.root.querySelectorAll("button").filter(node => node.textContent === "切换到个人账号")).toHaveLength(1);
     expect(h.calls.some(call => call.path === summaryPath)).toBe(false);
   });
 });
@@ -167,6 +167,16 @@ describe("deep links and the secondary area", () => {
     expect(crumb(h)).toBe("个人工作空间/我的任务 / 任务详情");
   });
 
+  test("the account menu focuses its first action and supports arrows, Home and End", async () => {
+    const { h } = await signedIn();
+    const first = h.menuButton("我的账号");
+    const person = first.ancestors().find(node => node.className === "rail-person")!;
+    expect(h.document.activeElement).toBe(first);
+    for (const [key, label] of [["ArrowDown", "设置"], ["End", "退出登录"], ["ArrowDown", "我的账号"], ["ArrowUp", "退出登录"], ["Home", "我的账号"]] as const) {
+      person.dispatch("keydown", { key, target: h.document.activeElement });
+      expect(h.document.activeElement?.textContent).toBe(label);
+    }
+  });
   test("设置 sits under the avatar menu; Agents and the resource groups are main entries", async () => {
     const { h } = await signedIn();
     const footer = h.root.querySelectorAll("*").find(node => node.className === "rail-bottom")!;

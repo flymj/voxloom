@@ -25,6 +25,16 @@ function code(fn: () => unknown): string | undefined {
 }
 
 describe("SkillLibrary", () => {
+  test("archives a full audit and reads across the boundary in order", () => {
+    const data = tmp(), lib = SkillLibrary.open(data);
+    lib.install({ kind: "path", path: skillDir("alpha") }, { actor: "tester" });
+    const path = join(data, "skill-library", "audit.jsonl");
+    writeFileSync(path, readFileSync(path, "utf8").padEnd(16 * 1024 ** 2, " "));
+    lib.remove("alpha", "tester");
+    expect(statSync(path).size).toBeLessThan(1024);
+    expect(lib.audit().map(e => e.action)).toEqual(["install", "remove"]);
+    expect(lib.audit(1).map(e => e.action)).toEqual(["remove"]);
+  });
   test("install, list sorted, remove, audit", () => {
     const data = tmp();
     const lib = SkillLibrary.open(data);

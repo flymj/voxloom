@@ -15,6 +15,29 @@ async function operator(hash: string, extra?: (path: string, init: any) => Promi
 }
 
 describe("operator shell", () => {
+  test("the legacy log link opens the standalone sidebar page and Back restores it", async () => {
+    const h = await operator("#health/logs");
+    expect(h.location.hash).toBe("#logs");
+    expect(mounted(h)).toEqual(["healthLogs"]);
+    expect(h.button("日志监控").getAttribute("aria-current")).toBe("page");
+    expect(h.button("平台设置").getAttribute("aria-current")).toBe("false");
+    expect(h.root.querySelectorAll(".tab-row")).toHaveLength(0);
+    h.button("平台设置").click(); await tick(); await tick();
+    expect(h.location.hash).toBe("#config");
+    h.history.back(); await tick(); await tick();
+    expect(h.location.hash).toBe("#logs");
+    h.button("运行与健康").click(); await tick(); await tick();
+    expect(h.root.querySelectorAll("button").filter(b => b.textContent === "日志监控")).toHaveLength(1);
+  });
+  test.each(["#access/accounts", "#access/agents", "#supply", "#rooms", "#health", "#config"])("one navigation row precedes the page at %s", async hash => {
+    const h = await operator(hash);
+    const host = h.root.querySelectorAll("*").find(n => n.className === "shell-body")!;
+    const rows = host.children.filter(n => n.className.split(" ").includes("tab-row"));
+    expect(rows).toHaveLength(1);
+    expect(host.children[0]).toBe(rows[0]);
+    const active = rows[0]!.querySelectorAll("button").filter(n => n.getAttribute("aria-current") === "page" || n.getAttribute("aria-selected") === "true");
+    expect(active).toHaveLength(1);
+  });
   test("a group task deep link restores the operator's read-only trace without entering personal APIs", async () => {
     const taskId = "8cf9ccdc-2024-4b96-a681-e79d7bfbb7f8", hash = "#tasks/" + taskId;
     const h = await harness({ hash, stored: { "voxloom.console.token": "fixture-operator", "voxloom.console.auth-mode": "operator" }, transport: path => Promise.resolve(
@@ -41,14 +64,14 @@ describe("operator shell", () => {
     expect(primary(h).textContent).toContain("群接入");
     expect(h.root.textContent).not.toContain("未找到页面");
   });
-  test("the sidebar has exactly the five operator entries, in order, and none of the removed ones", async () => {
+  test("the sidebar has exactly the six operator entries, in order, and none of the removed ones", async () => {
     const h = await operator("");
     const text = primary(h).textContent;
-    const order = ["用户与授权", "供给", "群接入", "运行与健康", "平台设置"].map(label => text.indexOf(label));
+    const order = ["用户与授权", "供给", "群接入", "运行与健康", "平台设置", "日志监控"].map(label => text.indexOf(label));
     expect(order.every(index => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     for (const removed of ["Agents", "任务", "资源", "个人资源", "我的账号", "平台管理", "执行机器", "代码仓库", "协作团队", "入站连接", "推送机器人"]) expect(primary(h).querySelectorAll("button").map((b: any) => b.textContent).some((t: string) => t.includes(removed))).toBe(false);
-    expect(primary(h).querySelectorAll("button")).toHaveLength(5);
+    expect(primary(h).querySelectorAll("button")).toHaveLength(6);
   });
   test("the top bar names the operator, offers the personal-account switch and logout, and has no 我的账号", async () => {
     const h = await operator("");
@@ -165,6 +188,25 @@ describe("operator shell", () => {
   });
 });
 
+test("platform Agent keeps access tabs through selection, Back and sibling navigation", async () => {
+  const record = fakeAgent();
+  const h = await operator("#access/accounts", path => path.endsWith("/agents") ? Promise.resolve(Response.json([record])) : undefined);
+  const tabs = () => h.root.querySelectorAll("nav").find(n => n.getAttribute("aria-label") === "用户与授权视图")!.querySelectorAll("button");
+  const labels = tabs().map(b => b.textContent);
+  const go = async (name: string) => { tabs().find(b => b.textContent === name)!.click(); await tick(); await tick(); };
+  await go("平台 Agent");
+  expect(tabs().map(b => b.textContent)).toEqual(labels);
+  expect(tabs().find(b => b.textContent === "平台 Agent")!.getAttribute("aria-current")).toBe("page");
+  h.root.querySelectorAll("tr").find(row => row.dataset.rowId === record.agentId)!.dispatch("click"); await tick();
+  expect(h.location.hash).toBe("#access/agents?selected=" + record.agentId);
+  await go("Agent 导入");
+  expect(h.location.hash).toBe("#access/agent-imports");
+  h.history.back(); await tick(); await tick();
+  expect(h.location.hash).toBe("#access/agents?selected=" + record.agentId);
+  await go("帐号");
+  expect(h.location.hash).toBe("#access/accounts");
+});
+
 test("operator catalog opens platform agent management and its editor", async () => {
   const record = fakeAgent();
   const h = await operator("#access/agents", (path, init) => path.endsWith("/agents") && (!init.method || init.method === "GET") ? Promise.resolve(Response.json([record])) : undefined);
@@ -177,6 +219,13 @@ test("operator catalog opens platform agent management and its editor", async ()
   expect(h.byId("field-modelId")).toBeTruthy();
   expect(h.byId("field-knowloomKbs")).toBeTruthy();
   expect(h.button("保存配置")).toBeTruthy();
+  h.input("field-displayName", "未保存的配置");
+  h.button("Agent 导入").click(); await tick();
+  h.button("继续编辑").click(); await tick();
+  expect(h.byId("field-displayName").value).toBe("未保存的配置");
+  h.button("Agent 导入").click(); await tick();
+  h.button("放弃并离开").click(); await tick(); await tick();
+  expect(h.location.hash).toBe("#access/agent-imports");
 });
 
 test("operator deletes only a disabled Agent after explicit confirmation", async () => {

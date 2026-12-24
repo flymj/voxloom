@@ -23,6 +23,10 @@
   <dict>
     <key>HOME</key>
     <string>@EXECUTOR_ROOT@</string>
+    <key>VOXLOOM_LAUNCHD_STDOUT</key>
+    <string>@EXECUTOR_ROOT@/executor.out.log</string>
+    <key>VOXLOOM_LAUNCHD_STDERR</key>
+    <string>@EXECUTOR_ROOT@/executor.err.log</string>
   </dict>
   <key>WorkingDirectory</key>
   <string>@EXECUTOR_ROOT@</string>

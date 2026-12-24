@@ -17,7 +17,7 @@
 .vh-need-row:last-child { border-bottom: 0; }
 .vh-need-copy { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .vh-need-copy strong { font-size: 12px; font-weight: 550; overflow-wrap: anywhere; }
-.vh-need-text { flex-basis: 100%; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.vh-need-text { flex-basis: 100%; font-size: var(--text-label); color: var(--muted); overflow-wrap: anywhere; }
 .vh-need-actions { display: flex; flex-wrap: nowrap; gap: 6px; flex-shrink: 0; }
 .vh-recent .recent-row { grid-template-columns: minmax(0, 1fr) minmax(0, 110px) auto 70px; }
 .vh-recent .vl-empty { margin: 24px auto; }
@@ -38,7 +38,7 @@
 .vt-task-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
 .vt-task-cell strong { font-size: 12px; font-weight: 550; overflow-wrap: anywhere; }
 .vt-plan { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.vt-plan .muted { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.vt-plan .muted { color: var(--muted); font-size: var(--text-caption); overflow-wrap: anywhere; }
 .personal-tasks-page .vl-md-detail { padding: 0; }
 .participant-tasks .detail.vt-detail { display: block; overflow: visible; padding: 14px 16px; }
 .vt-detail .detail-top { flex-wrap: wrap; justify-content: flex-start; }

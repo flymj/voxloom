@@ -36,11 +36,17 @@ test("DingTalk permission displays status and confirms granting and revoking", a
   });
   await h.page.refresh();
   expect(h.page.node.textContent).toContain("未开通");
+  expect(h.button("开通任务 alice").textContent).toBe("开通");
+  expect(h.button("有效 Agent alice").textContent).toBe("有效 Agent");
+  expect(h.button("重置密码 alice").textContent).toBe("重置密码");
+  expect(h.button("停用 alice").textContent).toBe("停用");
+  expect(h.page.node.textContent.match(/alice/g)).toHaveLength(1);
   await click(h, "开通任务 alice");
   expect(writes(h)).toHaveLength(0);
   await click(h, "确认");
   expect(writes(h).at(-1)).toEqual({ path: "/users/u%2F1/channel-task-permission", options: { method: "POST", body: { enabled: true } } });
   expect(h.page.node.textContent).toContain("已开通");
+  expect(h.button("撤销任务 alice").textContent).toBe("撤销");
   await click(h, "撤销任务 alice");
   await click(h, "确认");
   expect(writes(h).at(-1).options.body).toEqual({ enabled: false });

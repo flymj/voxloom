@@ -70,7 +70,7 @@ test("the list scrolls inside its pane and the page head keeps one primary actio
 });
 test("an empty account shows one sentence and one button, a failed read is not an empty list", async () => {
   const e = await setup(undefined, { "/installations": [], "/conversations/discovered": [] }); await e.page.refresh(); await flush();
-  expect(text(e)).toContain("会话是渠道里的一个群或单聊"); expect(e.page.node.querySelectorAll(".vl-empty")[0]!.querySelectorAll("button").map((b: TestNode) => b.textContent)).toEqual(["绑定新会话"]);
+  expect(text(e)).toContain("会话是渠道里的一个群或单聊"); expect(e.page.node.querySelectorAll("button").filter((b: TestNode) => b.textContent === "绑定新会话")).toHaveLength(1);
   expect(e.page.node.querySelectorAll("th").length).toBeGreaterThan(0); e.dispose();
   const f = await setup(undefined, { "/installations": () => { throw { status: 503, code: "request_failed", message: "Service Unavailable" }; } }); await f.page.refresh(); await flush();
   expect(text(f)).toContain("读取失败"); expect(text(f)).not.toContain("会话是渠道里的一个群"); expect(text(f)).not.toContain("request_failed"); expect(text(f)).not.toContain("Service Unavailable"); expect(text(f)).toContain("操作失败，请重试");

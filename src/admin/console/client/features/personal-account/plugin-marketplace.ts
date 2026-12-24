@@ -67,9 +67,12 @@ export function createPluginMarketplace(ctx: FeatureContext, options: PluginMark
   }
   function paintRows() {
     const all = items.filter(item => item.availability.global !== "removed" || isRetained(item)), n = all.filter(installedOf).length, m = all.length - n;
-    emptyBox.replaceChildren(!loaded ? el("p", "vl-empty-text", "正在读取插件…") : items.length ? el("p", "vl-empty-text", "没有符合条件的插件。") : emptyState({message: "暂无可用插件。"}));
+    if (!loaded && errorHost.childNodes.length) emptyBox.replaceChildren();
+    else emptyBox.replaceChildren(!loaded ? el("p", "vl-empty-text", "正在读取插件…") : items.length ? el("p", "vl-empty-text", "没有符合条件的插件。") : emptyState({message: "暂无可用插件。"}));
     const list = rows(); table.setRows(list); if (selectedId !== null && find(selectedId)) table.select(selectedId);
-    const text = `已安装 ${n} · 可安装 ${m}`; shell.setSubtitle(loaded ? text : ""); table.setCounts(loaded ? text : ""); shell.tick();
+    const text = `已安装 ${n} · 可安装 ${m}`; shell.setSubtitle(loaded ? text : "");
+    table.setCounts(loaded && search.trim() ? `筛选结果 ${list.filter(row => row.kind !== "group").length} 个` : "");
+    shell.tick();
   }
   async function install(item: PluginCatalogItem) {
     if (!life.live() || busy) return; busy = true; const epoch = life.begin(); message.textContent = "";
@@ -120,7 +123,7 @@ export function createPluginMarketplace(ctx: FeatureContext, options: PluginMark
       if (selectedId !== null && find(selectedId)) { const id = selectedId; selectedId = null; await choose(id); }
       else if (selectedId !== null) { selectedId = null; table.select(null); paintDetailEmpty(); message.textContent = "此插件暂不可用，请从列表中选择其他插件。"; }
       else paintDetailEmpty();
-    } catch (error) { if (life.valid(epoch)) { clearChild(); const d = describeError(error); errorHost.replaceChildren(errorBar({code: d.code, message: "暂时无法读取插件：" + d.message, retry: () => { void refresh(); }})); } }
+    } catch (error) { if (life.valid(epoch)) { clearChild(); const d = describeError(error); errorHost.replaceChildren(errorBar({code: d.code, message: "暂时无法读取插件：" + d.message, retry: () => { void refresh(); }})); paintRows(); } }
   }
   paintDetailEmpty();
   return {node, refresh, isDirty: () => life.live() && (child?.isDirty() ?? false), isBusy: () => life.live() && (busy || (child?.isBusy() ?? false)), beforeLeave: async () => !life.live() || (!busy && (await child?.beforeLeave() ?? true)), dispose() { md.dispose(); shell.dispose(); child?.dispose(); life.dispose(); }};

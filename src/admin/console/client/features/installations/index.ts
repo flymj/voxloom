@@ -121,11 +121,11 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
 
   function paintEmpty() {
     const hasRows = allRows().length > 0;
+    if (loadFailed && data === null) { emptyBox.replaceChildren(); return; }
     emptyBox.replaceChildren(
       loading && data === null ? el("p", "vl-empty-text", "正在读取会话…")
-        : loadFailed && data === null ? errorBar({ message: "会话列表读取失败，状态未知。", retry: () => { void load(); } })
         : hasRows ? el("p", "vl-empty-text", "没有符合条件的会话。")
-        : emptyState(canManage ? { message: "会话是渠道里的一个群或单聊。绑定 Agent 后，这个会话里的消息由它回复。", action: { label: "绑定新会话", onClick: () => openBind() } }
+        : emptyState(canManage ? { message: "会话是渠道里的一个群或单聊。绑定 Agent 后，这个会话里的消息由它回复。" }
           : { message: "还没有会话。在钉钉里私聊机器人，或把它加进群，会话就会出现在这里。" }));
   }
   function paintFilters() {
@@ -140,7 +140,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     paintEmpty(); paintFilters(); table.setRows(rows);
     if (selectedKey !== null) table.select(selectedKey);
     const bound = all.filter(r => r.item?.state === "active").length, paused = all.filter(r => r.item?.state === "paused").length, pending = all.filter(r => !r.item).length;
-    table.setCounts(`${rows.length} 个`);
+    table.setCounts(rows.length === all.length ? "" : `筛选结果 ${rows.length} 个`);
     shell.setSubtitle(data === null ? "" : `${all.length} 个会话 · ${bound} 已绑定` + (paused ? ` · ${paused} 已暂停` : "") + (pending ? ` · ${pending} 待绑定` : ""));
     shell.tick();
   }
@@ -194,6 +194,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     } catch (error) {
       if (!current() || scope !== epoch || isStale(error)) return false;
       loadFailed = true;
+      if (data === null) paintEmpty();
       errorHost.replaceChildren(errorBar({ message: "会话列表读取失败：" + explain(error), retry: () => { void load(); } }));
       return false;
     } finally { if (scope === epoch) loading = false; }

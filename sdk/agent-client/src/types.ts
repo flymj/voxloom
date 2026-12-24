@@ -1220,6 +1220,7 @@ export interface AgentBackend {
   /** Asks the other engines now (requests sent, contacts they cannot tell about a change), then answers the list. */
   syncContacts?(): Promise<ContactView[]>;
   /** SDK 1.5.4: 1-click direct 1:1 chat with an active contact (creates or reopens a 2-person group). */
+  friendCode?(action: "get" | "rotate" | "lookup" | "request", code?: string): Promise<{code?: string; name?: string; state?: string; contactId?: string}>;
   openContactChat?(contactId: string): Promise<ContactChatResult>;
   /** SDK 1.5.4 (C2): read/update per-contact Agent grants and `allowGroupInvites`. */
   contactGrants?(contactId: string): Promise<ContactGrantsView>;

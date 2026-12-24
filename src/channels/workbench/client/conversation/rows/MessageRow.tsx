@@ -31,7 +31,7 @@ function MessageRowView({ row }: { row: MessageRowModel }) {
         </div>
         {!own && <MessageActions text={message.text} />}
       </div>
-      {own && row.at > 0 && <time className="mt-0.5 px-1 text-[11px] text-ink-tertiary">{clockText(row.at)}</time>}
+      {own && row.at > 0 && <time className="shrink-0 tabular-nums leading-[18px] mt-0.5 px-1 text-[12px] text-ink-tertiary">{clockText(row.at)}</time>}
     </article>
   );
 }

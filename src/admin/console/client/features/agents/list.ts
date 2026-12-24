@@ -97,12 +97,12 @@ export function createAgentList(filters: ListFilters, actions: {
       loading && !loaded ? el("p", "vl-empty-text", "正在读取 Agent…")
         : !loaded ? el("p", "vl-empty-text", "尚未读取 Agent 列表，请点击右上角刷新。")
         : records.length ? el("p", "vl-empty-text", "没有符合条件的 Agent，请调整筛选。")
-        : emptyState({ message: "Agent 是可复用的助手：配置模型、指令和能力后，可在首页或会话中使用。", action: { label: "创建 Agent", onClick: () => actions.create() } }));
+        : emptyState({ message: "Agent 是可复用的助手：配置模型、指令和能力后，可在首页或会话中使用。" }));
     table.setRows(visible);
     if (selected !== null) table.select(selected);
     const on = records.filter(agent => agent.enabled).length;
-    table.setCounts(loaded ? `${visible.length} 个` + (records.length - on ? ` · ${records.length - on} 已停用` : "") : "");
-    shell.setSubtitle(loaded ? `${records.length} 个 Agent · ${on} 已启用。保存配置不会运行 Agent 或发送消息。` : "配置助手的模型、指令与能力。保存配置不会运行 Agent 或发送消息。");
+    table.setCounts(visible.length === records.length ? "" : `筛选结果 ${visible.length} 个`);
+    shell.setSubtitle(loaded ? `${records.length} 个 Agent · ${on} 已启用${records.length > on ? ` · ${records.length - on} 已停用` : ""}。保存配置不会运行 Agent 或发送消息。` : "配置助手的模型、指令与能力。保存配置不会运行 Agent 或发送消息。");
     shell.tick();
   }
   function paintDetail() {

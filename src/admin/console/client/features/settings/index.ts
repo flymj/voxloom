@@ -50,7 +50,7 @@ function endpoint(value: unknown) {
   catch { return "已配置（地址不回显）"; }
 }
 
-export function createSettingsPage(ctx: FeatureContext): FeaturePage {
+export function createSettingsPage(ctx: FeatureContext, routedCategory?: Exclude<Category, "account">): FeaturePage {
   const node = el("section", "page settings-page"), tabs = el("div", "vs-tabs"), content = el("div"), editor = el("div"), formHost = el("div", "acct-inline-form"), report = el("section", "panel"), message = status();
   node.dataset.design = "v2";
   const testPanel = createSecondaryPanel({ title: "模型测试" });
@@ -61,8 +61,9 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   const operatorPage = ctx.session.operator === true;
   const shell = pageShell({ title: operatorPage ? "平台设置" : "设置", subtitle: operatorPage ? "平台模型目录、运行参数与集成；凭据只写不回显。" : "模型、联网搜索密钥与帐号；凭据只写不回显。", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
   tabs.setAttribute("role", "tablist");
-  node.append(shell.el, tabs, message, content, editor, report); report.hidden = true;
-  let category: Category = "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
+  tabs.setAttribute("aria-label", operatorPage ? "平台设置视图" : "设置视图");
+  node.append(shell.el, ...(routedCategory ? [] : [tabs]), message, content, editor, report); report.hidden = true;
+  let category: Category = routedCategory ?? "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, reportEpoch = 0;
   let importPlan: ImportPlan | undefined;
   let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {}, integrations: RecordValue = {};
@@ -680,11 +681,17 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   async function refresh() { if (!current()) return; if (recoverModel) return recoverModel(); await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   async function choose(target: Category) { await transition(async () => { category = target; paintTabs(); content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   const tabButtons = new Map<Category, HTMLButtonElement>();
-  function paintTabs() { for (const [key, tab] of tabButtons) { const on = key === category; tab.className = on ? "vs-tab active" : "vs-tab"; tab.setAttribute("aria-selected", String(on)); } }
+  function paintTabs() {
+    for (const [key, tab] of tabButtons) {
+      const on = key === category;
+      tab.className = on ? "vs-tab active" : "vs-tab";
+      tab.setAttribute("aria-selected", String(on));
+    }
+  }
   const tabList: ReadonlyArray<readonly [Category, string]> = operator
     ? [["models", "模型与供应商"], ["settings", "运行设置"], ["web", "网页访问"]]
     : [["models", "模型与供应商"], ["web", "网页搜索"], ["account", "帐号与密码"]];
-  for (const [key, label] of tabList) {
+  if (!routedCategory) for (const [key, label] of tabList) {
     const tab = button(label, () => { void choose(key); }, "vs-tab"); tab.setAttribute("role", "tab"); tab.dataset.tab = key; tabButtons.set(key, tab); tabs.append(tab);
   }
   paintTabs();

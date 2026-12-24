@@ -113,7 +113,13 @@ export async function featureHarness(modulePath: string, exportName: string, req
     request: async (path: string, options?: any) => { guard(); calls.push({ path, options }); const result = await request(path, options); guard(); return result; } };
   const page: any = window.testFeatureFactory(context, ...argumentsAfterContext); document.body.append(page.node);
   const byId = (id: string): TestNode => { const node = document.getElementById(id); if (!node) throw new Error("Missing #" + id); return node; };
-  const button = (text: string): TestNode => { const node = document.body.querySelectorAll("button").find((item: TestNode) => item.textContent === text && !item.hidden && !item.ancestors().some(parent => parent.hidden)); if (!node) throw new Error("Missing button " + text); return node; };
+  const button = (text: string): TestNode => {
+    const node = document.body.querySelectorAll("button").find((item: TestNode) =>
+      (item.textContent === text || item.getAttribute("aria-label") === text) &&
+      !item.hidden && !item.ancestors().some(parent => parent.hidden));
+    if (!node) throw new Error("Missing button " + text);
+    return node;
+  };
   // Studio editor navigation: activate a section / capability sub-tab (no-ops on pages without them).
   const section = (id: string) => { document.body.querySelectorAll("button").find((item: TestNode) => item.dataset.target === id)?.click(); };
   const tab = (id: string) => { document.body.querySelectorAll("button").find((item: TestNode) => item.dataset.tab === id)?.click(); };

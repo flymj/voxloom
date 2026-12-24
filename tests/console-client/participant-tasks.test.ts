@@ -268,7 +268,7 @@ describe("empty and failure states", () => {
   test("no tasks at all: a sentence and one button to Home, no table", async () => {
     const { h } = await open({ tasks: [] });
     expect(cls(h, "vl-empty")[0].textContent).toContain("还没有任务"); expect(cls(h, "vl-md")[0].hidden).toBe(true); expect(cls(h, "vl-filterbar")).toHaveLength(1);
-    cls(h, "vl-empty")[0].querySelectorAll("button")[0].click(); expect(h.navigations).toEqual(["#home"]);
+    h.button("开始新任务").click(); expect(h.navigations).toEqual(["#home"]);
   });
   test("a filter with no matches is a quiet list-empty, and the detail asks for a selection", async () => {
     const { h } = await open({ byFilter: { running: [] } }); facet(h, "status", "running"); await flush();

@@ -1,9 +1,10 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { LoggedEvent, SourceIdentity, UserRunEvent } from "./model.ts";
 
 export const RUN_EVENT_RETENTION_DAYS = 30;
 export const RUN_EVENT_MAX_TASKS_PER_USER = 500;
+export const RUN_EVENT_HISTORY_BYTES = 2 * 1024 ** 3;
 
 export class RunEventLogWriteError extends Error {
   readonly code: string | null;
@@ -241,8 +242,10 @@ export class RunEventLog {
     }
   }
 
-  prune(now: number): void {
+  prune(now: number, budget = RUN_EVENT_HISTORY_BYTES): void {
     if (!existsSync(this.base)) return;
+    const history: { dir: string; taskId: string; terminalAt: number; bytes: number }[] = [];
+    let bytes = 0;
     const retention = RUN_EVENT_RETENTION_DAYS * 86_400_000;
     for (const user of readdirSync(this.base, { withFileTypes: true })) {
       if (!user.isDirectory()) continue;
@@ -251,7 +254,7 @@ export class RunEventLog {
       for (const entry of readdirSync(dir)) {
         if (!entry.endsWith(".meta.json")) continue;
         const meta = this.readMeta(join(dir, entry));
-        if (meta !== null && meta.terminalAt !== null && !this.#retained(entry.slice(0, -".meta.json".length))) {
+        if (meta?.userId === user.name && meta.terminalAt !== null && !this.#retained(entry.slice(0, -".meta.json".length))) {
           terminal.push({ taskId: entry.slice(0, -".meta.json".length), terminalAt: meta.terminalAt });
         }
       }
@@ -260,10 +263,22 @@ export class RunEventLog {
         if (now - t.terminalAt > retention) this.removeTask(dir, t.taskId);
         else kept.push(t);
       }
-      if (kept.length > RUN_EVENT_MAX_TASKS_PER_USER) {
-        kept.sort((a, b) => a.terminalAt - b.terminalAt);
-        for (const t of kept.slice(0, kept.length - RUN_EVENT_MAX_TASKS_PER_USER)) this.removeTask(dir, t.taskId);
+      kept.sort((a, b) => b.terminalAt - a.terminalAt);
+      for (const t of kept.slice(RUN_EVENT_MAX_TASKS_PER_USER)) this.removeTask(dir, t.taskId);
+      for (const t of kept.slice(0, RUN_EVENT_MAX_TASKS_PER_USER)) {
+        try {
+          const size = statSync(join(dir, `${t.taskId}.jsonl`)).size + statSync(join(dir, `${t.taskId}.meta.json`)).size;
+          history.push({ ...t, dir, bytes: size });
+          bytes += size;
+        } catch { /* missing or unreadable history is not a deletion candidate */ }
       }
+    }
+    if (bytes <= budget) return;
+    for (const t of history.sort((a, b) => a.terminalAt - b.terminalAt)) {
+      if (bytes <= budget) break;
+      if (this.#retained(t.taskId) || this.readMeta(join(t.dir, `${t.taskId}.meta.json`))?.terminalAt !== t.terminalAt) continue;
+      this.removeTask(t.dir, t.taskId);
+      bytes -= t.bytes;
     }
   }
 

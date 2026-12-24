@@ -60,7 +60,7 @@ export interface CodeBlockProps {
   initialWrap?: boolean;
 }
 
-const ACTION = "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-secondary transition-colors hover:bg-raised hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus";
+const ACTION = "inline-flex min-h-7 items-center gap-1 rounded px-1.5 py-0.5 text-[12px] text-ink-secondary transition-colors hover:bg-raised hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus";
 
 /** Plain text first; colours follow once the block's grammar has tokenized it. Colours are `style` props, never markup. */
 export function CodeBlock({ code, lang, initialWrap = false }: CodeBlockProps) {
@@ -118,8 +118,8 @@ export function CodeBlock({ code, lang, initialWrap = false }: CodeBlockProps) {
     <div data-code-block="" dir="ltr" className="chat-code-block my-2 overflow-hidden rounded-lg border border-hairline/40 bg-inset">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/30 bg-raised/30 px-3 py-1.5 text-xs">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span title={display} className="min-w-0 truncate rounded border border-hairline/40 bg-raised px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-ink select-none">{display}</span>
-          {lineCount > 0 && <span className="shrink-0 whitespace-nowrap text-[11px] text-ink-secondary select-none">{formatLineCount(lineCount)}</span>}
+          <span title={display} className="min-w-0 truncate rounded border border-hairline/40 bg-raised px-1.5 py-0.5 text-[12px] font-medium tracking-wide text-ink select-none">{display}</span>
+          {lineCount > 0 && <span className="shrink-0 whitespace-nowrap text-[12px] text-ink-secondary select-none">{formatLineCount(lineCount)}</span>}
         </div>
         <div className="chat-code-actions flex shrink-0 items-center gap-1 whitespace-nowrap">
           <button

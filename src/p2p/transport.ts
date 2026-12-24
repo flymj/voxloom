@@ -59,6 +59,11 @@ export interface P2pTransportOptions {
 const DEFAULT_DIRECT_FALLBACK_TIMEOUT_MS = 4_000;
 const OLD_RELAY_WAIT_MS = 3_000;
 
+// mDNS names are link-local. A remote recipient would reject the card before reaching relay fallback.
+export function advertiseDirectOrigin(origin: string, hasRelay: boolean): boolean {
+  return !hasRelay || !new URL(origin).hostname.endsWith(".local");
+}
+
 /** Reads C3 relay configuration from process environment (`VOXLOOM_P2P_RELAY_URL`, `VOXLOOM_P2P_RELAY_CERT_PIN`). */
 export function p2pRelayConfigFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): P2pRelayConfig | undefined {
   const url = normalizeRelayUrl(env.VOXLOOM_P2P_RELAY_URL);
@@ -118,6 +123,11 @@ export class P2pTransport {
 
   get identity(): EngineIdentity { return this.#identity; }
   get p2pOrigin(): string { return p2pOriginOf(this.#identity.id); }
+
+  friend(action: "get" | "lookup" | "rotate", code?: string) {
+    if (!this.#primary) throw new Error("relay_unavailable");
+    return this.#primary.friend(action, code);
+  }
 
   relayLink(): P2pRelayConfig | undefined {
     if (this.#primary === null) return undefined;

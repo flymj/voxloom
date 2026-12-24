@@ -108,7 +108,7 @@ export function Composer({ textareaRef }: { textareaRef?: RefObject<HTMLTextArea
             onPick={(choice) => pickMention(choice.name)}
             onHighlight={picker.setHighlight}
           />
-          <div className={cn("flex flex-col rounded-2xl px-3 py-2 focus-within:ring-[1.5px] focus-within:ring-accent/50", ELEVATED_FLOAT)}>
+          <div data-composer-box="" className={cn("flex flex-col rounded-2xl px-3 py-2", ELEVATED_FLOAT)}>
             <MentionTextarea
               inputRef={inputRef}
               peers={peers}

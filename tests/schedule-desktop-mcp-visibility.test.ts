@@ -35,7 +35,7 @@ function scenario() {
   cleanups.push(() => pending.resolve({ status: "cancelled", resultText: "" }));
   const mcp = {
     supportsWebAccess: false,
-    list: () => [{ serverId: "playwright", label: "Playwright", readOnly: true }],
+    list: () => [{ serverId: "playwright", label: "Playwright", readOnly: true, credentialConfigured: false }],
     tools: async () => { throw new Error("tools are not listed at schedule start"); },
     prepare: async (input: { serverIds: readonly string[] }) => {
       prepared.push([...input.serverIds]);

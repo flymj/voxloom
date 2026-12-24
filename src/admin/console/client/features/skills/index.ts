@@ -38,7 +38,9 @@ export function createSkillsPage(ctx: FeatureContext): FeaturePage {
   const ownerSelect = selectControl("skill-owner", [["platform", "平台"]], "platform");
   ownerSelect.setAttribute("aria-label", "库的归属");
   ownerSelect.addEventListener("change", () => { if (busy) { ownerSelect.value = owner; return; } owner = ownerSelect.value; selectedId = null; void load(); });
-  ownerRow.append(el("label", "", "库的归属"), ownerSelect);
+  const ownerLabel = el("label", "", "库的归属");
+  ownerLabel.htmlFor = ownerSelect.id;
+  ownerRow.append(ownerLabel, ownerSelect);
   const listHost = el("div", "vl-fill vs-list"); listHost.append(note("正在读取 Skill…"));
   const detailHost = el("div", "vs-detail");
   const md = masterDetail({ list: listHost, detail: detailHost, minListWidth: 520, drawerTitle: "Skill 详情" });
@@ -121,7 +123,7 @@ export function createSkillsPage(ctx: FeatureContext): FeaturePage {
       rows: visibleRows(), rowId: row => row.id,
       onSelect: id => md.select(id),
       rowMenu: row => menuFor(row),
-      empty: emptyState({ message: "还没有 Skill。添加后，它们会出现在你的每次运行里。", action: { label: "添加 Skill", onClick: () => openAdd() } }),
+      empty: emptyState({ message: "还没有 Skill。添加后，它们会出现在你的每次运行里。" }),
       filterBar: {
         search: { placeholder: "搜索名称、说明或来源", onChange: value => { search = value; repaint(); } },
         filters: [

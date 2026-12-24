@@ -2576,6 +2576,11 @@
       "auth": true
     },
     {
+      "method": "POST",
+      "path": "/contacts/friend-code",
+      "auth": true
+    },
+    {
       "method": "GET",
       "path": "/contacts/group-invites",
       "auth": true
