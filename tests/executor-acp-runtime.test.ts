@@ -736,6 +736,91 @@ wait
     });
   }
 
+  /** A CLI whose n-th process follows the n-th step; the last step repeats. */
+  async function runScripted(steps: readonly string[]) {
+    const root = makeTempDir("voxloom-acp-retry-");
+    const binDir = join(root, "bin");
+    const log = join(root, "log.txt");
+    makeFakeBin(binDir, "aerie");
+    writeFileSync(log, "");
+    const script = writeFakeAcpScript(root, `
+import { appendFileSync, readFileSync } from "node:fs";
+import * as readline from "node:readline";
+const log = ${JSON.stringify(log)}, steps = ${JSON.stringify(steps)};
+const n = readFileSync(log, "utf8").split("spawn").length - 1;
+appendFileSync(log, "spawn\\n");
+const step = steps[Math.min(n, steps.length - 1)];
+const send = (obj: unknown) => { process.stdout.write(JSON.stringify(obj) + "\\n"); };
+const text = (value: string) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } } } });
+if (step === "die") { process.stderr.write("aerie: Machine executor is starting or draining\\n", () => process.exit(5)); }
+else readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  if (msg.method === "session/new") {
+    if (step === "nomodel") return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Internal error", data: { details: "No usable model is configured" } } });
+    return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s" } });
+  }
+  if (msg.method !== "session/prompt") return;
+  appendFileSync(log, "prompt\\n");
+  if (step === "exit") process.exit(3);
+  if (step === "partial") { text("half"); return send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "max_turn_requests" } }); }
+  if (step === "ok") { text("done"); return send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }); }
+  if (step === "spoke429") text("half");
+  if (step === "tool429") send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "tool_call", toolCallId: "t", title: "bash" } } });
+  send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: step === "401" ? "Internal error: HTTP 401" : "Internal error: HTTP 429" } });
+});
+`);
+    const events: Array<Record<string, any>> = [];
+    const runtime = new AcpExecutorRuntime({
+      hostEnv: true, env: { PATH: binDir, HOME: root }, platform: "darwin", hostProviders: [], retryDelayMs: 1,
+      spawn: (_cmd, _args, options) => spawn(process.execPath, [script], { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"] }),
+    });
+    const outcome = await runtime.run({
+      input: baseInput({ modelId: "acp:aerie" }), workspaceDir: join(root, "ws"), wantsWrite: true, clientRequestId: "retry-1", deadlineAt: null,
+    }, { onEvent: (event) => { events.push(event as Record<string, any>); } }).then((result) => ({ result, error: null }), (error: Error) => ({ result: null, error }));
+    const lines = readFileSync(log, "utf8").split("\n");
+    return {
+      ...outcome, settledStatus: outcome.result === null ? null : runtime.runStatus(outcome.result.runtimeRunId), spawns: lines.filter((line) => line === "spawn").length, prompts: lines.filter((line) => line === "prompt").length,
+      last: events.at(-1)!, retries: events.filter((event) => event.type === "acp.retry").length,
+    };
+  }
+
+  test("retries once when the CLI did not come up, or reported a passing model failure before it did anything", async () => {
+    for (const first of ["die", "429"]) {
+      const run = await runScripted([first, "ok"]);
+      expect(run.result).toMatchObject({ status: "completed", resultText: "done" });
+      expect(run.spawns).toBe(2);
+      expect(run.retries).toBe(1);
+    }
+    const still = await runScripted(["429"]);
+    expect(still.spawns).toBe(2);
+    expect(still.last).toMatchObject({ type: "run.failed", data: { code: "acp_model_rate_limited", agent: "Aerie", http_status: 429, retried: true } });
+    const down = await runScripted(["die"]);
+    expect(down.spawns).toBe(2);
+    expect(down.error).not.toBeNull();
+    expect(down.last).toMatchObject({ type: "run.failed", data: { code: "acp_agent_busy", retried: true } });
+  });
+
+  test("never sends a prompt twice when work may have happened, and never retries what needs the person", async () => {
+    for (const [step, code] of [["spoke429", "acp_model_rate_limited"], ["tool429", "acp_model_rate_limited"], ["exit", "acp_process_exited"], ["401", "acp_model_auth"]] as const) {
+      const run = await runScripted([step]);
+      expect(run.prompts).toBe(1);
+      expect(run.last).toMatchObject({ type: "run.failed", data: { code } });
+      expect(run.last.data.retried).toBeUndefined();
+    }
+    const nomodel = await runScripted(["nomodel"]);
+    expect(nomodel.spawns).toBe(1);
+    expect(nomodel.error?.message).toContain("No usable model is configured");
+    expect(nomodel.last).toMatchObject({ type: "run.failed", data: { code: "acp_model_not_configured" } });
+  });
+
+  test("a CLI that stopped short is a partial run that keeps its text", async () => {
+    const run = await runScripted(["partial"]);
+    expect(run.result).toMatchObject({ status: "partial", resultText: "half" });
+    expect(run.settledStatus).toBe("partial");
+    expect(run.last).toMatchObject({ type: "run.partial", data: { stop_reason: "max_turn_requests", reason: "runtime_partial" } });
+  });
+
   test("steerDirect softly interrupts an in-flight ACP prompt, merges goal/intention on the same session, coalesces rapid steers, and saves merged transcript", async () => {
     const root = makeTempDir("voxloom-acp-steer-same-");
     const binDir = join(root, "bin");

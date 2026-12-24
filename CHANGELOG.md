@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Fixed: a run on a local ACP CLI (Aerie, Qoder CLI, OpenCode, Codex) that fails now says why: no model configured, not logged in, the model service refused the key,
+  rate limited, unreachable, the CLI exited, and so on. Before, every one of them was `acp_failed`. The CLI's own words stay in the run's trace.
+- New: such a run is retried once by itself when that cannot repeat work: the CLI did not come up, or it reported a passing model failure before it said or did anything.
+- Fixed: a CLI that stopped before its work was complete ended the task as completed. The task now says that it is unfinished and keeps what was written. A CLI gets 60 s instead of 30 s to come up.
 - New: DingTalk push robots (a group's custom robot) are set up in a conversation. The Agent calls `add_dingtalk_webhook_robot` with a name; the owner types the Webhook
   address and the signing secret into the approval form, a test message goes to the group, and the robot is stored only if it arrives. One robot serves one group; an
   account keeps several and the Agent sends by name (`send_dingtalk_webhook_message`), each message after the owner read it. The builtin Skill `dingtalk-robots` has the
