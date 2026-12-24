@@ -8,6 +8,11 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Fixed: a run on a local ACP CLI (Aerie, Qoder CLI, OpenCode, Codex) that fails now says why: no model configured, not logged in, the model service refused the key,
+  rate limited, unreachable, the CLI exited, and so on. Before, every one of them was `acp_failed`. The CLI's own words stay in the run's trace.
+- New: such a run is retried once by itself when that cannot repeat work: the CLI did not come up, or it reported a passing model failure before it said or did anything.
+- Fixed: a CLI that stopped before its work was complete ended the task as completed. The task now says that it is unfinished and keeps what was written. A CLI gets 60 s instead of 30 s to come up.
+
 - New: somebody whose engine is their own adds a person of an account server by `username@address`, without a contact card and without an account there. The person
   is asked as before. From then on the server reaches that engine through the connection it opened, so a message, an invitation or the end of the contact arrives at once.
 - Fixed: a contact that one side had ended stayed on the other side, which then could not add the person again: the news was taken as delivered when the other engine

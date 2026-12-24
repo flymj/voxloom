@@ -1,3 +1,5 @@
+import { acpFailureLine } from "./acp-failure.ts";
+
 /**
  * The one short, content-free line a failure card shows when the model connection failed.
  * Pure: reads the Runtime's `model.request.attempt.failed` / `model.error` facts (or the same facts as persisted in a trace
@@ -110,6 +112,10 @@ export function executorErrorCode(error: unknown): string | undefined {
 export function executorFailureReasonLine(
   steps: ReadonlyArray<{ kind: string; detail?: unknown }>,
 ): string | null {
+  // An ACP CLI that failed has said why in its own `run.failed`; a rejected start is noted after it and knows less.
+  const ended = steps.findLast(step => step.kind === "run.failed" || step.kind === "run.started");
+  const acpLine = ended?.kind === "run.failed" ? acpFailureLine(ended.detail) : null;
+  if (acpLine !== null) return acpLine;
   let failed = false;
   for (let index = steps.length - 1; index >= 0; index -= 1) {
     const step = steps[index]!;
