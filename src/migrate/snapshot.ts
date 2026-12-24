@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { BACKUPS_DIR } from "../backup/store.ts";
 import { MIGRATION_DIR, MigrationError } from "./state.ts";
 
 export type Entry =
@@ -25,8 +26,8 @@ export interface Manifest {
   wal: string[];
 }
 
-/** Belongs to a process or a machine, not to the data. */
-const TOP_LEVEL_SKIP = new Set([MIGRATION_DIR, "up.lock", "endpoint.json"]);
+/** Belongs to a process or a machine, not to the data. Backups are for going back to an older version on this one. */
+const TOP_LEVEL_SKIP = new Set([MIGRATION_DIR, BACKUPS_DIR, "up.lock", "endpoint.json"]);
 const RUNTIME_OWNER_LOCK = "owner.lock.json";
 /** Directories whose content is the Agent's or the person's own: copied byte for byte, databases included. */
 const OWN_FILES = new Set(["workspaces", "agent-homes", "projects", "home"]);
