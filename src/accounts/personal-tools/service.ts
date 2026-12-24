@@ -143,6 +143,8 @@ import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { personalToolsDeadline } from "../../runtime/run-deadline.ts";
 import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
+import { RUN_TRANSFER_LIMITS, renderTransferBriefing, transferableEvents, transferredConversationId, transferredRunId, type BriefingTurn, type TransferRun, type TransferRunFiles, type TransferRunPage } from "./run-transfer.ts";
+import type { TransferredRun } from "./transfer-store.ts";
 import { PARK_TTL_HOURS, PARK_TTL_MS, freezeContinuationInput, parkExpiry, thawContinuationInput, type ParkAuthority, type ParkRecord } from "./park-store.ts";
 import { ParentEventSink } from "./run-events/parent-sink.ts";
 import { RunEventProducer } from "./run-events/producer.ts";
@@ -1005,6 +1007,10 @@ function wrapUnexpected(error: unknown): never {
   throw error instanceof PersonalControlError ? error : new PersonalControlError("UNAVAILABLE");
 }
 
+/** The message id of a transferred run is this and its own id: no other door writes such a one. */
+const TRANSFER_MESSAGE_PREFIX = "transfer:";
+/** The Runtime admits at most this many UTF-8 bytes of task input. */
+const RENDERED_INPUT_MAX_BYTES = 65_536;
 const DETAIL_MESSAGES_PER_CALL = 100;
 const DETAIL_SCAN_BYTES = 64 * 1024;
 const DETAIL_SCAN_CHARS = 64 * 1024;
@@ -1243,7 +1249,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#selfApprovals = new SelfApprovals(Date.now, changeStore, this.#standingApprovals);
     try { this.sweepChanges(); } catch { /* the periodic pass retries */ }
     this.#mcpEntryAudit = options.mcpEntryAudit;
-    this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || this.#retainsA2aDirectRun(taskId) || options.retainRunEvents?.(taskId) === true || this.#parkOf(taskId) !== null });
+    this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || this.#retainsA2aDirectRun(taskId) || options.retainRunEvents?.(taskId) === true || this.#parkOf(taskId) !== null || this.#transferredRun(taskId) !== null });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
     // One periodic pass: parked tasks are checked every minute (a chain-capped park must not outlive its chain by long), retention hourly.
     let passes = 0;
@@ -3538,7 +3544,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Installs the "keep this task's run events" hook (a consumer that projects the log, built after the service). */
   setRunEventRetain(retain: ((taskId: string) => boolean) | null): void {
-    this.#runEventLog.setRetain(taskId => this.#store.digitalTwins().retainsRun(taskId) || this.#retainsA2aDirectRun(taskId) || retain?.(taskId) === true);
+    this.#runEventLog.setRetain(taskId => this.#store.digitalTwins().retainsRun(taskId) || this.#retainsA2aDirectRun(taskId) || retain?.(taskId) === true || this.#transferredRun(taskId) !== null);
   }
 
   /** Live personal tasks that are parked waiting for a work account (operator health). In-memory by nature: a hold is not durable. */
@@ -3878,6 +3884,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The wake a conversation run was admitted for (`{kind, title}`), or null for every ordinary run. */
   wakeOfRequest(userId: string, source: PersonalRequestSource): { kind: WakeSourceKind; title: string } | null {
     if (source.provider !== "mcp") return null;
+    if (source.messageId.startsWith(TRANSFER_MESSAGE_PREFIX)) return this.#transferredRun(source.messageId.slice(TRANSFER_MESSAGE_PREFIX.length))?.wake ?? null;
     try {
       const row = this.#store.wakes().byMessageId(userId, source.messageId);
       return row === null ? null : { kind: row.sourceKind, title: row.title };
@@ -4716,6 +4723,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (delegation === null && tracked.dryRun !== true) input = this.#withPersonalMemory(tracked, ids, userId, request, message, input);
       if (delegation === null && tracked.dryRun !== true) input = this.#withA2aInboxBriefing(tracked, ids, userId, request, input);
       if (delegation === null && tracked.dryRun !== true) input = this.#withPriorFailureContext(tracked, ids, userId, request, input);
+      if (delegation === null && tracked.dryRun !== true) input = this.#withTransferredHistory(ids, userId, request, input);
       if (tracked.dryRun === true) {
         input = {
           ...input,
@@ -6013,6 +6021,156 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#noteFailure(ids, "a2a.inbox.error", "读取外部 A2A 动态失败，本次运行忽略", error, "warn");
       return input;
     }
+  }
+
+  /**
+   * The model's session of a transferred conversation starts empty here, while its reader sees the whole history. The first turn that is
+   * added here therefore carries the transferred part once, in the message (which the session keeps) and not in the stored input.
+   */
+  #withTransferredHistory(ids: TraceIds, userId: string, request: PersonalAdmittedRequest, input: GenericRunInput): GenericRunInput {
+    const conversationId = apiConversationOf(request.source, userId);
+    if (this.#rehearsal || conversationId === null || request.agent.ownerAccountId !== userId || this.wakeOfRequest(userId, request.source) !== null) return input;
+    try {
+      const transfers = this.#store.transfers();
+      // A run that did not finish may have ended before its message reached the session: its successor carries the history again.
+      const unread = new Set(transfers.conversationRuns(userId, request.agent.agentId, conversationId)
+        .filter(run => run.shownIn === null || ["failed", "cancelled"].includes(this.#runEventLog.finalStatus(run.shownIn) ?? ""))
+        .map(run => run.requestId));
+      if (unread.size === 0) return input;
+      const turns = this.apiConversationRequests(userId, 200, conversationId, { includeRoutine: true }).filter(run => unread.has(run.requestId)).reverse().map((run): BriefingTurn => {
+        const id = run.requestId;
+        const status = this.#runEventLog.finalStatus(id) ?? "unknown";
+        const own = run.source.provider !== "routine" && this.wakeOfRequest(userId, run.source) === null;
+        return {
+          at: run.createdAt, status, user: own ? stripRenderedContext(this.#store.readRequestInput(userId, id) ?? "") : null,
+          added: this.#runEventLog.steerMessages(id).map(item => item.text), answer: this.#runEventLog.finalBody(id),
+          replies: this.peerRepliesOf(userId, id).map(reply => `${reply.name}：${reply.text}`),
+          files: this.#execution === null ? [] : (readPersonalInboundFiles(this.#execution.paths.root, userId, run.source.messageId) ?? []).map(file => file.filename),
+        };
+      });
+      const label = { kind: "note" as const, label: "并入的对话记录" };
+      const room = RENDERED_INPUT_MAX_BYTES - Buffer.byteLength(renderRunInput(input.message, [{ ...label, text: "" }])) - 64;
+      const text = renderTransferBriefing(turns, room);
+      transfers.markShown([...unread], request.requestId);
+      if (text === null) return input;
+      this.#note(ids, "conversation.transferred_history", "已附带并入的对话记录", { turns: turns.length, bytes: Buffer.byteLength(text) });
+      return { ...input, message: renderRunInput(input.message, [{ ...label, text }]) };
+    } catch (error) {
+      this.#noteFailure(ids, "conversation.transferred_history_error", "并入的对话记录读取失败，本次运行不附带", error, "warn");
+      return input;
+    }
+  }
+
+  // ---- transfer between two VoxLooms of one person ------------------------------------------------------------------
+
+  #transferredRun(requestId: string): TransferredRun | null {
+    try { return this.#store.transfers().run(requestId); } catch { return null; }
+  }
+  /** The account's transfer records (the Agent import keeps its own there). */
+  transfers(): ReturnType<PersonalControlStore["transfers"]> { return this.#store.transfers(); }
+
+  /** Whether an owned Agent has any conversation of its own here. */
+  hasConversations(userId: string, agentId: string): boolean {
+    return guarded(() => this.#store.listTransferRequests(userId, agentId, null, 1)).length > 0;
+  }
+
+  /** One page of what an owned Agent's own conversations hold, oldest first; a run that is still going, or that said nothing, is only counted. */
+  transferRunsPage(userId: string, agentId: string, after: string | null, limit: number): TransferRunPage {
+    const position = after === null ? null : /^(\d{1,16})\.(\d{1,16})$/u.exec(after);
+    if (after !== null && position === null) throw new PersonalControlError("INVALID_INPUT");
+    const rows = guarded(() => this.#store.listTransferRequests(userId, agentId, position === null ? null : { createdAt: Number(position[1]), row: Number(position[2]) }, limit));
+    const page: TransferRunPage = { runs: [], next: null, skipped: { unfinished: 0, silent: 0 } };
+    for (const { request } of rows) {
+      const id = request.requestId;
+      const conversationId = apiThreadOf(request.source, userId);
+      if (conversationId === null) continue;
+      const view = this.#view(userId, id, false, false);
+      if (!["completed", "failed", "cancelled", "unknown", "unavailable"].includes(view.status)) { page.skipped.unfinished += 1; continue; }
+      const wake = this.wakeOfRequest(userId, request.source);
+      const replies = this.peerRepliesOf(userId, id);
+      const routine = request.source.provider === "routine";
+      const proactive = routine || request.source.schedule !== undefined || request.source.watch !== undefined;
+      if (proactive && view.outcomeKind === "silent" && replies.length === 0 && this.#runEventLog.steerMessages(id).length === 0) { page.skipped.silent += 1; continue; }
+      const known = this.#transferredRun(id);
+      const failure = view.status === "failed" ? this.failureDetailOf(userId, id) : null;
+      const events = this.#runEventLog.events(id).flatMap(({ at, event }): Array<{ at: number; event: UserRunEvent }> =>
+        event.kind === "peer.reply" ? [] : [{ at, event: event.kind === "terminal" && failure !== null ? { ...event, ...failure } : event }]);
+      page.runs.push({
+        runId: id, conversationId, createdAt: request.createdAt,
+        status: view.status === "completed" || view.status === "failed" || view.status === "cancelled" ? view.status : "unknown",
+        origin: routine ? "routine" : wake !== null ? "wake" : null, wake: wake === null ? null : { kind: wake.kind, title: wake.title.slice(0, 500) },
+        input: view.input,
+        events: transferableEvents([
+          ...replies.map(reply => ({ at: reply.at, event: { kind: "peer.reply" as const, callId: reply.callId, agent: { ownerAccountId: reply.targetOwnerAccountId, agentId: reply.targetAgentId, name: reply.name }, remote: reply.remote, text: reply.text, at: reply.at } })),
+          ...events,
+        ]),
+        files: this.#transferFiles(userId, request).map(file => ({ filename: file.filename, mime: file.mime, sizeBytes: file.sizeBytes, sha256: file.sha256 })),
+        artifacts: this.artifactsFor(id).filter(item => item.userId === userId && item.kind === "file").slice(0, RUN_TRANSFER_LIMITS.artifacts)
+          .map(item => ({ revisionId: item.revisionId, name: item.name, description: item.description, mediaType: item.mediaType, sizeBytes: item.sizeBytes, sha256: item.sha256, createdAt: item.createdAt })),
+        first: known === null ? null : { accountId: known.sourceAccountId, runId: known.sourceRunId },
+      });
+    }
+    const last = rows.at(-1)?.cursor;
+    if (rows.length === limit && last !== undefined) page.next = `${last.createdAt}.${last.row}`;
+    return page;
+  }
+
+  #transferFiles(userId: string, request: PersonalAdmittedRequest): readonly RuntimeFileAttachment[] {
+    if (request.source.provider !== "mcp" || this.#execution === null) return [];
+    return readPersonalInboundFiles(this.#execution.paths.root, userId, request.source.messageId) ?? [];
+  }
+  /** The bytes of one file the person attached to a run, in the order the run lists them. */
+  transferFile(userId: string, requestId: string, index: number): { mime: string; bytes: Uint8Array } | null {
+    const file = this.#transferFiles(userId, guarded(() => this.#store.readRequest(userId, requestId)))[index];
+    if (file === undefined) return null;
+    const bytes = readFileSync(file.path);
+    return createHash("sha256").update(bytes).digest("hex") === file.sha256 ? { mime: file.mime, bytes } : null;
+  }
+
+  /** Whether a run of this id exists here: a transferred one is complete as soon as it does, because its row is written last. */
+  hasRun(userId: string, requestId: string): boolean {
+    try { this.#store.readRequest(userId, requestId); return true; } catch (error) { if (error instanceof PersonalControlError && error.code === "NOT_FOUND") return false; throw error; }
+  }
+
+  /** Whether this run of another engine is here already, under the Agent it belongs to. */
+  hasTransferredRun(userId: string, agentId: string, first: { accountId: string; runId: string }): boolean {
+    return (first.accountId === userId && this.hasRun(userId, first.runId)) || this.hasRun(userId, transferredRunId(userId, agentId, first));
+  }
+
+  /**
+   * Takes over one ended run. Its files and its log come first and the request row last, in one transaction with the transfer record: an
+   * interruption leaves nothing a reader sees, and the same run sent again completes it.
+   */
+  importTransferRun(userId: string, agent: PersonalRequestAgent, source: { accountId: string; agentId: string }, run: TransferRun, bytes: TransferRunFiles): { runId: string; conversationId: string; state: "imported" | "existing" } {
+    if (this.#execution === null || this.#rehearsal || !this.#isUserEnabled(userId) || agent.ownerAccountId !== userId) return fail("UNAVAILABLE");
+    const first = run.first ?? { accountId: source.accountId, runId: run.runId };
+    const requestId = transferredRunId(userId, agent.agentId, first);
+    const conversationId = transferredConversationId(source, agent.agentId, run.conversationId);
+    // It started here, went to the other machine, and comes back.
+    if (first.accountId === userId && this.hasRun(userId, first.runId)) return { runId: first.runId, conversationId: run.conversationId, state: "existing" };
+    if (this.hasRun(userId, requestId)) return { runId: requestId, conversationId, state: "existing" };
+    const messageId = `${TRANSFER_MESSAGE_PREFIX}${requestId}`;
+    if (run.files.length > 0) {
+      storeInboundFiles(personalInboundFilesDirectory(this.#execution.paths.root, userId, messageId), messageId, run.files.map((file, index) => ({ filename: file.filename, mime: file.mime, bytes: bytes.files[index]! })));
+    }
+    if (this.#artifacts !== null && run.artifacts.length > 0) {
+      const present = new Set(this.artifactsFor(requestId).map(item => `${item.sha256} ${item.name}`));
+      run.artifacts.forEach((item, index) => {
+        if (present.has(`${item.sha256} ${item.name}`)) return;
+        this.#artifacts!.publish({ userId, producerRequestId: requestId, kind: "file", name: item.name, description: item.description, mediaType: item.mediaType, content: { bytes: bytes.artifacts[index]!, sha256: item.sha256 }, now: Date.now(), createdAt: item.createdAt });
+      });
+    }
+    if (run.status !== "unknown") {
+      const status = run.status;
+      const end = run.events.findLast(item => item.event.kind === "terminal") ?? { at: run.events.at(-1)?.at ?? run.createdAt, event: { kind: "terminal" as const, code: status } };
+      this.#runEventLog.restore(requestId, userId, { createdAt: run.createdAt, status, events: [...run.events.filter(item => item.event.kind !== "terminal"), end] as Array<{ at: number; event: UserRunEvent }> });
+    }
+    const routine = run.origin === "routine";
+    guarded(() => this.#store.admitRequest(userId, {
+      source: { provider: routine ? "routine" : "mcp", connectionScope: routine ? "routine:transfer" : `mcp:${userId}`, conversationId: apiConversationSourceId(conversationId), messageId },
+      agent, input: run.input, policy: { revision: 1, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds: [] }, idempotencyKey: messageId,
+    }, run.createdAt, { requestId, pluginIds: [], transferred: { agentId: agent.agentId, conversationId, sourceAccountId: first.accountId, sourceRunId: first.runId, wake: run.wake } }));
+    return { runId: requestId, conversationId, state: "imported" };
   }
 
   /**
@@ -7999,6 +8157,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (parkedHere !== null) return parkedHere.authority === undefined ? "waiting_for_input" : parkedHere.authority.kind === "approval" ? "waiting_for_approval" : "waiting_for_account";
       // Not tracked here, not ended here: a slot that was reserved/started/bound belonged to a run this process no longer has.
       if (this.#interrupted(userId, request.requestId)) return "failed";
+      if (this.#transferredRun(request.requestId) !== null) return "unknown"; // it ended elsewhere, and its answer was already gone there
       // Executor mode: no slot at all means the request was admitted while no executor was connected and never started.
       return this.#inProcess === null && this.#store.runtimeSlotPhase(userId, request.requestId) === null ? "unavailable" : "unknown";
     }
@@ -10188,6 +10347,10 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** What a run showed to its user in its callees' voice, in publication order (`peerReplies` of the run view); empty for every run without direct calls. */
   peerRepliesOf(userId: string, taskId: string): PeerReplyRecord[] {
+    if (this.#transferredRun(taskId) !== null) {
+      return this.#runEventLog.events(taskId).flatMap(({ event }) => event.kind !== "peer.reply" ? []
+        : [{ callId: event.callId, targetOwnerAccountId: event.agent.ownerAccountId, targetAgentId: event.agent.agentId, name: event.agent.name, remote: event.remote, text: event.text, at: event.at }]);
+    }
     try { return this.#agentCalls === null ? [] : this.#store.collaboration().peerRepliesOf(userId, taskId); } catch { return []; }
   }
 

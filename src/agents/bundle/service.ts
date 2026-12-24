@@ -5,7 +5,7 @@
  * writes for an account (its MCP server settings, its personal-memory stores).
  */
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
@@ -18,6 +18,8 @@ import type { McpPrincipal, ToolOutcome } from "../../control/catalog.ts";
 import { parseKbRef } from "../../knowledge/kb-ref.ts";
 import type { MemoryService } from "../../memory/memory-service.ts";
 import { addMcpServer, removeMcpServer } from "../../mcp/servers.ts";
+import { Registry } from "../../storage/registry.ts";
+import type { TransferStore } from "../../accounts/personal-tools/transfer-store.ts";
 import { CredentialStore } from "../../secrets/credential-store.ts";
 import { AgentExportError, assembleAgent, buildZip, defaultResolveModel, packageEntries, type ModelResolution } from "../agent-export.ts";
 import { BUNDLE_EXTENSION, BundleError, buildBundle, readBundle, type BundleAgent, type KnowledgeMode, type MemoryMode, type VerifiedBundle } from "./format.ts";
@@ -27,7 +29,7 @@ import { IMPORT_TOOL, STAGING_DIRECTORY } from "./tenant-import.ts";
 
 /** A failure the HTTP layer maps onto the closed Agent API code set. */
 export class BundleServiceError extends Error {
-  constructor(readonly code: "not_found" | "invalid_request" | "unavailable" | "confirmation_required" | "confirmation_mismatch" | "internal_error", message: string) {
+  constructor(readonly code: "not_found" | "invalid_request" | "unavailable" | "confirmation_required" | "confirmation_mismatch" | "internal_error", message: string, readonly toolCode?: string) {
     super(message); this.name = "BundleServiceError";
   }
 }
@@ -42,6 +44,10 @@ export interface BundleServiceDeps {
   /** Null when the `personal-memory` feature is off. */
   memory(): MemoryService | null;
   knowledge: KnowledgeSources;
+  /** Where the account keeps what it took over from another engine; absent: {@link AgentBundleService.transfer} is refused. */
+  transfers?(): Pick<TransferStore, "agent" | "setAgent" | "memorySeen" | "markMemories">;
+  /** Whether the Agent has conversations in this account. */
+  agentUsed?(accountId: string, agentId: string): boolean;
   now?: () => number;
   newId?: () => string;
   /** Test seams. */
@@ -98,6 +104,8 @@ export class AgentBundleService {
   readonly #deps: BundleServiceDeps;
   readonly #now: () => number;
   readonly #newId: () => string;
+  /** One transfer at a time per account: two at once would both see "not here yet". */
+  readonly #transferring = new Map<string, Promise<TransferResult>>();
 
   constructor(deps: BundleServiceDeps) {
     this.#deps = deps;
@@ -137,7 +145,7 @@ export class AgentBundleService {
     let memory: { records: ReturnType<typeof exportMemoryRecords>["records"]; skipped: number } = { records: [], skipped: 0 };
     if (memoryMode !== "none") {
       const service = this.#deps.memory();
-      if (service === null) throw new BundleServiceError("unavailable", "Personal memory is not enabled on this installation.");
+      if (service === null) throw new BundleServiceError("unavailable", "Personal memory is not enabled on this installation.", "memory_disabled");
       memory = exportMemoryRecords(service, { accountId, agentId }, memoryMode);
     }
     let bases: Awaited<ReturnType<typeof describeKnowledge>>["bases"] = [];
@@ -181,7 +189,7 @@ export class AgentBundleService {
     } else if (this.#resolveModel(accountId, requested).kind !== "model_missing") {
       effective = requested; resolution = "same";
     } else {
-      if (!this.#defaultAvailable(accountId)) throw new BundleServiceError("invalid_request", `The model ${requested} is not available here and no platform default model is; pass model.`);
+      if (!this.#defaultAvailable(accountId)) throw new BundleServiceError("invalid_request", `The model ${requested} is not available here and no platform default model is; pass model.`, "model_missing");
       effective = PLATFORM_DEFAULT_MODEL_ID; resolution = "substituted";
       warnings.push({ code: "model_substituted", requested, effective });
     }
@@ -258,7 +266,19 @@ export class AgentBundleService {
     const plan = await this.plan(accountId, bundle, options);
     if (options.confirm === undefined) throw new BundleServiceError("confirmation_required", "Preview the bundle and send its confirm value to import it.");
     if (options.confirm !== plan.confirm) throw new BundleServiceError("confirmation_mismatch", "The bundle or this installation changed since the preview, or the options differ; preview again.");
+    const imported = await this.#create(principal, bundle, bytes, plan);
+    // A memory failure never undoes the Agent: the new Agent is complete and the report says what did not arrive.
+    return bundle.memory === null ? imported : { ...imported, memory: this.#remember(accountId, imported.agent.agentId, bundle.manifest.bundleId, bundle.memory) };
+  }
 
+  #remember(accountId: string, agentId: string, bundleId: string, records: NonNullable<VerifiedBundle["memory"]>, ownTransfer = false): MemoryImportReport {
+    try { return importMemoryRecords(this.#deps.memory(), { accountId, agentId, bundleId, records, now: this.#now(), ownTransfer }); }
+    catch { return { state: "failed", created: 0, active: 0, pending: 0, alreadyPresent: 0, refused: [] }; }
+  }
+
+  /** Creates the planned Agent with its skills and MCP servers, or nothing. Its memory is the caller's. */
+  async #create(principal: McpPrincipal, bundle: VerifiedBundle, bytes: Uint8Array, plan: BundlePlan, transfer?: { agentId: string; displayName: string; discard: string | null }): Promise<ImportResult> {
+    const accountId = principal.userId;
     const tenant = prepareAccountTenant(this.#deps.paths, accountId);
     const stageDir = join(tenant.temporary, STAGING_DIRECTORY, randomUUID());
     const createdServers: string[] = [];
@@ -287,6 +307,7 @@ export class AgentBundleService {
         stagedPath: staged, bundleSha256: bundle.sha256, modelId: plan.model.effective, backupModelId: plan.model.backup,
         mcpServers: plan.mcpServers.map(server => server.localServerId),
         knowloomKbs: plan.knowledge.flatMap(base => base.ref === undefined ? [] : [base.ref]),
+        ...(transfer === undefined ? {} : { transfer }),
       });
       if (outcome.isError) {
         removeServers();
@@ -299,18 +320,11 @@ export class AgentBundleService {
       }
       const created = outcome.payload as { agentId: string; revision: number; name: string; skills: Array<{ name: string; digest: string }> };
 
-      let memory: MemoryImportReport | null = null;
-      if (bundle.memory !== null) {
-        // A memory failure never undoes the Agent: the new Agent is complete and the report says what did not arrive.
-        try {
-          memory = importMemoryRecords(this.#deps.memory(), { accountId, agentId: created.agentId, bundleId: bundle.manifest.bundleId, records: bundle.memory, now: this.#now() });
-        } catch { memory = { state: "failed", created: 0, active: 0, pending: 0, alreadyPresent: 0, refused: [] }; }
-      }
       return {
         agent: { ownerAccountId: accountId, agentId: created.agentId, ref: `${accountId}/${created.agentId}`, name: created.name, revision: created.revision },
         skills: created.skills,
         mcpServers: plan.mcpServers.map(server => ({ serverId: server.serverId, localServerId: server.localServerId, created: server.action !== "reuse", credentialState: server.credentialState })),
-        model: plan.model, memory, knowledge: plan.knowledge, warnings: plan.warnings,
+        model: plan.model, memory: null, knowledge: plan.knowledge, warnings: plan.warnings,
       };
     } catch (error) {
       if (error instanceof BundleServiceError) throw error;
@@ -319,5 +333,92 @@ export class AgentBundleService {
     } finally {
       try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
+  }
+
+  // ---- transfer: the same person's Agent, from their other engine ---------------------------------------------------
+
+  /**
+   * Takes over an Agent of the same person's other VoxLoom, once: a second call finds it again and only adds memories it has not brought
+   * before, so what the person changed or deleted here since then stays. The Agent never replaces another; one with a name that is
+   * already used here gets the name of the computer behind it.
+   */
+  async transfer(principal: McpPrincipal, bytes: Uint8Array, from: { accountId: string; agentId: string; label: string }, options: { model?: string | undefined } = {}): Promise<TransferResult> {
+    const accountId = principal.userId;
+    if (this.#deps.transfers === undefined) throw new BundleServiceError("unavailable", "Taking over Agents is unavailable in this deployment.");
+    if (from.accountId === accountId) throw new BundleServiceError("invalid_request", "This Agent already belongs to this account.");
+    const earlier = this.#transferring.get(accountId) ?? Promise.resolve();
+    const work = earlier.catch(() => {}).then(() => this.#transferOne(principal, bytes, from, options));
+    this.#transferring.set(accountId, work);
+    try { return await work; } finally { if (this.#transferring.get(accountId) === work) this.#transferring.delete(accountId); }
+  }
+
+  async #transferOne(principal: McpPrincipal, bytes: Uint8Array, from: { accountId: string; agentId: string; label: string }, options: { model?: string | undefined }): Promise<TransferResult> {
+    const accountId = principal.userId;
+    const store = this.#deps.transfers!();
+    const bundle = this.verify(bytes);
+    const known = store.agent(accountId, from);
+    const agents = this.#agentsOf(accountId);
+    const present = known === null ? undefined : agents.find(agent => agent.agentId === known.agentId);
+    let result: Omit<TransferResult, "memory">;
+    // An attempt that stopped halfway is made again, unless the person already talks to what it left.
+    if (known !== null && present !== undefined && (known.state === "ready" || this.#deps.agentUsed?.(accountId, present.agentId) === true)) {
+      result = { state: "existing", agent: { ownerAccountId: accountId, agentId: present.agentId, name: present.displayName }, model: null, knowledge: [], warnings: [] };
+      if (known.state !== "ready") store.setAgent(accountId, from, { agentId: present.agentId, state: "ready" }, this.#now());
+    } else {
+      const plan = await this.plan(accountId, bundle, { model: options.model, knowledge: await this.#sameKnowledge(accountId, bundle) });
+      const agentId = this.#newId();
+      // Written before the Agent: whatever an interruption leaves is known by its id and removed by the next attempt.
+      store.setAgent(accountId, from, { agentId, state: "creating" }, this.#now());
+      const taken = new Set(agents.filter(agent => agent.agentId !== present?.agentId).map(agent => agent.displayName));
+      const created = await this.#create(principal, bundle, bytes, plan, { agentId, displayName: freeName(bundle.agent.displayName, from.label, taken), discard: present?.agentId ?? null });
+      store.setAgent(accountId, from, { agentId, state: "ready" }, this.#now());
+      result = { state: "created", agent: { ownerAccountId: accountId, agentId, name: created.agent.name }, model: plan.model, knowledge: plan.knowledge, warnings: plan.warnings };
+    }
+    if (bundle.memory === null) return { ...result, memory: null };
+    const keyOf = (record: NonNullable<VerifiedBundle["memory"]>[number]): string => createHash("sha256")
+      .update(JSON.stringify([record.layer === "person" ? "person" : result.agent.agentId, record.title, record.content])).digest("hex");
+    const fresh = bundle.memory.filter(record => !store.memorySeen(accountId, keyOf(record)));
+    const memory = this.#remember(accountId, result.agent.agentId, bundle.manifest.bundleId, fresh, true);
+    if (memory.state === "imported") store.markMemories(accountId, fresh.map(keyOf));
+    return { ...result, memory: { ...memory, alreadyPresent: memory.alreadyPresent + bundle.memory.length - fresh.length } };
+  }
+
+  #agentsOf(accountId: string): Array<{ agentId: string; displayName: string }> {
+    const file = prepareAccountTenant(this.#deps.paths, accountId).paths.registryDb;
+    const registry = existsSync(file) ? Registry.openReadOnly(file) : null;
+    // Reading "cannot be opened" as "has no Agents" would make a second copy of every one of them.
+    if (registry === null && existsSync(file)) throw new BundleServiceError("unavailable", "The account Agent registry is unavailable.");
+    if (registry === null) return [];
+    try { return registry.listAgents().map(agent => ({ agentId: agent.agentId, displayName: agent.displayName })); } finally { registry.close(); }
+  }
+
+  /** The bases this account has under the same id and name: the only ones that are certainly the same. */
+  async #sameKnowledge(accountId: string, bundle: VerifiedBundle): Promise<Record<number, string>> {
+    const bases = bundle.knowledge ?? [];
+    if (bases.length === 0) return {};
+    let own: Array<{ kbId: string; name: string }>;
+    try { own = await this.#deps.knowledge.listOwnKbs(accountId); } catch { return {}; }
+    const same = bases.flatMap((base, index) => own.some(kb => kb.kbId === base.kbId && kb.name === base.name) ? [[index, base.kbId] as const] : []);
+    return Object.fromEntries(same.filter(([, ref], at) => same.findIndex(([, other]) => other === ref) === at));
+  }
+}
+
+export interface TransferResult {
+  /** `existing`: an earlier transfer brought it; only memories may have been added now. */
+  state: "created" | "existing";
+  agent: { ownerAccountId: string; agentId: string; name: string };
+  model: BundlePlan["model"] | null;
+  memory: MemoryImportReport | null;
+  knowledge: BundlePlan["knowledge"];
+  warnings: PlanWarning[];
+}
+
+/** `name`, or `name（label）`, or that with a number; within the 120 characters an Agent name may have. */
+export function freeName(name: string, label: string, taken: ReadonlySet<string>): string {
+  if (!taken.has(name)) return name;
+  for (let n = 1; ; n += 1) {
+    const suffix = `（${[...label].slice(0, 40).join("")}${n === 1 ? "" : ` ${n}`}）`;
+    const candidate = `${name.slice(0, 120 - suffix.length).toWellFormed()}${suffix}`;
+    if (!taken.has(candidate)) return candidate;
   }
 }

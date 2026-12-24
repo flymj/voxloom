@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: a person's Agents move with their conversations and memory from one of their engines to another one that already has Agents (`capabilities.transfer`,
+  SDK 1.5.11; routes `/transfer…`). The client reads from the one and writes to the other. Nothing at the target is replaced and nothing at the source changes;
+  an interrupted or repeated transfer adds only what is missing. The first new turn of such a conversation gives the model a transcript of what came before.
+  Credentials, knowledge content, workspace files, schedules and groups stay where they are.
 - Changed: in a group that only ever had you and your own Agents (also those of your other computers), an Agent keeps all it can do in its own chat: files, commands, web,
   plugins, knowledge bases, MCP. Once another person or an imported A2A Agent is in the group, its Agents may only talk, also after that member left again. A turn that is
   running when they join is stopped (`turn.ended`, reason `members_changed`), and what earlier turns read is not in the conversation of the later ones.

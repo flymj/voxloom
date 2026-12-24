@@ -51,6 +51,11 @@ export function supportsBundles(meta: Meta): boolean {
   return meta?.capabilities?.bundles === true || (meta?.api?.agent?.revision ?? 0) >= 3;
 }
 
+/** True when the server can hand over and take over Agents with their conversations between one person's own engines (`transfer`, SDK 1.5.11). */
+export function supportsTransfer(meta: Meta): boolean {
+  return meta?.capabilities?.transfer === true;
+}
+
 /** True when the server accepts `management` on run creation (API revision 4 or the `management` capability). */
 export function supportsManagement(meta: Meta): boolean {
   return meta?.capabilities?.management === true || (meta?.api?.agent?.revision ?? 0) >= 4;

@@ -876,6 +876,31 @@ export interface BundlePlan {
   [key: string]: unknown;
 }
 
+/** The Agent on the engine it comes from, by that engine's own ids. */
+export interface TransferSource { accountId: string; agentId: string }
+export interface TransferredAgent {
+  /** `existing`: an earlier transfer brought it; only memories may have been added. */
+  state: "created" | "existing";
+  agent: { ownerAccountId: string; agentId: string; name: string };
+  model: BundlePlan["model"] | null;
+  memory: BundleImportResult["memory"];
+  knowledge: BundlePlan["knowledge"];
+  warnings: BundlePlan["warnings"];
+}
+/** One ended turn as its reader sees it. Opaque to a client that only carries it, apart from its ids and its file lists. */
+export interface TransferRun {
+  runId: string;
+  conversationId: string;
+  createdAt: number;
+  status: "completed" | "failed" | "cancelled" | "unknown";
+  files: Array<{ filename: string; mime: string; sizeBytes: number; sha256: string }>;
+  artifacts: Array<{ revisionId: string; name: string; mediaType: string; sizeBytes: number; sha256: string; [key: string]: unknown }>;
+  first: { accountId: string; runId: string } | null;
+  [key: string]: unknown;
+}
+/** Oldest first; `next` is the `after` of the following page. Turns that are still going, and scheduled checks that had nothing to say, are only counted. */
+export interface TransferRunPage { runs: TransferRun[]; next: string | null; skipped: { unfinished: number; silent: number } }
+
 export interface BundleImportResult {
   agent: { ownerAccountId: string; agentId: string; ref: string; name: string; revision: number };
   skills: Array<{ name: string; digest: string }>;
@@ -1037,6 +1062,18 @@ export interface AgentBackend {
   exportBundle?(agent: AgentRef, options?: { memory?: BundleMemoryMode; knowledge?: BundleKnowledgeMode }): Promise<BundleExport>;
   previewBundle?(bytes: Uint8Array, options?: BundleImportOptions): Promise<BundlePlan>;
   importBundle?(bytes: Uint8Array, options: BundleImportOptions & { confirm: string }): Promise<BundleImportResult>;
+  /**
+   * Moving Agents with their conversations to the same person's other engine (`capabilities.transfer`; see supportsTransfer). Management-preset
+   * keys on both sides. Read with `transferRuns` / `transferRunFile` (and `exportBundle`) from the one, write with the others to the other.
+   * Everything that is written can be written again: it is found, never doubled. `transferAgent` comes before the runs of that Agent.
+   */
+  transferAgent?(bytes: Uint8Array, from: TransferSource & { computer: string }, options?: { model?: string }): Promise<TransferredAgent>;
+  transferRuns?(agentId: string, options?: { after?: string }): Promise<TransferRunPage>;
+  transferRunFile?(runId: string, index: number): Promise<Uint8Array>;
+  /** Of these runs (at most one page), the ids that are not there yet. */
+  missingTransferRuns?(from: TransferSource, runs: ReadonlyArray<Pick<TransferRun, "runId" | "first">>): Promise<string[]>;
+  /** `files` and `artifacts` name one upload (`uploadFile`) for each entry of the run's lists, in their order; an empty file has "". */
+  transferRun?(from: TransferSource, run: TransferRun, uploads: { files: string[]; artifacts: string[] }): Promise<{ runId: string; conversationId: string; state: "imported" | "existing" }>;
   /**
    * Changes (revision 4, `capabilities.changes`; see supportsChanges). Management-preset key, the owner's own account. Optional:
    * another backend does not have them.

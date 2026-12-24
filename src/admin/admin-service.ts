@@ -905,7 +905,8 @@ export class AdminService {
     return problems;
   }
 
-  createAgent(input: AgentCreateInput): AgentDefinition {
+  /** `agentId` is for a caller that must know the id before the Agent exists (a transfer that can be interrupted); it has to be unused. */
+  createAgent(input: AgentCreateInput, agentId?: string): AgentDefinition {
     assertAgentFeatures(input, null);
     this.#assertBackupModelSelection({ agentId: "new", modelId: input.modelId, backupModelId: input.backupModelId ?? null });
     if ((input.skills?.length ?? 0) > 0) {
@@ -916,12 +917,12 @@ export class AdminService {
     // `readOnly` is deprecated and ignored (the schema reads it back as false): 「仅问答」 is the conversation's task mode.
     assertQcaSentinel(input.kind, input.modelId);
     const paths = this.#paths;
-    if (paths === null) return this.#registry.createAgent(input);
+    if (paths === null) return this.#registry.createAgent(input, agentId);
     // Ensure before write: a path that is forbidden or cannot be created prevents the write.
     // The home is keyed by the new agent id, so it is created right after the write (best effort;
     // every run assembly ensures it again).
     ensureAgentWorkspacePathEntries(paths, agentWorkspaceDirectoriesSchema.parse(input.workspaceDirectories));
-    const created = this.#registry.createAgent(input);
+    const created = this.#registry.createAgent(input, agentId);
     try { ensureAgentWorkspaces(paths, created); } catch { /* recreated lazily at run time */ }
     return created;
   }

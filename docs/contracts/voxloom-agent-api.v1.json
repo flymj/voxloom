@@ -379,6 +379,7 @@
     "skillSourceHosts": true,
     "steer": true,
     "tokenStreaming": true,
+    "transfer": true,
     "watches": true
   },
   "changes": {
@@ -3217,6 +3218,31 @@
     {
       "method": "POST",
       "path": "/teams/relay/:requestId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/transfer/agents",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/transfer/agents/:agentId/runs",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/transfer/runs",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/transfer/runs/:id/files/:index",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/transfer/runs/missing",
       "auth": true
     },
     {

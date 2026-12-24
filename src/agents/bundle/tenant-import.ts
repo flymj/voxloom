@@ -30,6 +30,16 @@ export interface ImportToolArgs {
   backupModelId: string | null;
   mcpServers: string[];
   knowloomKbs: string[];
+  /** A transfer between one person's own engines chooses the new id beforehand, may rename, and removes its own unfinished earlier attempt. */
+  transfer: { agentId: string; displayName: string; discard: string | null } | null;
+}
+
+const AGENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+function parseTransfer(value: unknown): ImportToolArgs["transfer"] | undefined {
+  if (value === undefined) return null;
+  const { agentId, displayName, discard } = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  if (typeof agentId !== "string" || !AGENT_ID.test(agentId) || typeof displayName !== "string" || displayName === "" || !(discard === null || (typeof discard === "string" && AGENT_ID.test(discard)))) return undefined;
+  return { agentId, displayName, discard };
 }
 
 function parseArgs(args: Record<string, unknown>): ImportToolArgs | null {
@@ -38,7 +48,8 @@ function parseArgs(args: Record<string, unknown>): ImportToolArgs | null {
   if (backupModelId !== null && typeof backupModelId !== "string") return null;
   const list = (value: unknown): string[] | null => Array.isArray(value) && value.length <= 64 && value.every(item => typeof item === "string" && item.length <= 300) ? value as string[] : null;
   const servers = list(mcpServers), kbs = list(knowloomKbs);
-  return servers === null || kbs === null ? null : { stagedPath, bundleSha256, modelId, backupModelId: backupModelId ?? null, mcpServers: servers, knowloomKbs: kbs };
+  const transfer = parseTransfer(args.transfer);
+  return servers === null || kbs === null || transfer === undefined ? null : { stagedPath, bundleSha256, modelId, backupModelId: backupModelId ?? null, mcpServers: servers, knowloomKbs: kbs, transfer };
 }
 
 /** The staged file's bytes, only when it is the regular file the root put at `<tenant>/tmp/agent-bundle-import/<id>/bundle.vxagent`. */
@@ -65,12 +76,13 @@ export async function executeImportAgentBundle(args: Record<string, unknown>, pr
   const scratch = join(dirname(input.stagedPath), `skills-${randomUUID()}`);
   try {
     const bundle = readBundle(bytes);
+    if (input.transfer?.discard != null) removeCreatedAgent(deps.admin, deps.provisionsRoot, input.transfer.discard);
     const agent = deps.admin.createAgent({
-      displayName: bundle.agent.displayName, serviceProfile: bundle.agent.serviceProfile, instructions: bundle.agent.instructions,
+      displayName: input.transfer?.displayName ?? bundle.agent.displayName, serviceProfile: bundle.agent.serviceProfile, instructions: bundle.agent.instructions,
       modelId: input.modelId, backupModelId: input.backupModelId, thinkingEffort: bundle.agent.thinkingEffort as never, limits: bundle.agent.limits,
       knowloomKbs: input.knowloomKbs, mcpServers: input.mcpServers,
       discloseKnowledgeSources: bundle.agent.discloseKnowledgeSources, discloseCodePaths: bundle.agent.discloseCodePaths, dreamTime: bundle.agent.dreamTime,
-    });
+    }, input.transfer?.agentId);
     agentId = agent.agentId;
     const installed: Array<{ name: string; digest: string }> = [];
     if (bundle.agent.skills.length > 0) {

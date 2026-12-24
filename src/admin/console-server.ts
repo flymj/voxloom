@@ -213,7 +213,7 @@ import {
 import { mutateProvisionsRoot, addSharedProviderRoot } from "../config/provision-mutations.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
-import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, isRunFileUpload, isRunImagesCandidate, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";
+import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, isRunFileUpload, isRunImagesCandidate, isRunTransfer, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";
 import { RunUploadStore } from "../accounts/personal-tools/upload-store.ts";
 import { BLOB_CHUNK_MAX_BYTES } from "../groups/blobs.ts";
 import { AccountEventHub } from "../agents/api/account-events.ts";
@@ -1747,7 +1747,7 @@ export async function startAdminConsole(options: {
       if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && !isRunFileUpload(request, new URL(request.url).pathname) && request.body !== null) {
         // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
         const bodyPath = new URL(request.url).pathname;
-        const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES
+        const bodyLimit = isRunImagesCandidate(request, bodyPath) || isRunTransfer(request, bodyPath) ? RUN_REQUEST_MAX_BYTES
           : bodyPath === `${AGENT_API_PATH}/runs` || bodyPath === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES
           : request.method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? HOST_SKILLS_BODY_LIMIT
           : MAX_BODY_BYTES;
@@ -3023,6 +3023,8 @@ export async function startAdminConsole(options: {
           tenantImport: (principal, args) => tenantClient.invokeInternal(principal, "import_agent_bundle", args),
           memory: () => service.personalMemoryService()?.memory ?? null,
           knowledge: { listOwnKbs: accountId => listOwnKnowledgeBases(options.paths, accountId), jobsForKb: kbJobSource(options.paths.root) },
+          transfers: () => service.transfers(),
+          agentUsed: (accountId, agentId) => service.hasConversations(accountId, agentId),
         }),
       });
       accountContext.mcpInbound = new McpInboundHttp({

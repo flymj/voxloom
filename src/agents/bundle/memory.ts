@@ -71,10 +71,11 @@ const empty = (state: MemoryImportReport["state"]): MemoryImportReport => ({ sta
  * Tier mapping: a `confirmed` record becomes an active confirmed memory with its `use`, the importing owner being the
  * steward who confirmed the import. An `observation` or `legacy_auto` record was learned automatically on the source, and
  * an automatic activation needs provenance this bundle cannot prove, so it is created pending for the owner to confirm.
+ * `ownTransfer` is the one exception: the records come from the same person's other engine, so what was active there is active here.
  */
 export function importMemoryRecords(
   memory: MemoryService | null,
-  input: { accountId: string; agentId: string; bundleId: string; records: readonly BundleMemoryRecord[]; now: number },
+  input: { accountId: string; agentId: string; bundleId: string; records: readonly BundleMemoryRecord[]; now: number; ownTransfer?: boolean },
 ): MemoryImportReport {
   if (memory === null) return empty("skipped_feature_disabled");
   const report = empty("imported");
@@ -108,7 +109,8 @@ export function importMemoryRecords(
         ...(record.confidence === undefined ? {} : { confidence: record.confidence }),
         proposerActorId: input.accountId,
         learning: { sourceForgetEpoch: lifecycle.forgetEpoch(), requiredSourceMessageIds: [] },
-        ...(record.tier === "confirmed" ? { activate: { tier: "confirmed" as const, actor, use: record.use } } : {}),
+        ...(record.tier === "confirmed" ? { activate: { tier: "confirmed" as const, actor, use: record.use } }
+          : input.ownTransfer === true ? { activate: { tier: "observation" as const }, provenElsewhere: true as const } : {}),
         createdAt: input.now,
       });
       if (result.outcome === "created") {
