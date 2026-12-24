@@ -13,6 +13,7 @@ import configurationText from "../../skills/voxloom-product-guide/references/con
 import schedulesText from "../../skills/voxloom-product-guide/references/schedules.md" with { type: "text" };
 import accountsText from "../../skills/voxloom-connected-accounts/SKILL.md" with { type: "text" };
 import codingDeliveryText from "../../skills/voxloom-coding-delivery/SKILL.md" with { type: "text" };
+import dingtalkRobotsText from "../../skills/dingtalk-robots/SKILL.md" with { type: "text" };
 import botDesignerText from "../../skills/bot-designer/SKILL.md" with { type: "text" };
 
 export const HOST_SKILL_NAME = "voxloom-self-management";
@@ -24,6 +25,7 @@ const BUILTINS = [
   { name: "voxloom-connected-accounts", files: [{ path: "SKILL.md", content: accountsText }] },
   { name: "voxloom-coding-delivery", files: [{ path: "SKILL.md", content: codingDeliveryText }] },
   { name: "bot-designer", files: [{ path: "SKILL.md", content: botDesignerText }] },
+  { name: "dingtalk-robots", files: [{ path: "SKILL.md", content: dingtalkRobotsText }] },
 ] as const;
 
 const BUILTIN_INDEX = Object.freeze(BUILTINS.map(skill => {

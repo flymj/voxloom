@@ -73,7 +73,7 @@ function skillSourceMode(sources: AgentAwarenessInput["skillSources"]): SkillSou
   return sources === "git" ? "workspace_upload" : "host_local";
 }
 
-const PRODUCT_SKILL_NAMES = ["voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "bot-designer"] as const;
+const PRODUCT_SKILL_NAMES = ["voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "bot-designer", "dingtalk-robots"] as const;
 
 function productSurface(input: AgentAwarenessInput): boolean {
   return isVoxloomProductTurn(input.message ?? "");
