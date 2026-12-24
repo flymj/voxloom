@@ -629,7 +629,7 @@ test("k) a consulted own Agent runs through the executor as the requester's read
   for (const withheld of ["plugins", "machines", "admin", "agents", "artifacts", "skills", "loop", "taskConnector"]) expect(consulted).not.toHaveProperty(withheld);
   expect((consulted.input as { requestedCapabilities: string[] }).requestedCapabilities).toEqual(["read"]);
   // The exact tools the model was offered (hash suffixes removed): reading, MCP reads, describe-only is enforced at call time (test l).
-  const offered = f.upstream.seen.BETA.names.map(n => n.replace(/_[0-9a-f]{12}$/u, "").replace(/^mcp_mcp_[0-9a-f]{16}_/u, "mcp:")).sort();
+  const offered = f.upstream.seen.BETA.names.map(n => n.replace(/_[0-9a-f]{12}$/u, "").replace(/^mcp_voxloom_mount_/u, "mcp:")).sort();
   expect(offered.some(n => /^(agent_call|agent_artifact|loop_|task_connector|host_skills|machine|voxloom_admin|write_file|edit_file|apply_patch|bash|exec)/u.test(n))).toBe(false);
   expect(offered).not.toContain("mcp:quotes__submit_order");
   expect(offered).toContain("mcp:quotes__get_quote");
