@@ -145,7 +145,7 @@ export class AgentBundleService {
     let memory: { records: ReturnType<typeof exportMemoryRecords>["records"]; skipped: number } = { records: [], skipped: 0 };
     if (memoryMode !== "none") {
       const service = this.#deps.memory();
-      if (service === null) throw new BundleServiceError("unavailable", "Personal memory is not enabled on this installation.");
+      if (service === null) throw new BundleServiceError("unavailable", "Personal memory is not enabled on this installation.", "memory_disabled");
       memory = exportMemoryRecords(service, { accountId, agentId }, memoryMode);
     }
     let bases: Awaited<ReturnType<typeof describeKnowledge>>["bases"] = [];
