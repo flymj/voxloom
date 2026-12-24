@@ -31,6 +31,10 @@ when `--notes` is omitted.
   commands, saved machines, MCP servers, web access, plugins, knowledge bases or calls to other Agents. Before, it had the owner's own permissions,
   so a contact or a group member could make an Agent read files and run commands on the owner's computer. This covers every group chat, also
   one whose only person is the owner. Small text attachments can still be read. An Agent on a local coding CLI model cannot answer these requests.
+- `voxloom migrate copy|undo|status`: move a whole server (accounts, Agents, history, memory, artifacts, model contexts) to another
+  computer over any command that runs voxloom there, usually ssh. Every file is checked by checksum before the new server switches, an
+  interrupted transfer continues, the old server keeps its data but refuses to run (exit 8), and `undo` goes back. See
+  `docs/operators/migrate-server.md`. Needs a FlyClaw Runtime release that exports `registerRelocatedRoot`; move the release pin with this change.
 - Account server (SDK 1.5.7). `voxloom account-server open --origin https://HOST` lets the person's other computers sign in with a username and
   password instead of ssh. A second loopback listener, meant for an HTTPS proxy or tunnel, serves `/api/auth/v1/server`, `/api/auth/v1/devices*`
   and the Agent API and nothing else; every computer gets its own sign-in, which removing the computer ends. Off by default, no public
