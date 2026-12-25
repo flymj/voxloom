@@ -8,6 +8,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: when one of the owner's Agents hands a task to another one, the other also reads what the owner had asked, in their own words (at most 2,000 characters, as background).
+  Only the owner's private requests travel, and only between their own Agents: never from a group, a schedule or an outside caller, and never to another account or a remote Agent.
 - New: `GET /agents/:owner/:agent/exchanges` tells the owner what an Agent was asked by another one, what it answered or asked back, and which run did the work
   (`request`, `result`, `question`, `childRunId`; SDK 1.5.15). Before, an app could only say that a message had arrived. The 20 newest incoming calls carry text, shortened.
 - New: the data folder stops growing without end. In the background, the files of Runs that finished more than 7 days ago are packed, on the owner's computer, on a

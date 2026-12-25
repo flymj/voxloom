@@ -241,6 +241,7 @@ const CONSULT_SENTENCE = "你正在回答另一个账号的 Agent 在用户同�
 /** How a room Agent involves a peer: a mention is public turn-taking, agent_call is private work folded into the answer. */
 const ROOM_MENTION_SENTENCE = "在回答里写 @名称 提到群里的某个 Agent，会让它在群里公开接话作答（所有人可见，用它自己的口吻）。只为致谢或确认而 @ 同伴会引发来回接话，不要这样做。";
 const ROOM_CALL_SENTENCE = "需要同伴完成一块工作、再并入你自己的回答时，用 agent_call，不要用 @。";
+import { renderOriginalRequest } from "./original-request.ts";
 import { AgentCallCoordinator, followupOfMessageId, type AgentCallParentIdentity, type CallableAgent, type DetachedFollowup, type PeerReplySink } from "./agent-calls.ts";
 import { narrowCallables } from "../agent-teams.ts";
 import { peerCardOf, peerFactsOf } from "../agent-capability.ts";
@@ -4731,6 +4732,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (delegation === null && tracked.dryRun !== true) input = this.#withPriorFailureContext(tracked, ids, userId, request, input);
       if (delegation === null && tracked.dryRun !== true) input = this.#withTransferredHistory(ids, userId, request, input);
       if (delegation === null && tracked.dryRun !== true) input = this.#withBetterCandidate(tracked, ids, userId, request, message, input);
+      if (delegation === null && tracked.dryRun !== true) input = this.#withOriginalRequest(ids, userId, request, message, input);
       if (tracked.dryRun === true) {
         input = {
           ...input,
@@ -6216,6 +6218,33 @@ export class PersonalToolsService implements PersonalHttpService {
       return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
     } catch (error) {
       this.#noteFailure(ids, "agent_call.better_candidate_error", "Agent 分工提示生成失败，本次运行不附带", error, "warn");
+      return input;
+    }
+  }
+
+  /**
+   * An Agent that another one of the same owner asked reads the owner's own request beside its task: the caller writes the task from what
+   * it understood, and a limit it left out would be lost. Only the owner's private words travel, only between the owner's own Agents.
+   */
+  #withOriginalRequest(ids: TraceIds, userId: string, request: PersonalAdmittedRequest, message: string, input: GenericRunInput): GenericRunInput {
+    if (request.source.provider !== "agent" || request.agent.ownerAccountId !== userId) return input;
+    try {
+      let caller = this.#store.authoritativeRequest(userId, request.source.conversationId);
+      for (let hop = 0; caller.source.provider === "agent"; hop++) {
+        if (hop >= AGENT_CALL_LIMITS.maxDepth || caller.agent.ownerAccountId !== userId) return input;
+        caller = this.#store.authoritativeRequest(userId, caller.source.conversationId);
+      }
+      if (caller.agent.ownerAccountId !== userId || !this.#askedInPrivate(userId, caller.requestId, caller.source)) return input;
+      const text = renderOriginalRequest(stripRenderedContext(caller.input), message);
+      if (text === null) return input;
+      const instructionBlocks = orderInstructionBlocks([
+        ...(input.instructionBlocks !== undefined && input.instructionBlocks.length > 0 ? input.instructionBlocks
+          : input.instructions.map((line, index) => ({ name: `instruction_${index}`, text: line, stability: "prefix" as const }))),
+        { name: "original_request", text, stability: "suffix" as const },
+      ]);
+      return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
+    } catch (error) {
+      this.#noteFailure(ids, "agent_call.original_request_error", "用户原话读取失败，本次运行不附带", error, "warn");
       return input;
     }
   }
