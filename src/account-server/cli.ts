@@ -10,12 +10,14 @@ import type { AccountStore } from "../accounts/store.ts";
 import { Registry } from "../storage/registry.ts";
 import { accountServerOrigin, DEFAULT_ACCOUNT_SERVER_PORT, lanHost, readAccountServer, writeAccountServer, type AccountServerConfig } from "./config.ts";
 import { isLanHost } from "./lan.ts";
+import { createSignInCode, dropSignInCodes } from "./codes.ts";
 import { createInvite } from "./invites.ts";
 import { Visitors } from "./visitors.ts";
 
 export const ACCOUNT_SERVER_HELP = `account-server [status] [--json]  # whether other computers can sign in to this voxloom with an account, and where
   voxloom [--data-dir PATH] account-server open --origin https://HOST|http://LAN-ADDRESS [--port N] [--name TEXT] [--registration closed|code]  # listens on 127.0.0.1:47825 (or N) for the HTTPS proxy or tunnel of HOST, from the next start of up, console or serve; only sign-in and the Agent API are served there (docs/account-server.md)
   voxloom [--data-dir PATH] account-server close  # nobody signs in from other computers any more, from the next start
+  voxloom [--data-dir PATH] account-server code [--username USER]  # a code that signs one more computer or phone in to an account, instead of address, username and password: works once, for 10 minutes. Personal mode's only account needs no --username
   voxloom [--data-dir PATH] account-server password [--username USER] [--password-stdin]  # sets an account's password; computers signed in with the old one are signed out. Personal mode's only account needs no --username
   voxloom [--data-dir PATH] account-server invite [--days N]  # one code for one new account (registration: code), valid for 7 days unless N says otherwise. With voxloom up the account is a visitor: it uses the Agents opened to its teams and has none of its own
   voxloom [--data-dir PATH] account-server visitors  # the visitor accounts
@@ -61,7 +63,7 @@ export async function runAccountServer(args: readonly string[], context: { paths
   const values = new Map<string, string>(), flags = new Set<string>();
   const known: Record<string, { values: string[]; flags: string[] }> = {
     status: { values: [], flags: [] }, close: { values: [], flags: [] }, open: { values: ["--origin", "--port", "--name", "--registration"], flags: [] },
-    password: { values: ["--username"], flags: ["--password-stdin"] }, invite: { values: ["--days"], flags: [] }, visitors: { values: [], flags: [] }, "remove-visitor": { values: ["--username"], flags: [] },
+    code: { values: ["--username"], flags: [] }, password: { values: ["--username"], flags: ["--password-stdin"] }, invite: { values: ["--days"], flags: [] }, visitors: { values: [], flags: [] }, "remove-visitor": { values: ["--username"], flags: [] },
   };
   const allowed = Object.hasOwn(known, verb) ? known[verb]! : null;
   if (allowed === null) throw new Error(`usage: voxloom ${ACCOUNT_SERVER_HELP}`);
@@ -128,10 +130,18 @@ export async function runAccountServer(args: readonly string[], context: { paths
     const username = values.get("--username")?.toLowerCase();
     const user = username === undefined ? owners.length === 1 ? owners[0]! : null : users.find((candidate) => candidate.username.toLowerCase() === username) ?? null;
     if (user === null) throw new Error(username === undefined ? users.length === 0 ? "there is no account yet; start voxloom up once" : "there are several accounts; name one with --username" : `there is no enabled account ${username}`);
+    if (verb === "code") {
+      const origin = readAccountServer(root)?.publicOrigin ?? null;
+      if (origin === null) throw new Error("other computers cannot sign in to this voxloom yet; first run: voxloom account-server open --origin ADDRESS");
+      if (new Visitors(root).has(user.username)) throw new Error(`${user.username} is a visitor; a code is for a full account`);
+      const made = createSignInCode(root, origin, { userId: user.userId, by: null });
+      return answer({ ...made, username: user.username }, `${made.code}\nSigns one computer or phone in as ${user.username}: enter it in Flybots. Works once, until ${new Date(made.expiresAt).toISOString()}. Whoever has it gets in, so show it to nobody else.`);
+    }
     const password = flags.has("--password-stdin") ? (await (context.stdin ?? (() => Bun.stdin.text()))()).replace(/\r?\n$/u, "") : await (context.prompt ?? readMaskedSecret)(`New password for ${user.username}: `);
     if (password === null) throw new Error("a terminal or --password-stdin is needed");
     if (password.length < 10 || password.length > 256) throw new Error("the password must have 10 to 256 characters");
     await accounts.resetPassword(user.userId, password, localKeyId(root, user.userId));
+    dropSignInCodes(root, user.userId);
     return answer({ userId: user.userId, username: user.username }, `The password of ${user.username} is set. Computers that were signed in have to sign in again.`);
   } finally { registry.close(); }
 }

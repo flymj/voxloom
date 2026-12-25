@@ -1,4 +1,4 @@
-// Signing a computer in to an account: `/api/auth/v1/server` and `/api/auth/v1/devices*`. A sign-in is a personal `mcp` token
+// Signing a computer in to an account: `/api/auth/v1/server`, `/api/auth/v1/devices*` and `/api/auth/v1/codes*`. A sign-in is a personal `mcp` token
 // bound to the public address, one per computer, and the computer's row in the account's list says which tokens are its own.
 import { z } from "zod";
 import { accountFailure, AccountHttpError, accountJson, readAccountJson } from "../accounts/http.ts";
@@ -6,13 +6,16 @@ import type { AccountStore, AccountUser } from "../accounts/store.ts";
 import type { ComputerHubs } from "../personal/computers/hubs.ts";
 import { computerDescriptionSchema } from "../personal/computers/protocol.ts";
 import type { AccountServerConfig } from "./config.ts";
+import { claimSignInCode, createSignInCode, SIGN_IN_SECRET, signInCodeState } from "./codes.ts";
 import { claimInvite } from "./invites.ts";
-import type { Visitors } from "./visitors.ts";
+import { VISITOR_REFUSAL, type Visitors } from "./visitors.ts";
 
 const signInSchema = z.object({
   username: z.string().min(1).max(64), password: z.string().min(1).max(256), computer: computerDescriptionSchema,
   register: z.object({ displayName: z.string().trim().min(1).max(120).optional(), code: z.string().max(100).optional() }).strict().optional(),
 }).strict();
+/** A sign-in code (`codes.ts`) instead of a username and password. */
+const codeSchema = z.object({ code: z.string().regex(SIGN_IN_SECRET), computer: computerDescriptionSchema }).strict();
 const deviceSchema = z.object({ access: z.boolean() }).strict();
 const WINDOW_MS = 15 * 60_000;
 const MAX_KEYS = 10_000;
@@ -79,7 +82,8 @@ export class DeviceAuth {
   /** Null for a path that is not ours. */
   async handle(request: Request, address: string): Promise<Response | null> {
     const { pathname } = new URL(request.url);
-    const route = pathname === "/api/auth/v1/server" ? "server" : pathname === "/api/auth/v1/devices" ? "devices"
+    const codeId = /^\/api\/auth\/v1\/codes\/([a-f0-9-]{36})$/u.exec(pathname)?.[1];
+    const route = codeId !== undefined ? "code" : pathname === "/api/auth/v1/codes" ? "codes" : pathname === "/api/auth/v1/server" ? "server" : pathname === "/api/auth/v1/devices" ? "devices"
       : pathname === "/api/auth/v1/devices/renew" ? "renew" : pathname === "/api/auth/v1/devices/current" ? "current" : null;
     if (route === null) return null;
     try {
@@ -87,17 +91,28 @@ export class DeviceAuth {
       const allow = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AccountHttpError(405, "method_not_allowed", `${methods.join(" or ")} is required.`); };
       if (route === "server") {
         allow("GET");
-        return accountJson(200, { serverId: config.serverId, name: config.name, registration: this.#registration });
+        return accountJson(200, { serverId: config.serverId, name: config.name, registration: this.#registration, codes: true });
+      }
+      if (route === "code") {
+        // The id is known only to whoever made the code, and says nothing that signs in.
+        allow("GET");
+        return accountJson(200, signInCodeState(this.#options.root, codeId!));
       }
       if (route === "devices") {
         allow("POST");
-        return await this.#signIn(signInSchema.parse(await readAccountJson(request, 16 * 1024)), address);
+        const body = await readAccountJson(request, 16 * 1024);
+        if (typeof body === "object" && body !== null && "code" in body) return this.#signInWithCode(codeSchema.parse(body), address);
+        return await this.#signIn(signInSchema.parse(body), address);
       }
-      allow(...(route === "renew" ? ["POST"] : ["PATCH", "DELETE"]));
+      allow(...(route === "renew" || route === "codes" ? ["POST"] : ["PATCH", "DELETE"]));
       const body = request.method === "PATCH" ? deviceSchema.parse(await readAccountJson(request, 1024)) : null;
       const device = this.computer(request);
       if (device === null) throw new AccountHttpError(401, "unauthorized", "This computer is not signed in any more.");
       const { userId, tokenId, computerId } = device, hub = hubs.of(userId)!;
+      if (route === "codes") {
+        if (this.#visitor(userId)) throw new AccountHttpError(403, "visitor", VISITOR_REFUSAL);
+        return accountJson(201, createSignInCode(this.#options.root, config.publicOrigin, { userId, by: computerId }));
+      }
       if (route === "renew") {
         const issued = this.#issue(userId);
         this.revoke(userId, hub.renew(tokenId, issued.tokenId) ?? [issued.tokenId]);
@@ -111,12 +126,42 @@ export class DeviceAuth {
 
   #issue(userId: string) { return this.#options.accounts.issueAccessToken(userId, this.#options.config.publicOrigin, Date.now(), { scope: "mcp", preset: "management" }); }
 
+  #visitor(userId: string): boolean { const user = this.#options.accounts.getUser(userId); return user !== null && this.#options.visitors.has(user.username); }
+
+  #signInWithCode(input: z.output<typeof codeSchema>, address: string): Response {
+    if (!this.#attempts.take([[`code:${address}`, 20], [`address:${address}`, 40]])) return this.#tooMany();
+    const { accounts, hubs, root } = this.#options;
+    const claim = claimSignInCode(root, input.code);
+    const user = claim === null ? null : accounts.getUser(claim.userId);
+    // A computer that was signed out since, or whose sign-ins a new password ended, lets nobody else in.
+    const asked = claim === null || claim.by === null || (hubs.of(claim.userId)?.tokensOf(claim.by) ?? []).some((token) => this.valid(claim.userId, token));
+    if (claim === null || user?.enabled !== true || !asked) throw new AccountHttpError(403, "code_invalid", "The sign-in code is wrong, used or too old.");
+    try {
+      const answer = this.#admit(user, input.computer);
+      claim.used(input.computer.name);
+      return accountJson(200, answer);
+    } catch (error) { claim.giveBack(); throw error; }
+  }
+
+  #tooMany(): Response { return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" }); }
+
+  /** The sign-in of one computer of `user`, who has proved to be that person. */
+  #admit(user: AccountUser, computer: z.output<typeof computerDescriptionSchema>) {
+    const hub = this.#options.hubs.of(user.userId);
+    if (hub === null) throw new AccountHttpError(403, "account_unavailable", "This account cannot be used on this server.");
+    const issued = this.#issue(user.userId);
+    const before = hub.signIn(computer, issued.tokenId);
+    this.revoke(user.userId, before ?? [issued.tokenId]);
+    if (before === null) throw new AccountHttpError(409, "too_many_computers", "This account has too many computers. Remove one that is not used any more.");
+    return { user, token: issued.token, expiresAt: issued.expiresAt, computerId: computer.id, ...(this.#options.visitors.has(user.username) ? { visitor: true } : {}) };
+  }
+
   async #signIn(input: z.output<typeof signInSchema>, address: string): Promise<Response> {
-    const { accounts, hubs, root, visitors, onlyVisitors, teams } = this.#options;
+    const { accounts, root, visitors, onlyVisitors, teams } = this.#options;
     const name = input.username.toLowerCase(), pair = `pair:${address}:${name}`;
     // One address may not try many names, and one name may not be tried from many addresses.
     if (this.#checking >= MAX_CHECKING || !this.#attempts.take([[pair, 10], [`address:${address}`, 40], [`name:${name}`, 60]])) {
-      return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
+      return this.#tooMany();
     }
     this.#checking += 1;
     try {
@@ -145,13 +190,7 @@ export class DeviceAuth {
         if (!visitors.has(user.username)) try { void Promise.resolve(this.#options.afterRegister?.(user.userId)).catch(() => undefined); } catch { /* prepared again when it is used */ }
       }
       this.#attempts.clear(pair);
-      const hub = hubs.of(user.userId);
-      if (hub === null) throw new AccountHttpError(403, "account_unavailable", "This account cannot be used on this server.");
-      const issued = this.#issue(user.userId);
-      const before = hub.signIn(input.computer, issued.tokenId);
-      this.revoke(user.userId, before ?? [issued.tokenId]);
-      if (before === null) throw new AccountHttpError(409, "too_many_computers", "This account has too many computers. Remove one that is not used any more.");
-      return accountJson(input.register === undefined ? 200 : 201, { user, token: issued.token, expiresAt: issued.expiresAt, computerId: input.computer.id, ...(visitors.has(user.username) ? { visitor: true } : {}) });
+      return accountJson(input.register === undefined ? 200 : 201, this.#admit(user, input.computer));
     } finally { this.#checking -= 1; }
   }
 }
