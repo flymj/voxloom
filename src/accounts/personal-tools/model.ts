@@ -135,6 +135,11 @@ export interface PersonalRequestSource {
    */
   groupChat?: { groupId: string; /** The `turn.granted` this run answers: where the memory of the run reads its provenance from the log. */ grantSeq?: number;
     /** Nobody but the Agent's owner, with Agents of their own, had ever been in the group when the turn was granted: the run is not limited to talk. */ ownerOnly?: true } | undefined;
+  /**
+   * Set by the server at admission, only for an A2A caller whose grant says so (a2a-tool-grants.ts): the run is not limited to talk. Frozen
+   * with the request, and the grant is asked again while the run lives: taking it back ends the run.
+   */
+  a2aAccess?: "full" | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider (or `mcp`, the Agent API door, which the service marks the same way). The source

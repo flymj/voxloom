@@ -293,6 +293,9 @@ import {
 
 /** The peer address of an in-flight request, for the login-link used_ip record (informational only). */
 const requestAddresses = new WeakMap<Request, string>();
+/** Whether an A2A key still opens this Agent: a grant (a2a-tool-grants.ts) never outlives the key it was given to. */
+const a2aKeyLive = (key: { agentRef: string; expiresAt: number; revokedAt: number | null } | null, userId: string, agentId: string): boolean =>
+  key !== null && key.revokedAt === null && key.expiresAt > Date.now() && key.agentRef === `${userId}/${agentId}`;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const MAX_BODY_BYTES = 128 * 1024;
 const SECURITY_HEADERS = {
@@ -1885,6 +1888,7 @@ export async function startAdminConsole(options: {
         const catalog = accountContext.catalog;
         const accounts = registry.accounts();
         service.setA2aInviteLabelResolver((userId, tokenId) => accounts.getA2aInviteMetadata(userId, tokenId)?.label ?? null);
+        service.setA2aCallerLive((userId, agentId, caller) => a2aKeyLive(accounts.getA2aInviteMetadata(userId, caller), userId, agentId));
         const defaultIngress = options.a2aIngress ?? options.sshA2aIngress;
         const a2aOrigin = options.a2aIngress?.origin ?? origin;
         const a2a = accountContext.a2a = new A2aInboundServer({
@@ -2769,6 +2773,8 @@ export async function startAdminConsole(options: {
         if (tokenId.startsWith("contact:")) return contacts.labelForContact(userId, tokenId.slice("contact:".length));
         return registry.accounts().getA2aInviteMetadata(userId, tokenId)?.label ?? null;
       });
+      service.setA2aCallerLive((userId, agentId, caller) => caller.startsWith("contact:") ? contacts.sharesAgent(userId, caller.slice("contact:".length), agentId)
+        : a2aKeyLive(registry.accounts().getA2aInviteMetadata(userId, caller), userId, agentId));
       contacts.start();
       contactLinkHandler = createContactLinkHandler(contacts);
       p2p.setHandler(async request => (await contacts.friendProfile(request)) ?? (await groupLinkHandler?.(request)) ?? (await contactLinkHandler?.(request)) ?? null);

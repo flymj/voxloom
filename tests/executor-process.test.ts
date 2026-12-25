@@ -1,4 +1,8 @@
 // E3: the agent-executor process, spawned for real against an E2 link server with a fake parent port and a fake LLM proxy.
+import { SkillLibrary } from "../src/skills/skill-library.ts";
+import { McpClient } from "../src/mcp/client.ts";
+import { startMcpMountServer } from "../src/mcp/mount-server.ts";
+import { startMockMcpServer } from "./fixtures/mcp-server.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -84,7 +88,7 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
       }
       if (slow?.hold) await new Promise<void>((resolve) => { const t = setInterval(() => { if (!slow.hold) { clearInterval(t); resolve(); } }, 20); });
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
-      const name = step === undefined || names.length === 0 ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "named" ? step.name : "ask_user_question";
+      const name = step === undefined || names.length === 0 ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "named" ? names.find((n) => n.replace(/_[0-9a-f]{12}$/u, "") === step!.name) ?? step.name : "ask_user_question";
       log.seen.push(body.messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m)));
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = step !== undefined && name !== undefined
@@ -578,6 +582,48 @@ describe("agent-executor private sessions", () => {
     expect((await chat("MARK-AGAIN")).status).toBe("completed");
     expect(lastRequestText(f)).toContain("MARK-GUEST");
     expect(lastRequestText(f)).not.toContain("MARK-OWNER");
+  }, 240_000);
+
+  test("a chat-only run calls the MCP tools its caller was granted and reads a skill, with no file or command tool", async () => {
+    const outside = join(tmp("exe-owner-"), "secret.txt");
+    writeFileSync(outside, "owner-file-content");
+    const upstream = startMockMcpServer(); cleanup.push(() => upstream.stop());
+    const audit: string[] = [];
+    const mount = await startMcpMountServer({
+      hostname: "127.0.0.1", audit: line => { audit.push(`${line.tool}:${line.outcome}`); }, confirmation: { request: async () => "rejected" },
+      resolveServer: () => ({ serverId: "review", label: "Review", url: upstream.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, trusted: false, timeoutMs: 5000, createdAt: "2026-12-25T00:00:00.000Z" }),
+      createClient: () => new McpClient({ url: upstream.url, tokenProvider: { header: async () => `Bearer ${upstream.accessToken}` } }),
+    });
+    cleanup.push(() => { void mount.close(); });
+    const { token } = mount.issueGrant({ runRef: "granted", serverIds: ["review"], restrict: { preapproved: true,
+      tools: new Map([["review", new Map([["get_quote", "read" as const], ["submit_order", "write" as const]])]]), only: new Map([["review", new Map([["submit_order", { symbol: ["team/app"] }]])]]) } });
+    const mcp = { url: mount.url, token, servers: [{ serverId: "review", label: "Review", readOnly: false, tools: [{ name: "get_quote", tier: "read" as const }, { name: "submit_order", tier: "write" as const }] }] };
+    const library = tmp("exe-lib-"), source = join(tmp("exe-skill-"), "review-rules");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "SKILL.md"), "---\nname: review-rules\ndescription: How this team reviews\n---\nREVIEW-RULE-MARKER\n");
+    const entry = SkillLibrary.open(library).install({ kind: "path", path: source }, { actor: "t" });
+    const skill = { name: "review-rules", digest: entry.digest };
+    const order = (symbol: string) => named("granted_tools_call", { tool: "review__submit_order", arguments: { symbol, quantity: 1 } });
+    const f = await fixture({ script: [], bySession: {
+      "MARK-SKILL": [named("skill_search", { query: "review-rules" }), named("skill_load", { skill_id: "review-rules" })],
+      "MARK-REVIEW": [named("granted_tools_list", {}), order("team/app"), order("team/other"), READFILE(outside)] } });
+    const chat = async (message: string) => {
+      const started = await f.server.dispatchRun({ chatOnly: true, mcp, input: f.input({ message, ...writeCaps, localWorkspace: undefined }),
+        personal: { ...f.personal(), policyInput: generalPolicyInput(defaultPersonalTaskPolicy(), "general", []) as unknown as Record<string, unknown> },
+        skillPackages: { agent: [skill], extra: [], sources: [{ ...skill, dir: join(SkillLibrary.open(library).scope(["review-rules"]).roots[0]!, "review-rules") }] } });
+      const final = await finalOf(f, started.runRef);
+      if (final.status !== "completed") { await f.server.cancelRun(started.runRef); await f.server.awaitRun(started.runRef); }
+      f.server.releaseRun(started.runRef);
+    };
+    await chat("MARK-SKILL");
+    await chat("MARK-REVIEW");
+    const bodies = JSON.stringify(f.llm.log.bodies);
+    expect(bodies).toContain("REVIEW-RULE-MARKER");
+    expect(bodies).not.toContain("owner-file-content");
+    expect(bodies).toContain("symbol 只能是：team/app");
+    expect(audit).toEqual(["submit_order:ok", "submit_order:refused_argument"]);
+    expect(upstream.rpcCalls("tools/call").map(call => (call.body as { params: { arguments: unknown } }).params.arguments)).toEqual([{ symbol: "team/app", quantity: 1 }]);
+    for (const name of new Set(f.llm.log.tools.flat())) expect(name).not.toMatch(/read_file|write_file|edit_file|apply_patch|bash|run_command|grep|glob|git_|monitor|process|run_script|web_/u);
   }, 240_000);
 
   test("a chat-only run is refused on a local coding CLI model", async () => {

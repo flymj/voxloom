@@ -95,6 +95,19 @@ Agent here */)` tells the first engine that the copy is its own Agent. Transferr
 continues. `transferLinks()` lists what an engine knows: `linked: false` for a copy that a transfer made, `true` for an Agent named this way. `transferAgent(…, { update: true })`
 also brings a copy's definition up to date (`state: "updated"`); a copy that somebody changed keeps what it has.
 
+### What an outside A2A caller may do (1.5.17)
+
+`supportsA2aGrants(meta)`. An A2A caller may talk with your Agent and have it look things up (read-level MCP tools, knowledge bases, the web). `setA2aGrant(agent, caller, { full, servers })` opens more for one caller: `caller` is an A2A
+key's `tokenId` or `contact:<contactId>`. `servers` ticks MCP tools of your own servers (`testMcpServer` lists them); they run with your connection and **without asking
+you**. `only` holds a tool's text arguments to fixed values, for example one project. `full: true` gives the caller everything the Agent can do in your own private chat,
+files and commands on your computer included. The call replaces the caller's whole grant; `{ full: false, servers: [] }` takes it back, also from a running task.
+
+```ts
+await client.setA2aGrant(agent, key.tokenId, { full: false, servers: [
+  { serverId: "code-review", tools: [{ name: "get_diff" }, { name: "merge", only: { project: ["team/app"] } }] },
+] });
+```
+
 ## Managing VoxLoom from a conversation (revision 4)
 
 `management: true` on a run asks for the in-conversation control plane (`voxloom_admin`). It needs a management-preset key

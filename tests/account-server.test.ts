@@ -1,15 +1,17 @@
 // Signing computers in to an account server: the real console with its second listener, and real resident agents over it.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { createAgentClient } from "../sdk/agent-client/src/index.ts";
 import { removeEndpointFile, writeEndpointFile } from "../src/admin/endpoint-file.ts";
 import { runAccountServer } from "../src/account-server/cli.ts";
 import { accountServerOrigin, lanHost, readAccountServer, writeAccountServer } from "../src/account-server/config.ts";
+import { claimSignInCode, createSignInCode, signInCodeState, signInCodeText } from "../src/account-server/codes.ts";
 import { Attempts } from "../src/account-server/devices.ts";
 import { clientAddress } from "../src/account-server/listener.ts";
 import { claimInvite, createInvite } from "../src/account-server/invites.ts";
+import { Visitors } from "../src/account-server/visitors.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { ComputerAgent, serverTransport, type ComputerAgentStatus } from "../src/personal/computers/agent.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -65,7 +67,7 @@ test("on a shared server a team's code makes a visitor who is in that team, and 
 
 test("two computers signed in to one account see the same Agents, and each other", async () => {
   const s = await accountServer();
-  expect((await s.publicCall("GET", "/api/auth/v1/server")).body).toEqual({ serverId: readAccountServer(s.root)!.serverId, name: "Home", registration: "closed" });
+  expect((await s.publicCall("GET", "/api/auth/v1/server")).body).toEqual({ serverId: readAccountServer(s.root)!.serverId, name: "Home", registration: "closed", codes: true });
   const [a, b] = [await s.signIn("alice", laptop), await s.signIn("alice", studio)];
   expect(a).toMatchObject({ status: 200, body: { user: { username: "alice" }, computerId: laptop.id } });
   const [onA, onB] = [a, b].map(({ body }) => createAgentClient({ origin: s.origin, token: body.token }));
@@ -168,6 +170,71 @@ test("an invitation makes one account", async () => {
   const old = createInvite(s.root, 1_000, 1);
   expect(claimInvite(s.root, old.code)).toBeNull();
 }, 60_000);
+
+/** The secret of a code whose address is written out. */
+const secretOf = (code: string) => code.split("#")[1]!.replaceAll("-", "");
+
+test("a sign-in code signs one more computer in, once, and tells who made it", async () => {
+  const s = await accountServer();
+  const token = (await s.signIn("alice", laptop)).body.token as string;
+  const make = async () => await s.publicCall("POST", "/api/auth/v1/codes", undefined, token);
+  const use = async (code: string, computer: object = studio, address = "3.3.3.3") => await s.publicCall("POST", "/api/auth/v1/devices", { code, computer }, undefined, { "x-forwarded-for": address });
+  const state = async (id: string) => (await s.publicCall("GET", `/api/auth/v1/codes/${id}`)).body;
+  expect((await s.publicCall("POST", "/api/auth/v1/codes")).status).toBe(401);
+  const made = await make();
+  expect(made.status).toBe(201);
+  expect(made.body.code).toMatch(new RegExp(`^${s.origin}/#[0-9A-Z]{4}-[0-9A-Z]{4}$`, "u"));
+  expect(await state(made.body.id)).toEqual({ state: "open" });
+  expect(readdirSync(join(s.root, "control", "sign-in-codes")).join()).not.toContain(secretOf(made.body.code));
+  const used = await use(secretOf(made.body.code));
+  expect(used).toMatchObject({ status: 200, body: { user: { username: "alice" }, computerId: studio.id } });
+  expect((await s.publicCall("GET", "/api/agent/v1/agents", undefined, used.body.token)).status).toBe(200);
+  expect(await state(made.body.id)).toEqual({ state: "used", computer: "Studio" });
+  expect(await use(secretOf(made.body.code))).toMatchObject({ status: 403, body: { code: "code_invalid" } });
+  // A newer code of the same computer ends the one before.
+  const first = (await make()).body, second = (await make()).body;
+  expect([await state(first.id), await state(second.id)]).toEqual([{ state: "ended" }, { state: "open" }]);
+  expect((await use(secretOf(first.code))).status).toBe(403);
+  expect((await use("not a code")).status).toBe(400);
+  // Signed out, the computer that asked lets nobody in any more.
+  await s.publicCall("DELETE", "/api/auth/v1/devices/current", undefined, token);
+  expect((await use(secretOf(second.code))).body.code).toBe("code_invalid");
+  // Guessing is limited, and somebody else's guessing does not matter.
+  for (let index = 0; index < 20; index += 1) expect((await use("00000000", studio, "4.4.4.4")).status).toBe(403);
+  expect((await use("00000000", studio, "4.4.4.4")).status).toBe(429);
+  expect((await use("00000000", studio, "5.5.5.5")).status).toBe(403);
+}, 60_000);
+
+test("a code carries the address, ends after ten minutes, and the command makes one for the owner", async () => {
+  const root = makeShortTempDir("vxas-"), paths = resolvePaths(root), owner = { userId: "u1", by: null };
+  // The vector that Flybots checks too, on the desktop and on the phone.
+  const secret = Uint8Array.from([1, 2, 3, 4, 5]);
+  expect(signInCodeText("http://192.168.1.20:47825", "04106105", secret)).toBe("R2M0-2501-081G-819F");
+  expect(signInCodeText("https://bots.example.com", "04106105", secret)).toBe("https://bots.example.com/#0410-6105");
+  expect(createSignInCode(root, "http://192.168.1.20:47825", owner).code).toMatch(/^(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4}$/u);
+  for (const origin of ["http://192.168.1.20:8080", "https://192.168.1.20", "http://mac.local:47825", "http://127.0.0.1:47825"]) expect(createSignInCode(root, origin, owner).code.startsWith(`${origin}/#`)).toBe(true);
+  const old = createSignInCode(root, "https://bots.example.com", owner, 1);
+  expect([signInCodeState(root, old.id), claimSignInCode(root, secretOf(old.code))]).toEqual([{ state: "ended" }, null]);
+  // One that did not lead to a sign-in can be tried again.
+  const again = createSignInCode(root, "https://bots.example.com", owner);
+  claimSignInCode(root, secretOf(again.code))!.giveBack();
+  expect(claimSignInCode(root, secretOf(again.code))).toMatchObject(owner);
+
+  const run = async (...args: string[]) => JSON.parse((await runAccountServer(args, { paths, json: true, stdin: async () => `${password}\n` })).stdout);
+  const registry = Registry.open(paths.registryDb);
+  const { user } = await registry.accounts().register({ username: "owner", password });
+  await expect(run("code")).rejects.toThrow("open --origin");
+  await run("open", "--origin", "http://192.168.1.20");
+  const made = await run("code");
+  expect(made).toMatchObject({ username: "owner", code: expect.stringMatching(/^.{19}$/u) });
+  expect(signInCodeState(root, made.id)).toEqual({ state: "open" });
+  // A new password ends the codes too.
+  await run("password", "--password-stdin");
+  expect(signInCodeState(root, made.id)).toEqual({ state: "ended" });
+  new Visitors(root).add(user.username);
+  await expect(run("code", "--username", "owner")).rejects.toThrow("visitor");
+  registry.close();
+}, 30_000);
 
 test("plain http is for this computer and the internal network only, and says where to listen", async () => {
   for (const host of ["10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.1.20", "100.64.0.1", "30.21.0.4", "[fd12::1]", "bots", "bots.local", "bots.corp.internal", "127.0.0.1"]) expect([host, accountServerOrigin(`http://${host}:47825`)]).toEqual([host, `http://${host}:47825`]);

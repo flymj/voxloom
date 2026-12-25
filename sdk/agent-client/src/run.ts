@@ -243,6 +243,11 @@ export function supportsA2aInbox(meta: Meta): boolean {
   return meta?.capabilities?.a2aInbox === true;
 }
 
+/** True when an owner can let one outside A2A caller use MCP tools or give it full access (`a2aGrants`, SDK 1.5.17). */
+export function supportsA2aGrants(meta: Meta): boolean {
+  return meta?.capabilities?.a2aGrants === true;
+}
+
 /** True when the server exposes global + per-Agent inbound A2A routing policy (`a2aInboundPolicy`, SDK 1.5.3). */
 export function supportsA2aInboundPolicy(meta: Meta): boolean {
   return meta?.capabilities?.a2aInboundPolicy === true;
