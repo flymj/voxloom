@@ -2,6 +2,7 @@
  * Agent API v1 constants (design 2026-11-14-self-contained-agent-design.md D3-D5). The generated contract
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
+import { A2A_TOOL_GRANT_LIMITS } from "../../accounts/personal-tools/a2a-tool-grants.ts";
 import { CONTACT_CODE_PREFIX, CONTACT_GROUP_INVITE_KINDS, CONTACT_GROUP_INVITE_STATES, CONTACT_LIMITS, CONTACT_LINK_PATH, CONTACT_REASONS, CONTACT_STATES } from "../../contacts/model.ts";
 import { FRIEND_DESK_LIMITS } from "../../friends/desk.ts";
 import { FRIEND_LIMITS, FRIEND_REASONS } from "../../friends/model.ts";
@@ -10,7 +11,7 @@ import { TEAM_RELAY } from "../../teams/relay.ts";
 
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 5 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true, transfer: true, transferLinks: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, skillInspect: true, agentSkills: true, mcpManagement: true, skillSourceHosts: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, a2aInbox: true, a2aInboundPolicy: true, a2aGrants: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true, groupOpenRouting: true, groupA2aMembers: true, conversationWake: true, peerReplies: true, transfer: true, transferLinks: true } as const;
 
 export const AGENT_API_DINGTALK_DUTIES = { capability: "dingTalkDuties", profileCapability: "dingTalkDutyProfiles", organizationCapability: "dingTalkDutyOrganizations", recoveryCapability: "dingTalkDutyRecovery", scope: "management", actions: ["list", "create", "search", "bind", "toggleTwin", "configure", "diagnose", "login", "loginStatus", "cancelLogin"] } as const;
 /**
@@ -181,6 +182,8 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/a2a-invite", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/a2a-inbox", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/a2a-inbox/:taskId", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/a2a-grants", auth: true },
+  { method: "PUT", path: "/agents/:ownerAccountId/:agentId/a2a-grants/:caller", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/public-draft", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/exchanges", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/dream", auth: true },
@@ -906,6 +909,23 @@ export const AGENT_API_BUNDLE = {
   exportHeaders: ["content-disposition", "x-voxloom-bundle-id", "x-voxloom-bundle-sha256"],
   importQuery: ["confirm", "model", "kb.<index>"],
   requestMediaTypes: ["application/octet-stream", "application/vnd.voxloom.agent-bundle+zip"],
+} as const;
+
+/**
+ * What an owned Agent may do for ONE outside A2A caller (an A2A key or a friend): talk and lookups by default, the ticked MCP tools too, or
+ * `full`. `PUT` replaces the caller's grant; `full: false` with no servers takes it back. A grant ends with the key or the friendship.
+ */
+export const AGENT_API_A2A_GRANTS = {
+  capability: "a2aGrants",
+  scope: "management",
+  callers: ["<A2A key token id>", "contact:<contact id>"],
+  requestKeys: ["full", "servers"],
+  serverKeys: ["serverId", "tools"],
+  toolKeys: ["name", "only"],
+  grantKeys: ["caller", "full", "servers", "updatedAt"],
+  grantServerKeys: ["changed", "serverId", "tools"],
+  grantToolKeys: ["level", "name", "only"],
+  limits: A2A_TOOL_GRANT_LIMITS,
 } as const;
 
 /** L0 "Activity elsewhere": owner-only read view of inbound A2A exchanges per owned Agent, plus invite label/wake settings. */

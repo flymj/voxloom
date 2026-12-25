@@ -153,8 +153,10 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   const hasEntry = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "mcpEntry");
   const hasAgentApi = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "agentApi");
   const hasGroupChat = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "groupChat");
-  const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId", ...(hasEntry ? ["mcpEntry"] : []), ...(hasAgentApi ? ["agentApi"] : []), ...(hasGroupChat ? ["groupChat"] : [])]);
+  const hasA2aAccess = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "a2aAccess");
+  const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId", ...(hasEntry ? ["mcpEntry"] : []), ...(hasAgentApi ? ["agentApi"] : []), ...(hasGroupChat ? ["groupChat"] : []), ...(hasA2aAccess ? ["a2aAccess"] : [])]);
   if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin" && src.provider !== "mcp" && src.provider !== "connector") fail("INVALID_INPUT");
+  if (hasA2aAccess && (src.provider !== "a2a" || src.a2aAccess !== "full")) fail("INVALID_INPUT");
   let mcpEntry: PersonalRequestSource["mcpEntry"];
   if (hasEntry) {
     const entry = fields(src.mcpEntry, ["entryId", "ownerAccountId", "agentId", "revision", "fingerprint"]);
@@ -179,7 +181,7 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
     groupChat = { groupId, ...(typeof grantSeq === "number" ? { grantSeq } : {}), ...(marker.ownerOnly === true ? { ownerOnly: true } : {}) };
   }
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
-    conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }), ...(agentApi === undefined ? {} : { agentApi }), ...(groupChat === undefined ? {} : { groupChat }) };
+    conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }), ...(agentApi === undefined ? {} : { agentApi }), ...(groupChat === undefined ? {} : { groupChat }), ...(hasA2aAccess ? { a2aAccess: "full" as const } : {}) };
   const ag = fields(obj.agent, ["ownerAccountId", "agentId", "revision"]);
   const agent: PersonalRequestAgent = { ownerAccountId: uuid(ag.ownerAccountId), agentId: text(ag.agentId), revision: integer(ag.revision) };
   const policyObj = fields(obj.policy, ["revision", "catalogRevision", "actionIds"]);

@@ -189,6 +189,14 @@ export class ContactService {
     return row.peerDisplayName;
   }
 
+  /** Whether this contact is still a friend whom `accountId` shares the Agent with. */
+  sharesAgent(accountId: string, contactId: string, agentId: string): boolean {
+    if (!idPattern.test(contactId)) return false;
+    const row = this.#store.contact(contactId);
+    return row !== null && row.accountId === accountId && row.state === "active"
+      && this.#store.grants(row.contactId).agents.some(grant => grant.ownerAccountId === accountId && grant.agentId === agentId);
+  }
+
   view(row: ContactRow): ContactView {
     return {
       contactId: row.contactId,

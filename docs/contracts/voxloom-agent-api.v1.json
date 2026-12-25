@@ -1,4 +1,51 @@
 {
+  "a2aGrants": {
+    "callers": [
+      "<A2A key token id>",
+      "contact:<contact id>"
+    ],
+    "capability": "a2aGrants",
+    "grantKeys": [
+      "caller",
+      "full",
+      "servers",
+      "updatedAt"
+    ],
+    "grantServerKeys": [
+      "changed",
+      "serverId",
+      "tools"
+    ],
+    "grantToolKeys": [
+      "level",
+      "name",
+      "only"
+    ],
+    "limits": {
+      "argumentsPerTool": 8,
+      "calls": 200,
+      "highCalls": 10,
+      "resultChars": 48000,
+      "servers": 16,
+      "toolsPerServer": 64,
+      "valueChars": 256,
+      "valuesPerArgument": 64,
+      "writeCalls": 20
+    },
+    "requestKeys": [
+      "full",
+      "servers"
+    ],
+    "scope": "management",
+    "serverKeys": [
+      "serverId",
+      "tools"
+    ],
+    "toolKeys": [
+      "name",
+      "only"
+    ]
+  },
   "a2aInbox": {
     "accountEvent": "a2a.inbound",
     "briefMaxItems": 5,
@@ -337,6 +384,7 @@
     "schema": "voxloom.agent-bundle.v1"
   },
   "capabilities": {
+    "a2aGrants": true,
     "a2aImport": true,
     "a2aInboundPolicy": true,
     "a2aInbox": true,
@@ -2461,6 +2509,16 @@
     {
       "method": "GET",
       "path": "/agents",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/a2a-grants",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/agents/:ownerAccountId/:agentId/a2a-grants/:caller",
       "auth": true
     },
     {

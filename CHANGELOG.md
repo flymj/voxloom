@@ -8,6 +8,15 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Changed: an outside A2A caller (an A2A key, a friend or a team) may look things up again. Its runs get the read-level tools of the Agent's MCP servers, the Agent's
+  knowledge bases and the public web, without a grant. Files, commands, machines, accounts and plugins stay closed, and so does every tool that changes something. A tool
+  whose server does not declare it read-only counts as a write tool until the owner sets its level. Group chats are unchanged.
+- New: an owner can open an Agent further for one A2A key or friend (`capabilities.a2aGrants`, SDK 1.5.17). `PUT /agents/:owner/:agent/a2a-grants/:caller` ticks MCP
+  tools of the owner's servers: they run with the owner's connection and without asking, and each can be held to fixed values of its text arguments (a project name).
+  `full: true` lets the caller do what the Agent can do in the owner's own private chat, except managing VoxLoom; MCP writes that are not ticked still ask the owner.
+  Both are off by default and end, also inside a running task, when they are taken back, when the key is revoked or expires, or when the friendship ends. A server that
+  points elsewhere, or a tool that became more dangerous, is refused until it is ticked again.
+- Changed: a run that may only talk now says that the Agent's skills can be read and followed; their scripts cannot run.
 - New: a memory is found by other words than its own. After a run, the memory model writes a few other wordings for each memory that has none (synonyms, the topic, the other
   language), and the every-turn lookup and `memory_search` use them; existing memories catch up, 40 per run. The wordings are search terms only: they are never shown or
   put into a prompt, and they go when the memory is edited or forgotten. Sensitive memories are not sent for this. Costs one more small completion when there is something new.
