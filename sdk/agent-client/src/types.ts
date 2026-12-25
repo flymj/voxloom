@@ -433,7 +433,7 @@ export interface ConversationTurn { input: string; run: RunView; origin?: "user"
 /** What a wake turn is about: a background task (`run_in_background`), a Watch, or an inbound A2A exchange (`a2a`); `title` is the short title / caller label. */
 export interface WakeInfo { kind: "background" | "watch" | "a2a"; title: string }
 
-/** Owner-visible delivery metadata for Agent API chat, without a message body or any tool data. */
+/** One exchange with another Agent, for its owner. An outgoing one has no text here: the asking turn already shows it. */
 export interface AgentExchange {
   id: string;
   direction: "outgoing" | "incoming";
@@ -445,6 +445,12 @@ export interface AgentExchange {
   lastAt: number;
   count: number;
   state: string;
+  /** SDK 1.5.15, the newest incoming ones only: the beginning of what the Agent was asked, and of what it answered or asked back. */
+  request?: string | null;
+  result?: string | null;
+  question?: string | null;
+  /** The asked Agent's own run: `runActivity(childRunId)` says what it did. */
+  childRunId?: string | null;
 }
 
 export interface ConversationHistory { conversation: { id: string; agent: AgentRef }; runs: ConversationTurn[] }
