@@ -8,6 +8,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: a sign-in code signs one more computer or phone in to an account without an address, username or password (`docs/account-server.md`, "Sign-in codes"). A signed-in
+  computer gets one with `POST /api/auth/v1/codes`, whoever runs the server with `voxloom account-server code`. It contains the address, works once and for 10 minutes.
 - Changed: an outside A2A caller (an A2A key, a friend or a team) may look things up again. Its runs get the read-level tools of the Agent's MCP servers, the Agent's
   knowledge bases and the public web, without a grant. Files, commands, machines, accounts and plugins stay closed, and so does every tool that changes something. A tool
   whose server does not declare it read-only counts as a write tool until the owner sets its level. Group chats are unchanged.

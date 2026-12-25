@@ -267,6 +267,9 @@ export class ComputerHub {
     return null;
   }
 
+  /** The tokens this computer signed in with; the store says whether they still count. */
+  tokensOf(id: string): readonly string[] { return this.#known.get(id)?.tokenIds ?? []; }
+
   /** `current` is replaced by `next`, and stays valid until the next renewal in case the answer is lost. Answers the tokens to revoke. */
   renew(current: string, next: string): string[] | null {
     const id = this.signedIn(current);

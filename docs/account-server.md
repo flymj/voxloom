@@ -44,7 +44,16 @@ Nothing of this needs the internet: signing in, friends, chats and groups only u
 To go over to https later, put the front before `127.0.0.1:47825` and run `voxloom account-server open --origin https://bots.example.com`, then restart voxloom. The
 accounts, Agents and conversations stay. Each person signs in once more, at the new address and with the same name and password; plain http ends at the same moment.
 
-In Flybots, sign in with the address, username and password. A publisher can build the address into Flybots.
+In Flybots, sign in with a [sign-in code](#sign-in-codes), or with the address, username and password. A publisher can build the address into Flybots.
+
+### Sign-in codes
+
+A code signs one more computer or phone in without typing an address, a username or a password. Flybots shows one on every computer that is signed
+in, and on the computer that keeps the account, as text and as a QR code. On a server without a screen, `voxloom account-server code` prints one.
+
+The code contains the address. For plain http on an IPv4 address and port 47825 it is 16 characters (`XXXX-XXXX-XXXX-XXXX`: address, secret, check byte), for
+any other address `https://bots.example.com/#XXXX-XXXX`. It works once, for 10 minutes. A new code replaces the last one from the same computer, and a code
+ends when the computer that asked for it is signed out or its account gets a new password. Whoever has the code gets in, like with the password.
 
 ## What is reachable
 
@@ -52,8 +61,10 @@ The account server is a listener of its own, on loopback, and with a plain http 
 
 | Path | Needs |
 | --- | --- |
-| `GET /api/auth/v1/server` | nothing: `serverId`, `name`, `registration` |
-| `POST /api/auth/v1/devices` | username and password (and an invitation code for a new account) |
+| `GET /api/auth/v1/server` | nothing: `serverId`, `name`, `registration`, and `codes` when it takes sign-in codes |
+| `POST /api/auth/v1/devices` | username and password (and an invitation code for a new account), or a sign-in code |
+| `POST /api/auth/v1/codes` | this computer's sign-in; not for visitors. Makes a sign-in code |
+| `GET /api/auth/v1/codes/ID` | the id of a code: whether it is open, used (and by which computer) or ended |
 | `POST /api/auth/v1/devices/renew`, `PATCH`/`DELETE /api/auth/v1/devices/current` | this computer's sign-in |
 | `/api/agent/v1/*`, with `GET /api/agent/v1/computers/link` for the resident agent (WebSocket) | this computer's sign-in |
 | `GET /relay/v1/connect` (WebSocket) | the key of a voxloom, see [Friends](#friends) |
@@ -63,7 +74,7 @@ console's own port (47821) behind the proxy.
 
 - Each computer has its own sign-in, valid for 14 days and renewed by Flybots while it is used. Removing a computer from the list ends its
   sign-in and its connection. A new password ends all of them.
-- Sign-in attempts are limited per name and address (10 in 15 minutes), per address (40) and per name (60).
+- Sign-in attempts are limited per name and address (10 in 15 minutes), per address (40, of which 20 with a code) and per name (60).
 - New accounts: none by default. `open --registration code` and `voxloom account-server invite` make one-time codes.
 - Several full accounts need `voxloom console` or `serve` with an isolated executor. `voxloom up` runs as you and has one full account.
 - The code of a team on this voxloom makes a **visitor**, and with `voxloom up` an invitation code does too. A visitor has no Agents here and runs nothing: they join a team with its code and
