@@ -120,3 +120,46 @@ test("interrupting a streaming answer preserves its public prefix and starts one
     expect(gatewayTexts.some(entry => entry.includes("CHANGE-DIRECTION") && entry.includes("The part you already saw."))).toBe(true);
   } finally { gate.resolve(); await reader.cancel(); oldRuntime.mockRestore(); }
 }, 20_000);
+
+test("a message sent while the Agent waits for its own sub-Agent is taken at once, not refused until the wait ends", async () => {
+  const input = { inputId: "while-waiting-1", message: "SKIP-THE-WAIT and tell me what you know.", continueDelivery: true };
+  const childDone = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<void>();
+  async function* reply(delta: string): AsyncGenerator<llmGateway.ModelStreamEvent> {
+    yield { kind: "model.content.delta", payload: { delta } };
+    yield { kind: "model.stop", payload: { reason: "stop" } };
+  }
+  async function* call(id: string, name: string, args: unknown): AsyncGenerator<llmGateway.ModelStreamEvent> {
+    yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name, arguments: JSON.stringify(args) } };
+    yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+  }
+  async function* child(): AsyncGenerator<llmGateway.ModelStreamEvent> { await childDone.promise; yield* reply("Child finished."); }
+  let waits = 0;
+  const f = await setup({
+    onRuntimeEvent: event => { if (event.type === "run.suspended") waiting.resolve(); },
+    modelStream: request => {
+      if (request.purpose === "steer_replan") return reply('{"kind":"keep"}');
+      if (request.purpose !== "agent") return undefined;
+      const text = JSON.stringify(request.messages);
+      if (!text.includes("PARENT-TURN")) return child();
+      const childId = /child_run_id\\*":\s*\\*"([^"\\]+)/.exec(text)?.[1];
+      if (childId === undefined) return call("spawn-1", "agent_task.spawn", { profile: "review.read_only", purpose: "Look at the notes" });
+      if (text.includes("SKIP-THE-WAIT")) { read.resolve(); childDone.resolve(); }
+      if (waits === 0 || !text.includes("Child finished.")) return call(`wait-${waits += 1}`, "agent_task.wait", { child_run_id: childId, timeout_seconds: 60 });
+      return reply("Here is what I know.");
+    },
+  });
+  const created = await f.run("PARENT-TURN", { conversation: "steer-waiting" });
+  const id = created.body.run.taskId;
+  try {
+    await waiting.promise;
+    expect((await f.api(f.token, "GET", `/runs/${id}`)).body.run.status).toBe("running");
+    expect((await f.api(f.token, "POST", `/runs/${id}/steer`, input)).body).toEqual({ status: "accepted" });
+    await read.promise;
+  } finally { childDone.resolve(); }
+  expect((await f.finish(id)).status).toBe("completed");
+  const history = (await f.api(f.token, "GET", "/conversations/steer-waiting/runs")).body.runs;
+  expect(history).toHaveLength(1);
+  expect(history[0].steers).toEqual([expect.objectContaining({ id: input.inputId, text: input.message })]);
+}, 30_000);
