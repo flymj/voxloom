@@ -430,6 +430,8 @@ function rejectUnknown(body: Record<string, unknown>, allowed: readonly string[]
   if (Object.keys(body).some(key => !allowed.includes(key))) throw new AgentApiError("invalid_request", "The request has unknown fields.");
 }
 
+const EXCHANGE_TEXT = { calls: 20, request: 1_000, result: 2_000 } as const;
+
 /**
  * Owner-door Agent API (`/api/agent/v1`): a projection of the personal-task core for the account's own apps. Parent
  * process only. Runs are admitted exactly like MCP `submit_task` for an authenticated principal.
@@ -760,9 +762,14 @@ export class AgentApiHttp {
         }
         const calls = this.options.service.chatAgentExchanges(principal.userId, action);
         const names = new Map<string, string>(ctx.agents.list(principal.userId).map(agent => [`${agent.ownerAccountId}/${agent.agentId}`, agent.name]));
-        return json({ exchanges: calls.map(({ peerOwner, peerId, ...call }) => {
+        // The page reads this list every few seconds: only the newest incoming calls carry text, and only its beginning.
+        let texts = EXCHANGE_TEXT.calls;
+        const cut = (text: string | null, max: number) => text === null || text === "" ? null : Array.from(text).length <= max ? text : `${Array.from(text).slice(0, max).join("")}…`;
+        return json({ exchanges: calls.map(({ peerOwner, peerId, request, result, question, childRunId, ...call }) => {
           const peerRef = `${peerOwner}/${peerId}`;
-          return { ...call, peerRef, peerName: names.get(peerRef)?.slice(0, 128) ?? null };
+          const view = { ...call, peerRef, peerName: names.get(peerRef)?.slice(0, 128) ?? null };
+          if (call.direction === "outgoing" || texts-- <= 0) return view;
+          return { ...view, request: cut(request, EXCHANGE_TEXT.request), result: cut(result, EXCHANGE_TEXT.result), question: cut(question, EXCHANGE_TEXT.request), childRunId };
         }) });
       }
       if (head === "uploads" && rest.length === 1) {

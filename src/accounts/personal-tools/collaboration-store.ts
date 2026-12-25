@@ -154,6 +154,11 @@ export interface ChatAgentExchange {
   lastAt: number;
   count: number;
   state: AgentCallState;
+  /** Incoming only: what the Agent was asked, what it answered or asked back, and its own run. Null for an outgoing call. */
+  request: string | null;
+  result: string | null;
+  question: string | null;
+  childRunId: string | null;
 }
 export interface ExternalArtifactRef { id: string; name: string; mediaType: string; sizeBytes: number; url?: string }
 export const EXTERNAL_REFS_MAX = 64;
@@ -487,7 +492,10 @@ export class PersonalCollaborationStore {
     return this.#db.query<CallRow, [string, string, number]>(`SELECT * FROM agent_calls WHERE child_kind='personal' AND target_owner_account_id=? AND target_agent_id=?
       ORDER BY created_at DESC,call_id LIMIT ?`).all(text(target.ownerAccountId), text(target.agentId), n).map(callRecord);
   }
-  /** Metadata only for one of the owner's Agent API chats. Other accounts' calls and other channels never enter it. */
+  /**
+   * The calls of one of the owner's Agents, from the owner's own Agent API chats. Other accounts' calls and other channels never enter it.
+   * The asked Agent has no turn of its own in its chat, so an incoming call carries what was asked and answered; the asking Agent's turn already shows both.
+   */
   chatAgentExchanges(ownerId: string, agentId: string, limit: number): ChatAgentExchange[] {
     const outgoing = "(c.caller_owner_account_id = ?1 AND c.caller_agent_id = ?2)";
     return this.#db.query<ChatAgentExchange, [string, string, string, number]>(
@@ -496,7 +504,11 @@ export class PersonalCollaborationStore {
         CASE WHEN ${outgoing} THEN c.target_agent_id ELSE c.caller_agent_id END AS peerId,
         CASE WHEN ${outgoing} THEN 'outgoing' ELSE 'incoming' END AS direction,
         CASE WHEN ${outgoing} AND c.depth = 1 THEN substr(json_extract(r.source_json,'$.conversationId'), 5) END AS conversationId,
-        MIN(m.created_at) AS firstAt, MAX(m.created_at) AS lastAt, COUNT(*) AS count, c.state
+        MIN(m.created_at) AS firstAt, MAX(m.created_at) AS lastAt, COUNT(*) AS count, c.state,
+        CASE WHEN ${outgoing} THEN NULL ELSE (SELECT q.text FROM agent_messages q WHERE q.call_id = c.call_id AND q.purpose = 'request' ORDER BY q.seq LIMIT 1) END AS request,
+        CASE WHEN ${outgoing} THEN NULL ELSE c.result_text END AS result,
+        CASE WHEN ${outgoing} THEN NULL ELSE c.question END AS question,
+        CASE WHEN ${outgoing} THEN NULL ELSE c.child_request_id END AS childRunId
         FROM agent_calls c
         JOIN personal_requests r ON r.request_id = c.chain_id AND r.user_id = c.user_id
         JOIN agent_messages m ON m.call_id = c.call_id AND m.user_id = c.user_id AND m.purpose <> 'cancel'

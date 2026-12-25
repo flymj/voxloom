@@ -1093,3 +1093,35 @@ test("no hand-over note in scope, for another account's Agent, in a team or in a
   f.makeTeam("ALPHA", ["BETA"]);
   expect(await run("ALPHA", f.start("ALPHA", { input: SQL_REQUEST }))).not.toContain(NOTE);
 }, 60_000);
+
+const WORDS = "用户当时的原话";
+
+test("the owner's own words follow a task through every Agent it is handed to", async () => {
+  const f = await fixture();
+  const original = "整理会议纪要，千万别提预算";
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: "整理会议纪要" } }];
+  f.scripts.BETA = [{ tool: "call", args: { target: target(f, "GAMMA"), message: "列出待办" } }];
+  const lead = (await f.start("ALPHA", { input: original, conversation: randomUUID() })).request.requestId;
+  await f.until(lead, v => v.status === "completed");
+  expect(promptOf(f, "ALPHA")).not.toContain(WORDS);
+  for (const name of ["BETA", "GAMMA"] as const) {
+    expect(promptOf(f, name).split(WORDS)).toHaveLength(2);
+    expect(promptOf(f, name)).toContain(JSON.stringify(original));
+  }
+}, 60_000);
+
+test("the owner's words are left out when the task has them, and when the owner did not say them in private", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: "请照做：查一下天气" } }];
+  const same = (await f.start("ALPHA", { input: "查一下天气", conversation: randomUUID() })).request.requestId;
+  await f.until(same, v => v.status === "completed");
+  expect(promptOf(f, "BETA")).not.toContain(WORDS);
+  for (const name of ["ALPHA", "BETA"] as const) f.requests.delete(name);
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: "查一下天气" } }];
+  // An outside MCP client asked, not the owner in one of their conversations.
+  const outside = (await f.service.createTask(USER, { agent: { ownerAccountId: USER, agentId: f.agents.ALPHA.agentId, revision: f.agents.ALPHA.revision }, input: "外部程序发来的话",
+    idempotencyKey: randomUUID() }, "mcp")).request.requestId;
+  await f.until(outside, v => v.status === "completed");
+  expect(promptOf(f, "BETA")).toContain("查一下天气");
+  expect(promptOf(f, "BETA")).not.toContain(WORDS);
+}, 60_000);
