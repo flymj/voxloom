@@ -40,7 +40,7 @@ export interface McpConfirmationPort {
 
 export type McpAuditOutcome =
   | "ok" | "upstream_error" | "refused_read_only" | "unknown_tool" | "rejected" | "expired" | "invalid_arguments"
-  | "revoked" | "budget_exceeded" | "refused_level";
+  | "revoked" | "budget_exceeded" | "refused_level" | "refused_argument";
 
 export interface McpAuditLine {
   kind: "mcp_tool_call";
@@ -110,6 +110,12 @@ export interface McpGrantRestriction {
   /** Upper bound on the total text characters of one result. */
   maxResultChars?: number | undefined;
   context?: { installationId: string; senderId: string } | undefined;
+  /** serverId -> tool -> argument -> the values it may have. A call without the argument, or with any other value, is refused. */
+  only?: ReadonlyMap<string, ReadonlyMap<string, Readonly<Record<string, readonly string[]>>>> | undefined;
+  /** Servers whose read-level tools are open without being listed in `tools`; what a server says about a tool is judged on every call. */
+  readRest?: ReadonlySet<string> | undefined;
+  /** The owner approved every listed tool in advance: write and high-risk calls run without asking anyone. */
+  preapproved?: boolean | undefined;
 }
 
 /** A second set of servers on the same grant that runs under another identity (R6-2: the group's shared servers inside a member's own run). */
@@ -153,6 +159,8 @@ export interface McpMountGrantInput {
   dryRun?: McpDryRunHook | undefined;
   /** Re-evaluated on every tools/list (tool = null) and tools/call of the base servers; false or a throw means revoked. */
   guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
+  /** Asked for a write or high-risk call of the base servers before the user is: true runs it without a confirmation. A throw means false. */
+  approve?: ((call: { serverId: string; tool: string; level: "write" | "high"; args: Record<string, unknown> }) => boolean) | undefined;
   /** Identity of the base servers for `onRoute`: a restricted group grant is `shared`, a member's own servers beside shared layers are `self`. */
   identity?: "shared" | "self" | undefined;
   /** More servers served under another identity; a serverId already in the base set is skipped (the base, i.e. the member's own copy, wins). */
@@ -300,6 +308,7 @@ interface Layer {
   readCeiling: boolean;
   guard: ((serverId: string, tool: string | null) => boolean) | undefined;
   confirmation: McpConfirmationPort | undefined;
+  approve: McpMountGrantInput["approve"];
   identity: "shared" | "self" | undefined;
   calls: number;
   writeCalls: number;
@@ -417,7 +426,8 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
     if (restrict === undefined) {
       return { ...base, visible: verdict.allowed && !(config.readOnly && verdict.confirm), listed: true, levelMismatch: false, exceeds: false, access: undefined };
     }
-    const access = restrict.tools.get(config.serverId)?.get(tool.name);
+    const access = restrict.tools.get(config.serverId)?.get(tool.name)
+      ?? (restrict.readRest?.has(config.serverId) === true && verdict.level === "read" && !verdict.confirm ? "read" as const : undefined);
     const writable = config.readOnly === false;
     const visible = !verdict.allowed ? false
       : access === "read" ? verdict.level === "read"
@@ -476,13 +486,15 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
           const restricted = layer.restrict !== undefined;
           const inGroup = restricted && layer.confirmation === undefined;
           const who = !restricted ? "用户" : inGroup ? "发起人在群里" : "发起人";
-          const note = !write ? "" : level === "high"
+          const fixed = Object.entries(layer.restrict?.only?.get(serverId)?.get(tool.name) ?? {});
+          const limits = fixed.map(([name, values]) => `（${name} 只能是：${values.join("、")}）`).join("");
+          const note = !write ? "" : layer.restrict?.preapproved === true ? "（写操作，主人已授权，直接执行）" : level === "high"
             ? `（高风险${reason === "external_send" ? "：对外发送" : reason === "destructive" ? "：破坏性" : ""}，执行前需${who}确认）`
             : !restricted ? "（写操作，执行前需用户确认）" : inGroup ? "（写操作，执行前需发起人在群里确认）" : "（写操作，执行前需发起人确认）";
           out.push({
             name: `${serverId}${MCP_MOUNT_NAME_SEPARATOR}${tool.name}`,
             ...(tool.title === undefined ? {} : { title: tool.title }),
-            description: `[${config.label}]${note} ${tool.description}`.trim(),
+            description: `[${config.label}]${note}${limits} ${tool.description}`.trim(),
             inputSchema: tool.inputSchema,
             // The Runtime denies any non-read-only MCP tool when its host has no approval channel (the executor has none).
             // Write-tier safety is enforced here instead: such a call never reaches upstream without the user's confirmation,
@@ -546,6 +558,12 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
     }
     const restrict = layer.restrict;
     if (restrict !== undefined) {
+      const wrong = Object.entries(restrict.only?.get(serverId)?.get(tool) ?? {})
+        .find(([name, values]) => !Object.hasOwn(rawArgs, name) || typeof rawArgs[name] !== "string" || !values.includes(rawArgs[name]));
+      if (wrong !== undefined) {
+        emit(grant, serverId, tool, tier, "refused_argument");
+        return toolError(id, `refused: ${wrong[0]} must be one of the values the owner allowed: ${wrong[1].join(", ")}`);
+      }
       if (write && restrict.maxWriteCalls !== undefined && layer.writeCalls >= restrict.maxWriteCalls) {
         emit(grant, serverId, tool, tier, "budget_exceeded");
         return toolError(id, "write call budget exhausted for this run");
@@ -571,7 +589,8 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
         return toolError(id, `dry_run_blocked: ${name} is a write/high-risk MCP tool and was intercepted during dry run`);
       }
       layer.writeCalls += 1; if (level === "high") layer.highCalls += 1;
-      const outcome = await (layer.confirmation ?? options.confirmation).request({
+      const approved = () => { try { return layer.approve?.({ serverId, tool, level: level === "high" ? "high" : "write", args: rawArgs }) === true; } catch { return false; } };
+      const outcome = restrict?.preapproved === true || approved() ? "approved" : await (layer.confirmation ?? options.confirmation).request({
         runRef: grant.runRef, serverId, tool, argsSummary: summarizeMcpArguments(rawArgs), signal,
         level: level === "high" ? "high" : "write", ...(level === "high" ? { reason } : {}),
       }).catch((): McpConfirmationOutcome => "expired");
@@ -722,14 +741,14 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       const token = randomBytes(32).toString("base64url");
       const layers: Layer[] = [];
       const byServer = new Map<string, Layer>();
-      const add = (spec: McpGrantLayerInput, identity: Layer["identity"], fallbackConfirmation: McpConfirmationPort | undefined): void => {
+      const add = (spec: McpGrantLayerInput, identity: Layer["identity"], fallbackConfirmation: McpConfirmationPort | undefined, approve?: McpMountGrantInput["approve"]): void => {
         // One server id belongs to one layer: a duplicate keeps the earlier (the member's own) copy.
         const ids = [...new Set(spec.serverIds)].filter((id) => !byServer.has(id));
-        const layer: Layer = { serverIds: new Set(ids), scope: spec.scope, principalAccountId: spec.principalAccountId, restrict: spec.restrict, readCeiling: spec.readCeiling === true, guard: spec.guard, confirmation: spec.confirmation ?? fallbackConfirmation, identity, calls: 0, writeCalls: 0, highCalls: 0 };
+        const layer: Layer = { serverIds: new Set(ids), scope: spec.scope, principalAccountId: spec.principalAccountId, restrict: spec.restrict, readCeiling: spec.readCeiling === true, guard: spec.guard, confirmation: spec.confirmation ?? fallbackConfirmation, approve, identity, calls: 0, writeCalls: 0, highCalls: 0 };
         layers.push(layer);
         for (const id of ids) byServer.set(id, layer);
       };
-      add({ serverIds: input.serverIds, scope: input.scope, principalAccountId: input.principalAccountId, restrict: input.restrict, readCeiling: input.readCeiling, guard: input.guard }, input.identity, undefined);
+      add({ serverIds: input.serverIds, scope: input.scope, principalAccountId: input.principalAccountId, restrict: input.restrict, readCeiling: input.readCeiling, guard: input.guard }, input.identity, undefined, input.approve);
       for (const extra of input.layers ?? []) add(extra, "shared", undefined);
       const grant: Grant = {
         grantId: randomUUID(), token, runRef: input.runRef, correlationId: input.correlationId, requesterSubjectId: input.requesterSubjectId,

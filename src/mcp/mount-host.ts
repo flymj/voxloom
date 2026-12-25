@@ -12,6 +12,7 @@ import {
   type McpConfirmationPort,
   type McpDryRunHook,
   type McpGrantRestriction,
+  type McpMountGrantInput,
   type McpMountServerHandle,
   type McpRouteLine,
 } from "./mount-server.ts";
@@ -60,6 +61,8 @@ export interface McpScopeTool {
   /** Tier if the server were writable: what a group share can offer (`read`, `write` or `denied`). */
   share: McpToolTier;
   description: string;
+  /** Names of its text arguments: what an owner can hold to fixed values when granting the tool to an A2A caller. */
+  textArguments?: string[];
   /** Effective risk level (read / write / high) and where it came from. */
   level: McpToolLevel;
   levelSource: McpLevelSource;
@@ -97,6 +100,15 @@ const TOOL_CACHE_MAX = 128;
 /** A slow upstream must not hold a run's start: its server is then listed without tools. */
 const GRANT_TOOLS_TIMEOUT_MS = 8_000;
 const DESCRIPTION_MAX = 160;
+/** The string properties of a tool's input schema (also `["string","null"]` and string enums), in the server's order. */
+function textArgumentsOf(schema: Record<string, unknown>): string[] {
+  const properties = schema.properties;
+  if (typeof properties !== "object" || properties === null) return [];
+  return Object.entries(properties as Record<string, unknown>).flatMap(([name, value]) => {
+    const type = (value as { type?: unknown } | null)?.type;
+    return (type === "string" || (Array.isArray(type) && type.includes("string"))) && /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/u.test(name) ? [name] : [];
+  }).slice(0, 32);
+}
 const GRANT_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,100}$/u;
 
 export interface McpMountHost {
@@ -152,6 +164,8 @@ export interface McpMountHost {
     dryRun?: McpDryRunHook | undefined;
     /** Re-checked on every list and call of the base servers; false revokes the run's access at once. */
     guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
+    /** Whether a write or high-risk call of the base servers was approved by the user in advance; see `McpMountGrantInput.approve`. */
+    approve?: McpMountGrantInput["approve"];
     /** Identity of the base servers when the grant is restricted (`shared`). */
     identity?: "shared" | undefined;
     /**
@@ -330,6 +344,7 @@ export function createMcpMountHost(options: {
               tier: mcpToolTier(config, tool),
               share: mcpToolTier({ ...config, readOnly: false }, tool),
               description: tool.description.replace(/\s+/gu, " ").trim().slice(0, DESCRIPTION_MAX),
+              textArguments: textArgumentsOf(tool.inputSchema),
               level: verdict.level,
               levelSource: verdict.levelSource,
               ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
@@ -443,7 +458,7 @@ export function createMcpMountHost(options: {
         await client.close().catch(() => {});
       }
     },
-    async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, dryRun, guard, identity, layers, onRoute }) {
+    async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, dryRun, guard, approve, identity, layers, onRoute }) {
       const scope = scopeOf(ownerAccountId);
       if (supportsWebAccess && serverIds.includes(WEB_ACCESS_SERVER_NAME)) await ensureWeb(ownerAccountId, scope);
       const configured = configs(ownerAccountId, scope).filter(item => serverIds.includes(item.serverId));
@@ -464,6 +479,7 @@ export function createMcpMountHost(options: {
         ...(readCeiling === true ? { readCeiling: true } : {}),
         ...(dryRun === undefined ? {} : { dryRun }),
         ...(guard === undefined ? {} : { guard }),
+        ...(approve === undefined ? {} : { approve }),
         ...(layered ? { identity: "self" as const } : identity === undefined ? {} : { identity }),
         ...(layered ? { layers: layerPlans.map(plan => ({ serverIds: plan.items.map(item => item.serverId), scope: plan.layer.ownerAccountId, principalAccountId: plan.layer.principalAccountId,
           restrict: plan.layer.restrict, confirmation: plan.layer.confirmation })) } : {}),
@@ -481,10 +497,10 @@ export function createMcpMountHost(options: {
         };
         try {
           const visible = (await fetchTools(owner, ownerScope, item, signal))
-            .filter((tool) => restriction === undefined || access?.has(tool.name) === true)
+            .filter((tool) => restriction === undefined || access?.has(tool.name) === true || restriction.readRest?.has(item.serverId) === true)
             .flatMap((tool) => {
               const verdict = classifyTool({ ...item, readOnly: false }, tool);
-              const shared = access?.get(tool.name);
+              const shared = access?.get(tool.name) ?? (restriction?.readRest?.has(item.serverId) === true ? "read" : undefined);
               // Same rule as the proxy: a restricted entry counts only while the upstream level still fits it, and the server is writable.
               const tier = restriction === undefined ? mcpToolTier(item, tool)
                 : !verdict.allowed ? "denied"

@@ -109,6 +109,26 @@ export interface A2aInboundPolicyPatch {
   mode?: A2aInboundMode | null;
 }
 
+/** One granted MCP tool. `only` holds text arguments to fixed values: a call with another value, or without it, is refused. */
+export interface A2aGrantToolInput {
+  name: string;
+  only?: Record<string, string[]>;
+}
+
+/** `full`: the caller gets what the Agent can do in the owner's own private chat. `servers`: tools that run without asking the owner. */
+export interface A2aGrantInput {
+  full: boolean;
+  servers: Array<{ serverId: string; tools: A2aGrantToolInput[] }>;
+}
+
+/** `caller` is an A2A key's `tokenId` or `contact:<contactId>`. `changed`: the server points elsewhere now, so its tools are refused until granted again. */
+export interface A2aGrant {
+  caller: string;
+  full: boolean;
+  updatedAt: number;
+  servers: Array<{ serverId: string; changed: boolean; tools: Array<A2aGrantToolInput & { level: "read" | "write" | "high" }> }>;
+}
+
 export type A2aInboxExchangeState =
   | "submitted"
   | "working"
@@ -1139,6 +1159,10 @@ export interface AgentBackend {
   listA2aInbox?(agent: AgentRef, options?: { limit?: number; after?: string; caller?: string }): Promise<A2aInboxListResult>;
   /** Reads one full inbound A2A exchange for an owned Agent (`capabilities.a2aInbox`, SDK 1.5.2). Management-preset key. */
   getA2aInboxExchange?(agent: AgentRef, taskId: string): Promise<A2aInboxExchange>;
+  /** What each outside A2A caller of an owned Agent was granted (`capabilities.a2aGrants`, SDK 1.5.17). Management-preset key. */
+  listA2aGrants?(agent: AgentRef): Promise<A2aGrant[]>;
+  /** Replaces one caller's grant; `full: false` with no servers takes it back (`capabilities.a2aGrants`, SDK 1.5.17). Management-preset key. */
+  setA2aGrant?(agent: AgentRef, caller: string, grant: A2aGrantInput): Promise<A2aGrant[]>;
   /** Reads the global default and per-Agent inbound A2A routing policy (`capabilities.a2aInboundPolicy`, SDK 1.5.3). Management-preset key. */
   getA2aInboundPolicy?(): Promise<A2aInboundPolicy>;
   /** Updates the global default and/or one Agent's inbound A2A routing policy (`capabilities.a2aInboundPolicy`, SDK 1.5.3). Management-preset key. */
@@ -1536,6 +1560,8 @@ export interface McpServerTestTool {
   level: string;
   levelSource: string;
   description: string;
+  /** Text arguments an owner can hold to fixed values when granting the tool to an A2A caller (`capabilities.a2aGrants`, SDK 1.5.17). */
+  textArguments?: string[];
 }
 
 export interface McpServerTestResult {

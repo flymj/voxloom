@@ -38,6 +38,7 @@ import { isAsyncFunction, isProxy } from "node:util/types";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
+import { A2aToolGrantStore } from "./a2a-tool-grants.ts";
 import { A2A_ARTIFACT_V13_SCHEMA, A2A_INBOUND_SCHEMA, A2aArtifactLinkStore, A2aInboundStore } from "./a2a-inbound-store.ts";
 import { A2A_OUTBOUND_V14_SCHEMA, HANDOFF_V16_SCHEMA, MESSAGE_PARTS_V15_SCHEMA, PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
@@ -864,6 +865,7 @@ export class PersonalControlStore {
   #plugins: PluginRegistryStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
   #a2aInbound: A2aInboundStore | null = null;
+  #a2aToolGrants: A2aToolGrantStore | null = null;
   #a2aArtifactLinks: A2aArtifactLinkStore | null = null;
   readonly #isUserEnabled: (userId: string) => boolean;
   #twinKnowledgePreparer: TwinInstanceKnowledgePreparer | undefined;
@@ -1441,6 +1443,13 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#a2aInbound ??= new A2aInboundStore(this.#db);
+    });
+  }
+  /** What each outside A2A caller was granted. */
+  a2aToolGrants(): A2aToolGrantStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#a2aToolGrants ??= new A2aToolGrantStore(this.#db);
     });
   }
   /** Short-lived download links for artifacts served to A2A peers. */

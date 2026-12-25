@@ -741,6 +741,23 @@ export class AgentApiHttp {
         if (exchange === null) throw new AgentApiError("not_found", "Inbound A2A exchange not found.");
         return json({ exchange });
       }
+      if (head === "agents" && (rest.length === 4 || rest.length === 5) && approvalId === "a2a-grants") {
+        allow(rest.length === 4 ? "GET" : "PUT");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (id !== principal.userId || action === undefined || action === "" || action.length > 128 || action.includes("\u0000")) {
+          throw new AgentApiError("not_found", "Agent not found.");
+        }
+        if (rest.length === 4) return json({ grants: this.options.service.a2aToolGrants(principal.userId, action) });
+        const body = await this.body(request, ["full", "servers"]);
+        try { return json({ grants: await this.options.service.setA2aToolGrant(principal.userId, action, rest[4] ?? "", body) }); }
+        catch (error) {
+          // The owner is choosing tools: which server or tool was refused is theirs to read.
+          if (error instanceof PersonalControlError && error.code === "INVALID_INPUT") throw new AgentApiError("invalid_request", error.message);
+          if (error instanceof PersonalControlError && error.code === "UNAVAILABLE") throw new AgentApiError("unavailable", error.message);
+          throw error;
+        }
+      }
       if (head === "agents" && rest.length === 4 && approvalId === "skills") {
         allow("GET");
         queryOf(url, []);
