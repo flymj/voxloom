@@ -913,7 +913,7 @@ export async function previewA2aTarget(input: {
 type SendRequest = ReturnType<typeof buildRequest>;
 /** Optional caller context must never consume the receiving task's input budget. */
 function initialAwareness(text: string, attachments: A2aAttachment[]): Part[] {
-  const awareness = commonAgentAwareness({ mode: "external", message: text });
+  const awareness = commonAgentAwareness({ mode: "external" });
   // Match the VoxLoom peer's inline text/data rendering. File imports append a reference section: reserve
   // their full supplied name/URL plus enough for its fixed wording and revision id, without sending that reserve.
   const rendered = [text, ...attachments.map(item => item.kind === "text" ? item.text

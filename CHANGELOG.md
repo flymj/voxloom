@@ -8,6 +8,11 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Changed: an Agent always knows that it runs in VoxLoom (and that Flybots, the web and DingTalk are the ways in), which topics the host covers and which builtin
+  document explains each. Until now this appeared only when the message matched a list of keywords, so a request in other words was handled without it, and a
+  match rewrote the cached part of the prompt. The text is now the same on every turn; the details are read when needed.
+- New: a builtin document on connecting outside services: which way to use, how to add each kind of MCP server, and that keys are typed only into the app's form.
+
 - New: the data folder stops growing without end. In the background, the files of Runs that finished more than 7 days ago are packed, on the owner's computer, on a
   server and in each account's executor alike. A conversation goes on as before: files come back when something needs them. What was asked, answered and done stays
   searchable in `history.sqlite3` beside the Runtime's database. Nothing changes in what Agents learn: they do that after every task, per account and Agent.
