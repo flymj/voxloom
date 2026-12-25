@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { renderTransferBriefing, transferableEvents, transferredConversationId, RUN_TRANSFER_LIMITS } from "../src/accounts/personal-tools/run-transfer.ts";
 import { freeName } from "../src/agents/bundle/service.ts";
-import { createAgentClient, supportsTransfer, type AgentBackend, type AgentRef, type StartRunInput, type TransferRun } from "../sdk/agent-client/src/index.ts";
+import { createAgentClient, supportsTransfer, supportsTransferLinks, type AgentBackend, type AgentRef, type StartRunInput, type TransferRun } from "../sdk/agent-client/src/index.ts";
 import { moveAgent } from "./helpers/agent-transfer.ts";
 import { TERMINAL, gatewayTexts, runFixtureCleanups, setup } from "./agent-api-fixture.ts";
 
@@ -42,6 +42,19 @@ async function say(engine: Engine, conversation: string, input: string, files?: 
   return run;
 }
 const remember = async (engine: Engine, text: string, scope: "agent" | "person" = "agent") => { await client(engine).rememberPersonalMemory!(engine.agent, { text, scope }); };
+
+/** The owner's own tools, as a settings page uses them. */
+async function tool(engine: Engine, name: string, args: Record<string, unknown>): Promise<Record<string, any>> {
+  const response = await fetch(`${engine.origin}/api/mcp/v1`, { method: "POST", headers: { authorization: `Bearer ${engine.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+  const body = await response.json() as { result?: { isError?: boolean; content: Array<{ text: string }> } };
+  if (body.result === undefined || body.result.isError === true) throw new Error(JSON.stringify(body));
+  return JSON.parse(body.result.content[0]!.text);
+}
+const definition = async (engine: Engine, agentId: string): Promise<{ revision: number; instructions: string }> => {
+  const found = await tool(engine, "get_agent", { ref: `${engine.agent.ownerAccountId}/${agentId}` });
+  return { revision: found.revision, instructions: found.definition.instructions };
+};
+const rewrite = async (engine: Engine, agentId: string, instructions: string) => await tool(engine, "update_agent", { ref: `${engine.agent.ownerAccountId}/${agentId}`, expectedRevision: (await definition(engine, agentId)).revision, instructions });
 
 const move = (from: Engine, to: Engine, stopAfter?: number) => moveAgent({ client: client(from), agent: from.agent }, client(to), stopAfter);
 const turns = (history: Awaited<ReturnType<AgentBackend["conversationRuns"]>>) => history.runs.map(({ input, run }) => [input, run.status, run.result?.text, run.createdAt, run.files ?? []]);
@@ -125,12 +138,87 @@ test("an attempt that stopped halfway is made again without a second Agent; what
   expect(JSON.stringify(await client(to).listPersonalMemories!(target))).not.toContain("pnpm");
 });
 
+test("two engines that keep copies of one Agent: what is added at either end arrives in the same conversation of the other, and nothing comes back twice", async () => {
+  const [laptop, account] = await pair();
+  const there = client(account), here = client(laptop);
+  expect(supportsTransferLinks(await there.meta())).toBe(true);
+  const native = account.agent, long = `agent.${native.agentId}`;
+  await say(account, long, "账号里的第一句");
+  await say(account, "topic.0011223344556677", "账号里的话题");
+  await remember(account, "我们用 pnpm 而不是 npm");
+
+  // The laptop keeps a copy, and the account learns that the copy is its own Agent.
+  const copy = (await move(account, laptop)).agent.agent;
+  const back = { accountId: laptop.agent.ownerAccountId, agentId: copy.agentId };
+  expect(await there.linkTransfer!(back, native.agentId)).toEqual({ account: back.accountId, agent: copy.agentId, to: native.agentId, linked: true });
+  expect(await there.transferLinks!()).toEqual([{ account: back.accountId, agent: copy.agentId, to: native.agentId, linked: true }]);
+  expect(await here.transferLinks!()).toEqual([{ account: native.ownerAccountId, agent: native.agentId, to: copy.agentId, linked: false }]);
+
+  // The account is out of reach: the person goes on with the copy, in both conversations.
+  const mirror = { ...laptop, agent: copy as unknown as AgentRef };
+  const topicHere = (await here.conversations()).find(item => item.id.startsWith("topic."))!.id;
+  await say(mirror, `agent.${copy.agentId}`, "断线时说的");
+  await say(mirror, topicHere, "断线时的话题");
+  await remember(mirror, "周五发布");
+  // Meanwhile a memory was deleted in the account; the copy still has it.
+  const [entry] = (await there.listPersonalMemories!(native)).agent;
+  await there.forgetPersonalMemory!(native, entry!.candidateId);
+
+  expect(await move(mirror, account)).toMatchObject({ sent: 2, agent: { state: "existing", agent: { agentId: native.agentId } } });
+  expect((await there.agents()).length).toBe(1);
+  expect((await there.conversationRuns(long)).runs.map(run => run.input)).toEqual(["账号里的第一句", "断线时说的"]);
+  expect((await there.conversationRuns("topic.0011223344556677")).runs.map(run => run.input)).toEqual(["账号里的话题", "断线时的话题"]);
+  expect((await there.conversations()).length).toBe(2);
+  const memories = JSON.stringify((await there.listPersonalMemories!(native)).agent);
+  expect(memories).toContain("周五发布");
+  expect(memories).not.toContain("pnpm");
+  gatewayTexts.length = 0;
+  await say(account, long, "接着说");
+  expect(gatewayTexts.find(text => text.includes("接着说"))).toContain("断线时说的");
+  expect((await move(account, laptop)).sent).toBe(1);
+  expect((await move(mirror, account)).sent).toBe(0);
+  expect((await here.conversationRuns(`agent.${copy.agentId}`)).runs.map(run => run.input)).toEqual(["账号里的第一句", "断线时说的", "接着说"]);
+
+  await expect(there.linkTransfer!(back, "missing")).rejects.toMatchObject({ code: "not_found" });
+  await expect(there.linkTransfer!({ accountId: native.ownerAccountId, agentId: "x" }, native.agentId)).rejects.toMatchObject({ code: "invalid_request" });
+});
+
+test("an Agent that was merged into the account gets the account's turns itself, not as a copy of the copy", async () => {
+  const [laptop, account] = await pair();
+  const here = client(laptop), there = client(account);
+  await say(laptop, "topic.0011223344556677", "本机的话题");
+  const moved = (await move(laptop, account)).agent.agent;
+  const topicThere = (await there.conversations())[0]!.id;
+  await say({ ...account, agent: moved as unknown as AgentRef }, topicThere, "在账号里接着说");
+  await here.linkTransfer!({ accountId: moved.ownerAccountId, agentId: moved.agentId }, laptop.agent.agentId);
+  expect((await move({ ...account, agent: moved as unknown as AgentRef }, laptop)).sent).toBe(1);
+  expect((await here.agents()).length).toBe(1);
+  expect((await here.conversationRuns("topic.0011223344556677")).runs.map(run => run.input)).toEqual(["本机的话题", "在账号里接着说"]);
+});
+
+test("a copy follows its Agent's definition until somebody changes the copy", async () => {
+  const [laptop, account] = await pair();
+  const here = client(laptop), there = client(account), from = { accountId: account.agent.ownerAccountId, agentId: account.agent.agentId, computer: "x" };
+  const send = async (update: boolean) => await here.transferAgent!((await there.exportBundle!(account.agent, { memory: "none", knowledge: "describe" })).bytes, from, { update });
+  const copy = (await send(true)).agent;
+  expect((await send(true)).state).toBe("existing");
+  await rewrite(account, account.agent.agentId, "只用中文回答");
+  expect((await send(false)).state).toBe("existing");
+  expect(await send(true)).toMatchObject({ state: "updated", agent: { agentId: copy.agentId, name: copy.name } });
+  expect((await definition(laptop, copy.agentId)).instructions).toBe("只用中文回答");
+  expect((await send(true)).state).toBe("existing");
+  await rewrite(laptop, copy.agentId, "本机改过的");
+  await rewrite(account, account.agent.agentId, "只用英文回答");
+  expect((await send(true)).state).toBe("existing");
+  expect((await definition(laptop, copy.agentId)).instructions).toBe("本机改过的");
+});
+
 test("who may do it, and what is refused", async () => {
   const [from, to] = await pair();
   await say(from, `agent.${from.agent.agentId}`, "你好");
   const source = { accountId: from.agent.ownerAccountId, agentId: from.agent.agentId };
   const usage = (await (await to.cookieCall(to.alice, "/api/auth/v1/tokens", "POST", { scope: "mcp", preset: "usage" })).json() as { token: string }).token;
-  for (const [method, path] of [["POST", "/transfer/agents"], ["GET", `/transfer/agents/${to.agent.agentId}/runs`], ["POST", "/transfer/runs"], ["POST", "/transfer/runs/missing"]] as const) {
+  for (const [method, path] of [["POST", "/transfer/agents"], ["GET", `/transfer/agents/${to.agent.agentId}/runs`], ["POST", "/transfer/runs"], ["POST", "/transfer/runs/missing"], ["GET", "/transfer/links"], ["POST", "/transfer/links"]] as const) {
     expect((await to.api(usage, method, path, method === "POST" ? {} : undefined)).body.code).toBe("scope_required");
     expect((await to.api(null, method, path, method === "POST" ? {} : undefined)).status).toBe(401);
   }

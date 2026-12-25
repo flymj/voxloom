@@ -114,6 +114,21 @@ test("RuntimeHost reports and persists a ContextManifest with block digests, hos
       instructions: ["x"], modelId: "fixture:model", message: "再来", correlationId: "inbox-m2",
     }, { onContextManifest: () => { throw new Error("boom"); } });
     expect(registry.getRunContextManifest("inbox-m2")!.blocks.map(block => block.name)).toEqual(["instruction_0", "awareness"]);
+    // The cached prefix and the readable Skills do not depend on what the user says: ordinary, product and connection requests alike.
+    const turns: ContextManifest[] = [];
+    const from = submissions.length;
+    for (const [index, message] of ["选择比怎么计算？", "VoxLoom 怎么配置定时任务？", "帮我接一下 Gerrit"].entries()) {
+      await host.run({
+        sessionScopeId: "scope-m", workspaceId: "ws-m", instructionRevision: 1, requestedCapabilities: ["read"],
+        instructions: ["x"], modelId: "fixture:model", message, correlationId: `inbox-prefix-${index}`,
+      }, { onContextManifest: (item) => { turns.push({ ...item }); } });
+    }
+    expect(new Set(turns.map(item => item.prefixDigest)).size).toBe(1);
+    const scopes = submissions.slice(from).map(params => (params.skill_scope as { roots: string[] }).roots);
+    expect(scopes).toHaveLength(3);
+    expect(scopes[0]!.some(root => root.endsWith("/voxloom-connect-services"))).toBe(true);
+    expect(scopes[1]).toEqual(scopes[0]!);
+    expect(scopes[2]).toEqual(scopes[0]!);
     // A failing manifest record is visible (trace callback + warn) and the submit still proceeds.
     const originalRecord = registry.recordRunContextManifest.bind(registry);
     const warn = console.warn;

@@ -149,7 +149,7 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
 const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方", digital_twin: "个人数字分身群会话", mcp: "远程 MCP 发布入口", connector: "外部任务连接器" };
 /** An Agent API run with management: the owner's own desktop or app conversation. */
 const OWNER_APP_LABEL = "所有者本人的应用（Agent API 管理入口，例如 Flybots 桌面应用）";
-const OWNER_APP_RETURN = "你正在和你的所有者本人对话；过程与最终结果回到该应用里的这段对话。你的工作目录（当前目录）在这段对话的各轮之间保留：要给自己装技能时，可以把技能文件夹写在这里再用相对路径安装。";
+const OWNER_APP_RETURN = "你正在和你的所有者本人对话；过程与最终结果回到该应用里的这段对话。需要本人同意的变更会在这段对话里显示确认卡片；需要密钥时应用会弹出安全输入窗口，由所有者在那里填写。你的工作目录（当前目录）在这段对话的各轮之间保留：要给自己装技能时，可以把技能文件夹写在这里再用相对路径安装。";
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   web: "过程与最终结果由系统自动回到该任务页。",
   dingtalk: "过程与最终结果由系统自动回到发起任务的钉钉会话。",
