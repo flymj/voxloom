@@ -5,11 +5,11 @@ import {
   queryDynamicCandidatesFromDatabase,
 } from "./dynamic-retrieval-query.ts";
 import {
+  queryPhrasings,
   scoreAndSelectCandidateHits,
   SMALL_RETRIEVAL_CHAR_BUDGET,
   SMALL_RETRIEVAL_MAX_ENTRIES,
 } from "./retriever.ts";
-import { queryTerms } from "./tokenizer.ts";
 import type {
   MemoryRetrievalWorkerRequest,
   MemoryRetrievalWorkerResponse,
@@ -21,7 +21,8 @@ function executeQuery(request: MemoryRetrievalWorkerRequest): string[] {
   if (!Number.isSafeInteger(request.now) || request.now < 0) {
     throw new Error("knowledge clock is invalid");
   }
-  const terms = queryTerms(normalized);
+  const phrasings = queryPhrasings(normalized);
+  const terms = [...new Set(phrasings.flat())];
   if (terms.length === 0) return [];
   const small = request.mode === "small";
   const maxResultsBase = request.maxResults ?? 6;
@@ -49,6 +50,7 @@ function executeQuery(request: MemoryRetrievalWorkerRequest): string[] {
       maxPerDocument,
       evidenceCharacters,
       now: request.now,
+      phrasings,
     });
     return hits.map((hit) => hit.segmentId);
   } finally {

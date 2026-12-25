@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: a memory is found by other words than its own. After a run, the memory model writes a few other wordings for each memory that has none (synonyms, the topic, the other
+  language), and the every-turn lookup and `memory_search` use them; existing memories catch up, 40 per run. The wordings are search terms only: they are never shown or
+  put into a prompt, and they go when the memory is edited or forgotten. Sensitive memories are not sent for this. Costs one more small completion when there is something new.
+- New: `memory_search` takes `also`, up to six other wordings of the question, in one call.
+- Changed: a question inside a long message finds its memory: each sentence is judged on its own, not only the whole message.
+- Fixed: `memory_search` found nothing when old conversation excerpts filled the result before they were hidden, and always failed for an outside A2A caller that had memories.
 - New: two engines of one person can keep copies of one Agent (`capabilities.transferLinks`, SDK 1.5.16). `POST /transfer/links` names an Agent here as the same one as
   an Agent of the other engine, `GET /transfer/links` lists them. What is transferred then goes into that Agent, turns into the conversation they left, and nothing that
   started here comes back twice; a memory that was changed or deleted here since does not return with a copy of it. `update=1` of `POST /transfer/agents` brings a copy's

@@ -42,12 +42,12 @@ const iso = (at: number): string => new Date(at).toISOString();
 const clip = (text: string, chars: number): string => Array.from(text).slice(0, chars).join("");
 const kindOf = (entry: MemoryEntry): string => entry.factType ?? entry.kind;
 
-function searchStore(store: ReadOnlyStore, query: string, limit: number, now: number, only: ReadonlySet<string> | null): Array<{ entry: MemoryEntry; score: number }> {
+function searchStore(store: ReadOnlyStore, query: string, limit: number, now: number, only: ReadonlySet<string> | null, also?: readonly string[]): Array<{ entry: MemoryEntry; score: number }> {
   if (only !== null && only.size === 0) return [];
   const memory = store.memory();
   const result = new KnowledgeRetriever(store as WorkspaceStore, {
-    sources: "dynamic", unconfirmed: "include", expired: "include", maxResults: Math.min(60, limit * 3), now: () => now,
-  }).search(query, { trace: false });
+    sources: "dynamic", unconfirmed: "include", expired: "include", modelVisibleOnly: true, maxResults: Math.min(60, limit * 3), now: () => now,
+  }).search(query, { trace: false, ...(also === undefined ? {} : { also }) });
   const out: Array<{ entry: MemoryEntry; score: number }> = [];
   for (const hit of result.hits) {
     if (only !== null && !only.has(hit.docId)) continue;
@@ -58,7 +58,7 @@ function searchStore(store: ReadOnlyStore, query: string, limit: number, now: nu
 }
 
 /** Searches this caller's continuous L1-a2a store plus any L2 entries explicitly marked A2A-shareable. */
-export function a2aMemorySearch(ctx: A2aRunMemory, input: { query: string; limit?: number | undefined }, now: number): AgentMemorySearchResult {
+export function a2aMemorySearch(ctx: A2aRunMemory, input: { query: string; also?: readonly string[] | undefined; limit?: number | undefined }, now: number): AgentMemorySearchResult {
   const limit = input.limit ?? 6;
   const merged: Array<{ hit: AgentMemorySearchHit; score: number }> = [];
   const add = (found: Array<{ entry: MemoryEntry; score: number }>, layer: "a2a" | "agent"): void => {
@@ -69,10 +69,10 @@ export function a2aMemorySearch(ctx: A2aRunMemory, input: { query: string; limit
       });
     }
   };
-  add(searchStore(ctx.l1, input.query, limit, now, null), "a2a");
+  add(searchStore(ctx.l1, input.query, limit, now, null, input.also), "a2a");
   if (ctx.l2 !== null) {
     const shared = new Set(ctx.l2.groupMeta().shareableA2aIds());
-    if (shared.size > 0) add(searchStore(ctx.l2, input.query, limit, now, shared), "agent");
+    if (shared.size > 0) add(searchStore(ctx.l2, input.query, limit, now, shared, input.also), "agent");
   }
   merged.sort((a, b) => b.score - a.score);
   const results = merged.slice(0, limit).map(row => row.hit);

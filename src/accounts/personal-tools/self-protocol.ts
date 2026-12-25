@@ -183,9 +183,12 @@ export const twinContextResultSchema = z.object({
   truncated: z.boolean(),
 }).strict().refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= TWIN_CONTEXT_RESULT_MAX_BYTES, "twin_context_result_too_large");
 export const MEMORY_SEARCH_MAX_LIMIT = 20;
+/** Other wordings of one search (`also`): how many, and how long each may be. */
+export const MEMORY_SEARCH_ALSO_MAX = 6;
+export const MEMORY_SEARCH_ALSO_MAX_CHARS = 200;
 export const MEMORY_GET_MAX_CHARS = 8_000;
 export const MEMORY_NOTE_MAX_CHARS = 1_000;
-export const memorySearchArgsSchema = z.object({ query: z.string().min(1).max(2_000), limit: z.number().int().min(1).max(MEMORY_SEARCH_MAX_LIMIT).optional() }).strict();
+export const memorySearchArgsSchema = z.object({ query: z.string().min(1).max(2_000), also: z.array(z.string().min(1).max(MEMORY_SEARCH_ALSO_MAX_CHARS)).max(MEMORY_SEARCH_ALSO_MAX).optional(), limit: z.number().int().min(1).max(MEMORY_SEARCH_MAX_LIMIT).optional() }).strict();
 export const memoryGetArgsSchema = z.object({ id: z.string().min(1).max(128) }).strict();
 /** `pin`: in a group run, propose the text to the room as a pin instead of noting it (a person must confirm); refused elsewhere. `seqs`: in a group run, the transcript positions (`#12`) the note rests on; the host checks them against the window the run was given. Ignored elsewhere. */
 export const MEMORY_NOTE_SEQS_MAX = 20;
@@ -204,7 +207,7 @@ export const groupShareArgsSchema = z.object({
 export const groupShareResultSchema = z.object({
   status: z.enum(["shared", "declined", "expired", "duplicate"]), name: z.string().max(255).optional(), media_type: z.string().max(128).optional(), size: z.number().int().min(0).optional(),
 }).strict();
-const memoryLayer = z.enum(["agent", "person", "group", "pins"]);
+const memoryLayer = z.enum(["agent", "person", "group", "pins", "a2a"]);
 export const MEMORY_RESULT_MAX_BYTES = 32 * 1024;
 export const memorySearchResultSchema = z.object({
   results: z.array(z.object({

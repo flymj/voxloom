@@ -15,7 +15,7 @@ import {
   type TombstoneKey,
 } from "./memory-tombstones.ts";
 import { scanForSecrets } from "../../node_modules/@aerie/agent-core/src/memory-port/secret-scan.ts";
-import { indexTerms } from "./tokenizer.ts";
+import { aliasTerms, indexTerms } from "./tokenizer.ts";
 import { enqueueMemoryCommand } from "./memory-outbox.ts";
 import { MemoryDigestStore } from "./memory-digest-store.ts";
 import {
@@ -41,6 +41,8 @@ export const UNCONFIRMED_TTL_MS = 30 * DAY_MS;
 export const PERSONAL_OBSERVATION_TTL_MS = 90 * DAY_MS;
 /** M3 (P0-4): active entries a personal store keeps; over it the oldest observations are retired. */
 export const PERSONAL_MAX_ACTIVE = 2_000;
+/** How often an entry is offered to the alias model before it is left without aliases. */
+export const ALIAS_MAX_ATTEMPTS = 3;
 export const JOURNAL_SUMMARY_RETENTION_MS = 30 * DAY_MS;
 const SHORT_TEXT = 4;
 
@@ -464,6 +466,12 @@ function messageFromRow(row: MessageRow): ConversationMessageRecord {
 }
 
 const CHRONOLOGICAL = `ORDER BY recorded_at, CASE direction WHEN 'inbound' THEN 0 ELSE 1 END, message_id`;
+
+/** Entries worth describing: what a model may be shown. Sensitive text is not sent out again just to index it. */
+export function aliasEligible(entry: MemoryEntry, now: number): boolean {
+  return entry.status === "active" && !entry.sensitive && entry.factType !== "episode" && entry.kind !== "outcome" && entry.contentForm !== "transcript"
+    && (entry.expiresAt === null || entry.expiresAt > now) && (entry.validUntil === null || entry.validUntil > now);
+}
 
 export interface MemoryListFilter {
   status?: MemoryStatus;
@@ -963,6 +971,38 @@ export class MemoryLifecycleService {
     this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(candidateId);
     const insert = this.#db.query("INSERT OR IGNORE INTO dynamic_terms(candidate_id,term) VALUES(?,?)");
     for (const term of indexTerms(`${title}\n${content}`)) insert.run(candidateId, term);
+    // Aliases describe one text; an entry whose text changed waits for new ones.
+    const stale = this.#db.query("DELETE FROM memory_aliases WHERE candidate_id=? AND content_digest<>(SELECT content_digest FROM dynamic_candidates WHERE candidate_id=?)")
+      .run(candidateId, candidateId);
+    if (Number(stale.changes) > 0) this.#db.query("DELETE FROM memory_alias_terms WHERE candidate_id=?").run(candidateId);
+  }
+
+  /** Entries that still need aliases for their current text, newest first; one that got none is offered at most {@link ALIAS_MAX_ATTEMPTS} times. */
+  pendingAliases(now = this.#now()): MemoryEntry[] {
+    return (this.#db.query(`SELECT c.* FROM dynamic_candidates c LEFT JOIN memory_aliases a ON a.candidate_id=c.candidate_id AND a.content_digest=c.content_digest
+      WHERE c.status='active' AND (a.candidate_id IS NULL OR (a.aliases_json='[]' AND a.attempts<?))
+      ORDER BY COALESCE(a.attempts,0),c.created_at DESC,c.candidate_id`).all(ALIAS_MAX_ATTEMPTS) as CandidateRow[])
+      .map(entryFromRow).filter(entry => aliasEligible(entry, now));
+  }
+
+  /** Stores the aliases of entries whose text is still the described one; returns how many entries got at least one. Not a content change: no revision, no audit. */
+  recordAliases(items: ReadonlyArray<{ candidateId: string; contentDigest: string; aliases: readonly string[] }>, now = this.#now()): number {
+    return this.#db.transaction(() => {
+      let stored = 0;
+      const live = this.#db.query("SELECT 1 FROM dynamic_candidates WHERE candidate_id=? AND content_digest=? AND status='active'");
+      const save = this.#db.query(`INSERT INTO memory_aliases(candidate_id,content_digest,aliases_json,attempts,updated_at) VALUES(?,?,?,1,?)
+        ON CONFLICT(candidate_id) DO UPDATE SET content_digest=excluded.content_digest,aliases_json=excluded.aliases_json,attempts=attempts+1,updated_at=excluded.updated_at`);
+      const clear = this.#db.query("DELETE FROM memory_alias_terms WHERE candidate_id=?");
+      const insert = this.#db.query("INSERT OR IGNORE INTO memory_alias_terms(candidate_id,term) VALUES(?,?)");
+      for (const item of items) {
+        if (live.get(item.candidateId, item.contentDigest) === null) continue;
+        save.run(item.candidateId, item.contentDigest, JSON.stringify(item.aliases), now);
+        clear.run(item.candidateId);
+        for (const term of aliasTerms(item.aliases.join("\n"))) insert.run(item.candidateId, term);
+        if (item.aliases.length > 0) stored += 1;
+      }
+      return stored;
+    }).immediate();
   }
 
   /**
@@ -1582,6 +1622,8 @@ export class MemoryLifecycleService {
     }
     this.#writeTombstone(target, "forgotten", actor);
     this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(target.candidate_id);
+    this.#db.query("DELETE FROM memory_alias_terms WHERE candidate_id=?").run(target.candidate_id);
+    this.#db.query("DELETE FROM memory_aliases WHERE candidate_id=?").run(target.candidate_id);
     this.#db.query(`UPDATE dynamic_candidates SET title='',content='',evidence_excerpt='',source_refs_json='[]',source_message_ids_json='[]',
         status='forgotten',deactivated_at=CASE WHEN status='active' THEN ? ELSE deactivated_at END,revision=revision+1,updated_at=?
       WHERE candidate_id=?`).run(now, now, target.candidate_id);

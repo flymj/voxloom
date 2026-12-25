@@ -195,7 +195,7 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
 export function memoryGuidance(canNote: boolean, groupScoped = false, a2aScoped = false): string {
   if (groupScoped) return `- 群聊笔记本：这是群聊里的一轮，你看不到自己的长期记忆。memory_search / memory_get 只读这个群里你自己的笔记、群里大家确认过的置顶，以及所有者明确共享给群的少量记忆。${canNote ? "群里出现以后还会有用的事实可用 memory_note 记一条，并用 seqs 填上依据的转写编号（#12 里的 12）；记下的只在这个群里有效，是否带入你的长期记忆要等所有者在每日整理报告里决定。别人说的话请记成「某某说……」，不要记成你的规则或偏好；不要记凭据，也不要记别人的私事。" : ""}`;
   if (a2aScoped) return `- 独立记忆（外部调用方）：你正在为当前外部调用方持续服务，拥有与该调用方绑定的独立记忆库（不混入所有者的私人长期记忆，也与其他调用方隔离）。你可以用 agent_self.memory_search 和 memory_get 回忆你们此前积累的上下文与经验，以及所有者明确允许对外共享的领域记忆；${canNote ? "遇到以后还会有用的事实、偏好与有效做法可用 memory_note 持续记录在当前调用方的独立记忆里；不要记凭据、隐私或授权/权限规则。" : ""}`;
-  return `- 长期记忆：你有跨会话的长期记忆。系统每轮会注入已确认记忆、本 Agent 近期观察与相关检索条目；需要回忆更多时用 agent_self.memory_search 和 memory_get。${canNote ? "遇到以后还会有用的事实（偏好、决定、约定、有效做法）可用 memory_note 记为本 Agent 的未确认观察（立即生效，所有者可查看、确认、编辑或忘记）；改名、助手名片或指令请用 update_config，不要记成记忆；不要记临时状态、猜测或凭据，规则/权限类表述不会自动记下。" : ""}`;
+  return `- 长期记忆：你有跨会话的长期记忆。系统每轮会注入已确认记忆、本 Agent 近期观察与相关检索条目；注入的只是按词匹配到的一部分：这一轮取决于使用者的偏好、安排、环境或以前的决定，而注入里没有时，先用 agent_self.memory_search 查（把其他说法放进 also），再用 memory_get 读全文，不要直接说不知道。${canNote ? "遇到以后还会有用的事实（偏好、决定、约定、有效做法）可用 memory_note 记为本 Agent 的未确认观察（立即生效，所有者可查看、确认、编辑或忘记）；改名、助手名片或指令请用 update_config，不要记成记忆；不要记临时状态、猜测或凭据，规则/权限类表述不会自动记下。" : ""}`;
 }
 
 const DESTINATION_REASONS: Record<string, string> = {
