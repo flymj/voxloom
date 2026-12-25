@@ -142,7 +142,7 @@ test("a message sent while the Agent waits for its own sub-Agent is taken at onc
       if (request.purpose === "steer_replan") return reply('{"kind":"keep"}');
       if (request.purpose !== "agent") return undefined;
       const text = JSON.stringify(request.messages);
-      if (!text.includes("PARENT-TURN")) return child();
+      if (!JSON.stringify(request.tool_schemas).includes("agent_task.spawn")) return child(); // a sub-Agent cannot start its own
       const childId = /child_run_id\\*":\s*\\*"([^"\\]+)/.exec(text)?.[1];
       if (childId === undefined) return call("spawn-1", "agent_task.spawn", { profile: "review.read_only", purpose: "Look at the notes" });
       if (text.includes("SKIP-THE-WAIT")) { read.resolve(); childDone.resolve(); }
