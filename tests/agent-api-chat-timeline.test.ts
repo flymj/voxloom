@@ -8,7 +8,7 @@ import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
 
 afterEach(runFixtureCleanups);
 
-test("the owner sees confirmed exchanges on both Agent sides, without bodies or other channels", async () => {
+test("the owner sees confirmed exchanges on both Agent sides, the asked side says what was asked and answered, and no other channel enters", async () => {
   const f = await setup();
   const created = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "Researcher" });
   expect(created.isError).toBe(false);
@@ -26,16 +26,19 @@ test("the owner sees confirmed exchanges on both Agent sides, without bodies or 
     request(call.callId);
     request(send(otherChannel).callId);
     request(send(root).callId); // Nothing was delivered for this call.
-    store.bindChild(call.callId, randomUUID(), 20);
+    const childRunId = randomUUID();
+    store.bindChild(call.callId, childRunId, 20);
     store.appendMessage({ callId: call.callId, userId: f.agent.ownerAccountId, direction: "from_child", purpose: "result", text: "private result body", now: 30 });
-    store.transition(call.callId, "completed", { now: 30 });
+    store.transition(call.callId, "completed", { now: 30, resultText: "r".repeat(3_000) });
     expect(store.chatAgentExchanges(f.agent.ownerAccountId, f.agent.agentId, 60).map(row => row.id)).toEqual([call.callId]);
     const route = (agentId: string) => `/agents/${f.agent.ownerAccountId}/${agentId}/exchanges`;
     const senderView = await f.api(f.token, "GET", route(f.agent.agentId));
     expect(senderView.status).toBe(200);
     expect(senderView.body.exchanges).toEqual([{ id: call.callId, direction: "outgoing", conversationId: "timeline", peerRef: `${receiver.ownerAccountId}/${receiver.agentId}`, peerName: "Researcher", firstAt: 20, lastAt: 30, count: 2, state: "completed" }]);
     expect(senderView.text).not.toContain("private");
-    expect((await f.api(f.token, "GET", route(receiver.agentId))).body.exchanges).toMatchObject([{ id: call.callId, direction: "incoming", conversationId: null, count: 2 }]);
+    expect((await f.api(f.token, "GET", route(receiver.agentId))).body.exchanges).toEqual([{ id: call.callId, direction: "incoming", conversationId: null, count: 2,
+      peerRef: `${f.agent.ownerAccountId}/${f.agent.agentId}`, peerName: expect.any(String), firstAt: 20, lastAt: 30, state: "completed",
+      request: "private message body", result: `${"r".repeat(2_000)}…`, question: null, childRunId }]);
     expect((await f.api(await f.mcpToken(f.bob), "GET", route(receiver.agentId))).status).toBe(404);
   } finally { db.close(); }
 

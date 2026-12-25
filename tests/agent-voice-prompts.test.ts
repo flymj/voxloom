@@ -67,7 +67,7 @@ const RUNTIME_SOURCES: Array<{ name: string; source: PersonalRequestSource; keep
 describe("Runtime runs: the voice comes from the Runtime only", () => {
   for (const row of RUNTIME_SOURCES) {
     test(row.name, () => {
-      const hosted = [...fixture()(row.source), commonAgentAwareness({ message: "hello" })];
+      const hosted = [...fixture()(row.source), commonAgentAwareness()];
       const seen = [aerieSystemInstructions({ conversation: false, general: true }), ...hosted].join("\n\n");
       expect(occurrences(seen, VOICE)).toBe(1);
       expect(hosted.join("\n\n")).not.toContain(VOICE);
@@ -84,7 +84,7 @@ describe("Runtime runs: the voice comes from the Runtime only", () => {
 describe("completion lanes: VoxLoom includes the voice itself", () => {
   const lanes = [
     { name: "answer lane", text: () => answerLaneAwareness({ modelId: "m", revision: 1 }), keeps: "本轮为知识问答直答：没有工具" },
-    { name: "chat completion", text: () => commonAgentAwareness({ mode: "chat", message: "hello" }), keeps: "本轮为工具隔离的 Chat" },
+    { name: "chat completion", text: () => commonAgentAwareness({ mode: "chat" }), keeps: "本轮为工具隔离的 Chat" },
   ];
   for (const lane of lanes) {
     test(lane.name, () => {
@@ -98,7 +98,7 @@ describe("completion lanes: VoxLoom includes the voice itself", () => {
   }
 
   test("a task sent to a Runtime executor carries neither the voice nor a second default", () => {
-    const text = commonAgentAwareness({ mode: "external", runtimeExecutor: true, message: "fix it" });
+    const text = commonAgentAwareness({ mode: "external", runtimeExecutor: true });
     expect(text).not.toContain(VOICE);
     expect(text).not.toContain(HOST_LANGUAGE_RULE);
     expect(occurrences(text, RUNTIME_LANGUAGE_RIDER)).toBe(1);
