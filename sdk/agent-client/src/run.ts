@@ -56,6 +56,11 @@ export function supportsTransfer(meta: Meta): boolean {
   return meta?.capabilities?.transfer === true;
 }
 
+/** True when the server can be told which of its Agents is a copy of which one elsewhere, and keeps copies up to date (`transferLinks`, SDK 1.5.16). */
+export function supportsTransferLinks(meta: Meta): boolean {
+  return meta?.capabilities?.transferLinks === true;
+}
+
 /** True when the server accepts `management` on run creation (API revision 4 or the `management` capability). */
 export function supportsManagement(meta: Meta): boolean {
   return meta?.capabilities?.management === true || (meta?.api?.agent?.revision ?? 0) >= 4;

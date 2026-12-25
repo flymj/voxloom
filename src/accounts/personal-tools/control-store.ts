@@ -2882,6 +2882,14 @@ export class PersonalControlStore {
       .all(userId, userId, text(agentId), `mcp:${userId}`, after?.createdAt ?? -1, after?.createdAt ?? -1, after?.row ?? 0, integer(limit, 1))
       .map(row => ({ request: this.#requestView(row), cursor: { createdAt: row.created_at, row: row.row } })));
   }
+  /** The ids of an owned Agent's own conversations (without the `api:` they are stored with). */
+  agentApiConversations(userId: string, agentId: string): string[] {
+    return this.#decision(userId, undefined, () => this.#db.query<{ id: string }, [string, string, string, string]>(
+      `SELECT DISTINCT substr(json_extract(source_json,'$.conversationId'),5) AS id FROM personal_requests WHERE user_id=? AND json_extract(agent_json,'$.ownerAccountId')=?
+        AND json_extract(agent_json,'$.agentId')=? AND json_extract(source_json,'$.provider')='mcp' AND json_extract(source_json,'$.connectionScope')=?
+        AND json_extract(source_json,'$.conversationId') LIKE 'api:%' AND json_extract(source_json,'$.conversationId') NOT LIKE 'api:group.%'`)
+      .all(userId, userId, text(agentId), `mcp:${userId}`).map(row => row.id));
+  }
   authoritativeRequest(userId: string, requestId: string): PersonalAuthoritativeRequest {
     return this.#decision(userId, undefined, () => {
       const row = this.#request(userId, requestId);

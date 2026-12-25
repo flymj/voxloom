@@ -1718,14 +1718,23 @@ export class AgentApiHttp {
     };
     if (kind === "agents" && rest.length === 1) {
       need("POST");
-      const query = queryOf(url, ["account", "agent", "computer", "model"]).values;
+      const query = queryOf(url, ["account", "agent", "computer", "model", "update"]).values;
       const from = { accountId: label(query.get("account"), "account"), agentId: label(query.get("agent"), "agent"), label: label(query.get("computer"), "computer", 100) };
       const model = query.get("model");
       if (model !== undefined) label(model, "model");
+      const update = query.get("update");
+      if (update !== undefined && update !== "1") throw new AgentApiError("invalid_request", "update must be 1.");
       const bytes = await readBoundedBody(request, AGENT_API_BUNDLE.maxBytes);
       if (bytes === null) throw new AgentApiError("payload_too_large", "The bundle is too large.");
       if (bytes.length === 0) throw new AgentApiError("invalid_request", "The request body must be a bundle file.");
-      return json({ transferred: await bundles.transfer(principal, bytes, from, { model }) });
+      return json({ transferred: await bundles.transfer(principal, bytes, from, { model, update: update === "1" }) });
+    }
+    if (kind === "links" && rest.length === 1) {
+      queryOf(url, []);
+      if (request.method === "GET") return json({ links: bundles.transferLinks(principal.userId) });
+      need("POST");
+      const body = await this.body(request, ["account", "agent", "to"], MCP_MAX_REQUEST_BYTES);
+      return json({ link: bundles.linkTransfer(principal.userId, { accountId: label(body.account, "account"), agentId: label(body.agent, "agent") }, label(body.to, "to")) });
     }
     if (kind === "agents" && rest.length === 3 && action === "runs") {
       need("GET");

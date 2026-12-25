@@ -385,6 +385,7 @@
     "steer": true,
     "tokenStreaming": true,
     "transfer": true,
+    "transferLinks": true,
     "watches": true
   },
   "changes": {
@@ -3385,6 +3386,16 @@
     {
       "method": "GET",
       "path": "/transfer/agents/:agentId/runs",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/transfer/links",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/transfer/links",
       "auth": true
     },
     {
