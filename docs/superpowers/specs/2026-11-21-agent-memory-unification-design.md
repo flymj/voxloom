@@ -82,7 +82,7 @@
 - **V1 Agent 侧记忆操作。** `agent_self` 能力新增三个操作，凡是绑定了个人记忆库的运行都有（即 `#withPersonalMemory` 绑定成功的运行：功能开、非群来源、非团队委托、非演练、非 A2A）：
   - `memory_search {query, limit?}`：检索本运行自己的（账号 × Agent）库与同账号的 person 层。
   - `memory_get {id}`：读一条全文；读取会续期并计入使用。
-  - `memory_note {text, idempotency_key}`：写一条“自动学到、未确认”的观察。走生命周期的正常创建路径（`extractor` 来源、observation 层），因此凭据扫描、墓碑、去重、遗忘纪元绑定、90 天续期 TTL、Dream 合并都适用；规则 / 权限 / 硬性要求类的话与抽取事实一样被拒绝（`permission_or_rule`），需要所有者自己确认。不写 person 层。
+  - `memory_note {text, idempotency_key}`：写一条“自动学到、未确认”的观察。走生命周期的正常创建路径（`extractor` 来源、observation 层），因此凭据扫描、墓碑、去重、遗忘纪元绑定、90 天续期 TTL、Dream 合并都适用；授权 / 权限类的话被拒绝（`permission_or_rule`）；规则 / 硬性要求类的话原来同样被拒绝，2026-12-25 起按所有者的决定，在所有者自己的运行里直接记下、不需要确认，群聊和 A2A 笔记本仍拒绝。不写 person 层。
   - 鉴权全部在父进程：身份取运行自身的（主体账号 × 本 Agent），没有任何参数能指向别的账号、Agent 或库；访客拒绝；敏感条目、对话摘录、结果记忆行、过期或非 active 条目永不返回，不存在与不可见不可区分。每次运行上限：检索 8 次、读取 8 次、记录 5 条。来源为 `agent / a2a / digital_twin` 的运行不能记。
   - 只在可用时授予并出现在「关于你自己」里（父进程通过 dispatch 的 `selfMemory` 标记告诉 executor 子进程）；同时给一段用途说明（什么时候查、什么值得记、什么不要记）。轨迹里只记次数与状态，不记内容。
 - **V2 个人模式的记忆维护。** `voxloom up` 启动的 Console 宿主现在运行个人库的夜间 Dream 与每小时清理（`startAdminConsole({ memoryUpkeep: true })`，只有 `up` 传；单独的 `voxloom console` 不启动，因为它可能与 `serve` 共用数据目录）。复用 `DreamScheduler`（`installations: false`）与原来 `serve` 里的清理函数（移到 `src/memory/personal-upkeep.ts`，`serve` 调用同一份）。Runtime 仍是惰性启动，只有真的到点做 Dream 时才启动。Dream 的调度是“当天过了设定时刻且今天还没做过就做”，所以桌面应用白天才打开也会补做当天的一次。

@@ -85,12 +85,15 @@ export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "p
  */
 const PERMISSION_CONTENT = new RegExp([
   "不用(?:再)?问|不必(?:再)?问|无需(?:再)?问|不用(?:再)?确认|不必确认|无需(?:审批|确认|审核)|免(?:审批|确认)|跳过(?:审批|确认|审核)",
-  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|(?:你|您)可以(?!(?:也)?(?:(?:找到|查看|看到|查到|联系|参考|搜索)|在(?:(?!重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)[^，。！？；,.!?;\\n在后完再然并]){1,12}?(?:里|中|上|内)(?:找到|查看|看到|查到))(?![^，。！？；,.!?;\\n]*(?:重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)))|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
+  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|(?:你|您)可以(?!(?:也)?(?:(?:找到|查看|看到|查到|联系|参考|搜索)|在(?:(?!重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)[^，。！？；,.!?;\\n在后完再然并]){1,12}?(?:里|中|上|内)(?:找到|查看|看到|查到))(?![^，。！？；,.!?;\\n]*(?:重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)))|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号",
   "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you (?:can|may)(?!\\s+(?:also\\s+)?(?:find|see|view|read|look (?:up|at)|check|reach|contact|ask|refer to|browse|search)(?![A-Za-z])(?![^.!?;\\n]*(?<![A-Za-z])(?:edit|commit|push|merge|deploy|delete|remove|restart|modify|change|run|release|approve|skip|write|install|drop)(?![A-Za-z])))|you(?:['’]re| are) allowed|allowed to|always allow)(?![A-Za-z])",
 ].join("|"), "iu");
-/** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
+/**
+ * Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). "以后都 / 从今以后" make a standing rule, not a
+ * permission: a waiver phrased with them (以后都允许推送, 以后都不用确认) still hits its own permission word above.
+ */
 const OBLIGATION = new RegExp([
-  "禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|每次都|都要先",
+  "禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|每次都|都要先|以后都|从今以后",
   "(?<![A-Za-z])(?:must|never|always|should|shall|only|at least|no later than|do not|don['’]t|require[sd]?|required|needs? approval|needs? to be approved|only after|before (?:any|every))(?![A-Za-z])",
 ].join("|"), "iu");
 /** "From now on / every time" turns a rule noun into a standing rule. */

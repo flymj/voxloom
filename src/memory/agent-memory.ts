@@ -91,7 +91,7 @@ export function agentMemoryGet(service: MemoryService, scope: AgentMemoryScope, 
  * If the account's person store already holds the exact same statement, renews it and returns duplicate rather than duplicating across layers.
  */
 export function agentMemoryNote(service: MemoryService, scope: AgentMemoryScope, input: { text: string; kind?: MemoryNoteKind | undefined; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number): AgentMemoryNoteResult {
-  const pre = checkNoteText(input.text);
+  const pre = checkNoteText(input.text, "owner_run");
   if (pre.rejected !== undefined) return pre.rejected;
   // Deduplicate against an existing person-layer entry without ever creating the person store.
   const digest = statementDigest(pre.body);
@@ -106,16 +106,23 @@ export function agentMemoryNote(service: MemoryService, scope: AgentMemoryScope,
   let store;
   try { store = service.open({ kind: "personal", accountId: scope.accountId, agentId: scope.agentId }); }
   catch { return { status: "rejected", reason: "unavailable" }; }
-  return noteIntoStore(store, scope.agentId, input, now);
+  return noteIntoStore(store, scope.agentId, input, now, undefined, "owner_run");
 }
 
-/** The gates every note passes before a store is touched: shape, secrets, permission statements. */
-export function checkNoteText(text: string): { body: string; rejected?: undefined } | { body: string; rejected: AgentMemoryNoteResult } {
+/**
+ * Whose words a note may turn into a rule. `owner_run`: the owner's own run, where the owner decided (2026-12-25) that the Agent keeps
+ * their working rules without an approval. `shared`: group and A2A notebooks, where other people's text would set the rule.
+ */
+export type NoteTrust = "owner_run" | "shared";
+
+/** The gates every note passes before a store is touched: shape, secrets, permission statements, and rules outside the owner's own run. */
+export function checkNoteText(text: string, trust: NoteTrust = "shared"): { body: string; rejected?: undefined } | { body: string; rejected: AgentMemoryNoteResult } {
   const body = text.normalize("NFKC").trim();
   if (body === "" || Array.from(body).length > MEMORY_NOTE_MAX_CHARS) throw new PersonalMemoryError("invalid_arguments", "text is invalid.");
   if (secretRules(body, body).length > 0) return { body, rejected: { status: "rejected", reason: "secret_detected" } };
-  // Permission, rule and obligation statements are not memory (the same gate as extracted facts).
-  if (!classifyAutoSediment(body, { installationKind: "direct", governance: "personal" }).eligible) return { body, rejected: { status: "rejected", reason: "permission_or_rule" } };
+  // A permission or credential statement is never memory; a rule or obligation is only where the owner is the one speaking.
+  const gate = classifyAutoSediment(body, { installationKind: "direct", governance: "personal" });
+  if (!gate.eligible && !(trust === "owner_run" && gate.reason === "rule_or_obligation")) return { body, rejected: { status: "rejected", reason: "permission_or_rule" } };
   return { body };
 }
 
@@ -123,8 +130,8 @@ export function checkNoteText(text: string): { body: string; rejected?: undefine
  * Writes one note into an already opened personal-governance store: the Agent's L2 store (the owner's own run) or an L1 group notebook
  * (a group run; `provenance` is then the host-resolved origin, merged into an existing duplicate and kept on a new entry).
  */
-export function noteIntoStore(store: WorkspaceStore, agentId: string, input: { text: string; kind?: MemoryNoteKind | undefined; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number, provenance?: GroupProvenance): AgentMemoryNoteResult {
-  const pre = checkNoteText(input.text);
+export function noteIntoStore(store: WorkspaceStore, agentId: string, input: { text: string; kind?: MemoryNoteKind | undefined; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number, provenance?: GroupProvenance, trust: NoteTrust = "shared"): AgentMemoryNoteResult {
+  const pre = checkNoteText(input.text, trust);
   if (pre.rejected !== undefined) return pre.rejected;
   const body = pre.body;
   const factType: MemoryNoteKind = input.kind ?? "fact";
