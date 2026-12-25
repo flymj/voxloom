@@ -909,9 +909,11 @@ export interface BundlePlan {
 
 /** The Agent on the engine it comes from, by that engine's own ids. */
 export interface TransferSource { accountId: string; agentId: string }
+/** An Agent of the person's other engine (its ids there) and the one it is here. `linked`: named as the same with `linkTransfer`; otherwise a transfer made the one here. */
+export interface TransferLink { account: string; agent: string; to: string; linked: boolean }
 export interface TransferredAgent {
-  /** `existing`: an earlier transfer brought it; only memories may have been added. */
-  state: "created" | "existing";
+  /** `existing`: an earlier transfer brought it; only memories may have been added. `updated`: its definition was brought up to date too. */
+  state: "created" | "existing" | "updated";
   agent: { ownerAccountId: string; agentId: string; name: string };
   model: BundlePlan["model"] | null;
   memory: BundleImportResult["memory"];
@@ -1103,7 +1105,14 @@ export interface AgentBackend {
    * keys on both sides. Read with `transferRuns` / `transferRunFile` (and `exportBundle`) from the one, write with the others to the other.
    * Everything that is written can be written again: it is found, never doubled. `transferAgent` comes before the runs of that Agent.
    */
-  transferAgent?(bytes: Uint8Array, from: TransferSource & { computer: string }, options?: { model?: string }): Promise<TransferredAgent>;
+  transferAgent?(bytes: Uint8Array, from: TransferSource & { computer: string }, options?: { model?: string; update?: boolean }): Promise<TransferredAgent>;
+  /**
+   * Two engines that keep copies of one Agent (`capabilities.transferLinks`; see supportsTransferLinks). `linkTransfer` says that the Agent `from` of the
+   * other engine is `to` here: what comes from it goes into that one and makes no copy. `update` of `transferAgent` also brings a copy's definition up to
+   * date, unless somebody changed the copy.
+   */
+  transferLinks?(): Promise<TransferLink[]>;
+  linkTransfer?(from: TransferSource, to: string): Promise<TransferLink>;
   transferRuns?(agentId: string, options?: { after?: string }): Promise<TransferRunPage>;
   transferRunFile?(runId: string, index: number): Promise<Uint8Array>;
   /** Of these runs (at most one page), the ids that are not there yet. */

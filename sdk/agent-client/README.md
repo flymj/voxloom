@@ -88,6 +88,13 @@ conversation continues in the new Agent's long-term conversation, and the first 
 before. Credentials, model keys, knowledge content, workspace files, schedules, groups and tool steps do not travel. `transferAgent` fails with
 `toolCode: "model_missing"` when the account has neither the Agent's model nor a default one.
 
+### Copies that go both ways (1.5.16)
+
+`supportsTransferLinks(meta)`. After `there.transferAgent` made a copy of an Agent, `here.linkTransfer({ accountId, agentId } /* the copy, on its engine */, agentId /* the
+Agent here */)` tells the first engine that the copy is its own Agent. Transferring the copy back then brings only its new turns and memories, each into the conversation it
+continues. `transferLinks()` lists what an engine knows: `linked: false` for a copy that a transfer made, `true` for an Agent named this way. `transferAgent(…, { update: true })`
+also brings a copy's definition up to date (`state: "updated"`); a copy that somebody changed keeps what it has.
+
 ## Managing VoxLoom from a conversation (revision 4)
 
 `management: true` on a run asks for the in-conversation control plane (`voxloom_admin`). It needs a management-preset key

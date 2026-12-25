@@ -6154,7 +6154,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#execution === null || this.#rehearsal || !this.#isUserEnabled(userId) || agent.ownerAccountId !== userId) return fail("UNAVAILABLE");
     const first = run.first ?? { accountId: source.accountId, runId: run.runId };
     const requestId = transferredRunId(userId, agent.agentId, first);
-    const conversationId = transferredConversationId(source, agent.agentId, run.conversationId);
+    const conversationId = this.#conversationComingBack(userId, agent.agentId, source, run.conversationId) ?? transferredConversationId(source, agent.agentId, run.conversationId);
     // It started here, went to the other machine, and comes back.
     if (first.accountId === userId && this.hasRun(userId, first.runId)) return { runId: first.runId, conversationId: run.conversationId, state: "existing" };
     if (this.hasRun(userId, requestId)) return { runId: requestId, conversationId, state: "existing" };
@@ -6180,6 +6180,12 @@ export class PersonalToolsService implements PersonalHttpService {
       agent, input: run.input, policy: { revision: 1, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds: [] }, idempotencyKey: messageId,
     }, run.createdAt, { requestId, pluginIds: [], transferred: { agentId: agent.agentId, conversationId, sourceAccountId: first.accountId, sourceRunId: first.runId, wake: run.wake } }));
     return { runId: requestId, conversationId, state: "imported" };
+  }
+
+  /** The conversation of this Agent that went to the other engine and got `conversationId` there, if it is one: its id there follows from the one here. */
+  #conversationComingBack(userId: string, agentId: string, source: { accountId: string; agentId: string }, conversationId: string): string | null {
+    if (!/^(?:topic|moved)\./u.test(conversationId)) return null;
+    return guarded(() => this.#store.agentApiConversations(userId, agentId)).find(id => transferredConversationId({ accountId: userId, agentId }, source.agentId, id) === conversationId) ?? null;
   }
 
   /** The user's own words to one of their own Agents, in private: not a group, a schedule, a wake, an outside caller or a restricted ingress. */

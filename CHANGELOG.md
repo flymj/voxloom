@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- New: two engines of one person can keep copies of one Agent (`capabilities.transferLinks`, SDK 1.5.16). `POST /transfer/links` names an Agent here as the same one as
+  an Agent of the other engine, `GET /transfer/links` lists them. What is transferred then goes into that Agent, turns into the conversation they left, and nothing that
+  started here comes back twice; a memory that was changed or deleted here since does not return with a copy of it. `update=1` of `POST /transfer/agents` brings a copy's
+  instructions, skills and settings up to date, unless somebody changed the copy. Flybots uses this for a copy of the account on each computer, for when the server is away.
 - Changed: an Agent always knows that it runs in VoxLoom (and that Flybots, the web and DingTalk are the ways in), which topics the host covers and which builtin
   document explains each. Until now this appeared only when the message matched a list of keywords, so a request in other words was handled without it, and a
   match rewrote the cached part of the prompt. The text is now the same on every turn; the details are read when needed.

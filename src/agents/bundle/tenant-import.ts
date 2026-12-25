@@ -16,7 +16,7 @@ import { AdminKnowledgeSourceError, AdminMcpServerError } from "../../admin/admi
 import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { extractSkillArchive, SkillArchiveError } from "../../skills/skill-archive.ts";
 import { removeCreatedAgent } from "../agent-export.ts";
-import { BUNDLE_LIMITS, BundleError, readBundle, sha256 } from "./format.ts";
+import { BUNDLE_LIMITS, BundleError, readBundle, sha256, type VerifiedBundle } from "./format.ts";
 
 export const IMPORT_TOOL = "import_agent_bundle";
 export const STAGING_DIRECTORY = "agent-bundle-import";
@@ -30,16 +30,17 @@ export interface ImportToolArgs {
   backupModelId: string | null;
   mcpServers: string[];
   knowloomKbs: string[];
-  /** A transfer between one person's own engines chooses the new id beforehand, may rename, and removes its own unfinished earlier attempt. */
-  transfer: { agentId: string; displayName: string; discard: string | null } | null;
+  /** A transfer between one person's own engines chooses the new id beforehand, may rename, and removes its own unfinished earlier attempt.
+   *  `update`: the Agent is here already, at this revision, and gets the definition in the bundle; its name stays. */
+  transfer: { agentId: string; displayName: string; discard: string | null; update: number | null } | null;
 }
 
 const AGENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 function parseTransfer(value: unknown): ImportToolArgs["transfer"] | undefined {
   if (value === undefined) return null;
-  const { agentId, displayName, discard } = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
-  if (typeof agentId !== "string" || !AGENT_ID.test(agentId) || typeof displayName !== "string" || displayName === "" || !(discard === null || (typeof discard === "string" && AGENT_ID.test(discard)))) return undefined;
-  return { agentId, displayName, discard };
+  const { agentId, displayName, discard, update = null } = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  if (typeof agentId !== "string" || !AGENT_ID.test(agentId) || typeof displayName !== "string" || displayName === "" || !(discard === null || (typeof discard === "string" && AGENT_ID.test(discard))) || !(update === null || (Number.isSafeInteger(update) && discard === null))) return undefined;
+  return { agentId, displayName, discard, update: update as number | null };
 }
 
 function parseArgs(args: Record<string, unknown>): ImportToolArgs | null {
@@ -77,31 +78,26 @@ export async function executeImportAgentBundle(args: Record<string, unknown>, pr
   try {
     const bundle = readBundle(bytes);
     if (input.transfer?.discard != null) removeCreatedAgent(deps.admin, deps.provisionsRoot, input.transfer.discard);
-    const agent = deps.admin.createAgent({
-      displayName: input.transfer?.displayName ?? bundle.agent.displayName, serviceProfile: bundle.agent.serviceProfile, instructions: bundle.agent.instructions,
+    const definition = {
+      serviceProfile: bundle.agent.serviceProfile, instructions: bundle.agent.instructions,
       modelId: input.modelId, backupModelId: input.backupModelId, thinkingEffort: bundle.agent.thinkingEffort as never, limits: bundle.agent.limits,
       knowloomKbs: input.knowloomKbs, mcpServers: input.mcpServers,
       discloseKnowledgeSources: bundle.agent.discloseKnowledgeSources, discloseCodePaths: bundle.agent.discloseCodePaths, dreamTime: bundle.agent.dreamTime,
-    }, input.transfer?.agentId);
-    agentId = agent.agentId;
-    const installed: Array<{ name: string; digest: string }> = [];
-    if (bundle.agent.skills.length > 0) {
-      const store = new AgentSkillStore(deps.provisionsRoot);
-      mkdirSync(scratch, { recursive: true, mode: 0o700 });
-      for (const skill of bundle.agent.skills) {
-        const archive = join(scratch, `${skill.name}.zip`);
-        writeFileSync(archive, bundle.skills.get(skill.name)!, { flag: "wx", mode: 0o600 });
-        const stage = join(scratch, skill.name);
-        try { extractSkillArchive(archive, stage); } catch (error) {
-          return rolledBack(deps, agentId, fail("skill_archive_invalid", error instanceof SkillArchiveError ? error.message : "A skill archive could not be read."));
-        }
-        const prepared = store.stage(agentId, stage, { name: skill.name });
-        if (prepared.digest !== skill.digest) return rolledBack(deps, agentId, fail("skill_digest_mismatch", `Skill ${skill.name} does not match its recorded digest.`));
-        store.installPrepared(agentId, prepared, { source: `agent-bundle:${bundle.manifest.bundleId}` });
-        installed.push({ name: skill.name, digest: skill.digest });
-      }
-      deps.admin.updateAgent(agentId, deps.admin.agent(agentId).revision, { skills: installed });
+    };
+    const update = input.transfer?.update ?? null;
+    if (update !== null) {
+      const target = input.transfer!.agentId;
+      if (deps.admin.agent(target).revision !== update) return fail("agent_changed", "The Agent was changed here.");
+      const skills = installSkills(deps, target, bundle, scratch, true);
+      if ("isError" in skills) return skills;
+      const updated = deps.admin.updateAgent(target, update, { ...definition, skills: skills.installed });
+      return { isError: false, payload: { agentId: target, revision: updated.revision, name: updated.displayName, modelId: updated.modelId, skills: skills.installed } };
     }
+    agentId = deps.admin.createAgent({ displayName: input.transfer?.displayName ?? bundle.agent.displayName, ...definition }, input.transfer?.agentId).agentId;
+    const skills = installSkills(deps, agentId, bundle, scratch, false);
+    if ("isError" in skills) return rolledBack(deps, agentId, skills);
+    const { installed } = skills;
+    if (installed.length > 0) deps.admin.updateAgent(agentId, deps.admin.agent(agentId).revision, { skills: installed });
     const created = deps.admin.agent(agentId);
     return { isError: false, payload: { agentId, revision: created.revision, name: created.displayName, modelId: created.modelId, skills: installed } };
   } catch (error) {
@@ -113,6 +109,30 @@ export async function executeImportAgentBundle(args: Record<string, unknown>, pr
   } finally {
     try { rmSync(scratch, { recursive: true, force: true }); } catch { /* best effort */ }
   }
+}
+
+/** Puts the bundle's skills into the Agent's own store. With `replace`, one that is there in another version gives way to it. */
+function installSkills(deps: TenantAgentWriteDeps, agentId: string, bundle: VerifiedBundle, scratch: string, replace: boolean): { installed: Array<{ name: string; digest: string }> } | ToolOutcome {
+  const installed: Array<{ name: string; digest: string }> = [];
+  if (bundle.agent.skills.length === 0) return { installed };
+  const store = new AgentSkillStore(deps.provisionsRoot);
+  const present = new Map(replace ? store.list(agentId).map(skill => [skill.name, skill.digest]) : []);
+  mkdirSync(scratch, { recursive: true, mode: 0o700 });
+  for (const skill of bundle.agent.skills) {
+    if (present.get(skill.name) !== skill.digest) {
+      const archive = join(scratch, `${skill.name}.zip`);
+      writeFileSync(archive, bundle.skills.get(skill.name)!, { flag: "wx", mode: 0o600 });
+      const stage = join(scratch, skill.name);
+      try { extractSkillArchive(archive, stage); } catch (error) {
+        return fail("skill_archive_invalid", error instanceof SkillArchiveError ? error.message : "A skill archive could not be read.");
+      }
+      const prepared = store.stage(agentId, stage, { name: skill.name });
+      if (prepared.digest !== skill.digest) return fail("skill_digest_mismatch", `Skill ${skill.name} does not match its recorded digest.`);
+      store.installPrepared(agentId, prepared, { source: `agent-bundle:${bundle.manifest.bundleId}`, force: replace });
+    }
+    installed.push({ name: skill.name, digest: skill.digest });
+  }
+  return { installed };
 }
 
 function rolledBack(deps: TenantAgentWriteDeps, agentId: string, outcome: ToolOutcome): ToolOutcome {
