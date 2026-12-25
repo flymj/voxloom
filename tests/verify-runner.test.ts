@@ -11,7 +11,7 @@ async function fixture() {
   const { runVerify } = await import("../scripts/verify.ts");
   const logParent = mkdtempSync(join(tmpdir(), "verify-runner-")); roots.push(logParent);
   const calls: string[][] = [], reports: string[] = [];
-  const options = { cwd: logParent, execPath: "/pinned/bin/bun", logParent, env: { PATH: "/usr/bin" }, report: (line: string) => reports.push(line) };
+  const options = { cwd: logParent, testCommand: ["test"], execPath: "/pinned/bin/bun", logParent, env: { PATH: "/usr/bin" }, report: (line: string) => reports.push(line) };
   return { runVerify, options, calls, reports, logParent };
 }
 
@@ -130,4 +130,21 @@ test("native shards run every file in a small real project exactly once", async 
   const directory = readdirSync(f.logParent).find(name => name.startsWith("voxloom-verify-"))!;
   const output = readdirSync(join(f.logParent, directory)).map(file => readFileSync(join(f.logParent, directory, file), "utf8")).join("\n");
   expect([...output.matchAll(/^COVERAGE:(\w+)$/gmu)].map(match => match[1]).sort()).toEqual(["alpha", "beta", "delta", "gamma"]);
+});
+
+test("without shards the full test stage is the one `bun run test` runs", async () => {
+  const f = await fixture(); const { testCommand: _seam, ...options } = f.options;
+  expect(await f.runVerify({ ...options, env: { ...options.env, VOXLOOM_TEST_WORKERS: "3", VOXLOOM_VERIFY_TEST_TIMEOUT_MS: "30000" }, spawn: command => {
+    f.calls.push([...command]); return { exited: Promise.resolve(command[1] === "test" ? 1 : 0) };
+  } })).toBe(1);
+  const timings = join(f.logParent, "node_modules/.cache/voxloom/test-timings.json");
+  expect(f.calls).toEqual([["/pinned/bin/bun", "test", "--parallel=3", `--timings=${timings}`, "--update-timings", "--timeout", "30000"]]);
+});
+
+test("the number of workers leaves the machine room and can be set", async () => {
+  const { testArgs, testWorkers } = await import("../scripts/test.ts");
+  expect([1, 2, 4, 8, 10, 64].map(cpus => testWorkers({}, cpus))).toEqual([2, 2, 2, 6, 8, 8]);
+  expect(testWorkers({ VOXLOOM_TEST_WORKERS: "1" }, 10)).toBe(1);
+  for (const value of ["", "0", "33", "2.5", "-1", "04"]) expect(() => testWorkers({ VOXLOOM_TEST_WORKERS: value }, 10)).toThrow("VOXLOOM_TEST_WORKERS");
+  expect(testArgs(2, "/t.json", ["--bail", "tests/a.test.ts"])).toEqual(["test", "--parallel=2", "--timings=/t.json", "--update-timings", "--bail", "tests/a.test.ts"]);
 });

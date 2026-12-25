@@ -18,7 +18,7 @@ sources:
 
 ```bash
 bun install --frozen-lockfile
-bun test
+bun run test
 bun run typecheck
 bun run verify        # test + typecheck + compile + compiled smoke（影响 shipped binary 时）
 ```

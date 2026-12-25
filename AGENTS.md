@@ -55,9 +55,14 @@ resolve it; do not skip the other remote. A submit is done only when both
 
 ```bash
 bun install --frozen-lockfile
-bun test
+bun run test
 bun run typecheck
 ```
+
+`bun run test` runs every file on several workers (up to eight, `VOXLOOM_TEST_WORKERS` sets the number), the slowest ones first.
+Extra arguments go to `bun test`. While you work, run the test files of what you touched; run everything once before you hand over.
+`bun test` alone does the same in one process, which on a machine with many cores takes several times as long. `--changed` does not
+help here: most test files import the whole application, so a small edit selects hundreds of them.
 
 `bun test` preloads `tests/support/preload.ts` (bunfig.toml): it creates `<tmpdir>/vxt-<pid>-<random>`, points `TMPDIR`
 at it (including `Bun.spawn` children that do not pass their own `env`) and a detached watcher removes it when the run's
