@@ -13,5 +13,6 @@ that runs Agents: `voxloom up`, `serve`, `console`, and each account's executor 
 done, into the memory of that account and Agent, where `memory_search` finds them. The Runtime writes no lessons in VoxLoom, so nothing can move between accounts.
 Groups learn by themselves only with the `group-memory` feature.
 
-**Going back.** A voxloom from before this change cannot read packed files; old conversations may then fail to continue. Start the newer version once with
-`AERIE_ARCHIVE_DAYS=restore` and leave it open for some minutes first.
+**Going back.** A voxloom from before this change cannot read packed files, and one from before 0.1.9 cannot read the Run records that 0.1.9 stores in pieces;
+old conversations may then fail to continue. Start the newer version once with `AERIE_ARCHIVE_DAYS=restore` and leave it open first: after a minute it makes
+whole files again, about ten Runs a second. A Run that began in 0.1.9 and has not finished cannot go on in an older version.
