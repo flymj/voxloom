@@ -117,6 +117,25 @@ test("an Agent API run without the management flag is offered the memory operati
   expect(w.manager.hasPerson?.(A) ?? false).toBe(false);
 });
 
+test("a rule the user sets is noted with no approval and reaches the next run; group and A2A notebooks still refuse one", async () => {
+  const w = world();
+  const rule = "默认规则:性能探索只走 HSI,GPE 只用于快速估算";
+  const run = await w.apiRun(A, w.agent1, "以后性能探索只走 HSI", "conv-1");
+  expect(await run.port.invoke("memory_note", { text: rule, idempotency_key: "r1" }, ctx())).toMatchObject({ status: "noted" });
+  expect((await w.service.task(A, run.id)).selfApprovals ?? []).toEqual([]);
+  const later = await w.apiRun(A, w.agent1, "看看这个性能问题", "conv-2");
+  expect(later.dispatch.instructions.join("\n")).toContain(rule);
+  const groupId = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
+  const agent = { ownerAccountId: A, agentId: w.agent1.agentId, revision: w.agent1.revision };
+  await w.service.createTask(A, { agent, input: "群里的话", idempotencyKey: randomUUID() }, "mcp", { conversation: `group.${groupId}.0123abcd`, groupChat: { groupId } });
+  await until(() => w.dispatches.length === 3);
+  await w.service.admitA2aTask(A, { source: { provider: "a2a", connectionScope: "a2a:tok-peer", conversationId: "ctx-1", messageId: randomUUID() }, agent, input: "对端的话", idempotencyKey: randomUUID() });
+  await until(() => w.dispatches.length === 4);
+  for (const dispatch of w.dispatches.slice(2)) {
+    expect(await dispatch.self!.invoke("memory_note", { text: rule, idempotency_key: "g1" }, ctx())).toEqual({ status: "rejected", reason: "permission_or_rule" });
+  }
+});
+
 test("no argument can redirect the store: unknown keys are refused and a foreign id is not found", async () => {
   const w = world();
   const run = await w.apiRun(A, w.agent1);
