@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 import { memoryDigest, termsSignature } from "../knowledge/memory-tombstones.ts";
-import { TERMS_VERSION, indexTerms } from "../knowledge/tokenizer.ts";
+import { TERMS_VERSION, aliasTerms, indexTerms } from "../knowledge/tokenizer.ts";
 
 /**
  * Group memory M2 (plan 2.10.2, M2-a) workspace schema. Idempotent: every
@@ -498,6 +498,27 @@ const MEMORY_USAGE_SIGNALS_TABLE = `
 `;
 
 /**
+ * Other wordings of an entry, written by a model for retrieval only (see `knowledge/memory-aliases.ts`). A row belongs to one text of
+ * the entry (`content_digest`); a query ignores it once the entry was edited. `attempts` bounds retries of entries that got none.
+ * Additive: an engine that does not know these tables works on the same store.
+ */
+const MEMORY_ALIAS_TABLES = `
+  CREATE TABLE IF NOT EXISTS memory_aliases(
+    candidate_id TEXT PRIMARY KEY,
+    content_digest TEXT NOT NULL,
+    aliases_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS memory_alias_terms(
+    candidate_id TEXT NOT NULL,
+    term TEXT NOT NULL,
+    PRIMARY KEY(candidate_id, term)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_alias_term ON memory_alias_terms(term);
+`;
+
+/**
  * Group chat G3: where an entry came from. One row per entry that a group run wrote (L1) or the Dream promoted from a group (L2),
  * and per L2 entry whose owner set `shareable`. `provenance_json` is {@link GroupProvenance}; no entry text is stored here. A forget
  * of the entry removes its row.
@@ -624,6 +645,12 @@ export function ensureMemorySchema(db: Database, now: number): void {
   if (tableExists(db, "dynamic_candidates")) {
     db.exec("CREATE INDEX IF NOT EXISTS idx_dynamic_candidate_statement ON dynamic_candidates(statement_digest) WHERE status<>'forgotten' AND statement_digest IS NOT NULL");
   }
+  db.exec(MEMORY_ALIAS_TABLES);
+  // An engine without these tables may have forgotten or edited entries since: their aliases go too.
+  for (const table of ["memory_alias_terms", "memory_aliases"]) {
+    db.exec(`DELETE FROM ${table} WHERE candidate_id NOT IN (SELECT c.candidate_id FROM dynamic_candidates c
+      JOIN memory_aliases a ON a.candidate_id=c.candidate_id AND a.content_digest=c.content_digest WHERE c.status<>'forgotten')`);
+  }
   rebuildDynamicTermsIfStale(db);
 }
 
@@ -650,6 +677,11 @@ function rebuildDynamicTermsIfStale(db: Database): void {
   for (const row of rows) {
     remove.run(row.candidate_id);
     for (const term of indexTerms(`${row.title}\n${row.content}`)) insert.run(row.candidate_id, term);
+  }
+  db.exec("DELETE FROM memory_alias_terms");
+  const insertAlias = db.query("INSERT OR IGNORE INTO memory_alias_terms(candidate_id,term) VALUES(?,?)");
+  for (const row of db.query("SELECT candidate_id,aliases_json FROM memory_aliases").all() as Array<{ candidate_id: string; aliases_json: string }>) {
+    for (const term of aliasTerms((JSON.parse(row.aliases_json) as string[]).join("\n"))) insertAlias.run(row.candidate_id, term);
   }
   db.query("INSERT INTO memory_meta(key,value) VALUES('terms_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(TERMS_VERSION);
 }

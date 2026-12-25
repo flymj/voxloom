@@ -76,6 +76,7 @@ import {
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { correctionRecorder, recordRunMemoryUsage, type InjectedMemory } from "../knowledge/memory-usage.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../knowledge/fact-extractor.ts";
+import { indexMemoryAliases } from "../knowledge/memory-aliases.ts";
 import { handleMemoryCommand, memberSettingsInstruction } from "../knowledge/memory-commands.ts";
 import { MemoryService, type MemoryStores } from "../memory/memory-service.ts";
 import { migrateDirectInstallationMemory, personalMemoryMarker, repairDirectInstallationMemory, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
@@ -2061,6 +2062,14 @@ export class Dispatcher {
             } catch (error) {
               trace.step("memory.extract.failed", "事实提取失败，改记为本轮摘录", { code: traceFailure(error).code }, "warn");
               try { observeTurn("episode"); } catch { /* best effort */ }
+            }
+            const manager = this.#personalMemory;
+            const accountId = personalScope?.accountId ?? "";
+            for (const open of [() => personalStore, ...(manager?.openPerson === undefined || manager.hasPerson?.(accountId) !== true ? [] : [() => manager.openPerson!(accountId)])]) {
+              try {
+                const indexed = await indexMemoryAliases(open().memory(), { port: extractor, modelId: agent.memoryModelId ?? this.#agentModelId(agent), ownerAccountId: accountId });
+                if (indexed.indexed > 0 || indexed.failed > 0) trace.step("memory.aliases.indexed", "记忆的其他说法已更新", { ...indexed }, indexed.failed > 0 ? "warn" : "info");
+              } catch { /* the next run continues */ }
             }
           })();
         } else {

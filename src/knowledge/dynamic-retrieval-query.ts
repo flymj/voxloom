@@ -22,6 +22,10 @@ export interface StaticCandidateRecord extends StaticSegmentRecord {
   usage?: { cited: number; ignored: number; corrected: number; confirmed: number };
   confidence?: number | null;
   factType?: string | null;
+  /** Dynamic rows only: the entry's own text lacks this term, one of its aliases has it. */
+  alias?: boolean;
+  /** Dynamic rows only: never shown to a model through a search (sensitive, an episode or a host outcome row). */
+  hidden?: boolean;
   bundleId: string;
   bundleLabel: string;
   buildId: string;
@@ -36,6 +40,9 @@ interface DynamicCandidateQueryRow {
   content: string;
   content_digest: string;
   term: string;
+  alias: number;
+  kind: string;
+  sensitive?: number;
   document_frequency: number;
   tier?: string | null;
   created_at?: number;
@@ -97,11 +104,21 @@ export function queryDynamicCandidatesFromDatabase(
   const dynamicRows = db
     .query(
       `WITH matched AS MATERIALIZED (
-         SELECT c.candidate_id,t.term
-         FROM json_each(?2) q
-         JOIN dynamic_terms t INDEXED BY idx_dynamic_term ON t.term=q.value
-         JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id
-         WHERE ${VISIBLE_DYNAMIC("c", "?1")}${currentOnly("c")}
+         SELECT candidate_id,term,MIN(alias) AS alias FROM (
+           SELECT c.candidate_id,t.term,0 AS alias
+           FROM json_each(?2) q
+           JOIN dynamic_terms t INDEXED BY idx_dynamic_term ON t.term=q.value
+           JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id
+           WHERE ${VISIBLE_DYNAMIC("c", "?1")}${currentOnly("c")}
+           UNION ALL
+           SELECT c.candidate_id,t.term,1 AS alias
+           FROM json_each(?2) q
+           JOIN memory_alias_terms t INDEXED BY idx_memory_alias_term ON t.term=q.value
+           JOIN memory_aliases a ON a.candidate_id=t.candidate_id
+           JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id AND c.content_digest=a.content_digest
+           WHERE ${VISIBLE_DYNAMIC("c", "?1")}${currentOnly("c")}
+         )
+         GROUP BY candidate_id,term
        ),
        df AS (
          SELECT term,COUNT(*) AS document_frequency
@@ -118,7 +135,7 @@ export function queryDynamicCandidatesFromDatabase(
          WHERE candidate_id IN (SELECT DISTINCT candidate_id FROM matched)
          GROUP BY candidate_id
        )
-       SELECT c.*,m.term,df.document_frequency,
+       SELECT c.*,m.term,m.alias,df.document_frequency,
               COALESCE(u.cited,0) AS sig_cited,
               COALESCE(u.ignored,0) AS sig_ignored,
               COALESCE(u.corrected,0) AS sig_corrected,
@@ -152,5 +169,7 @@ export function queryDynamicCandidatesFromDatabase(
     usage: { cited: row.sig_cited, ignored: row.sig_ignored, corrected: row.sig_corrected, confirmed: row.sig_confirmed },
     confidence: row.confidence ?? null,
     factType: row.fact_type ?? null,
+    alias: row.alias === 1,
+    hidden: row.sensitive === 1 || row.fact_type === "episode" || row.kind === "outcome",
   }));
 }

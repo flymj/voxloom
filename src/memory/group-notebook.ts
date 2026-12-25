@@ -100,10 +100,10 @@ export function groupMemoryPin(ctx: GroupRunMemory, port: GroupMemoryPort | null
 
 const pinHit = (pin: GroupPin, score: number): { hit: AgentMemorySearchHit; score: number } => ({ score, hit: { id: `pin:${pin.pinId}`, short_code: "", kind: "pin", excerpt: clip(pin.text, MEMORY_EXCERPT_CHARS), layer: "pins", updated_at: iso(0) } });
 
-function searchStore(store: ReadOnlyStore, query: string, limit: number, now: number, only: ReadonlySet<string> | null): Array<{ entry: MemoryEntry; score: number }> {
+function searchStore(store: ReadOnlyStore, query: string, limit: number, now: number, only: ReadonlySet<string> | null, also?: readonly string[]): Array<{ entry: MemoryEntry; score: number }> {
   if (only !== null && only.size === 0) return [];
   const memory = store.memory();
-  const result = new KnowledgeRetriever(store as WorkspaceStore, { sources: "dynamic", unconfirmed: "include", expired: "include", maxResults: Math.min(60, limit * 3), now: () => now }).search(query, { trace: false });
+  const result = new KnowledgeRetriever(store as WorkspaceStore, { sources: "dynamic", unconfirmed: "include", expired: "include", modelVisibleOnly: true, maxResults: Math.min(60, limit * 3), now: () => now }).search(query, { trace: false, ...(also === undefined ? {} : { also }) });
   const out: Array<{ entry: MemoryEntry; score: number }> = [];
   for (const hit of result.hits) {
     if (only !== null && !only.has(hit.docId)) continue;
@@ -114,15 +114,15 @@ function searchStore(store: ReadOnlyStore, query: string, limit: number, now: nu
 }
 
 /** Search of a group run: L1 of this group, the pins, and the L2 entries shared with this group. Nothing else exists for it. */
-export function groupMemorySearch(ctx: GroupRunMemory, port: GroupMemoryPort | null, input: { query: string; limit?: number | undefined }, now: number): AgentMemorySearchResult {
+export function groupMemorySearch(ctx: GroupRunMemory, port: GroupMemoryPort | null, input: { query: string; also?: readonly string[] | undefined; limit?: number | undefined }, now: number): AgentMemorySearchResult {
   const limit = input.limit ?? 6;
   const merged: Array<{ hit: AgentMemorySearchHit; score: number }> = [];
   const add = (found: Array<{ entry: MemoryEntry; score: number }>, layer: "group" | "agent"): void => {
     for (const { entry, score } of found) merged.push({ score, hit: { id: entry.candidateId, short_code: entry.shortCode, kind: kindOf(entry), excerpt: clip(entry.content, MEMORY_EXCERPT_CHARS), layer, updated_at: iso(entry.updatedAt) } });
   };
-  add(searchStore(ctx.l1, input.query, limit, now, null), "group");
-  if (ctx.l2 !== null) add(searchStore(ctx.l2, input.query, limit, now, new Set(ctx.l2.groupMeta().shareableIds(ctx.groupId))), "agent");
-  const terms = new Set(indexTerms(input.query));
+  add(searchStore(ctx.l1, input.query, limit, now, null, input.also), "group");
+  if (ctx.l2 !== null) add(searchStore(ctx.l2, input.query, limit, now, new Set(ctx.l2.groupMeta().shareableIds(ctx.groupId)), input.also), "agent");
+  const terms = new Set([input.query, ...(input.also ?? [])].flatMap(text => indexTerms(text)));
   for (const pin of port?.pins(ctx.groupId) ?? []) {
     const overlap = indexTerms(pin.text).filter(term => terms.has(term)).length;
     if (overlap > 0) merged.push(pinHit(pin, overlap));

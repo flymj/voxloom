@@ -5,6 +5,7 @@ import type { StaticCandidateRecord } from "./dynamic-retrieval-query.ts";
 import { featureEnabled } from "../config/features.ts";
 import type { UsageCounts } from "./memory-lifecycle.ts";
 import { usefulness } from "./memory-usage.ts";
+import { inflectionStem } from "../../node_modules/@aerie/agent-core/src/lexical-search.ts";
 import { queryTerms } from "./tokenizer.ts";
 import { ZH_LEXICON } from "./zh-lexicon.ts";
 
@@ -30,17 +31,37 @@ export interface KnowledgeRetrieverOptions {
    * expired instead of hiding them.
    */
   expired?: "exclude" | "include";
+  /** Drop rows a model is never shown (sensitive, episodes, host outcomes) before ranking, so they take no place in the result. */
+  modelVisibleOnly?: boolean;
 }
 
 /**
  * B1 (D4): a dynamic row of a personal store must cover at least this share of the query's idf mass (matched terms over all
- * distinct query terms, query terms absent from the store counting at the maximum idf), measured before the rank bonus.
+ * distinct query terms, a query term absent from the store counting like one that a single entry has), measured before the rank bonus.
  */
 export const PERSONAL_RELEVANCE_FLOOR = 0.3;
 /** A matched whole-word term (Latin or zh lexicon word, never a Han bigram) this long ... */
 export const RARE_IDENTIFIER_MIN_LENGTH = 4;
 /** ... occurring in at most this many visible rows is a precise hit on its own, whatever the coverage. */
 export const RARE_IDENTIFIER_MAX_DOCUMENT_FREQUENCY = 2;
+
+/** A term found only in an entry's aliases (`memory-aliases.ts`) proves less than one in its own text. */
+export const ALIAS_MATCH_WEIGHT = 0.8;
+/** Most phrasings one query is judged by, the whole text included. */
+export const MAX_PHRASINGS = 24;
+
+/**
+ * The term lists an entry's coverage is measured against: the whole query, each of its sentences (a question inside a long message
+ * must not be diluted by the rest of it) and every other wording the caller gave. A sentence needs two terms to count on its own.
+ */
+export function queryPhrasings(query: string, also: readonly string[] = []): string[][] {
+  const whole = [query, ...also].map(text => queryTerms(text));
+  const sentences = [query, ...also].flatMap(text => {
+    const parts = text.split(/[。！？!?；;\n]+|\.\s+/u).filter(part => part.trim() !== "");
+    return parts.length < 2 ? [] : parts.map(part => queryTerms(part)).filter(terms => terms.length >= 2);
+  });
+  return [...whole, ...sentences].filter(terms => terms.length > 0).slice(0, MAX_PHRASINGS);
+}
 
 /** P1-3: every-turn retrieval budget. */
 export type RetrievalMode = "small" | "large";
@@ -91,6 +112,8 @@ interface ScoredCandidate {
   score: number;
   /** Distinct query terms this row matched, with the term's document frequency (floor input; dynamic rows). */
   matched: Map<string, number>;
+  /** The matched terms that only the entry's aliases hold. */
+  aliasOnly: Set<string>;
 }
 
 function positiveInteger(value: number, label: string): number {
@@ -108,6 +131,9 @@ export interface ScoreCandidateRowsOptions {
   maxPerDocument: number;
   evidenceCharacters: number;
   now: number;
+  /** See {@link queryPhrasings}; absent: `terms` is the only one. */
+  phrasings?: readonly (readonly string[])[];
+  modelVisibleOnly?: boolean;
 }
 
 export function scoreAndSelectCandidateHits(
@@ -124,11 +150,13 @@ export function scoreAndSelectCandidateHits(
     if ((options.sources === "static" && dynamic) || (options.sources === "dynamic" && !dynamic)) continue;
     const unconfirmed = dynamic && (row.memoryTier === "observation" || row.memoryTier === "legacy_auto");
     if (unconfirmed && !options.includeUnconfirmed) continue;
+    if (options.modelVisibleOnly === true && row.hidden === true) continue;
     // Episodes (what happened in one run) are too noisy for the small every-turn budget.
     if (options.small && dynamic && row.factType === "episode") continue;
     const key = `${row.bundleId}\0${row.segmentId}`;
-    const current = grouped.get(key) ?? { candidate: row, score: 0, matched: new Map<string, number>() };
-    const weight = unconfirmed ? UNCONFIRMED_MEMORY_WEIGHT : 1;
+    const current = grouped.get(key) ?? { candidate: row, score: 0, matched: new Map<string, number>(), aliasOnly: new Set<string>() };
+    const weight = (unconfirmed ? UNCONFIRMED_MEMORY_WEIGHT : 1) * (row.alias === true ? ALIAS_MATCH_WEIGHT : 1);
+    if (row.alias === true) current.aliasOnly.add(row.term);
     current.score += idf(row.documentFrequency) * weight;
     if (dynamic) { current.matched.set(row.term, row.documentFrequency); dynamicFrequency.set(row.term, row.documentFrequency); }
     grouped.set(key, current);
@@ -137,15 +165,20 @@ export function scoreAndSelectCandidateHits(
   // Merge point: a vector path would add its scored candidates to `grouped` here, before ranking.
   if (options.personal) {
     // D4: relevance floor, on the lexical match alone (before the recency/use/confidence bonus can lift a weak row).
-    // A query term absent from the store counts at the maximum idf, except an overlapping Han bigram that is not a lexicon word
+    // A query term absent from the store counts like one that a single entry has, except an overlapping Han bigram that is not a lexicon word
     // ("我喜", "欢什", "把昨"): those are tokenizer artefacts of the sentence frame, not content the question asks for.
-    const countable = terms.filter(term => dynamicFrequency.has(term) || !HAN_ONLY.test(term) || ZH_LEXICON.has(term));
-    const total = countable.reduce((sum, term) => sum + idf(dynamicFrequency.get(term) ?? 0), 0);
+    const phrasings = (options.phrasings ?? [terms]).map(phrasing => {
+      // An inflected word is searched with its stem; when no entry has the inflected form, the stem alone stands for the word.
+      const countable = phrasing.filter(term => dynamicFrequency.has(term) || (HAN_ONLY.test(term) ? ZH_LEXICON.has(term) : inflectionStem(term) === term));
+      return { countable, total: countable.reduce((sum, term) => sum + idf(dynamicFrequency.get(term) ?? 1), 0) };
+    });
     for (const [key, item] of grouped) {
       if (item.candidate.segmentSet !== "dynamic") continue;
-      const rareIdentifier = [...item.matched].some(([term, frequency]) =>
+      const rareIdentifier = [...item.matched].some(([term, frequency]) => !item.aliasOnly.has(term) &&
         [...term].length >= RARE_IDENTIFIER_MIN_LENGTH && frequency <= RARE_IDENTIFIER_MAX_DOCUMENT_FREQUENCY);
-      const coverage = total === 0 ? 1 : [...item.matched.keys()].reduce((sum, term) => sum + idf(dynamicFrequency.get(term) ?? 0), 0) / total;
+      // The best phrasing decides: one sentence, or one of the caller's wordings, may be the one that asks for this entry.
+      const coverage = Math.max(...phrasings.map(({ countable, total }) => total === 0 ? 0
+        : countable.reduce((sum, term) => item.matched.has(term) ? sum + idf(dynamicFrequency.get(term)!) : sum, 0) / total));
       if (coverage < PERSONAL_RELEVANCE_FLOOR && !rareIdentifier) grouped.delete(key);
     }
     for (const item of grouped.values()) {
@@ -198,6 +231,7 @@ export class KnowledgeRetriever {
   readonly #sources: "all" | "static" | "dynamic";
   readonly #unconfirmed: "exclude" | "include" | undefined;
   readonly #expired: "exclude" | "include";
+  readonly #modelVisibleOnly: boolean;
 
   constructor(store: WorkspaceStore, options: KnowledgeRetrieverOptions = {}) {
     this.#store = store;
@@ -214,13 +248,14 @@ export class KnowledgeRetriever {
     this.#sources = options.sources ?? "all";
     this.#unconfirmed = options.unconfirmed;
     this.#expired = options.expired ?? "exclude";
+    this.#modelVisibleOnly = options.modelVisibleOnly ?? false;
   }
 
   /**
    * `trace: false` skips the knowledge_queries row: the group-memory search
    * of a foreground run is recorded precisely by memory_injections instead.
    */
-  search(query: string, context: { inboxId?: string; trace?: boolean; mode?: RetrievalMode } = {}): KnowledgeSearchResult {
+  search(query: string, context: { inboxId?: string; trace?: boolean; mode?: RetrievalMode; also?: readonly string[] } = {}): KnowledgeSearchResult {
     const small = context.mode === "small";
     const maxResults = small ? Math.min(this.#maxResults, SMALL_RETRIEVAL_MAX_ENTRIES) : this.#maxResults;
     const evidenceCharacters = small ? Math.min(this.#evidenceCharacters, SMALL_RETRIEVAL_CHAR_BUDGET) : this.#evidenceCharacters;
@@ -229,7 +264,8 @@ export class KnowledgeRetriever {
     if (normalized === "" || normalized.length > 64_000) {
       throw new Error("knowledge query is invalid");
     }
-    const terms = queryTerms(normalized);
+    const phrasings = queryPhrasings(normalized, context.also);
+    const terms = [...new Set(phrasings.flat())];
     const now = this.#now();
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("knowledge clock is invalid");
     // Expired or non-active memory entries are filtered at read time (G1 (a)).
@@ -247,6 +283,8 @@ export class KnowledgeRetriever {
       maxPerDocument: this.#maxPerDocument,
       evidenceCharacters,
       now,
+      phrasings,
+      modelVisibleOnly: this.#modelVisibleOnly,
     });
     const queryId = crypto.randomUUID();
     if (context.trace === false) return { queryId, hits };

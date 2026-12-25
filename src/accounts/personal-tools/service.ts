@@ -50,6 +50,7 @@ import { readSettings } from "../../config/settings.ts";
 import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT, sharedMcpEntryStatus } from "../../mcp/shared-mcp.ts";
 import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../../knowledge/fact-extractor.ts";
+import { indexMemoryAliases } from "../../knowledge/memory-aliases.ts";
 import type { MemoryEntry } from "../../knowledge/memory-lifecycle.ts";
 import { correctionRecorder, recordRunMemoryUsage, type InjectedMemory } from "../../knowledge/memory-usage.ts";
 import {
@@ -5541,6 +5542,23 @@ export class PersonalToolsService implements PersonalHttpService {
       try { this.#learnEpisode(tracked, personal, text, epoch, Date.now()); }
       catch (fallback) { this.#noteFailure(tracked, "memory.personal.learn_failed", "个人记忆学习失败", fallback, "warn"); }
     }
+    const manager = this.#personalMemory;
+    await this.#indexAliases(tracked, personal, [
+      () => personal.store,
+      ...(manager?.openPerson === undefined || manager.hasPerson?.(personal.accountId) !== true ? [] : [() => manager.openPerson!(personal.accountId)]),
+    ]);
+  }
+
+  /** Gives the entries this run (or an earlier one) left without other wordings their aliases, so later questions find them. Best effort, detached. */
+  async #indexAliases(tracked: Tracked, owner: { agentOwnerId: string; agentId: string }, stores: ReadonlyArray<() => WorkspaceStore>): Promise<void> {
+    if (this.#factExtractor === null) return;
+    for (const open of stores) {
+      try {
+        const modelId = this.#memoryModelFor?.(owner.agentOwnerId, owner.agentId) ?? null;
+        const result = await indexMemoryAliases(open().memory(), { port: this.#factExtractor, modelId, ownerAccountId: owner.agentOwnerId });
+        if (result.indexed > 0 || result.failed > 0) this.#note(tracked, "memory.aliases.indexed", "记忆的其他说法已更新", { ...result }, result.failed > 0 ? "warn" : "info");
+      } catch (error) { this.#noteFailure(tracked, "memory.aliases.failed", "记忆的其他说法未能更新", error, "warn"); }
+    }
   }
 
   /** Retains and extracts facts from a completed inbound A2A turn strictly into this caller's L1-a2a store (never L2 or L3 `_person`). */
@@ -5608,6 +5626,7 @@ export class PersonalToolsService implements PersonalHttpService {
       try { this.#learnA2aEpisode(tracked, a2a, text, epoch, Date.now()); }
       catch (fallback) { this.#noteFailure(tracked, "memory.a2a.learn_failed", "A2A 独立记忆学习失败", fallback, "warn"); }
     }
+    await this.#indexAliases(tracked, a2a, [() => a2a.l1]);
   }
 
   /**

@@ -46,14 +46,14 @@ const kindOf = (entry: MemoryEntry): string => entry.factType ?? entry.kind;
 const clip = (text: string, chars: number): string => Array.from(text).slice(0, chars).join("");
 
 /** Search the run's own Agent layer and the account's person layer; visible entries only, best score first (Agent layer wins ties). */
-export function agentMemorySearch(service: MemoryService, scope: AgentMemoryScope, input: { query: string; limit?: number | undefined }, now: number): AgentMemorySearchResult {
+export function agentMemorySearch(service: MemoryService, scope: AgentMemoryScope, input: { query: string; also?: readonly string[] | undefined; limit?: number | undefined }, now: number): AgentMemorySearchResult {
   const limit = input.limit ?? 6;
   const merged: Array<{ hit: AgentMemorySearchHit; score: number }> = [];
   for (const layer of scopes(scope)) {
     let hits: ReturnType<MemoryService["recall"]>["hits"];
     try {
       // Over-fetch: hidden entries are dropped after the lifecycle's own ranking.
-      hits = service.recall(layer.scope, { query: input.query, limit: Math.min(MEMORY_SEARCH_MAX_LIMIT, limit * 3) }).hits;
+      hits = service.recall(layer.scope, { query: input.query, limit: Math.min(MEMORY_SEARCH_MAX_LIMIT, limit * 3), modelVisibleOnly: true, ...(input.also === undefined ? {} : { also: input.also }) }).hits;
     } catch (error) {
       if (error instanceof PersonalMemoryError && layer.layer === "person") continue;
       throw error;

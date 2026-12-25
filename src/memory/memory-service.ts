@@ -140,6 +140,8 @@ export const MEMORY_EXCERPT_CHARS = 200;
 const LIST_DEFAULT = 100;
 const LIST_MAX = 500;
 const RECALL_MAX = 20;
+/** 20 entries of the longest text an entry can have. */
+const MODEL_RECALL_CHARACTERS = 20 * 64_000;
 const REMEMBER_MAX = 4_000;
 
 export function entryView(entry: MemoryEntry, now: number = Date.now(), usage: UsageCounts = emptyUsageCounts()): PersonalMemoryEntryView {
@@ -513,7 +515,7 @@ export class MemoryService {
   }
 
   /** Search over the store's dynamic memory (confirmed, observations and outcome rows); never shows retired or forgotten entries. */
-  recall(scope: MemoryScope, input: { query: string; limit?: number }): { hits: Array<PersonalMemoryEntryView & { score: number }> } {
+  recall(scope: MemoryScope, input: { query: string; limit?: number; also?: readonly string[]; modelVisibleOnly?: boolean }): { hits: Array<PersonalMemoryEntryView & { score: number }> } {
     const query = typeof input.query === "string" ? input.query.normalize("NFKC").trim() : "";
     if (query === "" || query.length > 2_000) throw new PersonalMemoryError("invalid_arguments", "query must be 1-2000 characters.");
     const limit = input.limit ?? 6;
@@ -521,7 +523,10 @@ export class MemoryService {
     if (this.#personAbsent(scope)) return { hits: [] };
     const store = this.open(scope);
     return this.#guard(() => {
-      const result = new KnowledgeRetriever(store, { sources: "dynamic", unconfirmed: "include", expired: "include", maxResults: limit, now: this.#now }).search(query, { trace: false });
+      const result = new KnowledgeRetriever(store, { sources: "dynamic", unconfirmed: "include", expired: "include", maxResults: limit, now: this.#now,
+        // A model gets short excerpts, so long entries must not use up the text budget of the ones ranked after them.
+        ...(input.modelVisibleOnly === true ? { modelVisibleOnly: true, evidenceCharacters: MODEL_RECALL_CHARACTERS } : {}) })
+        .search(query, { trace: false, ...(input.also === undefined ? {} : { also: input.also }) });
       const hits: Array<PersonalMemoryEntryView & { score: number }> = [];
       for (const hit of result.hits) {
         const entry = store.memory().get(hit.docId);
