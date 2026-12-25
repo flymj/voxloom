@@ -9028,6 +9028,9 @@ export class PersonalToolsService implements PersonalHttpService {
       if (status === "accepted") {
         // Delivery cannot be undone. A closing log must not turn an admitted input into a retry.
         try { tracked.producer?.push([{ kind: "user.steer", inputId, text: message }]); } catch { /* the round already closed */ }
+      } else if (status === "deferred") {
+        // Nothing was delivered: the app may offer the message again, and those attempts must not use up this run's inputs.
+        inputs.delete(inputId);
       }
       return status;
     });

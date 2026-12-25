@@ -12,6 +12,8 @@ when `--notes` is omitted.
   an Agent of the other engine, `GET /transfer/links` lists them. What is transferred then goes into that Agent, turns into the conversation they left, and nothing that
   started here comes back twice; a memory that was changed or deleted here since does not return with a copy of it. `update=1` of `POST /transfer/agents` brings a copy's
   instructions, skills and settings up to date, unless somebody changed the copy. Flybots uses this for a copy of the account on each computer, for when the server is away.
+- Fixed: a message sent while an Agent waits for its own sub-Agent or for a background process is taken at once: the observation ends, what it waited for keeps running,
+  and the Agent reads the message next. It used to be refused until the wait ended. Needs the Runtime of the same date.
 - New: when one of the owner's Agents hands a task to another one, the other also reads what the owner had asked, in their own words (at most 2,000 characters, as background).
   Only the owner's private requests travel, and only between their own Agents: never from a group, a schedule or an outside caller, and never to another account or a remote Agent.
 - New: `GET /agents/:owner/:agent/exchanges` tells the owner what an Agent was asked by another one, what it answered or asked back, and which run did the work
