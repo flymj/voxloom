@@ -35,7 +35,7 @@ without installing Bun.
 
 ```bash
 bun install --frozen-lockfile
-bun test
+bun run test
 bun run typecheck
 bun run compile                 # writes dist/voxloom for this host
 VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile   # dist/voxloom-linux-x64

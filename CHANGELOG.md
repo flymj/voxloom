@@ -8,6 +8,7 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Development: `bun run test` and `bun run verify` run the test files on several workers, slowest first, instead of one after another. No test was removed.
 - Fixed: a message sent while an Agent waits for its own sub-Agent or for a background process is taken at once: the observation ends, what it waited for keeps running,
   and the Agent reads the message next. It used to be refused until the wait ended. Needs the Runtime of the same date.
 - New: when one of the owner's Agents hands a task to another one, the other also reads what the owner had asked, in their own words (at most 2,000 characters, as background).

@@ -27,7 +27,7 @@ sources:
 
 ```bash
 bun install --frozen-lockfile
-bun test
+bun run test
 bun run typecheck
 bun run compile                    # dist/voxloom（本机）
 VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile

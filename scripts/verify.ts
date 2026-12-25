@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { testArgs, testWorkers, timingsFile } from "./test.ts";
 
 export interface VerifySpawnOptions {
   cwd: string;
@@ -11,6 +12,8 @@ export interface VerifySpawnOptions {
 interface VerifyChild { exited: Promise<number>; readonly signalCode?: string | null }
 interface VerifyOptions {
   cwd?: string;
+  /** Arguments of the unsharded test run; the default is what `bun run test` uses. */
+  testCommand?: readonly string[];
   env?: Record<string, string | undefined>;
   execPath?: string;
   logParent?: string;
@@ -27,7 +30,7 @@ export async function runVerify(options: VerifyOptions = {}): Promise<number> {
   if (timeout !== undefined && (!/^[1-9]\d{3,5}$/u.test(timeout) || Number(timeout) < 5000 || Number(timeout) > 300000)) {
     throw new Error("VOXLOOM_VERIFY_TEST_TIMEOUT_MS must be an integer from 5000 through 300000");
   }
-  const testArgs = ["test", ...(timeout === undefined ? [] : ["--timeout", timeout])];
+  const timeoutArgs = timeout === undefined ? [] : ["--timeout", timeout];
   const execPath = options.execPath ?? process.execPath;
   const env = { ...sourceEnv, PATH: `${dirname(execPath)}${delimiter}${sourceEnv.PATH ?? ""}` };
   const cwd = options.cwd ?? resolve(import.meta.dir, "..");
@@ -41,7 +44,7 @@ export async function runVerify(options: VerifyOptions = {}): Promise<number> {
   };
 
   if (raw === undefined) {
-    const status = await run(testArgs);
+    const status = await run([...(options.testCommand ?? testArgs(testWorkers(sourceEnv), timingsFile(cwd))), ...timeoutArgs]);
     if (status !== 0) return status;
   } else {
     const count = Number(raw);
@@ -53,7 +56,7 @@ export async function runVerify(options: VerifyOptions = {}): Promise<number> {
       const file = join(directory, `shard-${index + 1}.log`);
       const fd = openSync(file, "wx", 0o600);
       let child: VerifyChild;
-      try { child = spawn([execPath, ...testArgs, `--shard=${index + 1}/${count}`], { cwd, env, stdout: fd, stderr: fd }); }
+      try { child = spawn([execPath, "test", ...timeoutArgs, `--shard=${index + 1}/${count}`], { cwd, env, stdout: fd, stderr: fd }); }
       finally { closeSync(fd); }
       const status = await child.exited;
       const summary = readFileSync(file, "utf8").split(/\r?\n/u)
