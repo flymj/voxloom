@@ -12,6 +12,8 @@ when `--notes` is omitted.
   document explains each. Until now this appeared only when the message matched a list of keywords, so a request in other words was handled without it, and a
   match rewrote the cached part of the prompt. The text is now the same on every turn; the details are read when needed.
 - New: a builtin document on connecting outside services: which way to use, how to add each kind of MCP server, and that keys are typed only into the app's form.
+- Fixed: a message sent while an Agent waits for its own sub-Agent or for a background process is taken at once: the observation ends, what it waited for keeps running,
+  and the Agent reads the message next. It used to be refused until the wait ended. Needs the Runtime of the same date.
 - New: when one of the owner's Agents hands a task to another one, the other also reads what the owner had asked, in their own words (at most 2,000 characters, as background).
   Only the owner's private requests travel, and only between their own Agents: never from a group, a schedule or an outside caller, and never to another account or a remote Agent.
 - New: `GET /agents/:owner/:agent/exchanges` tells the owner what an Agent was asked by another one, what it answered or asked back, and which run did the work
