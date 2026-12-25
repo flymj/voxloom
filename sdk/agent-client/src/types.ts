@@ -445,7 +445,7 @@ export interface AgentExchange {
   lastAt: number;
   count: number;
   state: string;
-  /** SDK 1.5.14, the newest incoming ones only: the beginning of what the Agent was asked, and of what it answered or asked back. */
+  /** SDK 1.5.15, the newest incoming ones only: the beginning of what the Agent was asked, and of what it answered or asked back. */
   request?: string | null;
   result?: string | null;
   question?: string | null;
