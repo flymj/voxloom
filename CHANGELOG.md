@@ -8,6 +8,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+## 0.1.9 - 2026-12-25
+
 - New: two engines of one person can keep copies of one Agent (`capabilities.transferLinks`, SDK 1.5.16). `POST /transfer/links` names an Agent here as the same one as
   an Agent of the other engine, `GET /transfer/links` lists them. What is transferred then goes into that Agent, turns into the conversation they left, and nothing that
   started here comes back twice; a memory that was changed or deleted here since does not return with a copy of it. `update=1` of `POST /transfer/agents` brings a copy's
