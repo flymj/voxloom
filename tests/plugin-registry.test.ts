@@ -196,7 +196,8 @@ test("retention is serialized with GC in a separate process",async()=>{
   const modulePath=new URL("../src/accounts/personal-tools/control-store.ts",import.meta.url).pathname;
   const script=`import {openPluginAdminStore} from ${JSON.stringify(modulePath)};console.log('starting');const admin=openPluginAdminStore(process.argv[1]);console.log(JSON.stringify(await admin.references.collectUnreferencedPluginPackages()));admin.close();`;
   const raw=new Database(join(root,"control/personal-tools.sqlite"));
-  raw.exec("BEGIN IMMEDIATE");
+  // Every product connection waits; without this the commit fails when the child happens to be reading the schema.
+  raw.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
   const child=Bun.spawn([process.execPath,"-e",script,root],{stdout:"pipe",stderr:"pipe"});
   try {
     const reader=child.stdout.getReader(); const first=await reader.read();
