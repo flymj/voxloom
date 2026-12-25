@@ -75,7 +75,7 @@ test("without the trusted field the tools are not offered and the port is never 
   expect(f.calls).toEqual([]);
   expect(toolResults(f.requests)).toEqual([expect.objectContaining({ status: expect.not.stringMatching(/^completed$/) })]);
   const profile = JSON.stringify(f.requests[0]!.messages.filter(message => (message as { layer?: string }).layer === "profile"));
-  expect(profile).toContain("VoxLoom 通用能力与能力边界");
+  expect(profile).toContain("能力目录");
   expect(profile).toContain("本轮管理工具入口：无");
   expect(profile).toContain("voxloom-product-guide");
 });

@@ -8,7 +8,7 @@ import type { KnowloomKbBrief } from "../src/knowledge/kb-briefs.ts";
 import { RuntimeHost, type RuntimeOutputEvent } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
-test("isolated chat shows bound KB briefs and withholds product skills until the user asks about VoxLoom", async () => {
+test("isolated chat shows bound KB briefs and carries the same host directory whatever the message asks", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-kb-brief-chat-")));
   const paths = resolvePaths(root);
   const asked: string[][] = [];
@@ -45,15 +45,13 @@ test("isolated chat shows bound KB briefs and withholds product skills until the
     expect(prompts[0]).toContain("覆盖选择比与终点检测");
     expect(prompts[0]).not.toContain("不该出现的库");
     expect(prompts[0]).not.toContain("kb_etch");
-    expect(prompts[0]).not.toContain("voxloom-product-guide");
-    expect(prompts[0]).not.toContain("VoxLoom 通用能力与能力边界");
-    expect(prompts[0]).not.toContain("voxloom_builtin_read");
+    expect(prompts[0]).toContain("问的是其他产品时不要读这些说明");
     const product = await host.run({ ...base, correlationId: "product", sessionScopeId: "room-product", message: "VoxLoom 怎么配置定时任务？" });
     expect(product.status).toBe("completed");
-    expect(prompts[1]).toContain("刻蚀工艺手册");
     expect(prompts[1]).toContain("voxloom-product-guide");
-    expect(prompts[1]).toContain("VoxLoom 通用能力与能力边界");
     expect(prompts[1]).toContain("voxloom_builtin_read");
+    // The provider's prefix cache survives a change of topic: the system prompt is byte-identical.
+    expect(prompts[1]).toBe(prompts[0]!);
     expect(asked).toEqual([["kb_etch"], ["kb_etch"]]);
     expect(outputs.map((event) => event.kind)).toEqual(["started", "delta", "accepted"]);
   } finally {

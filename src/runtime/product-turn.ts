@@ -2,11 +2,9 @@
  * Whether this user message is asking about VoxLoom itself.
  * Ordinary questions about a bound knowledge base stay off this path.
  *
- * The product surface covers four areas the builtin skills document: the host
- * by name, schedules and reminders, skill management, and connected accounts or
- * plugins. A miss here withholds those documents for the turn, so the patterns
- * lean towards recall for request-shaped messages while leaving domain
- * questions ("定时器电路", "Jenkins 的插件") alone.
+ * Only routing uses this: the dispatcher keeps such a message off the tool-free knowledge answer lane. It must not decide what a prompt
+ * says or which documents a run can read; those are the same on every turn (see agent-awareness.ts). The patterns lean towards recall for
+ * request-shaped messages while leaving domain questions ("定时器电路", "Jenkins 的插件") alone.
  */
 const PRODUCT_NAME = /(?<![\p{L}\p{N}_])voxloom(?![\p{L}\p{N}_])/iu;
 

@@ -122,7 +122,6 @@ import { retrievalQuestionWithContext, type KnowloomKbAnswers, type RecentTurn }
 import { completeBuiltinChat } from "./builtin-chat.ts";
 import { CHAT_COMPLETION_PLACEHOLDERS_SCHEMA, createIdentifierPlaceholders, readIdentifierPlaceholders, restoreIdentifierPlaceholders, type PlaceholderTransform } from "./identifier-placeholders.ts";
 import { failoverReason, shouldFallbackAfterModelError } from "./safety-fallback.ts";
-import { isVoxloomProductTurn } from "./product-turn.ts";
 import { resolveMemoryBlocks, resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
   ASSISTANT_PACK_DIR,
@@ -1056,13 +1055,6 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
     this.#localExecutionDisabled = options.localExecutionDisabled === true;
-  }
-
-  #builtinSkillRoots(message: string, codingTask: boolean): string[] {
-    const roots = hostSkillScopeRoots(this.#paths.root);
-    if (isVoxloomProductTurn(message)) return roots;
-    if (codingTask) return roots.filter((root) => root.endsWith("/voxloom-coding-delivery"));
-    return [];
   }
 
   /** Catalog rows for this run's kb ids only. Failures leave the run without a brief. */
@@ -2078,19 +2070,18 @@ export class RuntimeHost implements CodingRuntimePort {
         }
         if (!state.cancelled && completion.answer === null && storedDeltas().length === 0) {
           generated = true;
-          const productTurn = lane === undefined && isVoxloomProductTurn(input.message);
           const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(input.knowloomKbs, undefined, input.knowledgeInstallationId ?? input.hostGrant?.installationId));
           const facts = lane === undefined ? null : await this.#answerLaneFacts(input, lane);
           let answer = await completeBuiltinChat({
             systemPrompt: [
               ...resolveMemorySlot(input.instructions, memoryBatch?.sections ?? []),
               lane === undefined
-                ? commonAgentAwareness({ mode: "chat", message: input.message, modelId: input.modelId, revision: input.instructionRevision })
+                ? commonAgentAwareness({ mode: "chat", modelId: input.modelId, revision: input.instructionRevision })
                 : answerLaneAwareness({ modelId: input.modelId, revision: input.instructionRevision }),
               ...(kbBrief === null ? [] : [kbBrief]),
               ...(facts === null ? [] : [facts, ANSWER_LANE_ESCALATION_PROTOCOL]),
             ].join("\n\n"),
-            skills: lane !== undefined ? [] : [...(productTurn ? builtinSkillIndex() : []), ...(pluginDocuments===null?[]:pluginSkillIndex(pluginDocuments))],
+            skills: lane !== undefined ? [] : [...builtinSkillIndex(), ...(pluginDocuments===null?[]:pluginSkillIndex(pluginDocuments))],
             ...(lane === undefined ? {} : { escalate: (reason: string) => { throw new AnswerLaneEscalated(reason); } }),
             signal:state.controller.signal,
             read:(name,path="SKILL.md",signal)=>name.includes(":") ? pluginDocuments===null?null:readRunPluginResource(pluginDocuments,name,path,signal===undefined?{}:{signal}) : readBuiltinSkill(name,path),
@@ -3103,7 +3094,7 @@ export class RuntimeHost implements CodingRuntimePort {
     const extraRoots = this.#extraSkillRoots(input, builtinNames);
     this.#rememberAdvisoryGroupScope(input);
     let skillScope = mergeDefaultProviderScope(
-      this.#builtinSkillRoots(input.message, input.codingTask === true),
+      hostSkillScopeRoots(this.#paths.root),
       [...customSkillScope.roots, ...extraRoots],
     );
     if(input.pluginResources!==undefined) {
@@ -3127,7 +3118,6 @@ export class RuntimeHost implements CodingRuntimePort {
     // Host-appended blocks are named like the caller's; the final list is ordered prefix-then-suffix by block name.
     const hostBlocks: Array<{ name: string; text: string }> = [
       { name: "awareness", text: commonAgentAwareness({
-        message: input.message,
         codingTask: input.codingTask === true,
         ...(input.skillRevisionTool === true ? { skillRevisionTool: true } : {}),
         modelId: input.modelId,

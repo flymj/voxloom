@@ -1,27 +1,41 @@
 import { expect, test } from "bun:test";
 import { agentRun, type inProcess } from "@aerie/agent-core";
-import { answerLaneAwareness, commonAgentAwareness } from "../src/runtime/agent-awareness.ts";
+import { CONTROL_TOOLS } from "../src/control/catalog.ts";
+import { answerLaneAwareness, commonAgentAwareness, directorySkillNames } from "../src/runtime/agent-awareness.ts";
+import { builtinSkillIndex, readBuiltinSkill } from "../src/skills/host-skills.ts";
 
 const subject = { subject_id: "private-agent-id", subject_revision: 4 };
 const binding = (provider_id: string, operations: string[]): inProcess.HostCapabilityBinding => ({
   schema_version: "flyclaw.runtime.host-capability-binding.v1", ...subject, grants: [{ provider_id, operations }],
 });
 
-test("an ordinary turn does not advertise builtin product skills or the capability essay", () => {
-  const text = commonAgentAwareness({ message: "蚀刻工艺的选择比怎么计算？" });
-  expect(text).toContain("默认的简体中文");
-  expect(text).toContain("本轮管理工具入口：无");
-  expect(text).toContain("宿主不是用户正在询问的产品");
-  for (const concept of ["VoxLoom 通用能力与能力边界", "voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "skill.load"])
-    expect(text).not.toContain(concept);
+test("every turn names the host, a short directory of builtin documents and the rule for secrets", () => {
+  const text = commonAgentAwareness();
+  for (const concept of ["默认的简体中文", "本轮管理工具入口：无", "宿主不是用户正在询问的产品", "你运行在 VoxLoom 里", "Flybots", "能力目录", "skill.load", "说明不增加权限", "不要在对话里索要", "问的是其他产品时不要读这些说明"])
+    expect(text).toContain(concept);
   expect(text).not.toContain("private-agent-id");
 });
 
-test("an explicit VoxLoom question still lists builtin product skills without management grants", () => {
-  const text = commonAgentAwareness({ message: "VoxLoom 怎么配置定时任务和技能？" });
-  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "skill.load", "当前运行", "后续", "回执", "默认的简体中文"])
-    expect(text).toContain(concept);
-  expect(text).toContain("本轮管理工具入口：无");
+test("the directory names exactly the embedded documents and stays an index, not their descriptions", () => {
+  const index = builtinSkillIndex();
+  expect([...directorySkillNames()].sort()).toEqual(index.map(skill => skill.name).sort());
+  const text = commonAgentAwareness();
+  for (const skill of index) {
+    expect(text).toContain(`：${skill.name}`);
+    expect(text).not.toContain(skill.description);
+  }
+  const lines = text.split("\n").filter(line => line.startsWith("- "));
+  expect(lines).toHaveLength(index.length);
+  for (const line of lines) expect(line.length).toBeLessThan(80);
+});
+
+test("the connect-services document names only tools that exist", () => {
+  const document = readBuiltinSkill("voxloom-connect-services")!;
+  const names = new Set(CONTROL_TOOLS.map(tool => tool.name));
+  const mentioned = [...document.matchAll(/`(?:voxloom_admin\.)?((?:add|test|list|rotate|start|update|connect)_[a-z_]+)`/gu)].map(match => match[1]!);
+  expect(mentioned).toContain("add_mcp_server_with_token");
+  expect(mentioned).toContain("connect_account");
+  expect(mentioned.filter(name => !names.has(name) && name !== "update_config")).toEqual([]);
 });
 
 test("runtime awareness lists only bound management entries and distinguishes the two scheduling APIs", () => {
@@ -55,28 +69,21 @@ test("skill operation subset: without install there is no source text, with it t
   expect(text).not.toContain(subject.subject_id);
 });
 
-test("tool-free chat ignores management bindings and withholds product docs unless the message asks for them", () => {
-  const ordinary = commonAgentAwareness({ mode: "chat", message: "薄膜沉积的原理是什么？", hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
-  expect(ordinary).toContain("本轮管理工具入口：无");
-  expect(ordinary).toContain("只读");
-  expect(ordinary).not.toContain("voxloom-product-guide");
-  expect(ordinary).not.toContain("skill.load");
-  expect(ordinary).not.toContain("agent_self.schedule_create");
-  const product = commonAgentAwareness({ mode: "chat", message: "如何在 VoxLoom 里绑定钉钉并安装技能？" });
-  expect(product).toContain("只读");
-  expect(product).toContain("voxloom-product-guide");
-  expect(product).not.toContain("skill.load");
+test("tool-free chat ignores management bindings and reads the documents through the host's protocol", () => {
+  const text = commonAgentAwareness({ mode: "chat", hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
+  expect(text).toContain("本轮管理工具入口：无");
+  expect(text).toContain("只读");
+  expect(text).toContain("voxloom-product-guide");
+  expect(text).not.toContain("skill.load");
+  expect(text).not.toContain("agent_self.schedule_create");
 });
 
-test("external awareness transmits boundaries but not the product essay unless the task asks about VoxLoom", () => {
-  const text = commonAgentAwareness({ mode: "external", message: "比较两份工艺记录", modelId: "private-model", skillNames: ["private-skill"], hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
+test("external awareness transmits boundaries but no directory: the receiver cannot load these documents", () => {
+  const text = commonAgentAwareness({ mode: "external", modelId: "private-model", skillNames: ["private-skill"], hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
   expect(text).toContain("不会随任务消息传递");
   expect(text).toContain("当前执行环境");
-  expect(text).not.toContain("VoxLoom 通用能力与能力边界");
+  expect(text).not.toContain("能力目录");
   expect(text).not.toMatch(/private-|skill\.load|agent_self\.schedule_create|voxloom-product-guide/);
-  const product = commonAgentAwareness({ mode: "external", message: "说明 VoxLoom 的定时任务怎么配置" });
-  expect(product).toContain("VoxLoom 通用能力与能力边界");
-  expect(product).not.toContain("voxloom-product-guide");
 });
 
 test("R12: runtime awareness carries the git rules in one line; chat and external awareness do not", () => {
@@ -92,11 +99,10 @@ test("R12: runtime awareness carries the git rules in one line; chat and externa
 
 
 test.each(["runtime", "chat", "external"] as const)("%s awareness separates the host from the subject and the user's environment", mode => {
-  const text = commonAgentAwareness({ mode, message: "光刻胶厚度要求是多少？" });
+  const text = commonAgentAwareness({ mode });
   expect(text).toContain("宿主不是用户正在询问的产品");
   expect(text).toContain("服务器配置不能当作用户环境");
   expect(text).toContain("被问产品");
-  expect(text).not.toContain("voxloom-product-guide");
 });
 
 test("the self-Skill rule appears only where host_skills.install is actually granted", () => {
@@ -148,11 +154,9 @@ test("every runtime run is told to search the existing skills first", () => {
   expect(commonAgentAwareness({ mode: "external" })).not.toContain("技能先查");
 });
 
-test("a coding task may name the delivery skill without opening the product guide", () => {
-  const text = commonAgentAwareness({ codingTask: true, message: "给仓库补一个回归测试" });
-  expect(text).toContain("voxloom-coding-delivery");
-  expect(text).not.toContain("voxloom-product-guide");
-  expect(text).not.toContain("VoxLoom 通用能力与能力边界");
+test("a coding task is pointed at the delivery document", () => {
+  expect(commonAgentAwareness({ codingTask: true })).toContain("本轮是代码改动任务");
+  expect(commonAgentAwareness()).not.toContain("本轮是代码改动任务");
 });
 
 test("a runtime run adds no narration rule and no second voice; the completion lanes include the Runtime's voice once", () => {
