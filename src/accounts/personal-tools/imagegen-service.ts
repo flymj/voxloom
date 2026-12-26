@@ -8,7 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { imagegen } from "@aerie/agent-core";
-import { readProvisionsRoot } from "../../config/provisions.ts";
+import { imagegenApiKey, readProvisionsRoot } from "../../config/provisions.ts";
 import type { ImagegenProviderProvision } from "../../config/imagegen-provisions.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
 import {
@@ -74,9 +74,9 @@ function toRuntimeProvider(provision: ImagegenProviderProvision): imagegen.Image
   };
 }
 
-function buildAdapter(provision: ImagegenProviderProvision): imagegen.ImagegenAdapter {
+function buildAdapter(provision: ImagegenProviderProvision, apiKey: string): imagegen.ImagegenAdapter {
   const provider = toRuntimeProvider(provision);
-  const secret = provision.apiKey || null;
+  const secret = apiKey || null;
   switch (provision.adapter) {
     case "openai":
       return new imagegen.OpenAiImageAdapter(provider, secret);
@@ -205,6 +205,14 @@ export class HostImagegenService {
       }) as Record<string, unknown>;
     }
 
+    const apiKey = imagegenApiKey(provisions, provider);
+    if (apiKey === "" && provider.keyProviderId !== undefined) {
+      return imagegenGenerateResultSchema.parse({
+        status: "error",
+        code: "imagegen_provider_failed",
+        message: `生图服务商「${provider.label}」用的是模型服务商 ${provider.keyProviderId} 的密钥，但那个服务商已经删除、换了地址或没有密钥。请在 设置 → 模型 里为它填写密钥。`,
+      }) as Record<string, unknown>;
+    }
     const model = args.model
       ?? (provisions.defaultImagegen?.providerId === provider.providerId
         ? provisions.defaultImagegen.model
@@ -228,7 +236,7 @@ export class HostImagegenService {
     const timer = setTimeout(() => controller.abort(), remaining);
 
     try {
-      const adapter = buildAdapter(provider);
+      const adapter = buildAdapter(provider, apiKey);
       let jobId: string;
       let downloaded: imagegen.DownloadedImage[];
 

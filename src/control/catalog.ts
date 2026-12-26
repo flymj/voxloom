@@ -567,7 +567,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     watermark: { type: "boolean" },
     setDefault: { type: "boolean" },
   }, required: ["providerId", "label", "adapter", "baseUrl", "models"], additionalProperties: false } },
-  { name: "update_imagegen_provider", description: "Operator only. Update an image generation provider's non-secret fields (label, adapter, baseUrl, models, defaultModel, size, quality, watermark, setDefault) without touching its API key. Needs owner confirmation.", inputSchema: { type: "object", properties: {
+  { name: "update_imagegen_provider", description: "Operator only. Update an image generation provider's non-secret fields (label, adapter, baseUrl, models, defaultModel, size, quality, watermark, setDefault) without touching its API key, or have it use the API key of a configured model provider on the same server (keyProviderId). With label, adapter, baseUrl, models and keyProviderId it also adds one, without asking for a key. Needs owner confirmation.", inputSchema: { type: "object", properties: {
     providerId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
     label: { type: "string", minLength: 1, maxLength: 200 },
     adapter: { type: "string", enum: ["openai", "bailian", "gemini", "qwen-image-chat"] },
@@ -578,6 +578,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     quality: { type: "string", enum: ["auto", "fast", "standard", "high"] },
     watermark: { type: "boolean" },
     setDefault: { type: "boolean" },
+    keyProviderId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
     revision: { type: "integer", minimum: 1 },
   }, required: ["providerId"], additionalProperties: false } },
   { name: "rotate_imagegen_provider_key", description: "Operator only. Replace an existing image generation provider's API key. The API key is NOT an argument: the owner enters it in the app's secure approval window.", inputSchema: { type: "object", properties: {

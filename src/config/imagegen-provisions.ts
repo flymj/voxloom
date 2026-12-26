@@ -36,6 +36,8 @@ export const imagegenProviderProvisionSchema = z
     adapter: z.enum(IMAGEGEN_ADAPTERS),
     baseUrl: z.string().trim().min(1).max(2_000),
     apiKey: z.string().trim().max(4_096).default(""),
+    /** Uses the key of this model provider, as it is at the time, instead of one of its own. Only towards the same origin. */
+    keyProviderId: providerIdSchema.optional(),
     models: z.array(modelIdSchema).min(1).max(64),
     defaultModel: modelIdSchema,
     defaults: imagegenDefaultsSchema.default({}),
@@ -63,6 +65,8 @@ export interface ImagegenProviderProvisionInput {
   adapter: ImagegenAdapterKind;
   baseUrl: string;
   apiKey: string;
+  /** Use this model provider's key; `apiKey` is then dropped. */
+  keyProviderId?: string | undefined;
   models: readonly string[];
   defaultModel?: string | undefined;
   defaults?: {
@@ -78,6 +82,7 @@ export interface ImagegenProviderProvisionDTO {
   adapter: ImagegenAdapterKind;
   baseUrl?: string;
   apiKeyConfigured: boolean;
+  keyProviderId?: string;
   models: string[];
   defaultModel: string;
   defaults: {
@@ -118,15 +123,27 @@ export function normalizeImagegenProviderInput(
     label: input.label.trim(),
     adapter: input.adapter,
     baseUrl: input.baseUrl.trim(),
-    apiKey: input.apiKey.trim(),
+    apiKey: input.keyProviderId === undefined ? input.apiKey.trim() : "",
+    ...(input.keyProviderId === undefined ? {} : { keyProviderId: input.keyProviderId }),
     models,
     defaultModel,
     defaults,
   });
 }
 
+/** The key a provider's requests carry: its own, or the one of the model provider it names. "" when that one is gone or has moved to another origin. */
+export function imagegenApiKey(
+  payload: { providers: ReadonlyArray<{ providerId: string; baseUrl: string; apiKey: string }> },
+  provider: Pick<ImagegenProviderProvision, "apiKey" | "baseUrl" | "keyProviderId">,
+): string {
+  if (provider.keyProviderId === undefined) return provider.apiKey;
+  const source = payload.providers.find((item) => item.providerId === provider.keyProviderId);
+  return source !== undefined && URL.canParse(source.baseUrl) && new URL(source.baseUrl).origin === new URL(provider.baseUrl).origin ? source.apiKey : "";
+}
+
 export function presentImagegenProvider(
   provider: ImagegenProviderProvision,
+  apiKeyConfigured: boolean,
   options: { includeBaseUrl?: boolean } = {},
 ): ImagegenProviderProvisionDTO {
   return {
@@ -134,7 +151,8 @@ export function presentImagegenProvider(
     label: provider.label,
     adapter: provider.adapter,
     ...(options.includeBaseUrl === false ? {} : { baseUrl: provider.baseUrl }),
-    apiKeyConfigured: provider.apiKey !== "",
+    apiKeyConfigured,
+    ...(provider.keyProviderId === undefined ? {} : { keyProviderId: provider.keyProviderId }),
     models: [...provider.models],
     defaultModel: provider.defaultModel,
     defaults: {

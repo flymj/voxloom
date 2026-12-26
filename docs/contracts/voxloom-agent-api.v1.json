@@ -420,6 +420,7 @@
     "models": true,
     "peerReplies": true,
     "personalMemory": true,
+    "providerKeyReuse": true,
     "providers": true,
     "qcaOutbound": true,
     "runArtifacts": true,
@@ -3199,6 +3200,11 @@
     {
       "method": "POST",
       "path": "/providers/:providerId/discover",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/providers/:providerId/realtime",
       "auth": true
     },
     {
