@@ -1,4 +1,6 @@
 // Signing computers in to an account server: the real console with its second listener, and real resident agents over it.
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -138,6 +140,18 @@ test("the public door has sign-in and the Agent API, and nothing else", async ()
   // A computer's sign-in is no key to the console, and the console has no sign-in route.
   expect((await fetch(`${s.parent.origin}/api/admin/v1/users`, { headers: { authorization: `Bearer ${token}` } })).status).not.toBe(200);
   expect((await fetch(`${s.parent.origin}/api/auth/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status).toBe(404);
+}, 60_000);
+
+test("a voice session with a configured provider also goes through the public door", async () => {
+  const s = await accountServer();
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request, server) => request.headers.get("authorization") === "Bearer sk-home" && server.upgrade(request) ? undefined : new Response("no", { status: 401 }), websocket: { open(ws) { ws.send("created"); }, message() {} } });
+  stops.push(() => { void upstream.stop(true); });
+  writeSettings(s.paths, { operatorAccounts: [s.alice.user.userId] });
+  writeProvisionsRoot(s.root, { schemaVersion: 1, revision: 1, channels: [], defaultModel: null, providers: [{ providerId: "p", label: "P", baseUrl: `http://127.0.0.1:${upstream.port}/v1`, apiKey: "sk-home", apiFormat: "openai", models: ["m"], sharedModels: ["m"] }] });
+  const token = (await s.signIn("alice", laptop)).body.token as string;
+  const { url, headers } = createAgentClient({ origin: s.origin, token }).providerRealtime!("p", { model: "omni", protocol: "openai" });
+  const first = await new Promise<string>((done) => { const socket = new WebSocket(url, { headers } as unknown as string[]); socket.onmessage = ({ data }) => { done(String(data)); socket.close(); }; socket.onclose = ({ code }) => done(`closed ${code}`); });
+  expect(first).toBe("created");
 }, 60_000);
 
 test("wrong passwords are limited per name and address, and say nothing about which part was wrong", async () => {

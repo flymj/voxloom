@@ -101,6 +101,7 @@ export interface PlatformPort {
     adapter: ImagegenAdapterKind;
     baseUrl: string;
     apiKeyConfigured: boolean;
+    keyProviderId?: string;
     models: string[];
     defaultModel: string;
     defaults: { size: string; quality: ImagegenQuality; watermark?: boolean };
@@ -121,6 +122,7 @@ export interface PlatformPort {
     | { ok: false; code: string; message: string }
   >;
   updateImagegenProvider?(input: {
+    keyProviderId?: string;
     providerId: string;
     label?: string;
     adapter?: ImagegenAdapterKind;

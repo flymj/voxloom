@@ -1,4 +1,5 @@
 import { SUPERVISED_HEARTBEAT_INTERVAL_MS } from "../executor/link-channel.ts";
+import { REALTIME_MESSAGE_MAX_BYTES, realtimeSocket, takeRealtime, type RealtimeSocketData } from "../agents/api/realtime-relay.ts";
 import { startEventLoopMonitor } from "../observability/event-loop-monitor.ts";
 import { startActivity } from "../observability/log-activity.ts";
 import { groupActivity } from "./group-log-activity.ts";
@@ -199,6 +200,7 @@ import { handleTelemetryRequest, versionTelemetryErrorResponse } from "../teleme
 import {
   PROVISIONS_STATE_FILE,
   onProvisionsWritten,
+  imagegenApiKey,
   presentImagegenProvisions,
   presentProvisions,
   readProvisionsRoot,
@@ -1788,7 +1790,7 @@ export async function startAdminConsole(options: {
       }
       return request;
     };
-    const server = Bun.serve({
+    const server = Bun.serve<RealtimeSocketData>({
       hostname,
       port,
       // The skill upload route is the one multipart route; everything else keeps the small JSON cap (see below).
@@ -1801,8 +1803,11 @@ export async function startAdminConsole(options: {
         request = bounded;
         if (peer !== undefined) requestAddresses.set(request, peer);
         const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
+        const realtime = takeRealtime(request);
+        if (realtime !== null && bunServer.upgrade(request, { data: realtime })) return undefined;
         return await versionTelemetryErrorResponse(request, response);
       },
+      websocket: { ...realtimeSocket, maxPayloadLength: REALTIME_MESSAGE_MAX_BYTES, idleTimeout: 120 },
     });
     stopServer = async () => { await server.stop(true); };
     origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
@@ -2424,7 +2429,8 @@ export async function startAdminConsole(options: {
             label: found.label,
             adapter: found.adapter,
             baseUrl: found.baseUrl,
-            apiKeyConfigured: found.apiKey !== "",
+            apiKeyConfigured: imagegenApiKey(root, found) !== "",
+            ...(found.keyProviderId === undefined ? {} : { keyProviderId: found.keyProviderId }),
             models: [...found.models],
             defaultModel: found.defaultModel,
             defaults: {
@@ -2480,6 +2486,7 @@ export async function startAdminConsole(options: {
                   adapter: input.adapter ?? existing!.adapter,
                   baseUrl: input.baseUrl ?? existing!.baseUrl,
                   apiKey: existing?.apiKey ?? "",
+                  keyProviderId: input.keyProviderId ?? existing?.keyProviderId,
                   models: input.models ?? existing!.models,
                   defaultModel: input.defaultModel ?? existing?.defaultModel,
                   defaults: {
@@ -2519,7 +2526,7 @@ export async function startAdminConsole(options: {
               return { status: 404 as const, failure: { code: "not_found", message: `Imagegen provider ${input.providerId} not found.` } };
             }
             label = existing.label;
-            return { status: 200 as const, payload: withImagegenProviderProvision(current, { ...existing, apiKey: input.apiKey }).payload };
+            return { status: 200 as const, payload: withImagegenProviderProvision(current, { ...existing, apiKey: input.apiKey, keyProviderId: undefined }).payload };
           });
           if (!("payload" in result)) {
             const failure = result.failure as { code?: string; message?: string };
@@ -3060,6 +3067,10 @@ export async function startAdminConsole(options: {
           discover: async (providerId) => {
             const found = readProvisionsRoot(options.paths.root).providers.find(item => item.providerId === providerId);
             return found === undefined ? null : await discoverProviderModels(found);
+          },
+          connection: (providerId) => {
+            const found = readProvisionsRoot(options.paths.root).providers.find(item => item.providerId === providerId);
+            return found === undefined ? null : { baseUrl: found.baseUrl, apiKey: found.apiKey };
           },
         },
         imagegenProviders: {

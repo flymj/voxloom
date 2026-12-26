@@ -5,6 +5,7 @@ import { networkInterfaces } from "node:os";
 import type { Server, ServerWebSocket } from "bun";
 import { AGENT_API_PATH } from "../agents/api/contract.ts";
 import { accountJson } from "../accounts/http.ts";
+import { REALTIME_MESSAGE_MAX_BYTES, realtimeSocket, takeRealtime, type RealtimeSocketData } from "../agents/api/realtime-relay.ts";
 import { P2P_RELAY_CONNECT_PATH, P2P_RELAY_MESSAGE_MAX_BYTES, type P2pRelayCore, type RelaySocketData } from "../p2p/relay-server.ts";
 import type { ComputerConnection, ComputerPeer } from "../personal/computers/hub.ts";
 import type { ComputerHubs } from "../personal/computers/hubs.ts";
@@ -21,6 +22,8 @@ export const clientAddress = (request: Request, from?: string): string => (from 
 
 interface Link { kind: "computer"; userId: string; tokenId: string; computerId: string; connection?: ComputerConnection }
 type RelaySocket = ServerWebSocket<RelaySocketData>;
+type RealtimeSocket = ServerWebSocket<RealtimeSocketData>;
+type SocketData = Link | RelaySocketData | RealtimeSocketData;
 
 export function startAccountServer(options: {
   config: AccountServerConfig & { publicOrigin: string };
@@ -34,7 +37,7 @@ export function startAccountServer(options: {
   agentApi(request: Request): Promise<Response>;
 }): { port: number; stop(): Promise<void> } {
   const { config, devices, hubs, relay } = options;
-  const listen = (hostname: string, port: number): Server<Link | RelaySocketData> => Bun.serve<Link | RelaySocketData>({
+  const listen = (hostname: string, port: number): Server<SocketData> => Bun.serve<SocketData>({
     hostname, port, idleTimeout: 120, maxRequestBodySize: options.maxRequestBodySize,
     async fetch(request, bunServer) {
       const { pathname } = new URL(request.url);
@@ -55,12 +58,15 @@ export function startAccountServer(options: {
       if (!pathname.startsWith(`${AGENT_API_PATH}/`)) return accountJson(404, { code: "not_found", message: "Not found." });
       // Also `/meta`, which says what is installed on the server. A wake address carries its own secret.
       if (!WAKE.test(pathname) && devices.bearer(request) === null) return accountJson(401, { code: "unauthorized", message: "Sign in to this server first." });
-      return await options.agentApi(request);
+      const response = await options.agentApi(request);
+      const realtime = takeRealtime(request);
+      return realtime !== null && bunServer.upgrade(request, { data: realtime }) ? undefined : response;
     },
     websocket: {
-      maxPayloadLength: Math.max(COMPUTER_LINE_MAX_BYTES + 1, P2P_RELAY_MESSAGE_MAX_BYTES), idleTimeout: 120,
+      maxPayloadLength: Math.max(COMPUTER_LINE_MAX_BYTES + 1, P2P_RELAY_MESSAGE_MAX_BYTES, REALTIME_MESSAGE_MAX_BYTES), idleTimeout: 120,
       open(socket) {
         if (socket.data.kind === "relay") { relay.open(socket as RelaySocket); return; }
+        if (socket.data.kind === "realtime") { realtimeSocket.open(socket as RealtimeSocket); return; }
         const { userId, tokenId, computerId } = socket.data;
         const hub = hubs.of(userId);
         if (hub === null) { socket.close(); return; }
@@ -74,9 +80,10 @@ export function startAccountServer(options: {
       },
       message(socket, message) {
         if (socket.data.kind === "relay") relay.message(socket as RelaySocket, message);
+        else if (socket.data.kind === "realtime") realtimeSocket.message(socket as RealtimeSocket, message);
         else socket.data.connection?.data(typeof message === "string" ? Buffer.from(message, "utf8") : message);
       },
-      close(socket) { if (socket.data.kind === "relay") relay.close(socket as RelaySocket); else socket.data.connection?.closed(); },
+      close(socket) { if (socket.data.kind === "relay") relay.close(socket as RelaySocket); else if (socket.data.kind === "realtime") realtimeSocket.close(socket as RealtimeSocket); else socket.data.connection?.closed(); },
     },
   });
   // Only the address people were given, so another network this computer is in does not get plain http. A name, or an address that is not an

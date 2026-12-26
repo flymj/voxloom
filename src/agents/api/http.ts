@@ -1,3 +1,4 @@
+import { offerRealtime, REALTIME_PROTOCOLS, realtimeUrl } from "./realtime-relay.ts";
 import { dutyAction, type AgentDuties } from "../../accounts/personal-tools/digital-twin/agent-duties.ts";
 import { twinDecisionInput } from "../../accounts/personal-tools/digital-twin/http.ts";
 import type { TwinDraftStatus } from "../../accounts/personal-tools/digital-twin/model.ts";
@@ -211,6 +212,8 @@ export interface AgentApiOptions {
   providers?: {
     list(): { revision: number; defaultModel: { providerId: string; model: string } | null; providers: AgentApiProviderSummary[] };
     discover(providerId: string): Promise<AgentApiProviderDiscoverResult | null>;
+    /** Address and key of a provider for a realtime session the engine itself opens; null: no such provider. */
+    connection?(providerId: string): { baseUrl: string; apiKey: string } | null;
   };
   /** Configured image generation providers (`GET /imagegen/providers`). Never exposes API keys. */
   imagegenProviders?: {
@@ -223,6 +226,7 @@ export interface AgentApiOptions {
         adapter: "openai" | "bailian" | "gemini" | "qwen-image-chat";
         baseUrl?: string;
         apiKeyConfigured: boolean;
+        keyProviderId?: string;
         models: string[];
         defaultModel: string;
         defaults: { size: string; quality: "auto" | "fast" | "standard" | "high"; watermark?: boolean };
@@ -992,6 +996,23 @@ export class AgentApiHttp {
           const result = await this.options.providers.discover(id);
           if (result === null) throw new AgentApiError("not_found", "Provider not found.");
           return json(result);
+        }
+        if (rest.length === 3 && action === "realtime") {
+          allow("GET");
+          const query = queryOf(url, ["model", "protocol"]).values;
+          const model = query.get("model"), protocol = REALTIME_PROTOCOLS.find((name) => name === query.get("protocol"));
+          if (model === undefined || model.trim() === "" || model.length > 200) throw new AgentApiError("invalid_request", "model must be 1-200 characters.");
+          if (protocol === undefined) throw new AgentApiError("invalid_request", `protocol must be one of ${REALTIME_PROTOCOLS.join(", ")}.`);
+          if (this.options.providers.connection === undefined) throw new AgentApiError("unavailable", "Realtime sessions are unavailable.");
+          const provider = this.options.providers.connection(id ?? "");
+          if (provider === null) throw new AgentApiError("not_found", "Provider not found.");
+          if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") throw new AgentApiError("invalid_request", "This address is for a WebSocket connection.");
+          offerRealtime(request, {
+            url: realtimeUrl(provider.baseUrl, protocol, model.trim()), apiKey: provider.apiKey,
+            allowed: () => { const current = this.options.authenticate(request); return current?.userId === principal.userId && current.preset === "management" && current.operator === true; },
+          });
+          // Only seen when the listener that received the request cannot upgrade it.
+          return new Response(null, { status: 426, headers: { upgrade: "websocket" } });
         }
       }
       if (head === "imagegen" && rest.length === 2 && rest[1] === "providers") {

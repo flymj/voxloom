@@ -1212,6 +1212,11 @@ export interface AgentBackend {
   discoverProvider?(providerId: string): Promise<ProviderDiscoverResult>;
   /** Configured image generation providers (`capabilities.imagegen`; see supportsImagegen). Management-preset key; never returns API keys. */
   imagegenProviders?(): Promise<ImagegenProviderListResult>;
+  /**
+   * Where to open a realtime (voice) session with a configured model provider (`capabilities.providerKeyReuse`, SDK 1.5.18): a WebSocket of
+   * this server, which opens the provider's with the key it keeps. `headers` carry this client's own credential. Operator's management-preset key.
+   */
+  providerRealtime?(providerId: string, options: { model: string; protocol: "openai" | "qwen" }): { url: string; headers: Record<string, string> };
   /** Active schedules for the caller (`capabilities.schedules`; see supportsSchedules). Management-preset key. */
   schedules?(options?: { agentId?: string }): Promise<ScheduleInfo[]>;
   schedule?(command: ScheduleCommand): Promise<ScheduleDetail | null>;
@@ -1614,6 +1619,8 @@ export interface ImagegenProviderSummary {
   adapter: ImagegenAdapterKind;
   baseUrl?: string;
   apiKeyConfigured: boolean;
+  /** It uses the key of this model provider (`capabilities.providerKeyReuse`, SDK 1.5.18). */
+  keyProviderId?: string;
   models: string[];
   defaultModel: string;
   defaults: {
