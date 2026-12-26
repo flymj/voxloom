@@ -16,7 +16,7 @@ default_bun_version="$(bun -e 'const pin = JSON.parse(require("node:fs").readFil
 BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-$default_bun_version}"
 # Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
 # operator checkout has untracked work. Never clean/reset that checkout.
-PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-71c3d64f28c4ec3f0568d01e0db8537c598fadde}"
+PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-5429ba1bbbdaaa39a8933393010823d97e430c52}"
 REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-7abcce0d7b0c1d79feb8f80c6fa784dbf4df685a}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
