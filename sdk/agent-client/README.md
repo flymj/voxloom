@@ -108,6 +108,13 @@ await client.setA2aGrant(agent, key.tokenId, { full: false, servers: [
 ] });
 ```
 
+### One key for chat, pictures and voice (1.5.18)
+
+`supportsProviderKeyReuse(meta)`. An image provider can use the key of a configured model provider on the same server: the `update_imagegen_provider` Change takes
+`keyProviderId`, and adds the provider when it does not exist, without asking for a key. A changed key counts for both. `providerRealtime(providerId, { model, protocol })`
+gives the address and headers of a WebSocket on this server that VoxLoom connects to the provider's realtime endpoint with its key; frames pass unchanged. When the
+provider refuses, the socket closes with `4000` plus the HTTP status, or `4000` alone when it could not be reached.
+
 ## Managing VoxLoom from a conversation (revision 4)
 
 `management: true` on a run asks for the in-conversation control plane (`voxloom_admin`). It needs a management-preset key

@@ -141,6 +141,11 @@ export function supportsImagegen(meta: Meta): boolean {
   return meta?.capabilities?.imagegen === true;
 }
 
+/** True when image generation and realtime voice can use the key a model provider already has (`providerKeyReuse`, SDK 1.5.18). */
+export function supportsProviderKeyReuse(meta: Meta): boolean {
+  return meta?.capabilities?.providerKeyReuse === true;
+}
+
 /** True when the server lists active personal schedules (`capabilities.schedules`). */
 export function supportsSchedules(meta: Meta): boolean {
   return meta?.capabilities?.schedules === true;

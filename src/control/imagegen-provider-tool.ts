@@ -23,7 +23,7 @@ import type { PlatformPort } from "./operator-tools.ts";
 const SIZE_RE = /^(?:auto|1k|2k|4k|1:1|16:9|9:16|4:3|3:4|\d{3,4}[x*]\d{3,4})$/iu;
 
 const ADD_ALLOWED = ["providerId", "label", "adapter", "baseUrl", "models", "defaultModel", "size", "quality", "watermark", "setDefault"];
-const UPDATE_ALLOWED = ["providerId", "label", "adapter", "baseUrl", "models", "defaultModel", "size", "quality", "watermark", "setDefault", "revision"];
+const UPDATE_ALLOWED = ["providerId", "keyProviderId", "label", "adapter", "baseUrl", "models", "defaultModel", "size", "quality", "watermark", "setDefault", "revision"];
 const DEFAULT_ALLOWED = ["providerId", "model"];
 
 const ADAPTER_LABELS: Record<ImagegenAdapterKind, string> = {
@@ -205,6 +205,8 @@ export async function executeAddImagegenProvider(
 
 export interface UpdateImagegenProviderArgs {
   providerId: string;
+  /** Use the key of this model provider instead of one of its own. */
+  keyProviderId?: string;
   label?: string;
   adapter?: ImagegenAdapterKind;
   baseUrl?: string;
@@ -229,10 +231,11 @@ export function checkUpdateImagegenProviderArgs(
   }
   const unknown = Object.keys(args).find((key) => !UPDATE_ALLOWED.includes(key));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of update_imagegen_provider.`);
-  const { providerId, label, adapter, baseUrl, models, defaultModel, size, quality, watermark, setDefault, revision } = args;
+  const { providerId, label, adapter, baseUrl, models, defaultModel, size, quality, watermark, setDefault, revision, keyProviderId } = args;
   if (!isProviderId(providerId)) {
     return bad(PROVIDER_ID_ERROR);
   }
+  if (keyProviderId !== undefined && !isProviderId(keyProviderId)) return bad(`keyProviderId: ${PROVIDER_ID_ERROR}`);
   let cleanLabel: string | undefined;
   if (label !== undefined) {
     if (typeof label !== "string" || label.trim() === "" || label.length > 200) return bad("label must be 1-200 characters.");
@@ -280,7 +283,8 @@ export function checkUpdateImagegenProviderArgs(
     checkedSize.value === undefined &&
     checkedQuality.value === undefined &&
     watermark === undefined &&
-    setDefault === undefined
+    setDefault === undefined &&
+    keyProviderId === undefined
   ) {
     return bad("Pass at least one field to update.");
   }
@@ -288,6 +292,7 @@ export function checkUpdateImagegenProviderArgs(
     ok: true,
     value: {
       providerId,
+      ...(keyProviderId === undefined ? {} : { keyProviderId }),
       ...(cleanLabel === undefined ? {} : { label: cleanLabel }),
       ...(cleanAdapter === undefined ? {} : { adapter: cleanAdapter }),
       ...(cleanUrl === undefined ? {} : { baseUrl: cleanUrl }),
@@ -350,6 +355,11 @@ export async function executeUpdateImagegenProvider(
     if (v.quality !== undefined && v.quality !== existing?.defaults.quality) {
       items.push({ key: "quality", label: "默认画质", before: existing?.defaults.quality ?? "standard", after: v.quality });
     }
+    if (v.keyProviderId !== undefined && v.keyProviderId !== existing?.keyProviderId) {
+      const source = platform.modelProvider?.(v.keyProviderId) ?? null;
+      if (source === null) return toolError("not_found", `Model provider ${v.keyProviderId} not found.`);
+      items.push({ key: "apiKey", label: "API 密钥", before: existing?.apiKeyConfigured ? "已配置" : "未配置", after: `使用「${clip(source.label, 60)}」的密钥` });
+    }
     if (v.setDefault === true) {
       items.push({ key: "defaultImagegen", label: "设为平台默认生图", before: "当前默认", after: `${v.providerId}/${nextDefaultModel}` });
     }
@@ -359,7 +369,7 @@ export async function executeUpdateImagegenProvider(
     const proposal: ControlProposal = {
       tool: "update_imagegen_provider",
       args: { ...v },
-      summary: `${existing === null ? "添加无密钥" : "更新"}生图提供方 ${clip(nextLabel, 60)}`,
+      summary: `${existing !== null ? "更新" : v.keyProviderId === undefined ? "添加无密钥" : "添加"}生图提供方 ${clip(nextLabel, 60)}`,
       items,
     };
     return toolError(
@@ -370,6 +380,7 @@ export async function executeUpdateImagegenProvider(
   }
   const result = await platform.updateImagegenProvider({
     providerId: v.providerId,
+    ...(v.keyProviderId === undefined ? {} : { keyProviderId: v.keyProviderId }),
     ...(v.label === undefined ? {} : { label: v.label }),
     ...(v.adapter === undefined ? {} : { adapter: v.adapter }),
     ...(v.baseUrl === undefined ? {} : { baseUrl: v.baseUrl }),

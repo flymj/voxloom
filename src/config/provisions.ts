@@ -20,6 +20,7 @@ import {
   imagegenProviderProvisionSchema,
   normalizeImagegenProviderInput,
   presentImagegenProvider,
+  imagegenApiKey,
   type DefaultImagegenProvision,
   type ImagegenAdapterKind,
   type ImagegenProviderProvision,
@@ -32,6 +33,7 @@ import { llmGateway } from "@aerie/agent-core";
 
 export {
   IMAGEGEN_ADAPTERS,
+  imagegenApiKey,
   IMAGEGEN_QUALITIES,
   type DefaultImagegenProvision,
   type ImagegenAdapterKind,
@@ -844,7 +846,7 @@ export function presentImagegenProvisions(
   return {
     revision: payload.revision,
     defaultImagegen: payload.defaultImagegen === null ? null : { ...payload.defaultImagegen },
-    providers: payload.imagegenProviders.map((provider) => presentImagegenProvider(provider, options)),
+    providers: payload.imagegenProviders.map((provider) => presentImagegenProvider(provider, imagegenApiKey(payload, provider) !== "", options)),
   };
 }
 
@@ -855,6 +857,11 @@ export function withImagegenProviderProvision(
 ): { payload: VoxLoomProvisions; created: boolean; defaultImagegenSet: boolean } {
   const existing = payload.imagegenProviders.find((item) => item.providerId === input.providerId.trim());
   const validated = normalizeImagegenProviderInput(input, existing);
+  if (validated.keyProviderId !== undefined) {
+    const source = payload.providers.find((item) => item.providerId === validated.keyProviderId);
+    if (source === undefined) throw new Error(`模型服务商 ${validated.keyProviderId} 不存在，不能使用它的密钥。请为生图服务商单独填写密钥。`);
+    if (!URL.canParse(source.baseUrl) || new URL(source.baseUrl).origin !== new URL(validated.baseUrl).origin) throw new Error(`「${source.label}」的密钥只能发给它自己的服务器。换成别的接口地址时，请单独填写密钥。`);
+  }
   const others = payload.imagegenProviders.filter((item) => item.providerId !== validated.providerId);
   let nextDefault = payload.defaultImagegen;
   if (nextDefault !== null && nextDefault.providerId === validated.providerId && !validated.models.includes(nextDefault.model)) {
