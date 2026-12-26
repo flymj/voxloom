@@ -323,7 +323,7 @@ async function deployGate(options: {
   return {
     status: result.status,
     output: result.stdout + result.stderr,
-    pushed: log.includes("git push origin HEAD:main"),
+    pushes: log.split("\n").filter((line) => /^git push(?: |$)/.test(line)),
     remoteBuilds: log.split("\n").filter((line) => line.startsWith("ssh ") && line.includes("bash -s")).length,
   };
 }
@@ -348,7 +348,7 @@ test("a matching target builds and reports the exact triple it deployed", async 
   expect(run.status).toBe(0);
   expect(run.output).toContain(`step 4/7 — build the candidate at voxloom ${LOCAL_VOXLOOM} / runtime ${LOCAL_RUNTIME}`);
   expect(run.output).toContain(`deployed — voxloom ${LOCAL_VOXLOOM} runtime ${LOCAL_RUNTIME} aerie ${REMOTE_AERIE}`);
-  expect(run.pushed).toBe(true);
+  expect(run.pushes).toEqual(["git push origin HEAD:main"]);
   // steps 2, 4, 5 and 6 each run one remote script.
   expect(run.remoteBuilds).toBe(4);
 });
@@ -357,7 +357,7 @@ test("local verification uses the selected deployment Bun version", async () => 
   const otherBun = "0.0.1";
   const rejected = await deployGate({ localBun: otherBun });
   expect(rejected.output).toContain(`Deployment requires Bun ${pinnedBunVersion} on PATH for local verification (found ${otherBun})`);
-  expect(rejected.pushed).toBe(false);
+  expect(rejected.pushes).toEqual([]);
   expect(rejected.remoteBuilds).toBe(0);
   const accepted = await deployGate({ localBun: otherBun, buildBun: otherBun });
   expect(accepted.status).toBe(0);
@@ -375,7 +375,7 @@ test("a checkout that moves during verify aborts before publishing anything", as
   const run = await deployGate({ movedVoxloom: moved });
   expect(run.status).not.toBe(0);
   expect(run.output).toContain(`VoxLoom moved during verify (${LOCAL_VOXLOOM} -> ${moved})`);
-  expect(run.pushed).toBe(false);
+  expect(run.pushes).toEqual([]);
   expect(run.remoteBuilds).toBe(0);
 });
 
