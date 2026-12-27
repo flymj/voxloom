@@ -21,6 +21,7 @@ export interface ExecutionJob {
   text: string
   ceiling: Ceiling
   cancel: boolean
+  grantVersion?: number
 }
 export interface ExecutionResult {
   state: "working" | "approval" | "question" | "completed" | "failed" | "cancelled"
@@ -44,6 +45,7 @@ export type WireCommand =
 
 export interface Contact {
   delegated?: boolean
+  ceiling?: Ceiling
   id: string
   name: string
   fingerprint: string
@@ -71,6 +73,7 @@ export interface WireSnapshot {
   selectedNetwork?: AutoChoice
   connection: "off" | "unreleased" | "connecting" | "online"
   binding: { route: string; name: string; agentId: string } | null
+  invitationExpiresAt?: number
   invite?: string
   contacts: Contact[]
   tasks: Task[]

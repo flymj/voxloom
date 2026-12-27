@@ -14,6 +14,7 @@ interface Options {
   execute?: (job: ExecutionJob, authorized: () => boolean) => Promise<ExecutionResult>
   beforeSpawn?: () => void
   showInvitationQr?: (png: string) => void
+  onRevoked?: (event: { contactId?: string; taskId?: string; all?: boolean }) => void
   legacy?: { enabled: boolean; url?: string; certPin?: string }
 }
 
@@ -115,6 +116,9 @@ export function createPmDesktop(options: Options) {
       if (command.op === "disable" || command.op === "revoke" && command.contactId === item.contactId ||
           command.op === "stop" && command.taskId === id) item.valid = false
     }
+    if (command.op === "disable") options.onRevoked?.({ all: true })
+    else if (command.op === "revoke") options.onRevoked?.({ contactId: command.contactId })
+    else if (command.op === "stop") options.onRevoked?.({ taskId: command.taskId })
     const internal: WireCommand = command.op === "import"
       ? { op: "import", invite: (await options.clipboard.readText()).trim() }
       : command.op === "copyIdentity" ? { op: "status" } : command

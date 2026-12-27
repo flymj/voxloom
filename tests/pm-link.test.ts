@@ -537,7 +537,8 @@ for (const op of ["stop","cancel","revoke","disable"] as const) {
     else if (op === "revoke") await owner.call({op,route:bound,contactId})
     else if (op === "stop") await owner.call({op,route:bound,taskId,revision:1})
     else await owner.call({op})
-    expect(jobs(owner.ledger)).toEqual([{...job,cancel:true}])
+    const expectedGrantVersion = op === "revoke" || op === "disable" ? (job.grantVersion ?? 1) + 1 : job.grantVersion
+    expect(jobs(owner.ledger)).toEqual([{...job, cancel: true, grantVersion: expectedGrantVersion}])
     settle(owner.ledger,taskId,{state:"completed",text:"late answer"})
     expect(jobs(owner.ledger)).toHaveLength(1)
     settle(owner.ledger,taskId,{state:"cancelled"})
@@ -546,3 +547,26 @@ for (const op of ["stop","cancel","revoke","disable"] as const) {
     expect(JSON.stringify(owner.snapshot())).not.toContain("late answer")
   })
 }
+
+test("view-model classifies payloads, task stages, pending attention, and invitation expiry without leaking brand jargon", async () => {
+  const vm = await import("../sdk/pm-link/view-model.ts")
+  expect(vm.classifySharePayload("fly.pm.v1.abcDEF_123-xyz")).toBe("pm_invite")
+  expect(vm.classifySharePayload(JSON.stringify({ format: "flybots.a2a.v1", agentUrl: "https://a.test/a" }))).toBe("a2a_connection")
+  expect(vm.classifySharePayload("vxc1_abc123")).toBe("contact_card")
+  expect(vm.classifySharePayload("vxt1_team456")).toBe("team_code")
+  expect(vm.classifySharePayload("https://example.com/agent")).toBe("url")
+  expect(vm.classifySharePayload("not a link")).toBe("unknown")
+
+  const owner = device("aerie")
+  const exported = await owner.call({ op: "export", route: route("aerie"), name: "Release PM" })
+  expect(exported.invitationExpiresAt).toBeGreaterThan(Date.now())
+  const net = vm.describeNetwork({ mode: "auto", selected: "work104" }, "online")
+  expect(net.tone).toBe("online")
+  expect(net.label).not.toMatch(/voxloom/i)
+  const stage = vm.describeTaskStage({
+    id: "t1", contextId: "c1", contactId: "k1", direction: "in", state: "working", revision: 1,
+    execution: { state: "approval", sessionId: "s1" },
+    messages: [{ messageId: "m1", author: "requester", text: "Run checks" }],
+  })
+  expect(stage).toMatchObject({ stage: "waiting_owner", tone: "attention" })
+})

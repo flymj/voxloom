@@ -11,7 +11,7 @@ const builds = await Bun.build({
 if (!builds.success || builds.outputs.length !== 1) throw new AggregateError(builds.logs, "PM helper bundle failed")
 const files: Record<string, string> = { "helper.mjs": await builds.outputs[0]!.text() }
 if (/flyclaw-runtime|agent-core|\/Users\/|\/home\//.test(files["helper.mjs"]!)) throw new Error("Unreviewed PM dependency or local path")
-for (const name of ["contracts.ts", "desktop.ts", "Panel.tsx", "Panel.css"]) files[name] = await Bun.file(join(source, name)).text()
+for (const name of ["contracts.ts", "desktop.ts", "view-model.ts", "Panel.tsx", "Panel.css"]) files[name] = await Bun.file(join(source, name)).text()
 const licenses = []
 for (const [pkg, license] of [["qrcode", "license"], ["dijkstrajs", "LICENSE.md"], ["pngjs", "LICENSE"]] as const) {
   const folder = join(root, "node_modules", pkg)

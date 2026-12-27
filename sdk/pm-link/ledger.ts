@@ -7,7 +7,7 @@ import type { TunnelPeer } from "../../src/p2p/relay-client.ts"
 import type { AutoChoice, Ceiling, Contact, Network, Role, Snapshot, Task } from "./contracts.ts"
 import { initialNetwork, type LegacyNetwork } from "./policy.ts"
 
-export interface Link extends Contact, TunnelPeer { ceiling?: Ceiling; agentId: string; expires: number; proof?: string }
+export interface Link extends Contact, TunnelPeer { ceiling?: Ceiling; grantVersion?: number; agentId: string; expires: number; proof?: string }
 export type Submission = { messageId: string; text: string; contextId: string; taskId?: string }
 export interface Work extends Task { pending?: Submission; cancel?: boolean; route?: string }
 interface Tables {
@@ -108,6 +108,7 @@ export class Ledger {
   }
   revoke(link: Link) {
     link.state = "revoked"
+    link.grantVersion = (link.grantVersion ?? 0) + 1
     delete link.proof
     this.put("links", link, link.id)
     this.log("revoked", link.id)

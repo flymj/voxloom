@@ -158,11 +158,17 @@ export class PmEngine {
     const network = db.get("network")!
     const binding = db.get("binding")
     const route = binding?.route ?? db.get("lastRoute")?.route
+    const inv = db.get("invitation")
+    const now = (this.options.now ?? Date.now)()
     return {
       role: this.options.role, engineId, publicKey, fingerprint, network, binding,
+      ...(inv && inv.expires > now ? { invitationExpiresAt: inv.expires } : {}),
       ...(network.mode === "auto" && db.get("autoChoice") ? {selectedNetwork:db.get("autoChoice")!.choice} : {}),
       connection: network.mode === "off" ? "off" : !this.#client ? "unreleased" : this.#client.connected ? "online" : "connecting",
-      contacts: db.all("links").map(({ id,name,fingerprint,direction,state,ceiling }) => ({ id,name,fingerprint,direction,state, ...(ceiling && state === "active" ? {delegated:true} : {}) })),
+      contacts: db.all("links").map(({ id,name,fingerprint,direction,state,ceiling }) => ({
+        id,name,fingerprint,direction,state,
+        ...(ceiling && state === "active" ? {delegated:true, ...(direction === "in" ? {ceiling} : {})} : {}),
+      })),
       tasks: db.all("tasks").filter(t => t.direction === "out" || t.route === route)
         .map(({ id,contextId,contactId,direction,state,revision,messages,pending,cancel,execution }): Task =>
           ({ id,contextId,contactId,direction,state,revision,messages, ...(execution ? {execution} : {}),
@@ -211,6 +217,7 @@ export class PmEngine {
           else {
             check(link.state === "pending" && link.expires > Date.now(),"invite_expired")
             link.state = "active"
+            link.grantVersion = (link.grantVersion ?? 0) + 1
             db.put("links",link,link.id)
             db.log("grant",link.id,0,cmd.route)
           }

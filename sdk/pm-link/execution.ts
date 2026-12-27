@@ -11,6 +11,7 @@ export function authorize(db: Ledger, grant: Extract<WireCommand, { op: "authori
     (link.state === "active" || link.state === "pending" && link.expires > Date.now()), "not_authorized")
   check(grant.ceiling === "request_approval" || grant.ceiling === "full_access", "invalid_policy")
   link.ceiling = grant.ceiling
+  link.grantVersion = (link.grantVersion ?? 0) + 1
   link.state = "active"
   db.put("links", link, link.id)
   db.log("delegate_" + grant.ceiling, link.id, 0, grant.route)
@@ -39,7 +40,8 @@ export function jobFor(db: Ledger, taskId: string): ExecutionJob | undefined {
   const cancel = terminal(task.state) || link.state !== "active" || link.ceiling !== entry.ceiling ||
     binding?.route !== task.route || binding.agentId !== link.agentId
   return { route: task.route, taskId, messageId: msg.messageId, contextId: task.contextId,
-    contactId: link.id, fingerprint: link.fingerprint, text: msg.text, ceiling: entry.ceiling, cancel }
+    contactId: link.id, fingerprint: link.fingerprint, text: msg.text, ceiling: entry.ceiling, cancel,
+    grantVersion: link.grantVersion ?? 1 }
 }
 
 export function jobs(db: Ledger): ExecutionJob[] {
