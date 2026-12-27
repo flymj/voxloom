@@ -6,7 +6,8 @@ import { startCloudRelay } from "../src/p2p/cloud-run.ts"
 import { jobs, settle } from "../sdk/pm-link/execution.ts"
 import { PmEngine } from "../sdk/pm-link/engine.ts"
 import { createPmDesktop } from "../sdk/pm-link/desktop.ts"
-import { initialNetwork, OFFICIAL, validateNetwork } from "../sdk/pm-link/policy.ts"
+import { initialNetwork, OFFICIAL, OFFICIAL_READINESS, OFFICIAL_PROBE_INTERVAL_MS, officialReady, validateNetwork, type ReadinessFetch } from "../sdk/pm-link/policy.ts"
+import type { P2pRelayClient, P2pRelayClientOptions } from "../src/p2p/relay-client.ts"
 import { inbound, base } from "../sdk/pm-link/protocol.ts"
 import type { Command, Role } from "../sdk/pm-link/contracts.ts"
 
@@ -19,10 +20,91 @@ function folder() {
 }
 const route = (role: Role, session = "pm") => role === "flybots" ? "flybots:inbox" : JSON.stringify({namespace:"test",workspace:"/synthetic/project",session})
 function device(role: Role, home = folder()) {
-  const engine = new PmEngine({home,role})
+  const engine = new PmEngine({home,role,readinessFetch: async () => new Response(null,{status:403})})
   cleanup.push(() => engine.close())
   return engine
 }
+test("official readiness is anonymous, fixed-origin, strict and rejects redirects or unexpected bodies", async () => {
+  const seen: Array<[string, RequestInit | undefined]> = []
+  const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), {status,headers:{"content-type":"application/json"}})
+  const fetcher: ReadinessFetch = async (input, init) => { seen.push([String(input),init]); return response(OFFICIAL_READINESS) }
+  expect(await officialReady(fetcher)).toBe(true)
+  expect(seen[0]![0]).toBe("https://voxloom.cloud.run/relay/v1/readiness")
+  expect(seen[0]![1]).toMatchObject({method:"GET",redirect:"error",credentials:"omit",headers:{"cache-control":"no-store"}})
+  for (const value of [null, {}, {ready:true,protocol:"other",admission:"signed-members.v1"}, {...OFFICIAL_READINESS, url:"https://evil.example"}]) {
+    expect(await officialReady(async () => response(value))).toBe(false)
+  }
+  expect(await officialReady(async () => new Response("hello"))).toBe(false)
+  expect(await officialReady(async () => response(OFFICIAL_READINESS,403))).toBe(false)
+  expect(await officialReady(async () => { throw new Error("redirect") })).toBe(false)
+  expect(await officialReady(async () => new Response("x".repeat(4097),{headers:{"content-type":"application/json"}}))).toBe(false)
+})
+
+test("official probes require intent, are rate limited, and never override off or a custom relay", async () => {
+  let now = 1_000_000, probes = 0, released = false
+  const started: string[] = []
+  const e = new PmEngine({home:folder(),role:"aerie",now:()=>now,
+    readinessFetch: async () => { probes++; return released ? Response.json(OFFICIAL_READINESS) : new Response(null,{status:403}) },
+    clientFactory: (options: P2pRelayClientOptions) => {
+      started.push(options.relayUrl)
+      return {connected:false,start(){},close(){}} as unknown as P2pRelayClient
+    },
+  })
+  cleanup.push(() => e.close())
+  await e.sync()
+  expect(probes).toBe(0)
+  await exportFrom(e)
+  expect(probes).toBe(1)
+  await e.sync()
+  expect(probes).toBe(1)
+  released = true
+  now += OFFICIAL_PROBE_INTERVAL_MS
+  await e.sync()
+  expect(probes).toBe(2)
+  expect(started).toEqual([OFFICIAL])
+  await e.call({op:"configure",network:{mode:"off"}})
+  await e.sync()
+  expect(probes).toBe(2)
+  await e.call({op:"configure",network:{mode:"custom",url:"https://custom.example",certPin:"ab".repeat(32)}})
+  expect(started).toEqual([OFFICIAL,"https://custom.example"])
+  expect(e.ledger.get("network")).toEqual({mode:"custom",url:"https://custom.example",certPin:"ab".repeat(32)})
+  await e.call({op:"configure",network:{mode:"official"}})
+  expect(probes).toBe(3)
+  expect(started).toEqual([OFFICIAL,"https://custom.example",OFFICIAL])
+})
+
+test("switching off while a readiness request is pending cannot start the official relay", async () => {
+  let release!: (response: Response) => void
+  let starts = 0
+  const e = new PmEngine({home:folder(),role:"aerie", readinessFetch: () => new Promise(resolve => { release = resolve }),
+    clientFactory: () => { starts++; return {connected:false,start(){},close(){}} as unknown as P2pRelayClient }})
+  cleanup.push(() => e.close())
+  const attempt = e.call({op:"configure",network:{mode:"official"}})
+  await Bun.sleep(0)
+  const off = e.call({op:"configure",network:{mode:"off"}})
+  release(Response.json(OFFICIAL_READINESS))
+  await Promise.all([attempt,off])
+  expect(starts).toBe(0)
+  expect(e.snapshot().network).toEqual({mode:"off"})
+})
+
+test("a pending imported contact triggers probing and explicit official selection survives restart", async () => {
+  const owner = device("aerie"), home = folder()
+  const { invite } = await exportFrom(owner)
+  let probes = 0
+  const options = {home,role:"flybots" as const,readinessFetch: async () => { probes++; return new Response(null,{status:403}) }}
+  let client = new PmEngine(options)
+  await client.call({op:"import",invite:invite!})
+  expect(probes).toBe(1)
+  await client.call({op:"configure",network:{mode:"official"}})
+  expect(probes).toBe(2)
+  client.close()
+  client = new PmEngine(options)
+  cleanup.push(() => client.close())
+  await client.sync()
+  expect(probes).toBe(3)
+  expect(client.snapshot().network).toEqual({mode:"official"})
+})
 function publicInfo(engine: PmEngine) {
   const {engineId,publicKey} = engine.snapshot()
   return {engineId,publicKey}

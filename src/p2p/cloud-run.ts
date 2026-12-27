@@ -7,6 +7,7 @@ export interface CloudRelayOptions {
   host?: string;
   port?: number;
   maxEngines?: number;
+  publicReady?: boolean;
 }
 
 const MAX_ENGINES = 16;
@@ -50,6 +51,9 @@ export function startCloudRelay(options: CloudRelayOptions) {
       if (url.pathname === "/startupz" || url.pathname === "/healthz" || url.pathname === "/relay/v1/health") {
         return Response.json({ ok: true }, { headers });
       }
+      if (url.pathname === "/relay/v1/readiness" && options.publicReady === true) {
+        return Response.json({ ready: true, protocol: "voxloom.pm-relay.v1", admission: "signed-members.v1" }, { headers });
+      }
       if (url.pathname !== P2P_RELAY_CONNECT_PATH) return rejected(404);
       // Includes unauthenticated sockets. Reserve room to replace a connection after a network change.
       if (srv.pendingWebSockets >= maxEngines + HANDSHAKE_SLOTS) return rejected(503);
@@ -89,7 +93,8 @@ export function cloudRelayOptions(env: Record<string, string | undefined>): Clou
   try { raw = JSON.parse(env.VOXLOOM_RELAY_MEMBERS ?? ""); }
   catch { throw new Error("Invalid VOXLOOM_RELAY_MEMBERS"); }
   const members = Array.from(membership(raw), ([engineId, publicKey]) => ({ engineId, publicKey }));
-  return { host: "0.0.0.0", port: Number(port), members };
+  if (env.VOXLOOM_PM_PUBLIC_READY !== undefined && !["0", "1"].includes(env.VOXLOOM_PM_PUBLIC_READY)) throw new Error("Invalid VOXLOOM_PM_PUBLIC_READY");
+  return { host: "0.0.0.0", port: Number(port), members, ...(env.VOXLOOM_PM_PUBLIC_READY === "1" ? { publicReady: true } : {}) };
 }
 
 if (import.meta.main) {

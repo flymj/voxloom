@@ -26,6 +26,8 @@ test("Cloud relay validates the entire membership and port before listening", ()
   const env = { VOXLOOM_RELAY_MEMBERS: JSON.stringify([a, b]) };
   for (const PORT of ["", "0", "65536", "80foo", "-1"]) expect(() => cloudRelayOptions({ ...env, PORT })).toThrow("Invalid PORT");
   expect(cloudRelayOptions({ ...env, PORT: "8123" })).toEqual({ port: 8123, host: "0.0.0.0", members: [a, b] });
+  expect(cloudRelayOptions({ ...env, VOXLOOM_PM_PUBLIC_READY: "1" }).publicReady).toBe(true);
+  expect(() => cloudRelayOptions({ ...env, VOXLOOM_PM_PUBLIC_READY: "true" })).toThrow("Invalid VOXLOOM_PM_PUBLIC_READY");
   expect(() => startCloudRelay({ members: [a], maxEngines: 17 })).toThrow("Invalid relay capacity");
 });
 
@@ -44,10 +46,21 @@ test("Cloud relay exposes only fixed probes, a WS upgrade and no friend director
   for (const path of ["/", "/friends", "/metrics", "/relay/v1/connect?debug=1", "/.well-known/agent-card.json"]) {
     expect((await fetch(server.origin + path)).status).toBe(404);
   }
+  expect((await fetch(server.origin + "/relay/v1/readiness")).status).toBe(404);
   expect((await fetch(server.origin + "/relay/v1/connect")).status).toBe(400);
   for (const action of ["get", "rotate", "lookup", "host"] as const) {
     await expect(client.friend(action, "ABCDEFGH")).rejects.toThrow("directory_unavailable");
   }
+});
+
+test("readiness is explicitly opted in and does not disclose the membership", async () => {
+  const who = createEngineIdentity();
+  const server = startCloudRelay({ host:"127.0.0.1", port:0, members:[member(who)], publicReady:true });
+  cleanup.push(server.close);
+  const response = await fetch(server.origin + "/relay/v1/readiness");
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ready:true,protocol:"voxloom.pm-relay.v1",admission:"signed-members.v1"});
+  expect((await fetch(server.origin + "/relay/v1/readiness?extra=1")).status).toBe(404);
 });
 
 /** Sign the relay's actual challenge with a disposable identity and capture its registration response. */

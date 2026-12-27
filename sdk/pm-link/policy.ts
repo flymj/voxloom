@@ -2,8 +2,34 @@ import { normalizeRelayCertPin, normalizeRelayUrl } from "../../src/p2p/crypto.t
 import type { Network } from "./contracts.ts"
 
 export const OFFICIAL = "https://voxloom.cloud.run"
-// Release switch, deliberately not a renderer or environment override.
-export const OFFICIAL_RELEASED: boolean = false
+export const OFFICIAL_READINESS_PATH = "/relay/v1/readiness"
+export const OFFICIAL_READINESS = Object.freeze({ ready: true, protocol: "voxloom.pm-relay.v1", admission: "signed-members.v1" })
+export const OFFICIAL_PROBE_INTERVAL_MS = 5 * 60_000
+export type ReadinessFetch = (url: string, init: RequestInit) => Promise<Response>
+
+/** A fixed, anonymous capability check, not a source of connection addresses. */
+export async function officialReady(fetcher: ReadinessFetch = (url, init) => fetch(url, init), signal?: AbortSignal): Promise<boolean> {
+  try {
+    const response = await fetcher(OFFICIAL + OFFICIAL_READINESS_PATH, { method: "GET", redirect: "error", credentials: "omit", headers: { "cache-control": "no-store" }, ...(signal ? {signal} : {}) })
+    if (response.status !== 200 || !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "") || !response.body) {
+      await response.body?.cancel()
+      return false
+    }
+    const reader = response.body.getReader(), chunks: Uint8Array[] = []
+    let size = 0
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > 4096) { await reader.cancel(); return false }
+      chunks.push(value)
+    }
+    const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false
+    const record = value as Record<string, unknown>
+    return Object.keys(record).length === 3 && record.ready === true && record.protocol === OFFICIAL_READINESS.protocol && record.admission === OFFICIAL_READINESS.admission
+  } catch { return false }
+}
 export interface LegacyNetwork { enabled: boolean; url?: string; certPin?: string }
 
 export function validateNetwork(value: Network): Network {

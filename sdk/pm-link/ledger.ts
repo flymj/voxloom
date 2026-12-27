@@ -17,6 +17,7 @@ interface Tables {
   receipts: { digest: string; taskId: string }
   cancelled: { at: number }
   network: Network
+  officialEnabled: { enabled: true }
   binding: NonNullable<Snapshot["binding"]>
   lastRoute: { route: string }
   instance: { agentId: string; role: Role; engineId: string; publicKey: string }
