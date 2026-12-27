@@ -4,15 +4,16 @@ import { join } from "node:path"
 import { chmodSync, mkdirSync } from "node:fs"
 import { canonicalJson, loadEngineIdentity, sha256Hex, type EngineIdentity } from "../../src/groups/identity.ts"
 import type { TunnelPeer } from "../../src/p2p/relay-client.ts"
-import type { Contact, Network, Role, Snapshot, Task } from "./contracts.ts"
+import type { Ceiling, Contact, Network, Role, Snapshot, Task } from "./contracts.ts"
 import { initialNetwork, type LegacyNetwork } from "./policy.ts"
 
-export interface Link extends Contact, TunnelPeer { agentId: string; expires: number; proof?: string }
+export interface Link extends Contact, TunnelPeer { ceiling?: Ceiling; agentId: string; expires: number; proof?: string }
 export type Submission = { messageId: string; text: string; contextId: string; taskId?: string }
 export interface Work extends Task { pending?: Submission; cancel?: boolean; route?: string }
 interface Tables {
   links: Link
   tasks: Work
+  executions: { taskId: string; ceiling: Ceiling }
   receipts: { digest: string; taskId: string }
   cancelled: { at: number }
   network: Network

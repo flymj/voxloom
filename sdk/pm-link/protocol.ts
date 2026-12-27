@@ -40,14 +40,14 @@ const message = (m: Task["messages"][number], t: Work) => ({
   messageId: m.messageId, taskId: t.id, contextId: t.contextId,
   role: m.author === "owner" ? "ROLE_AGENT" : "ROLE_USER", parts: [{ text: m.text }],
 })
-// Project only text the requester supplied and updates explicitly released by the owner.
+// Only text for this conversation is public. Never spread a local Work or its execution handles.
 export function project(t: Work) {
   check(t.state !== "queued")
   const history = t.messages.map(m => message(m,t))
   const last = history.at(-1)
   return { id: t.id, contextId: t.contextId, history,
     status: { state: states[t.state], ...(last?.role === "ROLE_AGENT" ? { message: last } : {}) },
-    metadata: { "fly.pm.revision": t.revision, "fly.pm.ownerApproval": t.state === "submitted" ? "pending" : t.state === "rejected" ? "denied" : "resolved" } }
+    metadata: { "fly.pm.revision": t.revision, "fly.pm.ownerApproval": t.state === "submitted" || t.execution?.state === "approval" && t.state === "working" ? "pending" : t.state === "rejected" ? "denied" : "resolved" } }
 }
 
 type Data = Record<string, unknown>
@@ -105,6 +105,12 @@ function receive(db: Ledger, link: Link, raw: unknown, route: string) {
   }
   check(work.messages.length < 127 && !work.messages.some(m => m.messageId === msg.messageId))
   work.messages.push({ messageId: msg.messageId, text: msg.text, author: "requester" })
+  // Freeze the grant at admission. Upgrading a contact never runs its old inbox.
+  if (!msg.taskId && db.role === "aerie" && link.ceiling) {
+    work.execution = { state: "queued" }
+    work.state = "working"
+    db.put("executions",{ taskId: work.id, ceiling: link.ceiling },work.id)
+  }
   db.record(link,msg,work)
   db.save(work, msg.taskId ? "reply" : "received")
   return work
@@ -131,7 +137,7 @@ function dispatch(db: Ledger, peer: TunnelPeer, path: string, request: Data) {
   check(link.state !== "pending" || link.expires > Date.now(), "denied")
   if (request.op === "pair") return { state: link.state, agentId: link.agentId,
     ...(link.state === "active" ? { agent: { name: binding.name, version: "1", protocolVersion: "1.0",
-      supportedMethods: ["SendMessage","GetTask","CancelTask"], approvalMode: "local-owner" } } : {}) }
+      supportedMethods: ["SendMessage","GetTask","CancelTask"], approvalMode: link.ceiling ? "delegated-pm" : "local-owner" } } : {}) }
   check(link.state === "active" && request.op === "rpc", "denied")
   const rpc = obj(request.rpc)
   check(rpc.jsonrpc === "2.0" && typeof rpc.id === "string")
@@ -169,7 +175,7 @@ export async function inbound(db: Ledger, req: Request, peer: TunnelPeer) {
     check(req.method === "POST" && !url.search && req.headers.get("a2a-version") === "1.0" &&
       req.headers.get("content-type") === "application/json" && peer.engineId !== db.identity.id)
     const data = obj(await req.json())
-    // Nothing can be scheduled by this handler. Commit before returning an acknowledgement.
+    // The handler only persists a receipt. A trusted desktop drives admitted work after commit.
     return Response.json(db.atomic(() => dispatch(db,peer,url.pathname,data)))
   } catch (e) {
     const code = e instanceof Error ? e.message : ""

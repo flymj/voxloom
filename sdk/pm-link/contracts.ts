@@ -2,7 +2,28 @@
 export type Role = "aerie" | "flybots"
 export type Network = { mode: "off" | "official" } | { mode: "custom"; url: string; certPin?: string }
 export type Decision = "accept" | "decline" | "progress" | "question" | "complete" | "fail"
+export type Ceiling = "request_approval" | "full_access"
+export interface ExecutionJob {
+  route: string
+  taskId: string
+  messageId: string
+  contextId: string
+  contactId: string
+  fingerprint: string
+  text: string
+  ceiling: Ceiling
+  cancel: boolean
+}
+export interface ExecutionResult {
+  state: "working" | "approval" | "question" | "completed" | "failed" | "cancelled"
+  sessionId?: string
+  runId?: string
+  text?: string
+}
+export type Execution = Omit<ExecutionResult,"text"|"state"> & { state: ExecutionResult["state"] | "queued" }
 export type WireCommand =
+  | { op: "authorize"; contactId: string; route: string; fingerprint: string; ceiling: Ceiling }
+  | { op: "stop"; taskId: string; route: string; revision: number }
   | { op: "status" | "sync" }
   | { op: "configure"; network: Network }
   | { op: "export"; route: string; name: string }
@@ -14,6 +35,7 @@ export type WireCommand =
   | { op: "cancel"; taskId: string }
 
 export interface Contact {
+  delegated?: boolean
   id: string
   name: string
   fingerprint: string
@@ -21,6 +43,8 @@ export interface Contact {
   state: "pending" | "active" | "revoked"
 }
 export interface Task {
+  /** Local only. No runtime handles or execution control cross the relay. */
+  execution?: Execution
   id: string
   contextId: string
   contactId: string
@@ -44,7 +68,7 @@ export interface WireSnapshot {
   warning?: string
 }
 
-export type Command = Exclude<WireCommand, {op: "import"}> | { op: "import" } | { op: "copyIdentity" }
+export type Command = Exclude<WireCommand, {op: "import" | "authorize"}> | { op: "delegate"; contactId: string; route: string } | { op: "import" } | { op: "copyIdentity" }
 export type Snapshot = Omit<WireSnapshot, "engineId" | "publicKey" | "network" | "invite"> & {
   network: { mode: Network["mode"] }
 }

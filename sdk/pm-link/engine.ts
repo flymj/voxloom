@@ -6,6 +6,8 @@ import { base, invitation, importInvite, inbound, readTask } from "./protocol.ts
 import { OFFICIAL, OFFICIAL_RELEASED, validateNetwork, type LegacyNetwork } from "./policy.ts"
 import type { WireCommand as Command, Role, WireSnapshot as Snapshot, Task } from "./contracts.ts"
 
+import { authorize, stop } from "./execution.ts"
+
 interface Options {
   home: string; role: Role; legacy?: LegacyNetwork
   privateInvoker?: P2pRelayClientOptions["privateInvoker"]
@@ -17,6 +19,7 @@ function decide(db: Ledger, cmd: Extract<Command,{op:"decide"}>) {
   check(task && task.route === cmd.route && task.direction === "in" &&
     db.get("links",task.contactId)?.state === "active", "route_mismatch")
   check(task.revision === cmd.revision, "stale_decision")
+  check(!task.execution, "pm_managed")
   const action = cmd.action
   if (action === "accept" || action === "decline") {
     check(task.state === "submitted", "not_pending")
@@ -103,10 +106,10 @@ export class PmEngine {
     return {
       role: this.options.role, engineId, publicKey, fingerprint, network, binding,
       connection: network.mode === "off" ? "off" : !this.#client ? "unreleased" : this.#client.connected ? "online" : "connecting",
-      contacts: db.all("links").map(({ id,name,fingerprint,direction,state }) => ({ id,name,fingerprint,direction,state })),
+      contacts: db.all("links").map(({ id,name,fingerprint,direction,state,ceiling }) => ({ id,name,fingerprint,direction,state, ...(ceiling && state === "active" ? {delegated:true} : {}) })),
       tasks: db.all("tasks").filter(t => t.direction === "out" || t.route === route)
-        .map(({ id,contextId,contactId,direction,state,revision,messages,pending,cancel }): Task =>
-          ({ id,contextId,contactId,direction,state,revision,messages,
+        .map(({ id,contextId,contactId,direction,state,revision,messages,pending,cancel,execution }): Task =>
+          ({ id,contextId,contactId,direction,state,revision,messages, ...(execution ? {execution} : {}),
              ...(cancel ? {delivery:"cancelling"} : pending ? {delivery:"pending"} : {}) })),
       ...(this.#warning ? {warning:this.#warning} : {}),
     }
@@ -139,6 +142,8 @@ export class PmEngine {
           db.log("disable",db.agentId)
           break
         case "import": importInvite(db,cmd.invite); break
+        case "authorize": authorize(db,cmd); break
+        case "stop": stop(db,cmd); break
         case "grant": case "revoke": {
           db.bound(cmd.route)
           const link = db.get("links",id(cmd.contactId))

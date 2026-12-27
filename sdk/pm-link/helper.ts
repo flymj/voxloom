@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline"
 import { isAbsolute } from "node:path"
+import { jobs, settle } from "./execution.ts"
 import QRCode from "qrcode"
 import { PmEngine } from "./engine.ts"
 
@@ -19,7 +20,7 @@ const lines = createInterface({ input:process.stdin })
 for await (const line of lines) {
   let id: number | undefined
   try {
-    if (Buffer.byteLength(line) > 32768) throw new Error("oversize")
+    if (Buffer.byteLength(line) > 2 * 1024 * 1024) throw new Error("oversize")
     const packet = JSON.parse(line)
     if (!engine) {
       if (!isAbsolute(packet.home)) throw new Error("invalid_profile")
@@ -29,6 +30,12 @@ for await (const line of lines) {
     }
     id = packet.id
     if (!Number.isSafeInteger(id)) throw new Error("invalid_request")
+    if (packet.op === "jobs" || packet.op === "settle") {
+      if (engine.ledger.role !== "aerie") throw new Error("not_authorized")
+      if (packet.op === "settle") settle(engine.ledger,packet.taskId,packet.result)
+      process.stdout.write(JSON.stringify({ id, jobs: packet.op === "jobs" ? jobs(engine.ledger) : [] }) + "\n")
+      continue
+    }
     const snapshot = await engine.call(packet.command)
     const qr = snapshot.invite ? await QRCode.toDataURL(snapshot.invite, { margin: 4, scale: 5 }).catch(() => undefined) : undefined
     process.stdout.write(JSON.stringify({ id, snapshot, qr }) + "\n")

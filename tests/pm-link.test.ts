@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { mkdtempSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { startCloudRelay } from "../src/p2p/cloud-run.ts"
+import { jobs, settle } from "../sdk/pm-link/execution.ts"
 import { PmEngine } from "../sdk/pm-link/engine.ts"
 import { createPmDesktop } from "../sdk/pm-link/desktop.ts"
 import { initialNetwork, OFFICIAL, validateNetwork } from "../sdk/pm-link/policy.ts"
@@ -266,3 +267,74 @@ test("pending replies and cancellation survive a restart without inventing remot
   expect(back.snapshot().tasks[0]?.messages).toEqual(owner.snapshot().tasks[0]?.messages)
   expect(owner.snapshot().tasks[0]?.messages).toHaveLength(2)
 })
+
+for (const from of ["flybots","aerie"] as const) {
+  test(from + " directs a granted PM; only new tasks run and no local handles leave the owner",async () => {
+    const owner = device("aerie"), caller = device(from)
+    await network(owner,caller)
+    const contactId = await pair(owner,caller)
+    const send = {op:"send",contactId,messageId:"new-request",text:"Fix and test"} as const
+    await caller.call({...send,messageId:"old"})
+    expect(jobs(owner.ledger)).toHaveLength(0)
+    const grant = {op:"authorize",contactId,route:route("aerie"),ceiling:"full_access",fingerprint:caller.snapshot().fingerprint} as const
+    await expect(owner.call({...grant,route:route("aerie","other")})).rejects.toThrow("route_mismatch")
+    await expect(owner.call({...grant,fingerprint:"wrong"})).rejects.toThrow("not_authorized")
+    await owner.call(grant)
+    expect(jobs(owner.ledger)).toHaveLength(0)
+    await expect(owner.call(grant)).rejects.toThrow("not_authorized")
+    await caller.call(send)
+    await caller.call(send)
+    const [job] = jobs(owner.ledger)
+    expect(jobs(owner.ledger)).toHaveLength(1)
+    expect(job).toMatchObject({contactId,route:grant.route,ceiling:"full_access",messageId:send.messageId,cancel:false})
+    const id = job!.taskId
+    await expect(owner.call({op:"decide",route:grant.route,taskId:id,action:"complete",revision:1,text:"fake"})).rejects.toThrow("pm_managed")
+    const update = {state:"approval",sessionId:"private-runtime-session",runId:"private-run",text:"private tool output"} as const
+    settle(owner.ledger,id,update)
+    settle(owner.ledger,id,update)
+    await caller.sync()
+    const pending = caller.snapshot().tasks[0]!
+    expect(pending.id).toBe(id)
+    expect(pending.messages).toHaveLength(2)
+    expect(pending.messages.at(-1)?.text).toContain("tool approval")
+    expect(JSON.stringify(pending)).not.toContain("private")
+    owner.close()
+    const back = device("aerie",owner.ledger.home)
+    await back.ready()
+    expect(jobs(back.ledger)).toEqual([job!])
+    settle(back.ledger,id,{...update,state:"completed",text:"Done. Bearer synthetic-token"})
+    settle(back.ledger,id,{...update,state:"completed",text:"duplicate"})
+    await caller.sync()
+    expect(jobs(back.ledger)).toHaveLength(0)
+    const final = caller.snapshot().tasks[0]!
+    expect(final).toMatchObject({id,contextId:job!.contextId,state:"completed"})
+    expect(final.messages.at(-1)?.text).toBe("Done. Bearer [redacted]")
+    expect(final.messages[0]?.messageId).toBe(send.messageId)
+    expect(JSON.stringify(final)).not.toContain("private")
+    expect(back.snapshot().tasks[1]?.state).toBe("submitted")
+  })
+}
+
+for (const op of ["stop","cancel","revoke","disable"] as const) {
+  test(op + " reconciles cancellation and drops an in-flight answer",async () => {
+    const owner = device("aerie"), caller = device("flybots")
+    await network(owner,caller)
+    const contactId = await pair(owner,caller)
+    const bound = route("aerie")
+    await owner.call({op:"authorize",contactId,route:bound,ceiling:"request_approval",fingerprint:caller.snapshot().fingerprint})
+    await caller.call({op:"send",contactId,messageId:"go",text:"Run"})
+    const job = jobs(owner.ledger)[0]!
+    const taskId = job.taskId
+    if (op === "cancel") await caller.call({op,taskId})
+    else if (op === "revoke") await owner.call({op,route:bound,contactId})
+    else if (op === "stop") await owner.call({op,route:bound,taskId,revision:1})
+    else await owner.call({op})
+    expect(jobs(owner.ledger)).toEqual([{...job,cancel:true}])
+    settle(owner.ledger,taskId,{state:"completed",text:"late answer"})
+    expect(jobs(owner.ledger)).toHaveLength(1)
+    settle(owner.ledger,taskId,{state:"cancelled"})
+    expect(jobs(owner.ledger)).toHaveLength(0)
+    expect(owner.snapshot().tasks[0]?.state).toBe("cancelled")
+    expect(JSON.stringify(owner.snapshot())).not.toContain("late answer")
+  })
+}
