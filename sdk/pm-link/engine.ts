@@ -3,7 +3,9 @@ import { P2pRelayClient, type P2pRelayClientOptions } from "../../src/p2p/relay-
 import { p2pOriginOf } from "../../src/p2p/crypto.ts"
 import { check, id, Ledger, stringValue, terminal, validateRoute, type Link, type Work, type Submission } from "./ledger.ts"
 import { base, invitation, importInvite, inbound, readTask } from "./protocol.ts"
-import { OFFICIAL, OFFICIAL_PROBE_INTERVAL_MS, officialReady, validateNetwork, type LegacyNetwork, type ReadinessFetch } from "./policy.ts"
+import { OFFICIAL, OFFICIAL_PROBE_INTERVAL_MS, officialReady, workReady, validateNetwork, type LegacyNetwork, type ReadinessFetch } from "./policy.ts"
+import { WORK_NETWORK } from "./contracts.ts"
+import { WORK_CERTIFICATE } from "./work-certificate.ts"
 import type { WireCommand as Command, Role, WireSnapshot as Snapshot, Task } from "./contracts.ts"
 
 import { authorize, stop } from "./execution.ts"
@@ -12,6 +14,7 @@ interface Options {
   home: string; role: Role; legacy?: LegacyNetwork
   privateInvoker?: P2pRelayClientOptions["privateInvoker"]
   readinessFetch?: ReadinessFetch
+  workProbe?: (signal: AbortSignal) => Promise<boolean>
   now?: () => number
   clientFactory?: (options: P2pRelayClientOptions) => P2pRelayClient
 }
@@ -71,6 +74,7 @@ export class PmEngine {
   #probe: Promise<void> | undefined
   #probeAbort: AbortController | undefined
   #nextProbe = 0
+  #nextOfficialProbe = 0
   #generation = 0
   constructor(private readonly options: Options) {
     this.ledger = new Ledger(options.home,options.role,options.legacy)
@@ -94,6 +98,7 @@ export class PmEngine {
       identity: db.identity, maxRequestBytes: 65536,
       relayUrl: network.mode === "custom" ? network.url : OFFICIAL,
       ...(network.mode === "custom" && network.certPin ? { certPin: network.certPin } : {}),
+      ...(network.mode === "custom" && network.url === WORK_NETWORK.url && network.certPin === WORK_NETWORK.certPin ? { trustedLeafPem:WORK_CERTIFICATE } : {}),
       ...(this.options.privateInvoker ? {privateInvoker: this.options.privateInvoker} : {}),
       handler: (request,peer) => inbound(db,request,peer),
     }
@@ -106,18 +111,30 @@ export class PmEngine {
     return !!this.ledger.get("officialEnabled") || (this.ledger.get("invitation")?.expires ?? 0) > now ||
       this.ledger.all("links").some(link => link.state === "active" || link.state === "pending" && link.expires > now)
   }
-  async #ensureOfficial() {
-    if (this.#closed || this.ledger.get("network")?.mode !== "official" || !this.#hasIntent() || this.#client) return
+  async #ensureNetwork() {
+    const mode = this.ledger.get("network")?.mode
+    if (this.#closed || (mode !== "official" && mode !== "auto") || !this.#hasIntent() || this.#client) return
     if (this.#probe) return this.#probe
     const now = (this.options.now ?? Date.now)()
     if (now < this.#nextProbe) return
-    this.#nextProbe = now + OFFICIAL_PROBE_INTERVAL_MS
+    this.#nextProbe = now + (mode === "auto" ? 15_000 : OFFICIAL_PROBE_INTERVAL_MS)
     const generation = this.#generation, controller = new AbortController()
     this.#probeAbort = controller
-    const timeout = setTimeout(() => controller.abort(), 5000)
+    const timeout = setTimeout(() => controller.abort(), mode === "auto" ? 7000 : 5000)
     const probe = (async () => {
-      const ready = await officialReady(this.options.readinessFetch, controller.signal)
-      if (ready && !controller.signal.aborted && !this.#closed && generation === this.#generation && this.ledger.get("network")?.mode === "official" && this.#hasIntent()) this.#startClient({mode:"official"})
+      const choice = mode === "auto" ? this.ledger.get("autoChoice")?.choice : "official"
+      let selected: "work104" | "official" | undefined
+      let work = false
+      if (choice !== "official") try { work = await (this.options.workProbe ?? workReady)(controller.signal) } catch { /* try official if unbound */ }
+      if (work) selected = "work104"
+      else if (choice !== "work104" && !controller.signal.aborted && (mode === "official" || now >= this.#nextOfficialProbe)) {
+        this.#nextOfficialProbe = now + OFFICIAL_PROBE_INTERVAL_MS
+        if (await officialReady(this.options.readinessFetch, controller.signal)) selected = "official"
+      }
+      if (selected && !controller.signal.aborted && !this.#closed && generation === this.#generation && this.ledger.get("network")?.mode === mode && this.#hasIntent()) {
+        if (mode === "auto" && !choice) this.ledger.put("autoChoice",{choice:selected})
+        this.#startClient(selected === "work104" ? WORK_NETWORK : {mode:"official"})
+      }
     })().finally(() => { clearTimeout(timeout); if (this.#probe === probe) this.#probe = undefined; if (this.#probeAbort === controller) this.#probeAbort = undefined })
     this.#probe = probe
     return probe
@@ -143,6 +160,7 @@ export class PmEngine {
     const route = binding?.route ?? db.get("lastRoute")?.route
     return {
       role: this.options.role, engineId, publicKey, fingerprint, network, binding,
+      ...(network.mode === "auto" && db.get("autoChoice") ? {selectedNetwork:db.get("autoChoice")!.choice} : {}),
       connection: network.mode === "off" ? "off" : !this.#client ? "unreleased" : this.#client.connected ? "online" : "connecting",
       contacts: db.all("links").map(({ id,name,fingerprint,direction,state,ceiling }) => ({ id,name,fingerprint,direction,state, ...(ceiling && state === "active" ? {delegated:true} : {}) })),
       tasks: db.all("tasks").filter(t => t.direction === "out" || t.route === route)
@@ -161,6 +179,7 @@ export class PmEngine {
         case "status": case "sync": break
         case "configure":
           check(!this.options.privateInvoker,"fixed_staging_network")
+          if (cmd.network.mode !== "auto" || db.get("network")?.mode !== "auto") db.drop("autoChoice")
           db.put("network",validateNetwork(cmd.network))
           if (cmd.network.mode === "official") db.put("officialEnabled", {enabled:true})
           else db.drop("officialEnabled")
@@ -209,7 +228,7 @@ export class PmEngine {
         default: throw new Error("unsupported_command")
       }
     })
-    if (cmd.op === "configure") { this.#nextProbe = 0; this.#connect() }
+    if (cmd.op === "configure") { this.#nextProbe = 0; this.#nextOfficialProbe = 0; this.#connect() }
     if (cmd.op === "sync" || cmd.op === "import" || cmd.op === "export" || cmd.op === "configure" || cmd.op === "send" || cmd.op === "cancel") {
       // Never block local owner controls for the full timeout of an offline peer.
       await Promise.race([this.sync(), Bun.sleep(1500)])
@@ -232,8 +251,8 @@ export class PmEngine {
         db.atomic(() => db.revoke(link))
       }
     }
-    if (db.get("network")?.mode === "official" && !this.#hasIntent() && this.#client) this.#connect()
-    await this.#ensureOfficial()
+    if (["official","auto"].includes(db.get("network")?.mode ?? "") && !this.#hasIntent() && this.#client) this.#connect()
+    await this.#ensureNetwork()
     if (this.#closed) return
     const client = this.#client
     if (!client?.connected) return

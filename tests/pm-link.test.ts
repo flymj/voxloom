@@ -1,15 +1,18 @@
 import { afterEach, expect, test } from "bun:test"
 import { join } from "node:path"
-import { mkdtempSync, rmSync, statSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { startCloudRelay } from "../src/p2p/cloud-run.ts"
 import { jobs, settle } from "../sdk/pm-link/execution.ts"
 import { PmEngine } from "../sdk/pm-link/engine.ts"
+import { WORK_CERTIFICATE } from "../sdk/pm-link/work-certificate.ts"
+import { X509Certificate, createHash } from "node:crypto"
 import { createPmDesktop } from "../sdk/pm-link/desktop.ts"
 import { initialNetwork, OFFICIAL, OFFICIAL_READINESS, OFFICIAL_PROBE_INTERVAL_MS, officialReady, validateNetwork, type ReadinessFetch } from "../sdk/pm-link/policy.ts"
 import type { P2pRelayClient, P2pRelayClientOptions } from "../src/p2p/relay-client.ts"
 import { inbound, base } from "../sdk/pm-link/protocol.ts"
 import type { Command, Role } from "../sdk/pm-link/contracts.ts"
+import { WORK_NETWORK, networkView } from "../sdk/pm-link/contracts.ts"
 
 const cleanup: Array<() => unknown> = []
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!() })
@@ -20,7 +23,7 @@ function folder() {
 }
 const route = (role: Role, session = "pm") => role === "flybots" ? "flybots:inbox" : JSON.stringify({namespace:"test",workspace:"/synthetic/project",session})
 function device(role: Role, home = folder()) {
-  const engine = new PmEngine({home,role,readinessFetch: async () => new Response(null,{status:403})})
+  const engine = new PmEngine({home,role,workProbe:async()=>false,readinessFetch: async () => new Response(null,{status:403})})
   cleanup.push(() => engine.close())
   return engine
 }
@@ -50,6 +53,7 @@ test("official probes require intent, are rate limited, and never override off o
       return {connected:false,start(){},close(){}} as unknown as P2pRelayClient
     },
   })
+  e.ledger.put("network",{mode:"official"})
   cleanup.push(() => e.close())
   await e.sync()
   expect(probes).toBe(0)
@@ -92,7 +96,7 @@ test("a pending imported contact triggers probing and explicit official selectio
   const owner = device("aerie"), home = folder()
   const { invite } = await exportFrom(owner)
   let probes = 0
-  const options = {home,role:"flybots" as const,readinessFetch: async () => { probes++; return new Response(null,{status:403}) }}
+  const options = {home,role:"flybots" as const,workProbe:async()=>false,readinessFetch: async () => { probes++; return new Response(null,{status:403}) }}
   let client = new PmEngine(options)
   await client.call({op:"import",invite:invite!})
   expect(probes).toBe(1)
@@ -134,12 +138,134 @@ async function pair(owner: PmEngine, sender: PmEngine) {
 }
 test("network selection never falls through to official or strips a pin", () => {
   expect(OFFICIAL).toBe("https://voxloom.cloud.run")
-  expect(initialNetwork()).toEqual({mode:"official"})
+  expect(initialNetwork()).toEqual({mode:"auto"})
   expect(initialNetwork({enabled:false,url:"https://my.example"})).toEqual({mode:"off"})
   expect(initialNetwork({enabled:true,url:"https://my.example",certPin:"bad"})).toEqual({mode:"off"})
   expect(initialNetwork({enabled:true,url:"https://my.example",certPin:"ab".repeat(32)})).toEqual({mode:"custom",url:"https://my.example",certPin:"ab".repeat(32)})
   expect(() => validateNetwork({mode:"custom",url:OFFICIAL})).toThrow()
   expect(device("aerie").snapshot().connection).toBe("unreleased")
+})
+
+test("Auto is idle without intent, prefers authenticated work and keeps that choice across restart", async () => {
+  const home = folder(), optionsSeen: P2pRelayClientOptions[] = []
+  let workChecks = 0, officialChecks = 0
+  const options = {home,role:"aerie" as const,workProbe:async()=>{workChecks++;return true},
+    readinessFetch:async()=>{officialChecks++;return Response.json(OFFICIAL_READINESS)},
+    clientFactory:(value:P2pRelayClientOptions)=>{optionsSeen.push(value);return {connected:false,start(){},close(){}} as unknown as P2pRelayClient}}
+  let e = new PmEngine(options)
+  expect(e.snapshot().network).toEqual({mode:"auto"})
+  await e.sync(); expect([workChecks,officialChecks,optionsSeen.length]).toEqual([0,0,0])
+  await exportFrom(e)
+  expect([workChecks,officialChecks]).toEqual([1,0])
+  expect(optionsSeen[0]).toMatchObject({relayUrl:WORK_NETWORK.url,certPin:WORK_NETWORK.certPin})
+  expect(typeof optionsSeen[0]!.trustedLeafPem).toBe("string")
+  expect(e.snapshot().selectedNetwork).toBe("work104")
+  const fingerprint = e.snapshot().fingerprint
+  e.close()
+  e = new PmEngine({...options,workProbe:async()=>{workChecks++;return false}})
+  cleanup.push(()=>e.close())
+  await e.sync()
+  expect(e.snapshot().fingerprint).toBe(fingerprint)
+  expect(e.snapshot().selectedNetwork).toBe("work104")
+  expect(officialChecks).toBe(0)
+  expect(optionsSeen).toHaveLength(1)
+})
+
+test("Auto falls back only before selection; unavailable or mismatched work sends no identity to it", async () => {
+  const home=folder(), destinations:string[]=[]
+  let workChecks=0, officialChecks=0
+  const options = {home,role:"flybots" as const,workProbe:async()=>{workChecks++;return false},
+    readinessFetch:async()=>{officialChecks++;return Response.json(OFFICIAL_READINESS)},
+    clientFactory:(value:P2pRelayClientOptions)=>{destinations.push(value.relayUrl);return {connected:false,start(){},close(){}} as unknown as P2pRelayClient}}
+  let e=new PmEngine(options)
+  await e.call({op:"export",route:"flybots:inbox",name:"Synthetic"})
+  expect([workChecks,officialChecks]).toEqual([1,1])
+  expect(destinations).toEqual([OFFICIAL])
+  expect(e.snapshot().selectedNetwork).toBe("official")
+  e.close()
+  e=new PmEngine({...options,workProbe:async()=>{workChecks++;return true}})
+  cleanup.push(()=>e.close())
+  await e.sync()
+  expect(workChecks).toBe(1)
+  expect(destinations).toEqual([OFFICIAL,OFFICIAL])
+})
+
+test("switching off during an Auto probe cannot start either network", async () => {
+  let resolveProbe!: (value:boolean)=>void, starts=0, officialChecks=0
+  const e=new PmEngine({home:folder(),role:"aerie",workProbe:()=>new Promise(resolve=>{resolveProbe=resolve}),
+    readinessFetch:async()=>{officialChecks++;return Response.json(OFFICIAL_READINESS)},
+    clientFactory:()=>{starts++;return {connected:false,start(){},close(){}} as unknown as P2pRelayClient}})
+  cleanup.push(()=>e.close())
+  e.ledger.put("invitation",{id:"synthetic",expires:Date.now()+60_000,proofHash:"synthetic"})
+  const checking=e.sync()
+  await Bun.sleep(0)
+  const off=e.call({op:"configure",network:{mode:"off"}})
+  resolveProbe(true)
+  await Promise.all([checking,off])
+  expect(e.snapshot().network).toEqual({mode:"off"})
+  expect(starts).toBe(0)
+  expect(officialChecks).toBe(0)
+})
+
+test("migration changes only implicit old official mode and keeps explicit settings", async () => {
+  const make = (home:string, legacy?:{enabled:boolean;url?:string;certPin?:string}) => new PmEngine({home,role:"aerie",...(legacy ? {legacy} : {}),workProbe:async()=>false,readinessFetch:async()=>new Response(null,{status:403}),clientFactory:()=>({connected:false,start(){},close(){}} as unknown as P2pRelayClient)})
+  const implicit=folder(); let e=make(implicit)
+  e.ledger.put("network",{mode:"official"});e.close()
+  e=make(implicit);expect(e.snapshot().network).toEqual({mode:"auto"});e.close()
+  for(const old of [{enabled:false},{enabled:true,url:OFFICIAL},{enabled:true,url:"https://self.example",certPin:"ab".repeat(32)}]) {
+    const home=folder();let before=make(home,old);const setting=before.snapshot().network;before.close()
+    before=make(home,old);expect(before.snapshot().network).toEqual(setting);before.close()
+  }
+  const explicit=folder();e=make(explicit);await e.call({op:"configure",network:{mode:"official"}});e.close()
+  e=make(explicit);expect(e.snapshot().network).toEqual({mode:"official"});e.close()
+})
+
+test("104 preset remains an explicit pinned custom network, persists and exposes only its label", async () => {
+  expect(createHash("sha256").update(new X509Certificate(WORK_CERTIFICATE).raw).digest("hex")).toBe(WORK_NETWORK.certPin)
+  const home = folder(), started: P2pRelayClientOptions[] = []
+  const options = { home, role:"aerie" as const, legacy:{enabled:false},
+    readinessFetch: async () => { throw new Error("must not probe official") },
+    clientFactory: (value: P2pRelayClientOptions) => { started.push(value); return {connected:false,start(){},close(){}} as unknown as P2pRelayClient },
+  }
+  let e = new PmEngine(options)
+  expect(e.snapshot().network).toEqual({mode:"off"})
+  await e.call({op:"configure",network:WORK_NETWORK})
+  expect(e.snapshot().network).toEqual(WORK_NETWORK)
+  expect(started.at(-1)).toMatchObject({relayUrl:WORK_NETWORK.url,certPin:WORK_NETWORK.certPin})
+  expect(networkView(e.snapshot().network)).toEqual({mode:"custom",preset:"work104"})
+  expect(JSON.stringify(networkView(e.snapshot().network))).not.toContain(WORK_NETWORK.certPin)
+  e.close()
+  e = new PmEngine(options)
+  cleanup.push(() => e.close())
+  expect(e.snapshot().network).toEqual(WORK_NETWORK)
+  expect(started.at(-1)).toMatchObject({relayUrl:WORK_NETWORK.url,certPin:WORK_NETWORK.certPin})
+  expect(networkView({mode:"custom",url:WORK_NETWORK.url})).toEqual({mode:"custom"})
+  expect(networkView({mode:"custom",url:WORK_NETWORK.url,certPin:"ab".repeat(32)})).toEqual({mode:"custom"})
+  expect(networkView({mode:"custom",url:"https://private.example",certPin:"ab".repeat(32)})).toEqual({mode:"custom"})
+  expect(networkView({mode:"official"})).toEqual({mode:"official"})
+  expect(networkView({mode:"off"})).toEqual({mode:"off"})
+})
+
+test("desktop projection reports the 104 preset without exposing the relay pin or arbitrary custom origin", async () => {
+  const home = folder(), helper = join(home,"fixture-helper.ts")
+  writeFileSync(helper, `import {createInterface} from "node:readline";
+let network={mode:"off"}; let first=true;
+for await(const line of createInterface({input:process.stdin})) {
+ const packet=JSON.parse(line); if(first){first=false;continue}
+ if(packet.command?.op==="configure") network=packet.command.network;
+ process.stdout.write(JSON.stringify({id:packet.id,snapshot:{role:"aerie",engineId:"synthetic",publicKey:"synthetic",fingerprint:"test",network,connection:"off",binding:null,contacts:[],tasks:[]}})+"\\n");
+}`)
+  const app = createPmDesktop({home:join(home,"profile"),role:"aerie",resources:"",packaged:false,helperPath:helper,
+    clipboard:{readText:()=>"",writeText:()=>{}}})
+  cleanup.push(() => app.close())
+  const work = await app.call({op:"configure",network:WORK_NETWORK})
+  expect(work.network).toEqual({mode:"custom",preset:"work104"})
+  expect(JSON.stringify(work)).not.toContain(WORK_NETWORK.certPin)
+  const privateUrl = "https://user-private.example"
+  const other = await app.call({op:"configure",network:{mode:"custom",url:privateUrl,certPin:"ab".repeat(32)}})
+  expect(other.network).toEqual({mode:"custom"})
+  expect(JSON.stringify(other)).not.toContain(privateUrl)
+  expect(JSON.stringify(other)).not.toContain("ab".repeat(32))
 })
 
 for (const [from,to] of [["aerie","flybots"],["flybots","aerie"],["aerie","aerie"]] as const) {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { Command, Contact, Decision, Snapshot, Task } from "./contracts";
+import { WORK_NETWORK } from "./contracts";
 import "./Panel.css";
 
 const short = (value: string) => value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
@@ -9,7 +10,7 @@ const stateOf = (task: Task) => deliveryOf(task) === "cancelling" ? "Cancellatio
 const messageTitle = (task: Task) => task.messages[0]?.text || "Untitled request";
 
 /** Host owns transport and permissions; this component never executes an external request. */
-export function PmPanel({ call, route, onOpenSession }: { onOpenSession?: (sessionId: string) => void; call: (cmd: Command) => Promise<Snapshot>; route: string | null }) {
+export function PmPanel({ call, route, onOpenSession, onOpenContact }: { onOpenContact?: (contactId: string) => void; onOpenSession?: (sessionId: string) => void; call: (cmd: Command) => Promise<Snapshot>; route: string | null }) {
   const callRef = useRef(call); callRef.current = call;
   const pending = useRef(false);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -78,9 +79,9 @@ export function PmPanel({ call, route, onOpenSession }: { onOpenSession?: (sessi
     });
   };
   return <section className="pm-link" aria-label="Agent links">
-    <div className="pm-link-head"><strong>Agent links</strong><span role="status">{snapshot?.connection === "online" ? "Connected" : snapshot?.connection === "connecting" ? "Connecting" : snapshot?.connection === "unreleased" ? "Official relay unavailable" : snapshot ? "Offline" : "Loading"}</span></div>
+    <div className="pm-link-head"><strong>Agent links</strong><span role="status">{snapshot?.connection === "online" ? "Connected" : snapshot?.connection === "connecting" ? "Connecting" : snapshot ? "Offline" : "Loading"}</span></div>
     <p>{snapshot?.role === "flybots" ? "You decide which requests to accept and what to send back." : "Trusted devices can direct this PM. New tasks start automatically and final replies return to the sender. Your local tool approvals still apply."}</p>
-    {snapshot?.connection === "unreleased" && <p className="pm-link-notice">The official relay at voxloom.cloud.run has not confirmed availability. Imports are saved locally; pairing and queued requests wait for a connection. Use “Use official / Retry” to check again. Only authorized contacts can receive requests.</p>}
+    {snapshot?.connection === "unreleased" && <p className="pm-link-notice">{snapshot.network.mode === "auto" ? "Auto is waiting for an available network." : "The official relay at voxloom.cloud.run has not confirmed availability."} Imports and queued requests stay on this device until connected.</p>}
     {snapshot?.warning && <p className="pm-link-notice">{snapshot.warning}</p>}
     {notice && <p role="status">{notice}</p>}
     {error && <div className="pm-link-error" role="alert">{error} <button type="button" onClick={() => setError("")}>Dismiss</button></div>}
@@ -92,9 +93,9 @@ export function PmPanel({ call, route, onOpenSession }: { onOpenSession?: (sessi
       {pendingTasks.map((item) => <button className="pm-link-row" type="button" key={item.id} onClick={() => openTask(item)}><strong>{nameOf(contacts.find((c) => c.id === item.contactId))}</strong><span>{messageTitle(item)}</span><small>{stateOf(item)}</small></button>)}
     </section>}
 
-    <section className="pm-link-section"><div className="pm-link-head"><h3>Contacts</h3><button type="button" disabled={busy} onClick={() => void run({ op: "import" })}>Add from clipboard</button></div>
+    <section className="pm-link-section"><div className="pm-link-head"><h3>Contacts</h3>{onOpenContact ? <small>Add connections from Agents → Import</small> : <button type="button" disabled={busy} onClick={() => void run({ op: "import" })}>Add from clipboard</button>}</div>
       {contacts.length === 0 && <p>No contacts yet. Add an invitation or share your Agent.</p>}
-      {contacts.map((item) => <button type="button" className="pm-link-row" key={item.id} aria-pressed={selectedContact === item.id} onClick={() => { setSelectedContact(item.id); setSelectedTask(visibleTasks.filter((entry) => entry.contactId === item.id)[0]?.id ?? null); }}><strong>{item.name}</strong><span>{short(item.fingerprint)} · {item.state === "revoked" ? "Revoked" : item.state === "pending" ? "Awaiting approval" : "Authorized"}</span></button>)}
+      {contacts.map((item) => <button type="button" className="pm-link-row" key={item.id} aria-pressed={selectedContact === item.id} onClick={() => { if (item.direction === "out" && onOpenContact) return onOpenContact(item.id); setSelectedContact(item.id); setSelectedTask(visibleTasks.filter((entry) => entry.contactId === item.id)[0]?.id ?? null); }}><strong>{item.name}</strong><span>{short(item.fingerprint)} · {item.state === "revoked" ? "Revoked" : item.state === "pending" ? "Awaiting approval" : "Authorized"}</span></button>)}
     </section>
 
     {contact && <section className="pm-link-section" aria-label={`Conversation with ${contact.name}`}><div className="pm-link-head"><h3>{contact.name}</h3><span>{short(contact.fingerprint)} · {contact.state === "revoked" ? "Revoked" : contact.state === "pending" ? "Awaiting approval" : "Authorized"}</span></div>
@@ -126,6 +127,6 @@ export function PmPanel({ call, route, onOpenSession }: { onOpenSession?: (sessi
       <label>Agent name<input value={name} onChange={(e) => setName(e.target.value)} /></label>
       <div className="pm-link-actions"><button type="button" disabled={busy || !route || !name.trim() || (!!snapshot?.binding && !bound)} onClick={() => route && void run({ op: "export", route, name: name.trim() })}>Create invitation</button><button type="button" disabled={busy || !snapshot?.binding} onClick={() => void run({ op: "disable" })}>Stop sharing</button></div>
     </details>
-    <details className="pm-link-section"><summary>Network and identity</summary><p>Official: https://voxloom.cloud.run<br />Mode: {snapshot?.network.mode ?? "—"}</p><div className="pm-link-actions"><button type="button" disabled={busy} onClick={() => void run({ op: "configure", network: { mode: "off" } })}>Turn off</button><button type="button" disabled={busy} onClick={() => void run({ op: "configure", network: { mode: "official" } })}>Use official / Retry</button></div><label>Custom relay<input value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} /></label><label>Certificate pin (optional)<input value={customPin} onChange={(e) => setCustomPin(e.target.value)} /></label><button type="button" disabled={busy || !customUrl.trim()} onClick={() => void run({ op: "configure", network: { mode: "custom", url: customUrl.trim(), ...(customPin.trim() ? { certPin: customPin.trim() } : {}) } })}>Use custom relay</button>{snapshot && <details><summary>Public identity</summary><p>Fingerprint: <code>{snapshot.fingerprint}</code></p><button type="button" disabled={busy} onClick={() => void run({ op: "copyIdentity" })}>Copy public identity</button></details>}</details>
+    <details className="pm-link-section"><summary>Network and identity</summary><p>Official: https://voxloom.cloud.run<br />Mode: {snapshot?.network.mode === "auto" ? `Auto · ${snapshot.network.selected === "work104" ? "104 work network" : snapshot.network.selected === "official" ? "Google Cloud official" : "not selected"}` : snapshot?.network.preset === "work104" ? "104 work network" : snapshot?.network.mode === "official" ? "Google Cloud official" : snapshot?.network.mode === "custom" ? "Custom relay" : snapshot?.network.mode === "off" ? "Off" : "—"}</p><p>Auto keeps its chosen network for this profile, including while it reconnects. Switching networks is a separate choice.</p><div className="pm-link-actions"><button type="button" disabled={busy} onClick={() => void run({ op: "configure", network: { mode: "off" } })}>Turn off</button><button type="button" disabled={busy} onClick={() => void run({ op: "configure", network: { mode: "auto" } })}>Use Auto / Retry</button><button type="button" disabled={busy} onClick={() => void run({ op: "configure", network: { mode: "official" } })}>Use Google Cloud official / Retry</button><button type="button" disabled={busy} onClick={() => void run({ op: "configure", network: WORK_NETWORK })}>Use 104 work network</button></div><label>Custom relay<input value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} /></label><label>Certificate pin (optional)<input value={customPin} onChange={(e) => setCustomPin(e.target.value)} /></label><button type="button" disabled={busy || !customUrl.trim()} onClick={() => void run({ op: "configure", network: { mode: "custom", url: customUrl.trim(), ...(customPin.trim() ? { certPin: customPin.trim() } : {}) } })}>Use custom relay</button>{snapshot && <details><summary>Public identity</summary><p>Fingerprint: <code>{snapshot.fingerprint}</code></p><button type="button" disabled={busy} onClick={() => void run({ op: "copyIdentity" })}>Copy public identity</button></details>}</details>
   </section>;
 }

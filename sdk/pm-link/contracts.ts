@@ -1,6 +1,14 @@
 /** Wire types are private to the helper and main process. Renderers only use Command and Snapshot. */
 export type Role = "aerie" | "flybots"
-export type Network = { mode: "off" | "official" } | { mode: "custom"; url: string; certPin?: string }
+export type Network = { mode: "off" | "official" | "auto" } | { mode: "custom"; url: string; certPin?: string }
+/** Public built-in destination. It remains a pinned custom relay on the wire. */
+export const WORK_NETWORK = Object.freeze({ mode: "custom" as const, url: "https://30.21.200.104:27443", certPin: "acd5aab0bcaee246a070a08380a4eb69e1f1f5f69eaa6fb4d3b057d75d881e8a" })
+export type AutoChoice = "work104" | "official"
+export function networkView(network: Network, selected?: AutoChoice): { mode: Network["mode"]; preset?: "work104"; selected?: AutoChoice } {
+  if (network.mode === "auto") return {mode:"auto", ...(selected ? {selected} : {})}
+  return network.mode === "custom" && network.url === WORK_NETWORK.url && network.certPin === WORK_NETWORK.certPin
+    ? { mode: "custom", preset: "work104" } : { mode: network.mode }
+}
 export type Decision = "accept" | "decline" | "progress" | "question" | "complete" | "fail"
 export type Ceiling = "request_approval" | "full_access"
 export interface ExecutionJob {
@@ -60,6 +68,7 @@ export interface WireSnapshot {
   publicKey: string
   fingerprint: string
   network: Network
+  selectedNetwork?: AutoChoice
   connection: "off" | "unreleased" | "connecting" | "online"
   binding: { route: string; name: string; agentId: string } | null
   invite?: string
@@ -70,5 +79,5 @@ export interface WireSnapshot {
 
 export type Command = Exclude<WireCommand, {op: "import" | "authorize"}> | { op: "delegate"; contactId: string; route: string } | { op: "import" } | { op: "copyIdentity" }
 export type Snapshot = Omit<WireSnapshot, "engineId" | "publicKey" | "network" | "invite"> & {
-  network: { mode: Network["mode"] }
+  network: ReturnType<typeof networkView>
 }

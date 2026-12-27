@@ -8,6 +8,7 @@
  * leaves the caller.
  */
 import tls from "node:tls";
+import { X509Certificate } from "node:crypto";
 import { isIP } from "node:net";
 import { verifyPinnedCertificate, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { isEngineId, isPublicKey, type EngineIdentity } from "../groups/identity.ts";
@@ -28,6 +29,8 @@ export interface P2pRelayClientOptions {
   /** Where to connect when that differs from the address others use: the relay in this very process. */
   dialUrl?: string;
   certPin?: string;
+  /** A pinned public leaf used to authenticate the actual WebSocket TLS handshake. */
+  trustedLeafPem?: string;
   handler?: P2pHttpHandler;
   now?: () => number;
   connectTimeoutMs?: number;
@@ -139,6 +142,7 @@ export class P2pRelayClient {
   readonly #relayUrl: string;
   readonly #dialUrl: string;
   readonly #certPin: string | undefined;
+  readonly #trustedLeafPem: string | undefined;
   readonly #now: () => number;
   readonly #connectTimeoutMs: number;
   readonly #handshakeTimeoutMs: number;
@@ -165,6 +169,11 @@ export class P2pRelayClient {
     this.#relayUrl = normalized;
     this.#dialUrl = options.dialUrl ?? normalized;
     this.#certPin = normalizeRelayCertPin(options.certPin);
+    this.#trustedLeafPem = options.trustedLeafPem;
+    if (this.#trustedLeafPem) {
+      if (!this.#certPin || !verifyPinnedCertificate(new X509Certificate(this.#trustedLeafPem).raw, this.#certPin).ok || this.#dialUrl !== normalized)
+        throw new Error("invalid_trusted_relay_leaf");
+    }
     this.#handler = options.handler ?? null;
     this.#now = options.now ?? Date.now;
     this.#connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -245,7 +254,9 @@ export class P2pRelayClient {
         ws = new (WebSocket as unknown as new (url: string, init: Record<string, unknown>) => WebSocket)(wsUrl, {
           headers: { "X-Serverless-Authorization": "Bearer " + token },
         });
-      } else ws = this.#certPin !== undefined
+      } else ws = this.#trustedLeafPem
+        ? new (WebSocket as unknown as new (url: string, init: Record<string, unknown>) => WebSocket)(wsUrl, { tls: { rejectUnauthorized: true, ca: this.#trustedLeafPem } })
+        : this.#certPin !== undefined
         ? new (WebSocket as unknown as new (url: string, init: Record<string, unknown>) => WebSocket)(wsUrl, { tls: { rejectUnauthorized: false } })
         : new WebSocket(wsUrl);
     } catch {

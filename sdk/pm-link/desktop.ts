@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createInterface } from "node:readline"
 import { join, isAbsolute } from "node:path"
 import type { Command, ExecutionJob, ExecutionResult, Role, Snapshot, WireCommand, WireSnapshot } from "./contracts"
+import { networkView } from "./contracts"
 
 interface Options {
   home: string
@@ -118,13 +119,13 @@ export function createPmDesktop(options: Options) {
       ? { op: "import", invite: (await options.clipboard.readText()).trim() }
       : command.op === "copyIdentity" ? { op: "status" } : command
     const { snapshot, qr } = await request(internal)
-    const { invite, engineId, publicKey, network, ...safe } = snapshot
+    const { invite, engineId, publicKey, network, selectedNetwork, ...safe } = snapshot
     if (command.op === "export" && invite) {
       await options.clipboard.writeText(invite)
       if (qr) options.showInvitationQr?.(qr)
     }
     if (command.op === "copyIdentity") await options.clipboard.writeText(JSON.stringify({ engineId, publicKey }))
-    return { ...safe, network: { mode: network.mode },
+    return { ...safe, network: networkView(network, selectedNetwork),
       ...(stalled.size ? {warning:"PM execution paused. Check the original project, local Runtime and model. Retrying automatically."} : {}) }
   }
   async function authorize(grant: Extract<WireCommand,{op:"authorize"}>) {

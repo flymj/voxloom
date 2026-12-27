@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { chmodSync, mkdirSync } from "node:fs"
 import { canonicalJson, loadEngineIdentity, sha256Hex, type EngineIdentity } from "../../src/groups/identity.ts"
 import type { TunnelPeer } from "../../src/p2p/relay-client.ts"
-import type { Ceiling, Contact, Network, Role, Snapshot, Task } from "./contracts.ts"
+import type { AutoChoice, Ceiling, Contact, Network, Role, Snapshot, Task } from "./contracts.ts"
 import { initialNetwork, type LegacyNetwork } from "./policy.ts"
 
 export interface Link extends Contact, TunnelPeer { ceiling?: Ceiling; agentId: string; expires: number; proof?: string }
@@ -18,6 +18,7 @@ interface Tables {
   cancelled: { at: number }
   network: Network
   officialEnabled: { enabled: true }
+  autoChoice: { choice: AutoChoice }
   binding: NonNullable<Snapshot["binding"]>
   lastRoute: { route: string }
   instance: { agentId: string; role: Role; engineId: string; publicKey: string }
@@ -66,11 +67,16 @@ export class Ledger {
       const previous = this.get("instance")
       if (previous) {
         check(previous.engineId === engineId && previous.publicKey === publicKey && previous.role === role, "identity_mismatch")
+        // Only the old implicit default migrates; a known legacy choice and
+        // explicitly enabled official setting retain their original mode.
+        if (old === undefined && this.get("network")?.mode === "official" && !this.get("officialEnabled")) this.put("network",{mode:"auto"})
         return previous.agentId
       }
       const agentId = "pm_" + randomUUID()
       this.put("instance", { agentId, engineId, publicKey, role })
-      this.put("network", initialNetwork(old))
+      const network = initialNetwork(old)
+      this.put("network", network)
+      if (old !== undefined && network.mode === "official") this.put("officialEnabled",{enabled:true})
       return agentId
     })
   }
