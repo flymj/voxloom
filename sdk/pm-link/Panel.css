@@ -1,0 +1,23 @@
+.pm-link { display: grid; gap: .75rem; min-width: 0; color: inherit; font-size: .875rem; line-height: 1.4; }
+.pm-link-host { max-height: 45%; overflow: auto; padding: .75rem; }
+.pm-link * { box-sizing: border-box; }
+.pm-link p, .pm-link h3 { margin: .25rem 0; }
+.pm-link h3 { font-size: 1em; font-weight: 650; }
+.pm-link label { display: grid; gap: .25rem; margin: .5rem 0; }
+.pm-link input, .pm-link textarea { width: 100%; min-width: 0; padding: .5rem; border: 1px solid currentColor; border-radius: .4rem; background: transparent; color: inherit; font: inherit; }
+.pm-link textarea { resize: vertical; }
+.pm-link button { padding: .4rem .6rem; border: 1px solid currentColor; border-radius: .4rem; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.pm-link button:disabled { opacity: .5; cursor: not-allowed; }
+.pm-link :is(button, input, textarea, summary):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.pm-link summary { cursor: pointer; font-weight: 600; }
+.pm-link code { overflow-wrap: anywhere; font-size: .8em; }
+.pm-link-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+.pm-link-head > span, .pm-link small { font-size: .8em; opacity: .8; }
+.pm-link-section, .pm-link-conversation { display: grid; gap: .5rem; padding-top: .7rem; border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent); min-width: 0; }
+.pm-link-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
+.pm-link-row { display: grid; gap: .15rem; width: 100%; min-width: 0; text-align: left; overflow-wrap: anywhere; }
+.pm-link-row span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.pm-link-row[aria-pressed="true"] { border-width: 2px; }
+.pm-link-card, .pm-link-notice, .pm-link-error { padding: .55rem; border: 1px solid currentColor; border-radius: .45rem; overflow-wrap: anywhere; }
+.pm-link-message { padding: .5rem; border-left: 2px solid currentColor; overflow-wrap: anywhere; white-space: pre-wrap; }
+.pm-link canvas { max-width: 100%; height: auto; background: white; }

@@ -30,6 +30,8 @@ export interface P2pRelayOptions {
    * can still connect, but reaches only `hostEngineId`: a friend who uses another server calls the engine of this one's owner that way.
    */
   access?: { keyOf(engineId: string): string | null; hostEngineId: string };
+  /** Private relay profile. Exact engine/key pairs only, with no guest route and no friend directory. */
+  membersOnly?: ReadonlyMap<string, string>;
   /** Optional observer hook (tests) inspecting forwarded raw envelopes to prove the relay sees only ciphertext. */
   onForward?: (envelope: Record<string, unknown>) => void;
 }
@@ -74,11 +76,8 @@ function send(ws: ServerWebSocket<RelaySocketData>, payload: Record<string, unkn
   try { ws.send(JSON.stringify(payload)); } catch { /* socket closing */ }
 }
 
-export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | "tls"> = {}): P2pRelayCore {
-  const maxEngines = options.maxEngines ?? DEFAULT_MAX_ENGINES;
-  const maxMessageBytes = options.maxMessageBytes ?? P2P_RELAY_MESSAGE_MAX_BYTES;
-  const now = options.now ?? Date.now;
-  const db = new Database(options.directoryPath ?? ":memory:", { create: true });
+function openDirectory(path = ":memory:") {
+  const db = new Database(path, { create: true });
   db.exec(`CREATE TABLE IF NOT EXISTS friends(engine TEXT PRIMARY KEY, publicKey TEXT UNIQUE NOT NULL, code TEXT UNIQUE NOT NULL);
     CREATE TABLE IF NOT EXISTS retired(code TEXT PRIMARY KEY)`);
   const owner = db.query<{ publicKey: string; code: string }, [string]>("SELECT publicKey,code FROM friends WHERE engine=?");
@@ -95,6 +94,15 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
       return code;
     }
   });
+  return { owner, lookup, assign, close: () => db.close() };
+}
+
+export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | "tls"> = {}): P2pRelayCore {
+  const maxEngines = options.maxEngines ?? DEFAULT_MAX_ENGINES;
+  const maxMessageBytes = options.maxMessageBytes ?? P2P_RELAY_MESSAGE_MAX_BYTES;
+  const now = options.now ?? Date.now;
+  const members = options.membersOnly;
+  const directory = members === undefined ? openDirectory(options.directoryPath) : undefined;
   const rates = new Map<string, number>();
   let reset = now() + 60000;
 
@@ -102,9 +110,11 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
   const connected = new Map<string, { ws: ServerWebSocket<RelaySocketData>; publicKey: string }>();
 
   const access = options.access;
-  const member = (engineId: string, publicKey: string): boolean => access === undefined || access.keyOf(engineId) === publicKey;
+  const member = (engineId: string, publicKey: string): boolean =>
+    members !== undefined ? members.get(engineId) === publicKey : access === undefined || access.keyOf(engineId) === publicKey;
   const mayExchange = (from: string, fromKey: string, to: string, toKey: string): boolean =>
-    access === undefined || from === access.hostEngineId || to === access.hostEngineId || (member(from, fromKey) && member(to, toKey));
+    (members === undefined && (access === undefined || from === access.hostEngineId || to === access.hostEngineId)) ||
+    (member(from, fromKey) && member(to, toKey));
 
   return {
     accept: remoteAddress => ({ kind: "relay", challenge: randomBytes(32).toString("base64url"), engineId: null, publicKey: null, remoteAddress, timer: null }),
@@ -154,9 +164,14 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
           ws.close(4004, "signature_refused");
           return;
         }
+        if (members !== undefined && !member(engineId, publicKey)) {
+          send(ws, { type: "error", code: "not_granted", message: "Registration refused." });
+          ws.close(4007, "not_granted");
+          return;
+        }
         const existing = connected.get(engineId);
         const known = access?.keyOf(engineId) ?? null;
-        if ((owner.get(engineId)?.publicKey ?? publicKey) !== publicKey || (existing !== undefined && existing.publicKey !== publicKey) || (known !== null && known !== publicKey)) {
+        if ((directory?.owner.get(engineId)?.publicKey ?? publicKey) !== publicKey || (existing !== undefined && existing.publicKey !== publicKey) || (known !== null && known !== publicKey)) {
           send(ws, { type: "error", code: "engine_key_conflict", message: "Another public key is already active for this engineId." });
           ws.close(4005, "engine_key_conflict");
           return;
@@ -183,13 +198,14 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
       }
 
       const from = ws.data.engineId;
-      if (from === null) {
+      if (from === null || connected.get(from)?.ws !== ws) {
         send(ws, { type: "error", code: "unauthenticated", message: "Register before forwarding." });
         return;
       }
 
-      if (msg.type === "friend" && connected.get(from)?.ws === ws && typeof msg.id === "string" && msg.id.length <= 64) {
+      if (msg.type === "friend" && typeof msg.id === "string" && msg.id.length <= 64) {
         const reply = (data: Record<string, unknown>) => send(ws, { type: "friend", id: msg.id, ...data });
+        if (!directory) return reply({ error: "not_granted" });
         if (now() >= reset) { rates.clear(); reset = now() + 60000; }
         const key = `${ws.data.remoteAddress}:${msg.action === "rotate" ? "rotate" : "read"}`;
         const count = (rates.get(key) ?? 0) + 1;
@@ -198,9 +214,9 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
         // The engine of the account server this relay belongs to, for somebody who has only its address.
         if (msg.action === "host") { const publicKey = access?.keyOf(access.hostEngineId) ?? null; return reply(publicKey === null ? { error: "invalid_request" } : { engineId: access!.hostEngineId, publicKey }); }
         try {
-          if (msg.action === "get" || msg.action === "rotate") return reply({ code: assign(from, ws.data.publicKey!, msg.action === "rotate") });
+          if (msg.action === "get" || msg.action === "rotate") return reply({ code: directory.assign(from, ws.data.publicKey!, msg.action === "rotate") });
           if (msg.action === "lookup" && typeof msg.code === "string" && /^[2-9A-HJ-NP-Z]{8}$/.test(msg.code)) {
-            const target = lookup.get(msg.code);
+            const target = directory.lookup.get(msg.code);
             if (!target) return reply({ state: "missing" });
             if (target.engine === from) return reply({ state: "self" });
             if (!connected.has(target.engine)) return reply({ state: "offline" });
@@ -249,7 +265,7 @@ export function createP2pRelay(options: Omit<P2pRelayOptions, "host" | "port" | 
         try { entry.ws.close(1001, "relay_shutdown"); } catch { /* closing */ }
       }
       connected.clear();
-      db.close();
+      directory?.close();
     },
   };
 }

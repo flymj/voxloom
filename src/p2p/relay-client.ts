@@ -18,7 +18,9 @@ import {
   type EphemeralX25519, type TunnelKeys,
 } from "./crypto.ts";
 
-export type P2pHttpHandler = (request: Request) => Promise<Response | null>;
+export interface TunnelPeer { readonly engineId: string; readonly publicKey: string }
+// Passed separately from untrusted HTTP headers, only after the signed tunnel handshake.
+export type P2pHttpHandler = (request: Request, peer: TunnelPeer) => Promise<Response | null>;
 
 export interface P2pRelayClientOptions {
   identity: EngineIdentity;
@@ -32,6 +34,8 @@ export interface P2pRelayClientOptions {
   handshakeTimeoutMs?: number;
   heartbeatMs?: number;
   maxRequestBytes?: number;
+  /** Opt-in for a private Cloud Run exercise. Never read a token from user settings. */
+  privateInvoker?: { origin: string; token: () => Promise<string> };
 }
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -118,6 +122,7 @@ interface OutboundStream {
 interface InboundStream {
   readonly streamId: string;
   readonly peerEngineId: string;
+  readonly peerPublicKey: string;
   readonly keys: TunnelKeys;
   recvSeq: number;
   sendSeq: number;
@@ -139,6 +144,7 @@ export class P2pRelayClient {
   readonly #handshakeTimeoutMs: number;
   readonly #heartbeatMs: number;
   readonly #maxRequestBytes: number;
+  readonly #invoker: P2pRelayClientOptions["privateInvoker"];
   #handler: P2pHttpHandler | null;
 
   #ws: WebSocket | null = null;
@@ -165,6 +171,11 @@ export class P2pRelayClient {
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.#heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.#maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
+    this.#invoker = options.privateInvoker;
+    if (this.#invoker && (normalized !== this.#invoker.origin || this.#dialUrl !== normalized ||
+        !/^https:\/\/[a-z0-9.-]+\.run\.app$/.test(normalized) || this.#certPin !== undefined)) {
+      throw new Error("invalid_private_invoker_origin");
+    }
   }
 
   get relayUrl(): string { return this.#relayUrl; }
@@ -227,7 +238,14 @@ export class P2pRelayClient {
     try {
       const wsUrl = relayWsUrl(this.#dialUrl);
       // Bun accepts a `tls` option on WebSocket for self-signed certs already verified by `verifyRelayTlsPin`.
-      ws = this.#certPin !== undefined
+      if (this.#invoker) {
+        const token = await this.#invoker.token();
+        if (this.#closed) return;
+        if (!token || /\s/.test(token)) throw new Error("invalid_invoker_token");
+        ws = new (WebSocket as unknown as new (url: string, init: Record<string, unknown>) => WebSocket)(wsUrl, {
+          headers: { "X-Serverless-Authorization": "Bearer " + token },
+        });
+      } else ws = this.#certPin !== undefined
         ? new (WebSocket as unknown as new (url: string, init: Record<string, unknown>) => WebSocket)(wsUrl, { tls: { rejectUnauthorized: false } })
         : new WebSocket(wsUrl);
     } catch {
@@ -387,7 +405,7 @@ export class P2pRelayClient {
       return;
     }
     this.#inbound.set(streamId, {
-      streamId, peerEngineId: from, keys, recvSeq: 0, sendSeq: 0, head: null, bodyChunks: [], bodyBytes: 0,
+      streamId, peerEngineId: from, peerPublicKey: fromPublicKey, keys, recvSeq: 0, sendSeq: 0, head: null, bodyChunks: [], bodyBytes: 0,
       abort: new AbortController(), dispatched: false, closed: false,
     });
     this.#send({
@@ -453,7 +471,9 @@ export class P2pRelayClient {
     });
     let response: Response;
     try {
-      const handled = this.#handler === null ? null : await this.#handler(request);
+      const handled = this.#handler === null ? null : await this.#handler(request, {
+        engineId: stream.peerEngineId, publicKey: stream.peerPublicKey,
+      });
       response = handled ?? Response.json({ code: "not_found", message: "Not found." }, { status: 404 });
     } catch {
       response = Response.json({ code: "internal_error", message: "Tunnel handler failed." }, { status: 500 });

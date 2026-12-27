@@ -1,0 +1,279 @@
+import { randomUUID } from "node:crypto"
+import { P2pRelayClient, type P2pRelayClientOptions } from "../../src/p2p/relay-client.ts"
+import { p2pOriginOf } from "../../src/p2p/crypto.ts"
+import { check, id, Ledger, stringValue, terminal, validateRoute, type Link, type Work, type Submission } from "./ledger.ts"
+import { base, invitation, importInvite, inbound, readTask } from "./protocol.ts"
+import { OFFICIAL, OFFICIAL_RELEASED, validateNetwork, type LegacyNetwork } from "./policy.ts"
+import type { WireCommand as Command, Role, WireSnapshot as Snapshot, Task } from "./contracts.ts"
+
+interface Options {
+  home: string; role: Role; legacy?: LegacyNetwork
+  privateInvoker?: P2pRelayClientOptions["privateInvoker"]
+}
+
+function decide(db: Ledger, cmd: Extract<Command,{op:"decide"}>) {
+  db.bound(cmd.route)
+  const task = db.get("tasks", id(cmd.taskId))
+  check(task && task.route === cmd.route && task.direction === "in" &&
+    db.get("links",task.contactId)?.state === "active", "route_mismatch")
+  check(task.revision === cmd.revision, "stale_decision")
+  const action = cmd.action
+  if (action === "accept" || action === "decline") {
+    check(task.state === "submitted", "not_pending")
+    task.state = action === "accept" ? "working" : "rejected"
+  } else {
+    check(task.state === "working" && ["question","progress","complete","fail"].includes(action), "not_working")
+    if (action === "question" || action === "progress") check(task.messages.length < 125, "history_limit")
+    task.state = action === "question" ? "input" : action === "complete" ? "completed" : action === "fail" ? "failed" : "working"
+    task.messages.push({ messageId: randomUUID(), author: "owner", text: stringValue(cmd.text) })
+  }
+  task.revision++
+  db.save(task,action)
+}
+
+function queue(db: Ledger, cmd: Extract<Command,{op:"send"}>) {
+  const link = db.get("links",id(cmd.contactId))
+  check(link && link.direction === "out" && link.state === "active","not_authorized")
+  const messageId = id(cmd.messageId)
+  const text = stringValue(cmd.text)
+  const receipt = db.get("receipts",link.id + "/" + messageId)
+  const known = receipt ? db.get("tasks",receipt.taskId) : null
+  const taskId = cmd.taskId === undefined ? undefined : id(cmd.taskId)
+  const work = taskId ? db.get("tasks",taskId) : null
+  const contextId = known?.contextId ?? work?.contextId ?? randomUUID()
+  const message: Submission = { messageId, text, contextId, ...(taskId ? {taskId} : {}) }
+  if (db.receipt(link,message)) return
+  if (taskId) {
+    check(work && work.contactId === link.id && work.direction === "out" && work.state === "input" &&
+      !work.pending && !work.cancel && work.messages.length < 127, "invalid_reply")
+  } else {
+    check(db.all("tasks").filter(t => t.contactId === link.id && !terminal(t.state)).length < 16, "capacity")
+  }
+  const task: Work = work ?? { id: randomUUID(), direction: "out", contactId: link.id, state: "queued", messages: [], revision: 0, contextId }
+  task.messages.push({ messageId, text, author: "requester" })
+  task.pending = message
+  db.record(link,message,task)
+  db.save(task,"enqueued")
+}
+
+export class PmEngine {
+  readonly ledger: Ledger
+  #client: P2pRelayClient | undefined
+  #warning = ""
+  #closed = false
+  #refreshing: Promise<void> | undefined
+  constructor(private readonly options: Options) {
+    this.ledger = new Ledger(options.home,options.role,options.legacy)
+    this.#connect()
+  }
+  #connect() {
+    this.#client?.close()
+    this.#client = undefined
+    this.#warning = ""
+    const db = this.ledger
+    const network = validateNetwork(db.get("network")!)
+    if (network.mode === "off" || (network.mode === "official" && !OFFICIAL_RELEASED)) return
+    const client = new P2pRelayClient({
+      identity: db.identity, maxRequestBytes: 65536,
+      relayUrl: network.mode === "custom" ? network.url : OFFICIAL,
+      ...(network.mode === "custom" && network.certPin ? { certPin: network.certPin } : {}),
+      ...(this.options.privateInvoker ? {privateInvoker: this.options.privateInvoker} : {}),
+      handler: (request,peer) => inbound(db,request,peer),
+    })
+    this.#client = client
+    client.start()
+  }
+  async ready(ms = 3000) {
+    check(this.#client,"network_unavailable")
+    await this.#client.waitConnected(ms)
+  }
+  close() {
+    if (this.#closed) return
+    this.#closed = true
+    this.#client?.close()
+    this.#client = undefined
+    this.ledger.db.close()
+  }
+  snapshot(): Snapshot {
+    const db = this.ledger
+    const { id: engineId, publicKey, fingerprint } = db.identity
+    const network = db.get("network")!
+    const binding = db.get("binding")
+    const route = binding?.route ?? db.get("lastRoute")?.route
+    return {
+      role: this.options.role, engineId, publicKey, fingerprint, network, binding,
+      connection: network.mode === "off" ? "off" : !this.#client ? "unreleased" : this.#client.connected ? "online" : "connecting",
+      contacts: db.all("links").map(({ id,name,fingerprint,direction,state }) => ({ id,name,fingerprint,direction,state })),
+      tasks: db.all("tasks").filter(t => t.direction === "out" || t.route === route)
+        .map(({ id,contextId,contactId,direction,state,revision,messages,pending,cancel }): Task =>
+          ({ id,contextId,contactId,direction,state,revision,messages,
+             ...(cancel ? {delivery:"cancelling"} : pending ? {delivery:"pending"} : {}) })),
+      ...(this.#warning ? {warning:this.#warning} : {}),
+    }
+  }
+  async call(cmd: Command): Promise<Snapshot> {
+    check(!this.#closed && cmd && typeof cmd === "object")
+    const db = this.ledger
+    let invite: string | undefined
+    db.atomic(() => {
+      switch(cmd.op) {
+        case "status": case "sync": break
+        case "configure":
+          check(!this.options.privateInvoker,"fixed_staging_network")
+          db.put("network",validateNetwork(cmd.network))
+          db.log("network",cmd.network.mode)
+          break
+        case "export": {
+          const route = validateRoute(db.role,cmd.route)
+          if (db.get("binding")) db.bound(route)
+          db.put("binding",{route,name:stringValue(cmd.name,80),agentId:db.agentId})
+          db.put("lastRoute",{route})
+          invite = invitation(db,cmd.name)
+          db.log("export",db.agentId,0,route)
+          break
+        }
+        case "disable":
+          db.drop("binding")
+          db.drop("invitation")
+          for (const link of db.all("links")) if (link.direction === "in" && link.state !== "revoked") db.revoke(link)
+          db.log("disable",db.agentId)
+          break
+        case "import": importInvite(db,cmd.invite); break
+        case "grant": case "revoke": {
+          db.bound(cmd.route)
+          const link = db.get("links",id(cmd.contactId))
+          check(link && link.direction === "in" && link.state !== "revoked","invalid_contact")
+          if (cmd.op === "revoke") db.revoke(link)
+          else {
+            check(link.state === "pending" && link.expires > Date.now(),"invite_expired")
+            link.state = "active"
+            db.put("links",link,link.id)
+            db.log("grant",link.id,0,cmd.route)
+          }
+          break
+        }
+        case "decide": decide(db,cmd); break
+        case "send": queue(db,cmd); break
+        case "cancel": {
+          const task = db.get("tasks",id(cmd.taskId))
+          check(task && task.direction === "out" && !terminal(task.state),"not_cancellable")
+          task.cancel = true
+          db.save(task,"cancel_requested")
+          break
+        }
+        default: throw new Error("unsupported_command")
+      }
+    })
+    if (cmd.op === "configure") this.#connect()
+    if (cmd.op === "sync" || cmd.op === "import" || cmd.op === "send" || cmd.op === "cancel") {
+      // Never block local owner controls for the full timeout of an offline peer.
+      await Promise.race([this.sync(), Bun.sleep(1500)])
+    }
+    return { ...this.snapshot(), ...(invite ? {invite} : {}) }
+  }
+
+  // A single reader retries the persisted outbox; no open TCP connection owns a task.
+  sync() {
+    if (!this.#refreshing) this.#refreshing = this.#sync().finally(() => { this.#refreshing = undefined })
+    return this.#refreshing
+  }
+  async #sync() {
+    const client = this.#client
+    if (this.#closed) return
+    const db = this.ledger
+    // A peer may have been granted access on time even if its reply was
+    // delayed. Only the owner enforces the deadline on an open request.
+    for (const link of db.all("links")) {
+      if (link.direction === "in" && link.state === "pending" && link.expires <= Date.now()) {
+        db.atomic(() => db.revoke(link))
+      }
+    }
+    if (!client?.connected) return
+    let failed = false
+    const peers = db.all("links").filter(link => link.direction === "out" && link.state !== "revoked")
+    const tasks = db.all("tasks").filter(t => t.direction === "out" && !terminal(t.state))
+    const jobs = peers.map(link => async () => {
+      try {
+        if (client !== this.#client) return
+        const reply = await this.#post(client,link,{ op:"pair", ...(link.proof ? {proof:link.proof} : {}) })
+        if (!reply || client !== this.#client) return
+        check(reply.agentId === link.agentId && (reply.state === "pending" || reply.state === "active"))
+        const name = reply.state === "active" ? stringValue((reply.agent as { name:unknown }).name,80) : link.name
+        if (link.state !== reply.state || link.proof || name !== link.name) {
+          link.state = reply.state
+          link.name = name
+          delete link.proof
+          db.put("links",link,link.id)
+        }
+        if (link.state !== "active") return
+        for (const work of tasks.filter(t => t.contactId === link.id)) {
+          if (client !== this.#client) return
+          try { await this.#refresh(client,link,work) } catch { failed = true }
+        }
+      } catch { failed = true }
+    })
+    await Promise.all(Array.from({length:Math.min(4,jobs.length)}, async () => {
+      while (jobs.length && client === this.#client) await jobs.shift()!()
+    }))
+    if (client === this.#client) this.#warning = failed ? "Peer unavailable or update refused. Pending requests stay on this device." : ""
+  }
+
+  async #post(client: P2pRelayClient, link: Link, data: Record<string,unknown>) {
+    const fetchPeer = client.dialFetch(link.engineId,link.publicKey)
+    const response = await fetchPeer(p2pOriginOf(link.engineId) + base + link.agentId, {
+      method: "POST", headers: {"content-type":"application/json","a2a-version":"1.0"},
+      body: JSON.stringify({ ...data, contactId:link.id }), signal: AbortSignal.timeout(4500),
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      if (client === this.#client && response.status === 403 && data.op === "pair") {
+        this.ledger.atomic(() => this.ledger.revoke(link))
+        return null
+      }
+      throw new Error("remote_refused")
+    }
+    const reader = response.body!.getReader()
+    const chunks: Uint8Array[] = []
+    let size = 0
+    while (true) {
+      const {done,value} = await reader.read()
+      if (done) break
+      if ((size += value.byteLength) > 4 * 1024 * 1024) { await reader.cancel(); throw new Error("response_limit") }
+      chunks.push(value)
+    }
+    return JSON.parse(Buffer.concat(chunks).toString()) as Record<string,unknown>
+  }
+
+  async #refresh(client: P2pRelayClient, link: Link, work: Work) {
+    const { pending } = work
+    const method = work.cancel ? (work.state === "queued" ? "CancelSubmission" : "CancelTask") : pending ? "SendMessage" : "GetTask"
+    const params = method === "CancelSubmission" ? { messageId:pending!.messageId } :
+      method === "SendMessage" && pending ? { message: { role:"ROLE_USER", parts:[{text:pending.text}],
+        messageId:pending.messageId, contextId:pending.contextId, ...(pending.taskId ? {taskId:pending.taskId} : {}) },
+        configuration: {returnImmediately:true} } : {id:work.id}
+    const rpc = { jsonrpc:"2.0", id:randomUUID(), method, params }
+    const reply = await this.#post(client,link,{ op:"rpc", rpc })
+    if (client !== this.#client || !reply) return
+    check(reply.jsonrpc === "2.0" && reply.id === rpc.id)
+    const db = this.ledger
+    db.atomic(() => {
+      const current = db.get("tasks",work.id)
+      if (!current || JSON.stringify(current) !== JSON.stringify(work) || db.get("links",link.id)?.state !== "active") return
+      if (method === "CancelSubmission" && reply.result === null) {
+        work.state = "cancelled"
+        delete work.pending
+        delete work.cancel
+        db.save(work,"cancelled_unsent")
+        return
+      }
+      const result = method === "SendMessage" ? (reply.result as {task:unknown}).task : reply.result
+      const updated = readTask(result,work)
+      if (updated.id !== work.id) {
+        check(!db.get("tasks",updated.id),"task_collision")
+        db.drop("tasks",work.id)
+        db.record(link,pending!,updated)
+      }
+      if (work.revision !== updated.revision || work.pending || work.cancel) db.save(updated,"reconciled")
+    })
+  }
+}

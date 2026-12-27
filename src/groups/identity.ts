@@ -9,7 +9,7 @@
  */
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify, type KeyObject } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { publishFileExclusive } from "../storage/sqlite-mode.ts";
+import { publishFileExclusive } from "../storage/publish-exclusive.ts";
 import { dirname } from "node:path";
 
 export const ENGINE_ID_PATTERN = /^eng_[A-Za-z0-9_-]{22}$/u;
