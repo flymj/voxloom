@@ -538,7 +538,7 @@ for (const op of ["stop","cancel","revoke","disable"] as const) {
     else if (op === "stop") await owner.call({op,route:bound,taskId,revision:1})
     else await owner.call({op})
     const expectedGrantVersion = op === "revoke" || op === "disable" ? (job.grantVersion ?? 1) + 1 : job.grantVersion
-    expect(jobs(owner.ledger)).toEqual([{...job, cancel: true, grantVersion: expectedGrantVersion}])
+    expect(jobs(owner.ledger)).toEqual([{...job, cancel: true, ...(expectedGrantVersion === undefined ? {} : { grantVersion: expectedGrantVersion })}])
     settle(owner.ledger,taskId,{state:"completed",text:"late answer"})
     expect(jobs(owner.ledger)).toHaveLength(1)
     settle(owner.ledger,taskId,{state:"cancelled"})
