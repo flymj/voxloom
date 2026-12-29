@@ -17,6 +17,7 @@ import dingtalkRobotsText from "../../skills/dingtalk-robots/SKILL.md" with { ty
 import friendsText from "../../skills/voxloom-friends/SKILL.md" with { type: "text" };
 import connectServicesText from "../../skills/voxloom-connect-services/SKILL.md" with { type: "text" };
 import botDesignerText from "../../skills/bot-designer/SKILL.md" with { type: "text" };
+import { ensureOpenArtifactsSettings, OPEN_ARTIFACTS_FILES, OPEN_ARTIFACTS_SKILL_NAME, openArtifactsEnabled } from "./open-artifacts-builtin.ts";
 
 export const HOST_SKILL_NAME = "voxloom-self-management";
 export interface HostSkillFile { path: string; content: string }
@@ -30,11 +31,16 @@ const BUILTINS = [
   { name: "dingtalk-robots", files: [{ path: "SKILL.md", content: dingtalkRobotsText }] },
   { name: "voxloom-friends", files: [{ path: "SKILL.md", content: friendsText }] },
   { name: "voxloom-connect-services", files: [{ path: "SKILL.md", content: connectServicesText }] },
+  { name: OPEN_ARTIFACTS_SKILL_NAME, files: OPEN_ARTIFACTS_FILES },
 ] as const;
 
 const BUILTIN_INDEX = Object.freeze(BUILTINS.map(skill => {
-  const description = /^description: (.+)$/mu.exec(skill.files[0].content)?.[1];
-  if (description === undefined) throw new Error(`Builtin Skill has no description: ${skill.name}`);
+  const raw = /^description: (.+)$/mu.exec(skill.files[0].content)?.[1];
+  if (raw === undefined) throw new Error(`Builtin Skill has no description: ${skill.name}`);
+  // The Runtime's frontmatter reader unquotes a quoted scalar; the index must agree with discovery.
+  const description = raw.length >= 2 && ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")))
+    ? raw.slice(1, -1)
+    : raw;
   return Object.freeze({ name: skill.name, description });
 }));
 
@@ -121,22 +127,36 @@ function discoveryRoot(root: string, name: string): string {
   return join(root, ".scopes", name);
 }
 
-/** Keep the original root/digest projection while materializing all known packages and exact discovery containers. */
+/** Keep the original root/digest projection while materializing all known packages and exact discovery containers.
+ * Open Artifacts is gated: disabled means no package, no discovery container, and stale copies are removed. */
 export function materializeHostSkills(dataRoot: string): { root: string; digest: string; rewritten: boolean } {
   const root = hostSkillsDir(dataRoot);
+  const artifactsEnabled = openArtifactsEnabled(dataRoot);
   let rewritten = false;
   for (const skill of BUILTINS) {
+    if (skill.name === OPEN_ARTIFACTS_SKILL_NAME && !artifactsEnabled) {
+      for (const stale of [join(root, skill.name), discoveryRoot(root, skill.name)]) {
+        if (lstatSync(stale, { throwIfNoEntry: false }) !== undefined) {
+          rmSync(stale, { recursive: true, force: true });
+          rewritten = true;
+        }
+      }
+      continue;
+    }
     // Preserve the original host-skills/<name> package location for callers of this compatibility export.
     rewritten = materializeFiles(join(root, skill.name), skill.files) || rewritten;
     // Runtime discovers children of each root, so each container admits exactly one embedded package.
     const scopedFiles = skill.files.map(file => ({ path: `${skill.name}/${file.path}`, content: file.content }));
     rewritten = materializeFiles(discoveryRoot(root, skill.name), scopedFiles) || rewritten;
   }
+  if (artifactsEnabled) ensureOpenArtifactsSettings(dataRoot);
   return { root, digest: HOST_SKILL_DIGEST, rewritten };
 }
 
 /** Builtin knowledge is common to runs; this function does not create or widen management bindings. */
 export function hostSkillScopeRoots(dataRoot: string, _binding?: inProcess.HostCapabilityBinding): string[] {
   const { root } = materializeHostSkills(dataRoot);
-  return BUILTINS.map(skill => discoveryRoot(root, skill.name));
+  const artifactsEnabled = openArtifactsEnabled(dataRoot);
+  return BUILTINS.filter(skill => skill.name !== OPEN_ARTIFACTS_SKILL_NAME || artifactsEnabled)
+    .map(skill => discoveryRoot(root, skill.name));
 }

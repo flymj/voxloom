@@ -44,6 +44,7 @@ const CAPABILITY_DIRECTORY: ReadonlyArray<readonly [skill: string, topics: strin
   ["voxloom-friends", "好友与好友申请"],
   ["bot-designer", "设计、检查和测试 Agent 或团队"],
   ["voxloom-coding-delivery", "代码改动的交付方法"],
+  ["open-artifacts", "制作幻灯片、设计稿、白板、数据看板、文档、表格、动画短片等可长期修改评论导出的作品"],
 ];
 
 const directoryRules = (read: string): string[] => [

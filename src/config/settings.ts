@@ -410,6 +410,12 @@ const longReplySchema = z
   })
   .strict();
 
+const openArtifactsSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+  })
+  .strict();
+
 const settingsSchema = z
   .object({
     schemaVersion: z.literal(1).default(1),
@@ -483,6 +489,8 @@ const settingsSchema = z
       .refine((items) => new Set(items).size === items.length, "operator accounts must be unique"),
     /** Long-reply card folding thresholds (chars) before collapsing into an unslop summary + full report link. */
     longReply: longReplySchema.optional(),
+    /** The bundled Open Artifacts skill (default on). `VOXLOOM_OPEN_ARTIFACTS=0/1` overrides this per process. */
+    openArtifacts: openArtifactsSchema.default({ enabled: true }),
   })
   .strict();
 
@@ -616,6 +624,8 @@ export function writeSettings(
     operatorAccounts?: string[] | undefined;
     /** Partial: only the named long-reply threshold changes. */
     longReply?: { groupChars?: number | undefined; directChars?: number | undefined } | undefined;
+    /** Partial: only the named field changes. */
+    openArtifacts?: { enabled?: boolean | undefined } | undefined;
   },
   options: SkillRootValidationOptions = {},
 ): VoxLoomSettings {
@@ -709,6 +719,12 @@ export function writeSettings(
     next.longReply = longReplySchema.parse({
       ...current.longReply,
       ...Object.fromEntries(Object.entries(patch.longReply).filter(([, value]) => value !== undefined)),
+    });
+  }
+  if (patch.openArtifacts !== undefined) {
+    next.openArtifacts = openArtifactsSchema.parse({
+      ...current.openArtifacts,
+      ...Object.fromEntries(Object.entries(patch.openArtifacts).filter(([, value]) => value !== undefined)),
     });
   }
   next.knowledgeSources = knowledgeSourcesOf(next.mcpServers);

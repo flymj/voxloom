@@ -498,6 +498,10 @@ const settingsPatchSchema = z.object({
     maxBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
     maxAgeDays: z.number().int().min(0).max(36_500).optional(),
   }).strict().optional(),
+  // The bundled Open Artifacts skill (default on); read on every run, so a patch applies without a restart.
+  openArtifacts: z.object({
+    enabled: z.boolean().optional(),
+  }).strict().optional(),
 }).strict();
 const integrationsPatchSchema = z.object({
   qcaEndpoint: z.string().trim().max(2_000).optional(),
