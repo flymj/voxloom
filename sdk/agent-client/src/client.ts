@@ -381,6 +381,9 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     providers: async () => await json<ProviderListResult>("/providers"),
     discoverProvider: async (providerId) => await json<ProviderDiscoverResult>(`/providers/${encodeURIComponent(providerId)}/discover`, { method: "POST" }),
     imagegenProviders: async () => await json<ImagegenProviderListResult>("/imagegen/providers"),
+    providerRealtime: (providerId, { model, protocol }) => ({
+      url: `${base.replace(/^http/u, "ws")}/providers/${encodeURIComponent(providerId)}/realtime?${new URLSearchParams({ model, protocol })}`, headers: { ...authorization },
+    }),
     schedules: async (opts) => {
       const query = new URLSearchParams();
       if (opts?.agentId !== undefined) query.set("agentId", opts.agentId);
