@@ -9,7 +9,21 @@ import { createEngineIdentity } from "../src/groups/identity.ts";
 import { createGroupLinkHandler } from "../src/groups/link-server.ts";
 import { eventSignerOf, GroupService } from "../src/groups/service.ts";
 import { GroupStore } from "../src/groups/store.ts";
-import { decodeA2aCard, encodeA2aCard, p2pA2aCardUrl, parseP2pA2aUrl } from "../src/p2p/a2a-card.ts";
+import { a2aAuthorityOf, decodeA2aCard, encodeA2aCard, p2pA2aCardUrl, parseP2pA2aUrl } from "../src/p2p/a2a-card.ts";
+import { A2aInboundServer, type A2aClientIdentity } from "../src/accounts/personal-tools/a2a-server.ts";
+import { cardIdentity, previewA2aTarget, resolveGuardedA2aClient } from "../src/accounts/personal-tools/a2a-client.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
+import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import type { PersonalAgentView } from "../src/accounts/personal-tools/http-contract.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { DEFAULT_AGENT_SERVICE_PROFILE } from "../src/domain.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { modelsFile } from "./helpers/a2a-inbound-fixture.ts";
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import type { llmGateway } from "@aerie/agent-core";
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { p2pOriginOf } from "../src/p2p/crypto.ts";
 import { startLocalHttpRelay, startP2pRelay } from "../src/p2p/relay-server.ts";
 import { P2pTransport } from "../src/p2p/transport.ts";
@@ -210,4 +224,152 @@ test("pm-link op: remove deletes an outbound link and its local tasks", async ()
   const contactId = imported.contacts[0]!.id;
   const afterRemove = await peer.call({ op: "remove", contactId });
   expect(afterRemove.contacts).toEqual([]);
+});
+
+test("live P2P A2A vxa1_ export -> zero-approval preview -> JSON-RPC round-trip over local HTTP relay", async () => {
+  const relay = startLocalHttpRelay({ preferredPort: 0, advertisedHost: "127.0.0.1" });
+  cleanups.push(() => relay.close());
+
+  const ownerId = createEngineIdentity();
+  const peerId = createEngineIdentity();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vl-simple-p2p-a2a-")));
+  cleanups.push(() => removeAccountTestRoot(root));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  cleanups.push(() => registry.close());
+  const agent = registry.createAgent({ displayName: "P2P Helper", modelId: "fixture:model", instructions: "Be brief." });
+  modelsFile(paths);
+
+  const gateway: llmGateway.ModelGateway = {
+    async *astream() {
+      yield { kind: "model.content.delta", payload: { delta: "Hello over P2P relay!" } };
+      yield { kind: "model.stop", payload: { reason: "stop" } };
+    },
+  };
+  const driver: PersonalActionDriver = { async *execute() { yield { kind: "completed", payload: { ok: true } }; } };
+  let host: RuntimeHost | null = null;
+  const service = new PersonalToolsService({
+    platformRoot: root,
+    isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
+    agentCalls: { callableAgents: () => [] },
+    execution: {
+      paths,
+      driver,
+      inProcessForTests: {
+        runtime: async () => ({
+          run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a),
+          runStatus: (id: string) => host!.runStatus(id),
+          cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
+        }) as never,
+      },
+      loadAgent: (_paths, ref) => registry.getAgent(ref.agentId),
+    },
+  });
+  cleanups.push(() => service.close());
+  const inner = service.hostOptions()!;
+  host = await RuntimeHost.start({
+    paths,
+    sessionStore: registry,
+    modelGateway: gateway,
+    personalExecution: inner.personalExecution,
+    generalPersonalTools: inner.generalPersonalTools,
+    hostCapabilities: inner.hostCapabilities ?? [],
+  });
+  cleanups.push(() => host!.close());
+
+  const user = "11111111-1111-4111-8111-111111111111";
+  const agentView: PersonalAgentView = {
+    ownerAccountId: user,
+    agentId: agent.agentId,
+    revision: agent.revision,
+    name: "P2P Helper",
+    access: "off",
+    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps over P2P relay", specialty: "ops" },
+    kind: "local",
+    a2aCardUrl: null,
+    a2aAuth: "none",
+    a2aPublished: true,
+    maxTaskRuntimeSeconds: 300,
+  };
+  const key = `vlu_${"z".repeat(43)}`;
+  const tokens: Record<string, A2aClientIdentity> = {
+    [key]: { tokenId: "tok-p2p", userId: user, agents: [{ ownerAccountId: user, agentId: agent.agentId }] },
+  };
+  const ownerOrigin = p2pOriginOf(ownerId.id);
+  const a2aServer = new A2aInboundServer({
+    origin: ownerOrigin,
+    service,
+    store: service.a2aInbound(),
+    publishedTtlMs: 0,
+    pollMs: 25,
+    authenticate: request => tokens[/^Bearer (\S+)$/u.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""] ?? null,
+    resolveAgent: () => agentView,
+    publishedAgent: id => id === agent.agentId ? { ownerAccountId: user, view: agentView } : null,
+  });
+  service.setRunEventRetain(id => a2aServer.retains(id));
+  cleanups.push(() => a2aServer.close());
+
+  const ownerTransport = new P2pTransport({
+    identity: ownerId,
+    relay: { url: relay.advertiseUrl(), dialUrl: relay.dialUrl, mode: "local", advertiseUrl: () => relay.advertiseUrl() },
+    handler: async req => (await a2aServer.handle(req)) ?? new Response("not found", { status: 404 }),
+  });
+  const peerTransport = new P2pTransport({
+    identity: peerId,
+    relay: { url: relay.dialUrl },
+  });
+  cleanups.push(() => { ownerTransport.close(); peerTransport.close(); });
+  ownerTransport.start();
+  peerTransport.start();
+  await Promise.all([ownerTransport.waitConnected(), peerTransport.waitConnected()]);
+
+  const cardText = encodeA2aCard({
+    name: "P2P Helper",
+    agentId: agent.agentId,
+    engineId: ownerId.id,
+    publicKey: ownerId.publicKey,
+    relayUrl: relay.advertiseUrl(),
+    key,
+  });
+  const decoded = decodeA2aCard(cardText);
+  const cardUrl = p2pA2aCardUrl(decoded.engineId, decoded.agentId);
+
+  expect(a2aAuthorityOf(new URL(cardUrl))).toBe(ownerOrigin);
+  expect(cardIdentity(cardUrl)).toBe(`${ownerOrigin}/a2a/agents/${encodeURIComponent(agent.agentId)}`);
+  expect(cardIdentity(cardUrl)).not.toContain("null/");
+
+  const preview = await previewA2aTarget({
+    cardUrl,
+    token: decoded.key,
+    peerPublicKey: decoded.publicKey,
+    relayUrl: decoded.relayUrl,
+    allowPrivate: true,
+    p2pFetchFor: target => peerTransport.fetchFor(target),
+  });
+  expect(preview.keyVerified).toBe(true);
+  expect(preview.name).toBe("P2P Helper");
+  expect(preview.isPrivateAddress).toBe(false);
+
+  const { client } = await resolveGuardedA2aClient({
+    cardUrl,
+    auth: "bearer",
+    token: () => decoded.key,
+    allowPrivate: true,
+    p2p: {
+      publicKey: decoded.publicKey,
+      relayUrl: decoded.relayUrl,
+      dial: target => peerTransport.fetchFor(target),
+    },
+  });
+  const result = await client.sendMessage({
+    message: {
+      kind: "message",
+      messageId: randomUUID(),
+      role: "user",
+      parts: [{ kind: "text", text: "ping" }],
+    },
+    configuration: { blocking: false },
+  } as never);
+  expect(result).toBeDefined();
 });

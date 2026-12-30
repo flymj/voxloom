@@ -16,7 +16,7 @@ import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
 import { isDisallowedSpecialAddress, isLoopback, isPrivateAddress, resolveAndCheckOutboundUrl, type NetPolicyDecision } from "./net-policy.ts";
 import { A2aTlsError, createPinnedTlsFetch, normalizeCertPin } from "./a2a-tls.ts";
-import { parseP2pA2aUrl, p2pA2aCardUrl } from "../../p2p/a2a-card.ts";
+import { a2aAuthorityOf, parseP2pA2aUrl, p2pA2aCardUrl } from "../../p2p/a2a-card.ts";
 import { normalizeRelayCertPin, normalizeRelayUrl } from "../../p2p/crypto.ts";
 import { isPublicKey } from "../../groups/identity.ts";
 import type { P2pDialTarget } from "../../p2p/transport.ts";
@@ -720,7 +720,7 @@ export class A2aCallAdapter {
 function wellKnownCardFallback(card: URL): URL | null {
   if (card.pathname.toLowerCase().endsWith(".json")) return null;
   const trimmed = card.pathname.replace(/\/+$/u, "");
-  return new URL(`${card.origin}${trimmed}/.well-known/agent-card.json${card.search}`);
+  return new URL(`${a2aAuthorityOf(card)}${trimmed}/.well-known/agent-card.json${card.search}`);
 }
 
 const P2P_INTERNAL_ORIGIN = "https://p2p.internal";
@@ -1226,7 +1226,7 @@ export const safeName = (value: string | undefined, fallback: string): string =>
   return name === "" ? fallback : name;
 };
 /** The card address without credentials, query or fragment: provenance, not a way back in. */
-export const cardIdentity = (raw: string): string => { try { const u = new URL(raw); return `${u.origin}${u.pathname}`; } catch { return ""; } };
+export const cardIdentity = (raw: string): string => { try { const u = new URL(raw); return `${a2aAuthorityOf(u)}${u.pathname}`; } catch { return ""; } };
 /** A url worth showing to the caller: https, no credentials, bounded; the fragment is dropped. */
 const referenceUrl = (raw: string): string | undefined => {
   try {
