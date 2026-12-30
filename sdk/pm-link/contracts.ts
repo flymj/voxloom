@@ -39,6 +39,7 @@ export type WireCommand =
   | { op: "disable" }
   | { op: "import"; invite: string }
   | { op: "grant" | "revoke"; contactId: string; route: string }
+  | { op: "remove"; contactId: string }
   | { op: "send"; contactId: string; messageId: string; text: string; taskId?: string }
   | { op: "decide"; taskId: string; route: string; revision: number; action: Decision; text?: string }
   | { op: "cancel"; taskId: string }

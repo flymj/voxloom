@@ -197,6 +197,9 @@ export interface PersonalAgentView {
   a2aSkills?: string[] | undefined;
   a2aCertPin?: string | undefined;
   a2aAllowPrivate?: boolean | undefined;
+  a2aPeerPublicKey?: string | undefined;
+  a2aRelayUrl?: string | undefined;
+  a2aRelayCertPin?: string | undefined;
   /** Published local Agents are reachable by A2A clients holding an a2a access key. */
   a2aPublished: boolean;
   /** R13: read-only Q&A Agent (answers from knowledge; never runs tasks). */
@@ -508,6 +511,9 @@ export const personalAgentSchema = z.object({
   a2aSkills: z.array(z.string().max(200)).max(64).optional(),
   a2aCertPin: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   a2aAllowPrivate: z.boolean().optional(),
+  a2aPeerPublicKey: z.string().max(128).optional(),
+  a2aRelayUrl: z.string().max(512).optional(),
+  a2aRelayCertPin: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   maxTaskRuntimeSeconds: z.number().int().min(1).nullable(),
 }).strict() satisfies z.ZodType<PersonalAgentView>;
 /** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */

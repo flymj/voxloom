@@ -511,7 +511,7 @@ test("Agent API SDK 1.5.4 methods round-trip DM, C2 grants, peer agents, and C4 
   expect(supportsContactGrants(metaA)).toBe(true);
   expect(supportsContactGroups(metaA)).toBe(true);
   expect(supportsP2pRelay(metaA)).toBe(true);
-  expect(metaA.engine?.relay).toEqual({ configured: true, connected: true, url: relay.origin });
+  expect(metaA.engine?.relay).toEqual({ configured: true, connected: true, url: relay.origin, mode: "external" });
 
   // SDK DM
   const dm = await clientA.openContactChat!(aToB);

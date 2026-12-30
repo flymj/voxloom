@@ -270,7 +270,7 @@ export class AdminFeatureDisabledError extends Error {
   }
 }
 
-const A2A_FIELDS = ["a2aCardUrl", "a2aSkills", "a2aAuth", "a2aPublished", "a2aCertPin", "a2aAllowPrivate"] as const;
+const A2A_FIELDS = ["a2aCardUrl", "a2aSkills", "a2aAuth", "a2aPublished", "a2aCertPin", "a2aAllowPrivate", "a2aPeerPublicKey", "a2aRelayUrl", "a2aRelayCertPin"] as const;
 const QCA_FIELDS = ["qcaAgentId", "qcaEnvironmentId"] as const;
 
 /** Rejects setting a gated field to a non-default value that differs from the stored one; clearing is always allowed. */

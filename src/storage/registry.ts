@@ -92,7 +92,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 90;
+export const REGISTRY_SCHEMA_VERSION = 91;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -305,6 +305,9 @@ CREATE TABLE IF NOT EXISTS agents(
   a2a_skills_json TEXT NOT NULL DEFAULT '[]',
   a2a_cert_pin TEXT NOT NULL DEFAULT '',
   a2a_allow_private INTEGER NOT NULL DEFAULT 0 CHECK(a2a_allow_private IN (0,1)),
+  a2a_peer_public_key TEXT NOT NULL DEFAULT '',
+  a2a_relay_url TEXT NOT NULL DEFAULT '',
+  a2a_relay_cert_pin TEXT NOT NULL DEFAULT '',
   a2a_published INTEGER NOT NULL DEFAULT 0 CHECK(a2a_published IN (0,1)),
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
@@ -340,6 +343,9 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   a2a_skills_json TEXT NOT NULL DEFAULT '[]',
   a2a_cert_pin TEXT NOT NULL DEFAULT '',
   a2a_allow_private INTEGER NOT NULL DEFAULT 0 CHECK(a2a_allow_private IN (0,1)),
+  a2a_peer_public_key TEXT NOT NULL DEFAULT '',
+  a2a_relay_url TEXT NOT NULL DEFAULT '',
+  a2a_relay_cert_pin TEXT NOT NULL DEFAULT '',
   a2a_published INTEGER NOT NULL DEFAULT 0 CHECK(a2a_published IN (0,1)),
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
@@ -1224,6 +1230,9 @@ interface AgentRow {
   a2a_skills_json?: string;
   a2a_cert_pin?: string;
   a2a_allow_private?: number;
+  a2a_peer_public_key?: string;
+  a2a_relay_url?: string;
+  a2a_relay_cert_pin?: string;
   a2a_published?: number;
   disclose_knowledge_sources: number;
   disclose_code_paths: number;
@@ -1623,6 +1632,9 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     a2aSkills: JSON.parse(row.a2a_skills_json ?? "[]"),
     a2aCertPin: row.a2a_cert_pin ?? "",
     a2aAllowPrivate: (row.a2a_allow_private ?? 0) === 1,
+    a2aPeerPublicKey: row.a2a_peer_public_key ?? "",
+    a2aRelayUrl: row.a2a_relay_url ?? "",
+    a2aRelayCertPin: row.a2a_relay_cert_pin ?? "",
     a2aPublished: (row.a2a_published ?? 0) === 1,
     discloseKnowledgeSources: row.disclose_knowledge_sources === 1,
     discloseCodePaths: row.disclose_code_paths === 1,
@@ -2153,9 +2165,9 @@ export class Registry {
       // Connection-local read wait (no DB write): prevents spurious null under concurrent WAL writes/checkpoints.
       db.exec("PRAGMA busy_timeout=5000");
       const row = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
-      // v90 only adds a marker used by delivery recovery writes. Dormant v89
-      // tenant databases can still serve queries before their next writable open.
-      if (row?.version === SCHEMA_VERSION || (SCHEMA_VERSION === 90 && row?.version === 89)) {
+      // v90 only adds a delivery recovery marker and v91 only adds optional P2P A2A columns.
+      // Dormant v89/v90 tenant databases can still serve read-only queries before their next writable open.
+      if (row?.version === SCHEMA_VERSION || row?.version === 90 || row?.version === 89) {
         return new Registry(db, path);
       }
     } catch { /* absent, locked or unreadable: no handle */ }
@@ -3468,6 +3480,14 @@ export class Registry {
           addColumnIfMissing(db, "coding_delivery_schedule", "last_recovery_sequence", "INTEGER NOT NULL DEFAULT 0");
           current = 90;
         }
+        if (current === 90) {
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "a2a_peer_public_key", "TEXT NOT NULL DEFAULT ''");
+            addColumnIfMissing(db, table, "a2a_relay_url", "TEXT NOT NULL DEFAULT ''");
+            addColumnIfMissing(db, table, "a2a_relay_cert_pin", "TEXT NOT NULL DEFAULT ''");
+          }
+          current = 91;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3600,7 +3620,7 @@ export class Registry {
       assertManagedModelSelection(dirname(this.filePath),parsed);
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_cert_pin,a2a_allow_private,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_cert_pin,a2a_allow_private,a2a_peer_public_key,a2a_relay_url,a2a_relay_cert_pin,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -3623,6 +3643,9 @@ export class Registry {
           JSON.stringify(parsed.a2aSkills),
           parsed.a2aCertPin,
           parsed.a2aAllowPrivate ? 1 : 0,
+          parsed.a2aPeerPublicKey,
+          parsed.a2aRelayUrl,
+          parsed.a2aRelayCertPin,
           parsed.a2aPublished ? 1 : 0,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
@@ -3783,6 +3806,9 @@ export class Registry {
         a2aSkills: patch.a2aSkills ?? current.a2aSkills,
         a2aCertPin: patch.a2aCertPin ?? current.a2aCertPin,
         a2aAllowPrivate: patch.a2aAllowPrivate ?? current.a2aAllowPrivate,
+        a2aPeerPublicKey: patch.a2aPeerPublicKey ?? current.a2aPeerPublicKey,
+        a2aRelayUrl: patch.a2aRelayUrl ?? current.a2aRelayUrl,
+        a2aRelayCertPin: patch.a2aRelayCertPin ?? current.a2aRelayCertPin,
         a2aPublished: patch.a2aPublished ?? current.a2aPublished,
         discloseKnowledgeSources:
           patch.discloseKnowledgeSources ?? current.discloseKnowledgeSources,
@@ -3805,7 +3831,7 @@ export class Registry {
         .query(
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,memory_model_id=?,backup_model_id=?,thinking_effort=?,limits_json=?,
-               knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_cert_pin=?,a2a_allow_private=?,a2a_published=?,
+               knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_cert_pin=?,a2a_allow_private=?,a2a_peer_public_key=?,a2a_relay_url=?,a2a_relay_cert_pin=?,a2a_published=?,
                disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,continuous_task_enabled=?,read_only=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
@@ -3829,6 +3855,9 @@ export class Registry {
           JSON.stringify(parsed.a2aSkills),
           parsed.a2aCertPin,
           parsed.a2aAllowPrivate ? 1 : 0,
+          parsed.a2aPeerPublicKey,
+          parsed.a2aRelayUrl,
+          parsed.a2aRelayCertPin,
           parsed.a2aPublished ? 1 : 0,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
@@ -3959,12 +3988,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,memory_model_id,backup_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_cert_pin,a2a_allow_private,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
+           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_cert_pin,a2a_allow_private,a2a_peer_public_key,a2a_relay_url,a2a_relay_cert_pin,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,backup_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_cert_pin,a2a_allow_private,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
+                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_cert_pin,a2a_allow_private,a2a_peer_public_key,a2a_relay_url,a2a_relay_cert_pin,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )

@@ -46,6 +46,8 @@ export interface InviteRow {
   expiresAt: number;
   /** The card answers a request its maker already agreed to: using it makes the contact at once. */
   friend: boolean;
+  /** Reusable personal contact card: stays open until rotated or revoked. */
+  reusable: boolean;
   usedAt: number | null;
   usedByContact: string | null;
 }
@@ -117,7 +119,7 @@ type Raw = Record<string, string | number | null>;
 const inviteOf = (raw: Raw): InviteRow => ({
   inviteId: String(raw.invite_id), accountId: String(raw.account_id), secretDigest: String(raw.secret_digest), note: raw.note === null ? null : String(raw.note),
   state: String(raw.state) as InviteState, failures: Number(raw.failures), createdAt: Number(raw.created_at), expiresAt: Number(raw.expires_at),
-  usedAt: raw.used_at === null ? null : Number(raw.used_at), usedByContact: raw.used_by_contact === null ? null : String(raw.used_by_contact), friend: Number(raw.friend) === 1,
+  usedAt: raw.used_at === null ? null : Number(raw.used_at), usedByContact: raw.used_by_contact === null ? null : String(raw.used_by_contact), friend: Number(raw.friend) === 1, reusable: Number(raw.reusable) === 1,
 });
 
 const contactOf = (raw: Raw): ContactRow => ({
@@ -174,6 +176,7 @@ export class ContactStore {
     try { this.#db.exec("ALTER TABLE contacts ADD COLUMN peer_relay_cert_pin TEXT"); } catch { /* exists */ }
     try { this.#db.exec("ALTER TABLE contacts ADD COLUMN dm_group_id TEXT"); } catch { /* exists */ }
     try { this.#db.exec("ALTER TABLE contact_invites ADD COLUMN friend INTEGER NOT NULL DEFAULT 0"); } catch { /* exists */ }
+    try { this.#db.exec("ALTER TABLE contact_invites ADD COLUMN reusable INTEGER NOT NULL DEFAULT 0"); } catch { /* exists */ }
     try { this.#db.exec("ALTER TABLE contact_grants ADD COLUMN join_groups INTEGER NOT NULL DEFAULT 0"); } catch { /* exists */ }
   }
 
@@ -188,9 +191,9 @@ export class ContactStore {
 
   // ---- invitations ---------------------------------------------------------------------------------------------------------
 
-  insertInvite(row: Omit<InviteRow, "failures" | "usedAt" | "usedByContact" | "state">): void {
-    this.#db.query("INSERT INTO contact_invites(invite_id, account_id, secret_digest, note, state, failures, created_at, expires_at, friend) VALUES (?, ?, ?, ?, 'open', 0, ?, ?, ?)")
-      .run(row.inviteId, row.accountId, row.secretDigest, row.note, row.createdAt, row.expiresAt, row.friend ? 1 : 0);
+  insertInvite(row: Omit<InviteRow, "failures" | "usedAt" | "usedByContact" | "state" | "reusable"> & { reusable?: boolean }): void {
+    this.#db.query("INSERT INTO contact_invites(invite_id, account_id, secret_digest, note, state, failures, created_at, expires_at, friend, reusable) VALUES (?, ?, ?, ?, 'open', 0, ?, ?, ?, ?)")
+      .run(row.inviteId, row.accountId, row.secretDigest, row.note, row.createdAt, row.expiresAt, row.friend ? 1 : 0, row.reusable ? 1 : 0);
   }
 
   invite(inviteId: string): InviteRow | null {

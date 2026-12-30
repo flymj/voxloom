@@ -243,8 +243,8 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
       if (rest.length === 3) {
         only("GET", "POST");
         if (request.method === "GET") return json({ invitations: service.get(accountId, groupId).invitations });
-        const body = await context.body(["note", "expiresInDays"]);
-        return json({ invitation: service.createInvitation(accountId, groupId, { note: body.note, expiresInDays: body.expiresInDays }) }, 201);
+        const body = await context.body(["note", "expiresInDays", "reusable", "rotate"]);
+        return json({ invitation: service.createInvitation(accountId, groupId, { note: body.note, expiresInDays: body.expiresInDays, reusable: body.reusable, rotate: body.rotate }) }, 201);
       }
       only("DELETE");
       return json(service.revokeInvitation(accountId, groupId, rest[3]!));

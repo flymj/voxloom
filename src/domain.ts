@@ -1,5 +1,8 @@
 import type { InstallationRunPolicy } from "./conversations/run-policy.ts";
 import { z } from "zod";
+import { isEngineId, isPublicKey } from "./groups/identity.ts";
+import { normalizeRelayCertPin, normalizeRelayUrl } from "./p2p/crypto.ts";
+import { parseP2pA2aUrl } from "./p2p/a2a-card.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 import { parseKbRef } from "./knowledge/kb-ref.ts";
 import { AGENT_CALL_LIMITS } from "./accounts/personal-tools/agent-call-limits.ts";
@@ -244,6 +247,9 @@ export const agentCreateObjectSchema = z
     a2aSkills: z.array(z.string().trim().min(1).max(200)).max(64).default([]),
     a2aCertPin: z.string().trim().toLowerCase().refine(v => v === "" || /^[0-9a-f]{64}$/u.test(v), "a2aCertPin must be a 64-character lowercase SHA-256 hex digest").default(""),
     a2aAllowPrivate: z.boolean().default(false),
+    a2aPeerPublicKey: z.string().trim().refine(v => v === "" || isPublicKey(v), "a2aPeerPublicKey must be a valid Ed25519 public key").default(""),
+    a2aRelayUrl: z.string().trim().max(512).refine(v => v === "" || normalizeRelayUrl(v) !== null, "a2aRelayUrl must be a valid http(s)/ws(s) relay origin").default(""),
+    a2aRelayCertPin: z.string().trim().toLowerCase().refine(v => v === "" || /^[0-9a-f]{64}$/u.test(v), "a2aRelayCertPin must be a 64-character lowercase SHA-256 hex digest").default(""),
     // Inbound A2A: publish a local Agent behind the A2A server (per-Agent Agent Card).
     a2aPublished: z.boolean().default(false),
     skills: agentSkillsSchema,
@@ -302,6 +308,7 @@ function classifyLiteralIp(host: string): "public" | "loopback" | "private_lan" 
 }
 
 export function isA2aCardUrl(raw: string, options: { allowPrivate?: boolean } = {}): boolean {
+  if (parseP2pA2aUrl(raw) !== null) return true;
   try {
     const url = new URL(raw);
     if (url.protocol !== "https:" && url.protocol !== "http:") return false;
@@ -327,6 +334,9 @@ function validateAgentKindIdentity(
     a2aSkills: string[];
     a2aCertPin: string;
     a2aAllowPrivate: boolean;
+    a2aPeerPublicKey: string;
+    a2aRelayUrl: string;
+    a2aRelayCertPin: string;
     a2aPublished: boolean;
     skills: AgentSkillRef[];
     thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
@@ -350,7 +360,16 @@ function validateAgentKindIdentity(
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
     if (value.modelId !== "a2a:remote") issue("modelId", "an a2a Agent must use modelId a2a:remote");
     if (value.thinkingEffort !== null) issue("thinkingEffort", "an a2a Agent must not set thinking effort");
-    if (!isA2aCardUrl(value.a2aCardUrl, { allowPrivate: value.a2aAllowPrivate })) {
+    const p2p = parseP2pA2aUrl(value.a2aCardUrl);
+    if (p2p !== null) {
+      if (!isEngineId(p2p.engineId)) issue("a2aCardUrl", "invalid P2P engine id in Agent Card URL");
+      if (!isPublicKey(value.a2aPeerPublicKey)) issue("a2aPeerPublicKey", "a P2P a2a Agent requires a valid a2aPeerPublicKey");
+      if (normalizeRelayUrl(value.a2aRelayUrl) === null) issue("a2aRelayUrl", "a P2P a2a Agent requires a valid a2aRelayUrl");
+      if (value.a2aCertPin !== "") issue("a2aCertPin", "a P2P a2a Agent must not set a2aCertPin");
+      if (value.a2aRelayCertPin !== "" && normalizeRelayCertPin(value.a2aRelayCertPin) === undefined) {
+        issue("a2aRelayCertPin", "invalid a2aRelayCertPin");
+      }
+    } else if (!isA2aCardUrl(value.a2aCardUrl, { allowPrivate: value.a2aAllowPrivate })) {
       issue("a2aCardUrl", "an a2a Agent requires an https or permitted http Agent Card URL");
     } else if (value.a2aCertPin !== "") {
       try {
@@ -366,7 +385,7 @@ function validateAgentKindIdentity(
     if (value.skills.length > 0) issue("skills", "an a2a Agent does not support local Skills");
     return;
   }
-  if (value.a2aCardUrl !== "" || value.a2aSkills.length > 0 || value.a2aAuth !== "none" || value.a2aCertPin !== "" || value.a2aAllowPrivate) {
+  if (value.a2aCardUrl !== "" || value.a2aSkills.length > 0 || value.a2aAuth !== "none" || value.a2aCertPin !== "" || value.a2aAllowPrivate || value.a2aPeerPublicKey !== "" || value.a2aRelayUrl !== "" || value.a2aRelayCertPin !== "") {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ["a2aCardUrl"],

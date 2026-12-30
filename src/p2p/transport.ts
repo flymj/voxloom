@@ -12,6 +12,7 @@
  *      on-demand clients for any peer-advertised external relay URL.
  */
 import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
 import { A2aTlsError, createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { isPrivateAddress } from "../accounts/personal-tools/net-policy.ts";
 import { isEngineId, isPublicKey, type EngineIdentity } from "../groups/identity.ts";
@@ -23,12 +24,33 @@ export interface P2pRelayConfig {
   /** Where this engine itself connects, when the relay runs in this very process. */
   dialUrl?: string;
   certPin?: string;
+  /** `"external"` for a configured fixed relay or account server; `"local"` for the built-in local HTTP relay fallback. */
+  mode?: "external" | "local";
+  /** Dynamic advertised URL for local mode so LAN IP changes are picked up immediately without restarting. */
+  advertiseUrl?: () => string;
 }
 
 export interface P2pRelayStatus {
   configured: boolean;
   connected: boolean;
   url?: string;
+  mode?: "external" | "local";
+}
+
+/** Picks the primary non-loopback, non-link-local IPv4 address (`en0` first), falling back to `127.0.0.1`. */
+export function primaryLanIpv4(interfaces = networkInterfaces()): string {
+  const ordered: Array<[string, NonNullable<ReturnType<typeof networkInterfaces>[string]>]> = [];
+  if (interfaces.en0 !== undefined) ordered.push(["en0", interfaces.en0]);
+  for (const [name, items] of Object.entries(interfaces)) {
+    if (name !== "en0" && items !== undefined) ordered.push([name, items]);
+  }
+  for (const [, items] of ordered) {
+    for (const item of items) {
+      if (item.family !== "IPv4" || item.internal || item.address === "0.0.0.0" || item.address.startsWith("127.") || item.address.startsWith("169.254.")) continue;
+      return item.address;
+    }
+  }
+  return "127.0.0.1";
 }
 
 export interface P2pDialTarget {
@@ -76,6 +98,8 @@ export function p2pRelayConfigFromEnv(env: Readonly<Record<string, string | unde
 export class P2pTransport {
   readonly #identity: EngineIdentity;
   #primary: P2pRelayClient | null;
+  #primaryMode: "external" | "local" | undefined;
+  #primaryAdvertiseUrl: (() => string) | undefined;
   #started = false;
   readonly #external = new Map<string, P2pRelayClient>();
   readonly #directFetch: P2pTransportOptions["directFetch"];
@@ -94,6 +118,8 @@ export class P2pTransport {
     this.#directFallbackTimeoutMs = options.directFallbackTimeoutMs ?? DEFAULT_DIRECT_FALLBACK_TIMEOUT_MS;
     this.#handler = options.handler ?? null;
     this.#primary = options.relay === undefined ? null : this.#client(options.relay);
+    this.#primaryMode = options.relay === undefined ? undefined : (options.relay.mode ?? "external");
+    this.#primaryAdvertiseUrl = options.relay?.advertiseUrl;
   }
 
   #client(relay: P2pRelayConfig): P2pRelayClient {
@@ -113,10 +139,13 @@ export class P2pTransport {
 
   /** Changes the relay this engine is reached through. Calls in flight over the old one fail and are retried by their owners. */
   setRelay(relay: P2pRelayConfig | null): void {
-    if (relay === null ? this.#primary === null : this.#primary?.relayUrl === normalizeRelayUrl(relay.url) && this.#primary.certPin === relay.certPin) return;
+    const nextMode = relay === null ? undefined : (relay.mode ?? "external");
+    if (relay === null ? this.#primary === null : this.#primary?.relayUrl === normalizeRelayUrl(relay.url) && this.#primary.certPin === relay.certPin && this.#primaryMode === nextMode) return;
     const next = relay === null ? null : this.#client(relay);
     this.#primary?.close();
     this.#primary = next;
+    this.#primaryMode = nextMode;
+    this.#primaryAdvertiseUrl = relay?.advertiseUrl;
     // One engine has one connection to a relay: a pooled one to the same address would take turns with it.
     for (const [key, client] of this.#external) if (client.relayUrl === next?.relayUrl) { client.close(); this.#external.delete(key); }
     if (this.#started) next?.start();
@@ -139,14 +168,33 @@ export class P2pTransport {
     return { engineId, publicKey };
   }
 
+  #liveRelayUrl(): string | null {
+    if (this.#primary === null) return null;
+    if (this.#primaryMode === "local" && this.#primaryAdvertiseUrl !== undefined) {
+      return normalizeRelayUrl(this.#primaryAdvertiseUrl()) ?? this.#primary.relayUrl;
+    }
+    return this.#primary.relayUrl;
+  }
+
   relayLink(): P2pRelayConfig | undefined {
-    if (this.#primary === null) return undefined;
-    return { url: this.#primary.relayUrl, ...(this.#primary.certPin === undefined ? {} : { certPin: this.#primary.certPin }) };
+    const url = this.#liveRelayUrl();
+    if (this.#primary === null || url === null) return undefined;
+    return {
+      url,
+      ...(this.#primary.certPin === undefined ? {} : { certPin: this.#primary.certPin }),
+      ...(this.#primaryMode === undefined ? {} : { mode: this.#primaryMode }),
+    };
   }
 
   status(): P2pRelayStatus {
-    if (this.#primary === null) return { configured: false, connected: false };
-    return { configured: true, connected: this.#primary.connected, url: this.#primary.relayUrl };
+    const url = this.#liveRelayUrl();
+    if (this.#primary === null || url === null) return { configured: false, connected: false };
+    return {
+      configured: true,
+      connected: this.#primary.connected,
+      url,
+      ...(this.#primaryMode === undefined ? {} : { mode: this.#primaryMode }),
+    };
   }
 
   setHandler(handler: P2pHttpHandler | null): void {
@@ -171,7 +219,7 @@ export class P2pTransport {
     const normalized = normalizeRelayUrl(url);
     if (normalized === null) throw new Error("Invalid relay URL.");
     const pin = normalizeRelayCertPin(certPin);
-    if (this.#primary !== null && this.#primary.relayUrl === normalized && (pin === undefined || this.#primary.certPin === pin)) {
+    if (this.#primary !== null && (this.#primary.relayUrl === normalized || this.#liveRelayUrl() === normalized) && (pin === undefined || this.#primary.certPin === pin)) {
       return this.#primary;
     }
     const key = `${normalized}|${pin ?? ""}`;

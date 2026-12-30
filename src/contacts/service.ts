@@ -79,7 +79,7 @@ export interface ContactServiceOptions {
   hostOf?: (relayUrl: string) => Promise<{ engineId: string; publicKey: string }>;
   store: ContactStore;
   /** This engine's identity and, when present, its public A2A listener and/or C3 P2P relay. */
-  engine?: { identity: EngineIdentity; publicLink?: { origin: string; certPin?: string }; relayLink?: { url: string; certPin?: string } | undefined };
+  engine?: { identity: EngineIdentity; publicLink?: { origin: string; certPin?: string }; relayLink?: { url: string; certPin?: string; mode?: "external" | "local" } | undefined };
   directory: { accountLabel(accountId: string): string | null; accountEnabled(accountId: string): boolean };
   /** Optional groups port for 1-click Contact DM and C4 group invitations over the contact link. */
   groups?: ContactGroupPort;
@@ -87,6 +87,8 @@ export interface ContactServiceOptions {
   agents?: ContactAgentPort;
   /** The fetch used to reach one peer address. Default: pinned TLS to exactly that origin and certificate. */
   transport?: (peer: ContactPeerAddress) => typeof fetch;
+  /** Optional store for reusable contact card secrets so the owner can re-copy their card with the live relay URL. */
+  cardSecrets?: { get(accountId: string): string | null; put(accountId: string, secret: string): void; delete(accountId: string): void };
   /** Told whenever a contact of the account changed (the Agent API turns it into `contact.changed`). */
   publish?: (accountId: string, contactId: string) => void;
   now?: () => number;
@@ -282,8 +284,10 @@ export class ContactService {
   // ---- the owner's side: cards ----------------------------------------------------------------------------------------------
 
   /** `POST /contacts/invites`: a new contact card of this account (uses public A2A address, C3 relay, or both). */
-  createInvite(accountId: string, input: { expiresInDays?: unknown; note?: unknown; friend?: unknown }, relayOnly = false): ContactInviteCreated {
+  createInvite(accountId: string, input: { expiresInDays?: unknown; note?: unknown; friend?: unknown; reusable?: unknown; rotate?: unknown }, relayOnly = false): ContactInviteCreated {
     if (input.friend !== undefined && typeof input.friend !== "boolean") throw new ContactError("invalid_request", "invalid_request", "friend must be a boolean.");
+    if (input.reusable !== undefined && typeof input.reusable !== "boolean") throw new ContactError("invalid_request", "invalid_request", "reusable must be a boolean.");
+    if (input.rotate !== undefined && typeof input.rotate !== "boolean") throw new ContactError("invalid_request", "invalid_request", "rotate must be a boolean.");
     const identity = this.#engine();
     const link = this.#options.engine?.publicLink;
     const certPin = link?.certPin === undefined ? null : normalizeCertPin(link.certPin);
@@ -293,26 +297,50 @@ export class ContactService {
       throw new ContactError("unavailable", "no_public_origin", "This engine has no public address or P2P relay other people's engines can reach, so it cannot hand out a contact card. Turn on A2A sharing or configure a P2P relay first.");
     }
     const now = this.#now();
-    let expiresAt = now + CONTACT_LIMITS.defaultDays * DAY_MS;
-    if (input.expiresInDays !== undefined) {
-      const days = input.expiresInDays;
-      if (typeof days !== "number" || !Number.isFinite(days) || days <= 0 || days > CONTACT_LIMITS.maxDays) throw new ContactError("invalid_request", "invalid_request", `expiresInDays must be more than 0 and at most ${CONTACT_LIMITS.maxDays}.`);
-      expiresAt = now + Math.round(days * DAY_MS);
-    }
+    const reusable = input.reusable === true;
+    const rotate = input.rotate === true;
+    const friend = input.friend !== undefined ? input.friend === true : reusable;
+    const direct = hasPublic && !(friend && relay !== undefined);
     let note: string | undefined;
     if (input.note !== undefined) {
       const cleaned = cleanText(input.note, CONTACT_LIMITS.noteMaxChars);
       if (cleaned === null) throw new ContactError("invalid_request", "invalid_request", `note must be 1 to ${CONTACT_LIMITS.noteMaxChars} characters of plain text.`);
       note = cleaned;
     }
+    if (reusable && rotate) {
+      for (const existing of this.#store.invitesOf(accountId)) {
+        if (existing.reusable && existing.state === "open") this.#store.setInviteState(existing.inviteId, "revoked", now);
+      }
+      this.#options.cardSecrets?.delete(accountId);
+    } else if (reusable && !rotate) {
+      const storedSecret = this.#options.cardSecrets?.get(accountId) ?? null;
+      const existing = storedSecret === null ? undefined : this.#store.invitesOf(accountId).find(row =>
+        row.reusable && row.state === "open" && now <= row.expiresAt && contactSecretMatches(storedSecret, row.secretDigest));
+      if (existing !== undefined && storedSecret !== null) {
+        const code = encodeContactCode({
+          origin: direct ? link!.origin : p2pOriginOf(identity.id),
+          ...(direct ? { certPin: certPin! } : {}),
+          ...(relay === undefined ? {} : { relayUrl: relay.url, ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }) }),
+          engineId: identity.id, publicKey: identity.publicKey, accountId, displayName: this.#label(accountId), inviteId: existing.inviteId, secret: storedSecret,
+          ...(existing.note === null ? {} : { note: existing.note }),
+        });
+        return { inviteId: existing.inviteId, code, expiresAt: existing.expiresAt };
+      }
+    }
+    const maxDays = reusable ? CONTACT_LIMITS.reusableMaxDays : CONTACT_LIMITS.maxDays;
+    let expiresAt = now + (reusable ? CONTACT_LIMITS.reusableMaxDays : CONTACT_LIMITS.defaultDays) * DAY_MS;
+    if (input.expiresInDays !== undefined) {
+      const days = input.expiresInDays;
+      if (typeof days !== "number" || !Number.isFinite(days) || days <= 0 || days > maxDays) throw new ContactError("invalid_request", "invalid_request", `expiresInDays must be more than 0 and at most ${maxDays}.`);
+      expiresAt = now + Math.round(days * DAY_MS);
+    }
     if (this.#store.openInviteCount(accountId, now) >= CONTACT_LIMITS.openInvitesMax) {
       throw new ContactError("not_granted", "invites_full", `You already have ${CONTACT_LIMITS.openInvitesMax} open contact cards. Revoke some, or wait until they are used or expire.`);
     }
-    const friend = input.friend === true;
-    const direct = hasPublic && !(friend && relay !== undefined);
     const inviteId = newInviteId();
     const secret = newContactSecret();
-    this.#store.insertInvite({ inviteId, accountId, secretDigest: digestContactSecret(secret), note: note ?? null, createdAt: now, expiresAt, friend });
+    this.#store.insertInvite({ inviteId, accountId, secretDigest: digestContactSecret(secret), note: note ?? null, createdAt: now, expiresAt, friend, reusable });
+    if (reusable) this.#options.cardSecrets?.put(accountId, secret);
     const code = encodeContactCode({
       origin: direct ? link!.origin : p2pOriginOf(identity.id),
       ...(direct ? { certPin: certPin! } : {}),
@@ -329,6 +357,7 @@ export class ContactService {
     return this.#store.invitesOf(accountId).map(row => ({
       inviteId: row.inviteId, state: row.state, expired: row.state === "open" && now > row.expiresAt, createdAt: row.createdAt, expiresAt: row.expiresAt,
       ...(row.note === null ? {} : { note: row.note }),
+      ...(row.reusable ? { reusable: true } : {}),
     }));
   }
 
@@ -475,6 +504,12 @@ export class ContactService {
     const row = this.#store.contact(contactId)!;
     const displayName = cleanText(peer.displayName, CONTACT_LIMITS.displayNameMaxChars) ?? row.peerDisplayName;
     const updated = this.#store.update(contactId, row.revision, { peerContactId: answer.contactId, peerDisplayName: displayName, ...(answer.state === "active" ? { state: "active" as const } : {}) }, this.#now()) ?? row;
+    if (answer.state === "active") {
+      const existingGrants = this.#store.grants(contactId);
+      if (!existingGrants.allowGroupInvites || !existingGrants.joinGroups) {
+        this.#store.putGrants({ ...existingGrants, allowGroupInvites: true, joinGroups: true, updatedAt: this.#now() });
+      }
+    }
     this.#changed(accountId, contactId);
     return this.view(updated);
   }
@@ -595,7 +630,10 @@ export class ContactService {
     const resolve = this.#options.resolveAddress ?? ((target: URL, options: { allowPrivate?: boolean }) => resolveAndCheckOutboundUrl(target, options));
     const failed = { decision: "resolve", addresses: [] as string[] };
     const own = this.#options.engine?.publicLink;
-    const ownIsPrivate = own !== undefined && (await resolve(new URL(own.origin), {}).catch(() => failed)).decision === "private";
+    const ownRelay = this.#options.engine?.relayLink;
+    const ownIsPrivate = ownRelay?.mode === "local"
+      || (own !== undefined && (await resolve(new URL(own.origin), {}).catch(() => failed)).decision === "private")
+      || (ownRelay !== undefined && (await resolve(new URL(ownRelay.url), {}).catch(() => failed)).decision === "private");
     const result = await resolve(url, ownIsPrivate ? { allowPrivate: true } : {}).catch(() => failed);
     if (result.decision !== "ok" || result.addresses.some(unsafe)) return null;
     return { address: result.addresses[0] };
@@ -1373,6 +1411,17 @@ export class ContactService {
           }
           return { row: live, fresh: false };
         }
+        if (invite.friend && live.state === "pending_out") {
+          const upgraded = this.#store.update(live.contactId, live.revision, {
+            state: "active",
+            peerContactId,
+            ...(peerOrigin === null ? {} : { peerOrigin, peerCertPin }),
+            ...(peerRelayUrl === null ? {} : { peerRelayUrl, peerRelayCertPin }),
+          }, now);
+          const existingGrants = this.#store.grants(live.contactId);
+          this.#store.putGrants({ ...existingGrants, allowGroupInvites: true, joinGroups: true, updatedAt: now });
+          return { row: upgraded ?? live, fresh: true };
+        }
         throw new ContactError("revision_conflict", "state_conflict", "A request to this person is already waiting on their side.");
       }
       if (invite.state === "used") throw new ContactError("not_granted", "invite_used", "This contact card was already used. Ask for a new one.");
@@ -1384,7 +1433,12 @@ export class ContactService {
         peerDisplayName: displayName, peerOrigin, peerCertPin, peerRelayUrl, peerRelayCertPin, peerContactId, inviteId, note: invite.note,
         endedBy: null, noticePending: null, createdAt: now, updatedAt: now,
       });
-      this.#store.setInviteState(inviteId, "used", now, contactId);
+      if (invite.friend) {
+        this.#store.putGrants({ contactId, allowGroupInvites: true, joinGroups: true, agents: [], updatedAt: now });
+      }
+      if (!invite.reusable) {
+        this.#store.setInviteState(inviteId, "used", now, contactId);
+      }
       return { row: this.#store.contact(contactId)!, fresh: true };
     });
     if (outcome.fresh) this.#changed(to, outcome.row.contactId);

@@ -223,6 +223,20 @@ export class PmEngine {
           }
           break
         }
+        case "remove": {
+          const cid = id(cmd.contactId)
+          const link = db.get("links", cid)
+          check(link && (link.direction === "out" || link.state === "revoked"), "invalid_contact")
+          for (const task of db.all("tasks")) {
+            if (task.contactId === cid) {
+              db.drop("executions", task.id)
+              db.drop("tasks", task.id)
+            }
+          }
+          db.drop("links", cid)
+          db.log("remove", cid)
+          break
+        }
         case "decide": decide(db,cmd); break
         case "send": queue(db,cmd); break
         case "cancel": {

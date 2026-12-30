@@ -229,9 +229,9 @@ export interface AgentApiOptions {
       }>;
     };
   };
-  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, options?: { label?: string | null; wakeOnInbound?: boolean }): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string; label?: string | null; wakeOnInbound?: boolean }>;
+  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, options?: { label?: string | null; wakeOnInbound?: boolean }): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string; label?: string | null; wakeOnInbound?: boolean; engineId?: string; publicKey?: string; relayUrl?: string; relayCertPin?: string; card?: string }>;
   /** Preview an external A2A Agent Card URL and optionally verify an access key without creating any remote task. */
-  a2aPreview?(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean }): Promise<A2aPreviewResult>;
+  a2aPreview?(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean; peerPublicKey?: string; relayUrl?: string; relayCertPin?: string }): Promise<A2aPreviewResult>;
   /** List, update and revoke A2A sharing invites owned by the caller. */
   a2aInvites?: {
     list(principal: McpPrincipal): A2aInviteMetadata[];
@@ -1154,13 +1154,22 @@ export class AgentApiHttp {
         queryOf(url, []);
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
         if (this.options.a2aPreview === undefined) throw new AgentApiError("unavailable", "A2A preview is unavailable.");
-        const body = await this.body(request, ["cardUrl", "token", "certPin", "allowPrivate"]);
+        const body = await this.body(request, ["cardUrl", "token", "certPin", "allowPrivate", "peerPublicKey", "relayUrl", "relayCertPin"]);
         const cardUrl = requireString(body.cardUrl, "cardUrl", 1, 2048);
         if (body.token !== undefined && (typeof body.token !== "string" || body.token === "" || body.token.length > 512)) {
           throw new AgentApiError("invalid_request", "token must be a non-empty string.");
         }
         if (body.certPin !== undefined && typeof body.certPin !== "string") {
           throw new AgentApiError("invalid_request", "certPin must be a 64-character SHA-256 hex string.");
+        }
+        if (body.peerPublicKey !== undefined && typeof body.peerPublicKey !== "string") {
+          throw new AgentApiError("invalid_request", "peerPublicKey must be a string.");
+        }
+        if (body.relayUrl !== undefined && typeof body.relayUrl !== "string") {
+          throw new AgentApiError("invalid_request", "relayUrl must be a string.");
+        }
+        if (body.relayCertPin !== undefined && typeof body.relayCertPin !== "string") {
+          throw new AgentApiError("invalid_request", "relayCertPin must be a 64-character SHA-256 hex string.");
         }
         if (body.allowPrivate !== undefined && typeof body.allowPrivate !== "boolean") {
           throw new AgentApiError("invalid_request", "allowPrivate must be a boolean.");
@@ -1170,6 +1179,9 @@ export class AgentApiHttp {
             cardUrl,
             ...(typeof body.token === "string" ? { token: body.token } : {}),
             ...(typeof body.certPin === "string" && body.certPin !== "" ? { certPin: body.certPin } : {}),
+            ...(typeof body.peerPublicKey === "string" && body.peerPublicKey !== "" ? { peerPublicKey: body.peerPublicKey } : {}),
+            ...(typeof body.relayUrl === "string" && body.relayUrl !== "" ? { relayUrl: body.relayUrl } : {}),
+            ...(typeof body.relayCertPin === "string" && body.relayCertPin !== "" ? { relayCertPin: body.relayCertPin } : {}),
             allowPrivate: body.allowPrivate === true,
           }));
         } catch (error) {

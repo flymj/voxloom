@@ -6,18 +6,24 @@
 import type { A2aInviteMetadata } from "../accounts/store.ts";
 import { A2aPreviewError, type A2aPreviewResult, validateCardUrl } from "../accounts/personal-tools/a2a-client.ts";
 import { normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { parseP2pA2aUrl, p2pA2aCardUrl } from "../p2p/a2a-card.ts";
+import { normalizeRelayCertPin, normalizeRelayUrl } from "../p2p/crypto.ts";
+import { isPublicKey } from "../groups/identity.ts";
 import { ok, optionalBoolean, optionalString, parseAgentRef, requireString, toolError, type McpPrincipal, type ToolOutcome } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
 import { scrubOwnerFields } from "./owner-field-redaction.ts";
 
 export interface A2aAdminPort {
-  preview(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean }): Promise<A2aPreviewResult>;
+  preview(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean; peerPublicKey?: string; relayUrl?: string; relayCertPin?: string }): Promise<A2aPreviewResult>;
   importAgent(principal: McpPrincipal, input: {
     name: string;
     cardUrl: string;
     auth: "none" | "bearer";
     certPin?: string;
     allowPrivate?: boolean;
+    peerPublicKey?: string;
+    relayUrl?: string;
+    relayCertPin?: string;
     description?: string;
     skills?: string[];
     bearerToken?: string;
@@ -50,6 +56,9 @@ export interface CheckedImportA2aArgs {
   cardUrl: string;
   certPin?: string;
   allowPrivate: boolean;
+  peerPublicKey?: string;
+  relayUrl?: string;
+  relayCertPin?: string;
   description?: string;
   skills?: string[];
 }
@@ -63,7 +72,7 @@ export const A2A_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "revoke_a2a_invite",
 ]);
 
-const IMPORT_ALLOWED_KEYS = ["name", "cardUrl", "certPin", "allowPrivate", "description", "skills"];
+const IMPORT_ALLOWED_KEYS = ["name", "cardUrl", "certPin", "allowPrivate", "peerPublicKey", "relayUrl", "relayCertPin", "description", "skills"];
 const clip = (value: string, max: number): string => {
   const chars = Array.from(value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim());
   return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join("");
@@ -85,25 +94,52 @@ export function checkImportA2aArgs(args: Record<string, unknown>): { ok: true; v
     return bad("allowPrivate must be true or false.");
   }
   const allowPrivate = args.allowPrivate === true;
-  let parsed: URL;
-  try { parsed = new URL(rawUrl); } catch { return bad("cardUrl must be an http or https URL."); }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return bad("cardUrl must be an http or https URL.");
-  if (parsed.username !== "" || parsed.password !== "") return bad("cardUrl must not contain credentials.");
-  if (validateCardUrl(rawUrl, { allowPrivate }) === null) {
-    return bad(allowPrivate
-      ? "cardUrl resolves to a disallowed special or link-local address."
-      : "Private LAN A2A URLs require allowPrivate: true.");
-  }
+  const parsedP2p = parseP2pA2aUrl(rawUrl);
+  let canonicalCardUrl: string;
   let certPin: string | undefined;
-  if (args.certPin !== undefined) {
-    if (typeof args.certPin !== "string") return bad("certPin must be a 64-character SHA-256 hex string.");
-    const trimmedPin = args.certPin.trim();
-    if (trimmedPin !== "") {
-      const normalized = normalizeCertPin(trimmedPin);
-      if (normalized === null) return bad("certPin must be a 64-character SHA-256 hex fingerprint.");
-      if (parsed.protocol !== "https:") return bad("certPin requires an https cardUrl.");
-      certPin = normalized;
+  let peerPublicKey: string | undefined;
+  let relayUrl: string | undefined;
+  let relayCertPin: string | undefined;
+
+  if (parsedP2p !== null) {
+    if (typeof args.certPin === "string" && args.certPin.trim() !== "") {
+      return bad("certPin must not be set for a vxp2p Agent Card URL.");
     }
+    const rawKey = typeof args.peerPublicKey === "string" ? args.peerPublicKey.trim() : "";
+    const normalizedRelay = normalizeRelayUrl(args.relayUrl);
+    if (!isPublicKey(rawKey) || normalizedRelay === null) {
+      return bad("A vxp2p Agent requires valid peerPublicKey and relayUrl.");
+    }
+    const rawRelayPin = typeof args.relayCertPin === "string" ? args.relayCertPin.trim() : "";
+    if (rawRelayPin !== "") {
+      const normalized = normalizeRelayCertPin(rawRelayPin);
+      if (normalized === undefined) return bad("relayCertPin must be a 64-character SHA-256 hex fingerprint.");
+      relayCertPin = normalized;
+    }
+    canonicalCardUrl = p2pA2aCardUrl(parsedP2p.engineId, parsedP2p.agentId);
+    peerPublicKey = rawKey;
+    relayUrl = normalizedRelay;
+  } else {
+    let parsed: URL;
+    try { parsed = new URL(rawUrl); } catch { return bad("cardUrl must be an http, https, or vxp2p URL."); }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return bad("cardUrl must be an http or https URL.");
+    if (parsed.username !== "" || parsed.password !== "") return bad("cardUrl must not contain credentials.");
+    if (validateCardUrl(rawUrl, { allowPrivate }) === null) {
+      return bad(allowPrivate
+        ? "cardUrl resolves to a disallowed special or link-local address."
+        : "Private LAN A2A URLs require allowPrivate: true.");
+    }
+    if (args.certPin !== undefined) {
+      if (typeof args.certPin !== "string") return bad("certPin must be a 64-character SHA-256 hex string.");
+      const trimmedPin = args.certPin.trim();
+      if (trimmedPin !== "") {
+        const normalized = normalizeCertPin(trimmedPin);
+        if (normalized === null) return bad("certPin must be a 64-character SHA-256 hex fingerprint.");
+        if (parsed.protocol !== "https:") return bad("certPin requires an https cardUrl.");
+        certPin = normalized;
+      }
+    }
+    canonicalCardUrl = parsed.href;
   }
   let description: string | undefined;
   if (args.description !== undefined) {
@@ -128,9 +164,12 @@ export function checkImportA2aArgs(args: Record<string, unknown>): { ok: true; v
     ok: true,
     value: {
       name,
-      cardUrl: parsed.href,
+      cardUrl: canonicalCardUrl,
       ...(certPin === undefined ? {} : { certPin }),
       allowPrivate,
+      ...(peerPublicKey === undefined ? {} : { peerPublicKey }),
+      ...(relayUrl === undefined ? {} : { relayUrl }),
+      ...(relayCertPin === undefined ? {} : { relayCertPin }),
       ...(description === undefined ? {} : { description }),
       ...(skills === undefined ? {} : { skills }),
     },
@@ -138,12 +177,20 @@ export function checkImportA2aArgs(args: Record<string, unknown>): { ok: true; v
 }
 
 export function importA2aProposal(value: CheckedImportA2aArgs, withKey: boolean): ControlProposal {
-  const url = new URL(value.cardUrl);
+  const isP2p = parseP2pA2aUrl(value.cardUrl) !== null;
+  let displayUrl = value.cardUrl;
+  if (isP2p) {
+    let relayHost = "P2P";
+    if (value.relayUrl) { try { relayHost = new URL(value.relayUrl).host; } catch { /* fallback */ } }
+    displayUrl = `P2P 中转（${relayHost}）`;
+  } else {
+    try { const url = new URL(value.cardUrl); displayUrl = `${url.origin}${url.pathname}`; } catch { /* fallback */ }
+  }
   const items: ControlProposal["items"] = [
     { key: "agent", label: "外部 A2A Agent", before: "无", after: clip(value.name, 60) },
-    { key: "cardUrl", label: "远端地址", before: "无", after: clip(`${url.origin}${url.pathname}`, 200) },
-    { key: "tlsPin", label: "TLS 证书指纹", before: "—", after: value.certPin ? "已固定 SHA-256 指纹" : "未固定（系统信任证书）" },
-    ...(value.allowPrivate ? [{ key: "allowPrivate", label: "局域网/私网地址", before: "不允许", after: "允许访问私网/局域网地址（请确认目标可信）" }] : []),
+    { key: "cardUrl", label: "远端地址", before: "无", after: clip(displayUrl, 200) },
+    ...(isP2p ? [] : [{ key: "tlsPin", label: "TLS 证书指纹", before: "—", after: value.certPin ? "已固定 SHA-256 指纹" : "未固定（系统信任证书）" }]),
+    ...(!isP2p && value.allowPrivate ? [{ key: "allowPrivate", label: "局域网/私网地址", before: "不允许", after: "允许访问私网/局域网地址（请确认目标可信）" }] : []),
     ...(withKey ? [{ key: "bearerToken", label: "A2A 访问密钥", before: "—", after: "由你在确认时填写（不会显示，也不会保存在这条记录里）" }] : []),
   ];
   return {
@@ -185,11 +232,17 @@ export async function executeA2aControlTool(
     case "preview_a2a_agent": {
       const cardUrl = requireString(args.cardUrl, "cardUrl", 1, 2048);
       const certPin = optionalString(args.certPin, "certPin", 1, 128);
+      const peerPublicKey = optionalString(args.peerPublicKey, "peerPublicKey", 1, 128);
+      const relayUrl = optionalString(args.relayUrl, "relayUrl", 1, 512);
+      const relayCertPin = optionalString(args.relayCertPin, "relayCertPin", 1, 128);
       const allowPrivate = optionalBoolean(args.allowPrivate, "allowPrivate") ?? false;
       try {
         return ok(await port.preview({
           cardUrl,
           ...(certPin === undefined ? {} : { certPin }),
+          ...(peerPublicKey === undefined ? {} : { peerPublicKey }),
+          ...(relayUrl === undefined ? {} : { relayUrl }),
+          ...(relayCertPin === undefined ? {} : { relayCertPin }),
           allowPrivate,
         }));
       } catch (error) {

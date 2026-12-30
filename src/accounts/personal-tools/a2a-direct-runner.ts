@@ -19,7 +19,11 @@ import {
   validMedia,
   validateCardUrl,
   type A2aAttachment,
+  type A2aP2pConfig,
+  type A2aTargetPolicy,
 } from "./a2a-client.ts";
+import { parseP2pA2aUrl } from "../../p2p/a2a-card.ts";
+import type { P2pDialTarget } from "../../p2p/transport.ts";
 import { A2aDirectStore, type A2aDirectRunRecord, type A2aDirectState } from "./a2a-direct-store.ts";
 import { A2aTlsError } from "./a2a-tls.ts";
 import { AGENT_ARTIFACT_LIMITS, type AgentArtifactKind } from "./agent-artifact-protocol.ts";
@@ -33,6 +37,9 @@ export interface A2aDirectTarget {
   auth: "none" | "bearer";
   certPin?: string;
   allowPrivate?: boolean;
+  peerPublicKey?: string;
+  relayUrl?: string;
+  relayCertPin?: string;
 }
 
 export interface A2aDirectStartInput {
@@ -51,7 +58,8 @@ export interface A2aDirectRunnerOptions {
   /** Where file/json artifacts returned by the remote peer are saved so callers (e.g. Flybots) can render and download them. */
   artifacts?: { publish(input: ArtifactPublishInput): ArtifactRecord; listByProducer?(producerRequestId: string): ArtifactRecord[] } | null;
   token: (ownerAccountId: string, agentId: string) => string | null;
-  targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null;
+  targetPolicy?: (ownerAccountId: string, agentId: string) => A2aTargetPolicy | null;
+  p2pFetchFor?: (target: P2pDialTarget) => typeof fetch;
   fetch?: typeof fetch;
   netResolve?: (hostname: string) => Promise<string[]>;
   pollMs?: number;
@@ -136,6 +144,7 @@ export class A2aDirectRunner {
   readonly #artifacts: NonNullable<A2aDirectRunnerOptions["artifacts"]> | null;
   readonly #token: A2aDirectRunnerOptions["token"];
   readonly #targetPolicy: A2aDirectRunnerOptions["targetPolicy"];
+  readonly #p2pFetchFor: A2aDirectRunnerOptions["p2pFetchFor"];
   readonly #fetch: typeof fetch | undefined;
   readonly #netResolve: A2aDirectRunnerOptions["netResolve"];
   readonly #pollMs: number;
@@ -149,6 +158,7 @@ export class A2aDirectRunner {
     this.#artifacts = options.artifacts ?? null;
     this.#token = options.token;
     this.#targetPolicy = options.targetPolicy;
+    this.#p2pFetchFor = options.p2pFetchFor;
     this.#fetch = options.fetch;
     this.#netResolve = options.netResolve;
     this.#pollMs = options.pollMs ?? 500;
@@ -170,6 +180,17 @@ export class A2aDirectRunner {
     if (entry !== undefined) entry.work = work;
   }
 
+  #p2pFor(ownerAccountId: string, agentId: string, target: A2aDirectTarget): A2aP2pConfig | undefined {
+    const parsed = parseP2pA2aUrl(target.cardUrl);
+    if (parsed === null || this.#p2pFetchFor === undefined) return undefined;
+    const policy = this.#targetPolicy?.(ownerAccountId, agentId);
+    const publicKey = target.peerPublicKey || policy?.peerPublicKey || "";
+    const relayUrl = target.relayUrl || policy?.relayUrl || "";
+    const relayCertPin = target.relayCertPin || policy?.relayCertPin || undefined;
+    if (publicKey === "" || relayUrl === "") return undefined;
+    return { publicKey, relayUrl, ...(relayCertPin === undefined ? {} : { relayCertPin }), dial: this.#p2pFetchFor };
+  }
+
   async #runFresh(input: A2aDirectStartInput & { existingContext: string | null }): Promise<void> {
     const sink = new ParentEventSink({
       log: this.#log,
@@ -186,11 +207,13 @@ export class A2aDirectRunner {
 
     let resolved: Awaited<ReturnType<typeof resolveGuardedA2aClient>>;
     try {
+      const p2p = this.#p2pFor(input.agent.ownerAccountId, input.agent.agentId, input.target);
       resolved = await resolveGuardedA2aClient({
         cardUrl: input.target.cardUrl,
         auth: input.target.auth,
         token: () => this.#token(input.agent.ownerAccountId, input.agent.agentId),
         ...(input.target.certPin ? { certPin: input.target.certPin } : {}),
+        ...(p2p === undefined ? {} : { p2p }),
         allowPrivate: input.target.allowPrivate === true,
         ...(this.#netResolve === undefined ? {} : { netResolve: this.#netResolve }),
         ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
@@ -324,12 +347,17 @@ export class A2aDirectRunner {
       cardUrl: record.cardUrl, auth: record.auth,
       ...(certPin === "" ? {} : { certPin }),
       ...(allowPrivate ? { allowPrivate: true } : {}),
+      ...(policy?.peerPublicKey ? { peerPublicKey: policy.peerPublicKey } : {}),
+      ...(policy?.relayUrl ? { relayUrl: policy.relayUrl } : {}),
+      ...(policy?.relayCertPin ? { relayCertPin: policy.relayCertPin } : {}),
     };
+    const p2p = this.#p2pFor(record.ownerAccountId, record.agentId, target);
     const { client } = await resolveGuardedA2aClient({
       cardUrl: target.cardUrl,
       auth: target.auth,
       token: () => this.#token(record.ownerAccountId, record.agentId),
       ...(certPin === "" ? {} : { certPin }),
+      ...(p2p === undefined ? {} : { p2p }),
       allowPrivate,
       ...(this.#netResolve === undefined ? {} : { netResolve: this.#netResolve }),
       ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
@@ -589,7 +617,8 @@ export class A2aDirectRunner {
         }
       } else if (content.$case === "url") {
         const allowPrivate = entry.target.allowPrivate === true;
-        const parsed = validateCardUrl(content.value, { allowPrivate });
+        const p2p = this.#p2pFor(entry.ownerAccountId, entry.agentId, entry.target);
+        const parsed = p2p !== undefined ? null : validateCardUrl(content.value, { allowPrivate });
         const recorded = parsed === null ? undefined : (parsed.hash = "", parsed.href);
         const fetched = await fetchGuardedA2aUrl({
           rawUrl: content.value,
@@ -597,6 +626,7 @@ export class A2aDirectRunner {
           auth: entry.target.auth,
           token: () => this.#token(entry.ownerAccountId, entry.agentId),
           ...(entry.target.certPin === undefined ? {} : { certPin: entry.target.certPin }),
+          ...(p2p === undefined ? {} : { p2p }),
           allowPrivate,
           ...(this.#netResolve === undefined ? {} : { netResolve: this.#netResolve }),
           ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),

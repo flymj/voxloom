@@ -25,6 +25,7 @@ import type { LoggedEvent } from "./run-events/model.ts";
 import type { PersonalToolsService } from "./service.ts";
 import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import { checkOutboundUrl } from "./net-policy.ts";
+import { isP2pOrigin } from "../../p2p/crypto.ts";
 import { replyPathPolicy } from "../../presentation/public-path-policy.ts";
 import { acceptMonologue, MONOLOGUE_FALLBACK_ZH, monologueFromTrace } from "../../presentation/run-narration.ts";
 import type { TraceStep } from "../../trace/run-trace.ts";
@@ -100,7 +101,7 @@ const TEXT = {
 } as const;
 
 class ClientUser implements User {
-  constructor(readonly tokenId: string, readonly userId: string, readonly agents: readonly AgentGrantRef[], readonly ssh = false, readonly contactGranted = false) {}
+  constructor(readonly tokenId: string, readonly userId: string, readonly agents: readonly AgentGrantRef[], readonly ssh = false, readonly contactGranted = false, readonly origin?: string) {}
   get isAuthenticated(): boolean { return true; }
   /** The SDK scopes its event buses by this name, so it is the key id. */
   get userName(): string { return this.tokenId; }
@@ -489,7 +490,7 @@ export class A2aInboundServer {
   #card(request: Request, agentId: string, origin: string): Response {
     const published = this.#lookup(agentId, origin);
     if (published === null) return plain(404);
-    if (origin === this.#options.privateCardOrigin) {
+    if (origin === this.#options.privateCardOrigin || isP2pOrigin(origin)) {
       const client = this.#options.authenticate(request, origin);
       if (!client?.agents.some(ref => ref.ownerAccountId === published.ownerAccountId && ref.agentId === agentId)) return plain(404);
     }
@@ -572,7 +573,7 @@ export class A2aInboundServer {
     const isSend = record !== null && (record.method === "SendMessage" || record.method === "SendStreamingMessage");
     const msg = (record?.params as { message?: { taskId?: unknown } } | undefined)?.message;
     const isNewTask = isSend && !(typeof msg?.taskId === "string" && msg.taskId !== "");
-    const response = await this.#runRpc(request, body, record, client, published, false, true);
+    const response = await this.#runRpc(request, body, record, client, published, false, true, this.#options.origin);
     return { response, isNewTask };
   }
 
@@ -594,7 +595,7 @@ export class A2aInboundServer {
     let parsed: unknown;
     try { parsed = JSON.parse(body); } catch { parsed = undefined; }
     const record = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-    return await this.#runRpc(request, body, record, client, published, origin === this.#options.privateCardOrigin);
+    return await this.#runRpc(request, body, record, client, published, origin === this.#options.privateCardOrigin, false, origin);
   }
 
   async #runRpc(
@@ -605,6 +606,7 @@ export class A2aInboundServer {
     published: A2aPublishedAgent,
     isPrivateOrigin: boolean,
     contactGranted = false,
+    origin?: string,
   ): Promise<Response> {
     const agentId = published.view.agentId;
     const bundle = this.#bundle(agentId, published);
@@ -618,7 +620,7 @@ export class A2aInboundServer {
     const headers: Record<string, string> = {};
     request.headers.forEach((value, key) => { if (key !== "authorization" && key !== "cookie") headers[key] = value; });
     const context = defaultServerCallContextBuilder({
-      extensions: undefined, user: new ClientUser(client.tokenId, client.userId, client.agents, isPrivateOrigin, contactGranted), headers,
+      extensions: undefined, user: new ClientUser(client.tokenId, client.userId, client.agents, isPrivateOrigin, contactGranted, origin), headers,
       ...(request.headers.get("A2A-Version") ? { requestedVersion: request.headers.get("A2A-Version")! } : {}),
     });
     try { validateVersion(context.requestedVersion, bundle.card, "JSONRPC"); }
@@ -878,7 +880,7 @@ class Projector implements AgentExecutor {
     try { this.#grant(admitted.request.requestId, imported.revisionIds); } catch { /* the task still runs; it just cannot read the attachments */ }
     // A cancel that arrived while the task was being admitted had no request to cancel yet: honour it now.
     if (this.tasks.cancelling.has(task.id)) { await this.server.service.cancelTask(client.userId, admitted.request.requestId).catch(() => undefined); return; }
-    const artifactOrigin = client.ssh && this.server.privateCardOrigin ? this.server.privateCardOrigin : this.server.origin;
+    const artifactOrigin = client.origin ?? (client.ssh && this.server.privateCardOrigin ? this.server.privateCardOrigin : this.server.origin);
     await this.#follow({ taskId: task.id, contextId: task.contextId, requestId: admitted.request.requestId, userId: client.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_SUBMITTED, origin: artifactOrigin });
   }
 
@@ -935,7 +937,7 @@ class Projector implements AgentExecutor {
       // The Console watcher may have started a loop for this task between the reply and here; its events reach this request's bus too.
       const live = this.server.follower(ctx.taskId);
       if (live !== undefined) { await live.done; return; }
-      const artifactOrigin = client.ssh && this.server.privateCardOrigin ? this.server.privateCardOrigin : this.server.origin;
+      const artifactOrigin = client.origin ?? (client.ssh && this.server.privateCardOrigin ? this.server.privateCardOrigin : this.server.origin);
       await this.#follow({ taskId: ctx.taskId, contextId: ctx.contextId, requestId: record.requestId, userId: record.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_WORKING, origin: artifactOrigin });
       return;
     }

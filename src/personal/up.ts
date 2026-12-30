@@ -209,6 +209,13 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const a2aIngress = personalA2aIngress(env);
     const sshA2aIngress = personalSshA2aIngress(env);
     const p2pRelay = p2pRelayConfigFromEnv(env);
+    const localRelayDisabled = env.VOXLOOM_P2P_LOCAL_RELAY === "0" || env.VOXLOOM_P2P_LOCAL_RELAY === "false";
+    const parsedLocalRelayPort = env.VOXLOOM_P2P_LOCAL_RELAY_PORT !== undefined ? Number(env.VOXLOOM_P2P_LOCAL_RELAY_PORT) : undefined;
+    const localP2pRelay = p2pRelay === undefined && !localRelayDisabled ? {
+      enabled: true,
+      ...(parsedLocalRelayPort !== undefined && Number.isInteger(parsedLocalRelayPort) && parsedLocalRelayPort >= 0 && parsedLocalRelayPort <= 65535 ? { port: parsedLocalRelayPort } : {}),
+      ...(env.VOXLOOM_P2P_LOCAL_RELAY_HOST?.trim() ? { advertisedHost: env.VOXLOOM_P2P_LOCAL_RELAY_HOST.trim() } : {}),
+    } : undefined;
     // What the supervised executor has read of the model configuration; the host feeds it, gates run admission on it and reports it.
     const modelSync = new ExecutorModelSync();
     // The owner's other computers attach here. Without the socket the Agent still works on this computer.
@@ -230,6 +237,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),
       ...(p2pRelay === undefined ? {} : { p2pRelay }),
+      ...(localP2pRelay === undefined ? {} : { localP2pRelay }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile, modelSync } }),
     });
     const origin = host.origin;

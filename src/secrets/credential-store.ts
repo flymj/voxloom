@@ -760,6 +760,48 @@ export class CredentialStore {
     });
   }
 
+  /** Reusable contact card secret (`contact-card:<accountId>`) so the owner can re-copy their card with the live relay URL. */
+  putContactCardSecret(accountId: string, secret: string): void {
+    if (accountId === "" || secret === "" || secret.length > 256) throw new Error("contact card secret is invalid");
+    const key = `contact-card:${accountId}`;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      document.values[key] = { value: secret, generation: (document.values[key]?.generation ?? 0) + 1 };
+      this.writeDocument(document);
+    });
+  }
+  getContactCardSecret(accountId: string): string | null { return this.read().values[`contact-card:${accountId}`]?.value ?? null; }
+  deleteContactCardSecret(accountId: string): void {
+    const key = `contact-card:${accountId}`;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** Reusable group/team invitation secret (`group-card:<groupId>`) so an admin can re-copy the team card with the live relay URL. */
+  putGroupCardSecret(groupId: string, secret: string): void {
+    if (groupId === "" || secret === "" || secret.length > 256) throw new Error("group card secret is invalid");
+    const key = `group-card:${groupId}`;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      document.values[key] = { value: secret, generation: (document.values[key]?.generation ?? 0) + 1 };
+      this.writeDocument(document);
+    });
+  }
+  getGroupCardSecret(groupId: string): string | null { return this.read().values[`group-card:${groupId}`]?.value ?? null; }
+  deleteGroupCardSecret(groupId: string): void {
+    const key = `group-card:${groupId}`;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
   /** `voxloom my` session JSON (secret = session cookie value) under `cli-session:<sha256(origin)>`; returns the generation. */
   putCliSession(origin: string, value: string): number {
     const key = cliSessionRef(origin);

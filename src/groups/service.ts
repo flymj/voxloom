@@ -147,6 +147,8 @@ export interface GroupServiceOptions {
   /** G2: this engine. Without it the service is the G1 one: one engine, unsigned events, no remote members. */
   engine?: GroupEngine;
   secrets?: GroupLinkSecrets;
+  /** Optional store for reusable group/team card secrets so admins can re-copy the card with the live relay URL. */
+  cardSecrets?: { get(groupId: string): string | null; put(groupId: string, secret: string): void; delete(groupId: string): void };
   link?: GroupLinkTimings;
   /** How a replica reaches its home (pinned TLS in production). Test seam: an in-process transport. */
   transport?: (link: ReplicaLink) => typeof fetch;
@@ -170,7 +172,7 @@ export interface ActiveTurnView { agent: AgentRef; grantSeq: number; chainId: st
 export interface GroupSummary { groupId: string; /** G2: this engine sequences the group (always true for a group of one engine). */ isHome: boolean; name: string; routing: GroupRouting; memberCount: number; agentCount: number; headSeq: number; createdAt: number; lastActivityAt: number; lastMessage: { seq: number; at: number; author: EventAuthor; text: string } | null; readSeq: number; unread: number }
 /** A turn parked for its Agent's owner. `runId` is the Agent API run to decide through the ordinary run routes; it is shown to the owner only and is never part of the log. */
 export interface WaitingTurnView { agent: AgentRef; grantSeq: number; runId: string; kind: WaitKind; /** The seq of the logged `turn.waiting`. */ sinceSeq: number; /** G5, `kind: "draft"`: the reply the owner decides on (`POST .../drafts/:grantSeq/decision`); never logged. */ draft?: string }
-export interface InvitationView { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string; state: GroupInvitation["state"]; createdSeq: number; /** Open and past its time. */ expired: boolean }
+export interface InvitationView { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string; state: GroupInvitation["state"]; createdSeq: number; reusable?: boolean; useCount?: number; /** Open and past its time. */ expired: boolean }
 export interface GroupView extends GroupSummary {
   /** G5: more than one person is in the group: presence is strict, other people's text is marked untrusted, the owner controls have safe defaults. */ multiPerson: boolean;
   /** G5: this account's role in the group (null when it is not a member now, for example after leaving). */ myRole: "admin" | "member" | null;
@@ -363,7 +365,7 @@ export class GroupService implements BlobService {
     const events = this.#store.events(groupId);
     return {
       ...this.#summary(accountId, state), multiPerson: isMultiPerson(state), myRole: humanHolder(state.members, accountId)?.role ?? null,
-      invitations: state.invitations.map(item => ({ invitationId: item.invitationId, invitedBy: item.invitedBy, expiresAt: item.expiresAt, ...(item.note === undefined ? {} : { note: item.note }), state: item.state, createdSeq: item.createdSeq, expired: item.state === "open" && this.#now > item.expiresAt })),
+      invitations: state.invitations.map(item => ({ invitationId: item.invitationId, invitedBy: item.invitedBy, expiresAt: item.expiresAt, ...(item.note === undefined ? {} : { note: item.note }), ...(item.reusable === true ? { reusable: true, useCount: item.useCount ?? 0 } : {}), state: item.state, createdSeq: item.createdSeq, expired: item.state === "open" && this.#now > item.expiresAt })),
       settings: state.settings, creator: state.creator,
       members: state.members.map(member => ({ ref: member.ref, handle: member.handle, displayName: member.displayName, role: member.role, via: member.via, own: member.own, ...(member.agentKind === undefined ? {} : { agentKind: member.agentKind }), joinedSeq: member.joinedSeq })),
       floor: openGrants(events).length > 0 ? "running" as const : "quiet" as const,
@@ -2983,7 +2985,7 @@ export class GroupService implements BlobService {
    * An admin invites a person: the home logs `member.invited` (no secret) and answers ONE copyable code that carries its public address, certificate
    * pin, engine key, the group, the invitation and a one-time secret. `viaRelay`: a relay the invited engine reaches this one through, when it has none itself. Refused when this home has no public address other people can reach.
    */
-  createInvitation(accountId: string, groupId: string, input: { note?: unknown; expiresInDays?: unknown }, viaRelay?: string): { invitationId: string; code: string; expiresAt: number } {
+  createInvitation(accountId: string, groupId: string, input: { note?: unknown; expiresInDays?: unknown; reusable?: unknown; rotate?: unknown }, viaRelay?: string): { invitationId: string; code: string; expiresAt: number } {
     const state = this.#adminHome(accountId, groupId);
     const identity = this.#options.engine?.identity;
     const relayLink = this.#options.engine?.relayLink ?? (viaRelay === undefined ? undefined : { url: viaRelay });
@@ -2994,6 +2996,10 @@ export class GroupService implements BlobService {
     if (!hasPublic && relayLink === undefined) {
       throw new GroupError("unavailable", "no_public_origin", "This group's home has no public address or P2P relay that other people's engines can reach, so it cannot invite other people. Turn on A2A sharing or configure a P2P relay first.");
     }
+    if (input.reusable !== undefined && typeof input.reusable !== "boolean") throw new GroupError("invalid_request", "invalid_reusable", "reusable must be a boolean.");
+    if (input.rotate !== undefined && typeof input.rotate !== "boolean") throw new GroupError("invalid_request", "invalid_rotate", "rotate must be a boolean.");
+    const reusable = input.reusable === true;
+    const rotate = input.rotate === true;
     let note: string | undefined;
     if (input.note !== undefined) {
       if (typeof input.note !== "string") throw new GroupError("invalid_request", "invalid_note", "note must be a string.");
@@ -3001,18 +3007,45 @@ export class GroupService implements BlobService {
       if (Array.from(note).length > INVITATION_LIMITS.noteMaxChars) throw new GroupError("invalid_request", "invalid_note", `note has at most ${INVITATION_LIMITS.noteMaxChars} characters.`);
       if (note === "") note = undefined;
     }
-    const expiresAt = expiryOf(this.#now, input.expiresInDays);
+    const by = this.#human(accountId);
+    if (reusable && rotate) {
+      const toRevoke = state.invitations.filter(item => item.reusable === true && item.state === "open");
+      if (toRevoke.length > 0) {
+        const written = this.#store.append(groupId, () => toRevoke.map(item => ({
+          eventId: `revoke-${item.invitationId}`, author: by, at: this.#now, event: { type: "invitation.revoked" as const, body: { invitationId: item.invitationId, by } },
+        })));
+        this.#emit(accountId, written);
+      }
+      this.#options.cardSecrets?.delete(groupId);
+    } else if (reusable && !rotate) {
+      const storedSecret = this.#options.cardSecrets?.get(groupId) ?? null;
+      const existing = storedSecret === null ? undefined : state.invitations.find(item => {
+        if (item.reusable !== true || item.state !== "open" || this.#now > item.expiresAt) return false;
+        const stored = this.#store.invitationSecret(item.invitationId, groupId);
+        return stored !== null && secretMatches(storedSecret, stored.digest);
+      });
+      if (existing !== undefined && storedSecret !== null) {
+        const code = encodeInvitationCode({
+          origin: hasPublic ? publicLink!.origin : p2pOriginOf(identity.id),
+          ...(hasPublic ? { certPin: publicLink!.certPin! } : {}),
+          ...(relayLink === undefined ? {} : { relayUrl: relayLink.url, ...(relayLink.certPin === undefined ? {} : { relayCertPin: relayLink.certPin }) }),
+          engineId: identity.id, publicKey: identity.publicKey, groupId, invitationId: existing.invitationId, secret: storedSecret,
+        });
+        return { invitationId: existing.invitationId, code, expiresAt: existing.expiresAt };
+      }
+    }
+    const expiresAt = expiryOf(this.#now, input.expiresInDays, reusable);
     const invitationId = newInvitationId();
     const secret = newInvitationSecret();
-    const by = this.#human(accountId);
     const written = this.#store.append(groupId, current => {
       const live = current ?? state;
-      const body = { invitationId, invitedBy: by, expiresAt, ...(note === undefined ? {} : { note }) };
+      const body = { invitationId, invitedBy: by, expiresAt, ...(note === undefined ? {} : { note }), ...(reusable ? { reusable: true } : {}) };
       const refusal = eventRejection(live, { type: "member.invited", body, author: by });
       if (refusal !== null) throw new GroupError(refusal === "invitation_limit" ? "revision_conflict" : "not_granted", refusal, refusal === "invitation_limit" ? `At most ${INVITATION_LIMITS.openMax} invitations can be open at once; revoke one first.` : "You cannot invite people to this group.");
       return [{ eventId: `invite-${invitationId}`, author: by, at: this.#now, event: { type: "member.invited", body } }];
     });
     this.#store.putInvitationSecret(invitationId, groupId, digestSecret(secret), this.#now);
+    if (reusable) this.#options.cardSecrets?.put(groupId, secret);
     this.#emit(accountId, written);
     const code = encodeInvitationCode({
       origin: hasPublic ? publicLink!.origin : p2pOriginOf(identity.id),
@@ -3071,9 +3104,10 @@ export class GroupService implements BlobService {
     };
   }
 
-  /** The invitee declines: logged as `member.declined`; the code is dead. */
+  /** The invitee declines: logged as `member.declined` unless the invitation is reusable. */
   invitationDecline(groupId: string, input: { invitationId?: unknown; secret?: unknown }): { invitationId: string; state: "declined" } {
     const { invitation } = this.#usableInvitation(groupId, input);
+    if (invitation.reusable === true) return { invitationId: invitation.invitationId, state: "declined" };
     const written = this.#store.append(groupId, current => current === null || current.invitations.find(item => item.invitationId === invitation.invitationId)?.state !== "open" ? [] : [{ eventId: `decline-${invitation.invitationId}`, author: { kind: "system" }, at: this.#now, event: { type: "member.declined", body: { invitationId: invitation.invitationId } } }]);
     this.#emit(this.#store.creatorOf(groupId) ?? "", written);
     return { invitationId: invitation.invitationId, state: "declined" };
@@ -3224,7 +3258,7 @@ export class GroupService implements BlobService {
    * `POST /group-invitations/accept`: this person joins. The Agents named must be this account's own local, QCA or imported A2A Agents (another account's is
    * `not_owner`; an `a2a` one needs a home with `groupA2aMembers`, else `a2a_unsupported`). The home answers with this engine's link (address, token); the engine stores it and starts replicating.
    */
-  async acceptInvitation(accountId: string, input: { code: unknown; agents: AgentRef[]; asHumanOnly?: boolean }): Promise<{ groupId: string; joinSeq: number; history: GroupSettings["history"]; home: HomeView }> {
+  async acceptInvitation(accountId: string, input: { code: unknown; agents: AgentRef[]; asHumanOnly?: boolean }): Promise<{ groupId: string; joinSeq: number; history: GroupSettings["history"]; home: HomeView; alreadyMember?: boolean }> {
     const identity = this.#options.engine?.identity;
     if (identity === undefined || this.#options.secrets === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine cannot hold group links.");
     const code = decodeInvitationCode(input.code);

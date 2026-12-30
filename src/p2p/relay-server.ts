@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import type { ServerWebSocket } from "bun";
 import { isEngineId, isPublicKey } from "../groups/identity.ts";
 import { P2P_AUTH_WINDOW_MS, P2P_MAX_FRAME_BYTES, P2P_STREAM_ID_PATTERN, verifyRelayRegister } from "./crypto.ts";
+import { primaryLanIpv4 } from "./transport.ts";
 
 export interface P2pRelayOptions {
   directoryPath?: string;
@@ -305,6 +306,43 @@ export function startP2pRelay(options: P2pRelayOptions = {}): P2pRelayServer {
       relay.shutdown();
       server.stop(true);
     },
+  };
+}
+
+export interface LocalHttpRelayHandle {
+  readonly server: P2pRelayServer;
+  readonly port: number;
+  readonly dialUrl: string;
+  advertiseUrl(): string;
+  close(): Promise<void>;
+}
+
+/**
+ * Starts a built-in plain-HTTP P2P relay on this machine when no fixed external relay is configured.
+ * Binds `preferredPort` (default 47830), falling back to an OS-assigned free port if already in use.
+ * Local dialing always uses `http://127.0.0.1:<port>`, while advertised URLs track the live LAN IPv4
+ * (or `advertisedHost` if explicitly set). All payloads inside the tunnel remain E2E encrypted.
+ */
+export function startLocalHttpRelay(options: { host?: string; preferredPort?: number; advertisedHost?: string; maxEngines?: number } = {}): LocalHttpRelayHandle {
+  const host = options.host ?? "0.0.0.0";
+  const preferredPort = options.preferredPort ?? 47_830;
+  let server: P2pRelayServer;
+  try {
+    server = startP2pRelay({ host, port: preferredPort, ...(options.maxEngines === undefined ? {} : { maxEngines: options.maxEngines }) });
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (preferredPort === 0 || (code !== "EADDRINUSE" && code !== "EACCES")) throw error;
+    server = startP2pRelay({ host, port: 0, ...(options.maxEngines === undefined ? {} : { maxEngines: options.maxEngines }) });
+  }
+  const port = server.port;
+  const dialUrl = `http://127.0.0.1:${port}`;
+  const fixedHost = options.advertisedHost?.trim() || undefined;
+  return {
+    server,
+    port,
+    dialUrl,
+    advertiseUrl: () => `http://${fixedHost ?? primaryLanIpv4()}:${port}`,
+    close: () => server.close(),
   };
 }
 

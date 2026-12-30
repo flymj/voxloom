@@ -1336,7 +1336,13 @@ export function parseAgentRef(value: unknown): { ownerAccountId: string; agentId
 
 export const agentRef = (view: Pick<PersonalAgentView, "ownerAccountId" | "agentId">): string => `${view.ownerAccountId}/${view.agentId}`;
 
-function hostOfCardUrl(raw: string | null | undefined): string {
+function hostOfCardUrl(raw: string | null | undefined, relayUrl?: string | null): string {
+  if (raw?.startsWith("vxp2p://")) {
+    if (relayUrl) {
+      try { return new URL(relayUrl).host; } catch { /* fallback */ }
+    }
+    return "P2P";
+  }
   if (!raw) return "";
   try { return new URL(raw).host; } catch { return ""; }
 }
@@ -1346,19 +1352,25 @@ function buildA2aSummary(input: {
   auth: "none" | "bearer";
   certPin?: string | undefined;
   allowPrivate?: boolean | undefined;
+  relayUrl?: string | undefined;
   skills?: readonly string[] | undefined;
 }): {
   host: string;
   auth: "none" | "bearer";
   pinned: boolean;
   allowPrivate: boolean;
+  p2p?: boolean;
+  relayUrl?: string;
   skills: Array<{ id: string; name: string; description: string }>;
 } {
+  const isP2p = typeof input.cardUrl === "string" && input.cardUrl.startsWith("vxp2p://");
   return {
-    host: hostOfCardUrl(input.cardUrl),
+    host: hostOfCardUrl(input.cardUrl, input.relayUrl),
     auth: input.auth,
     pinned: typeof input.certPin === "string" && input.certPin !== "",
     allowPrivate: input.allowPrivate === true,
+    ...(isP2p ? { p2p: true } : {}),
+    ...(isP2p && input.relayUrl ? { relayUrl: input.relayUrl } : {}),
     skills: (input.skills ?? []).map(skill => ({ id: skill, name: skill, description: "" })),
   };
 }
@@ -1376,7 +1388,7 @@ export function agentPayload(
     access: view.access, serviceProfile: view.serviceProfile, kind: view.kind, enabled: true,
     ...(view.kind === "local" ? { publicProfile: publicAgentProfileOf(view.name, view.serviceProfile) } : {}),
     ...(view.kind === "a2a" ? {
-      a2aSummary: buildA2aSummary({ cardUrl: view.a2aCardUrl, auth: view.a2aAuth, certPin: view.a2aCertPin, allowPrivate: view.a2aAllowPrivate, skills: view.a2aSkills }),
+      a2aSummary: buildA2aSummary({ cardUrl: view.a2aCardUrl, auth: view.a2aAuth, certPin: view.a2aCertPin, allowPrivate: view.a2aAllowPrivate, relayUrl: view.a2aRelayUrl, skills: view.a2aSkills }),
     } : {}),
     callable: {
       submitTask: callable.submitTask,
@@ -1432,7 +1444,7 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
       workspaceCount: agent.workspaceDirectories.length,
     } : {}),
     ...(agent.kind === "a2a" ? {
-      a2aSummary: buildA2aSummary({ cardUrl: agent.a2aCardUrl, auth: agent.a2aAuth, certPin: agent.a2aCertPin, allowPrivate: agent.a2aAllowPrivate, skills: agent.a2aSkills }),
+      a2aSummary: buildA2aSummary({ cardUrl: agent.a2aCardUrl, auth: agent.a2aAuth, certPin: agent.a2aCertPin, allowPrivate: agent.a2aAllowPrivate, relayUrl: agent.a2aRelayUrl, skills: agent.a2aSkills }),
     } : {}),
     callable: { submitTask: agent.enabled && (agent.kind === "local" || (agent.kind === "a2a" && agent.a2aCardUrl !== "")), getTask: true, update: true,
       ...(!agent.enabled ? { reason: "agent_disabled" } : {}) },

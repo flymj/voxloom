@@ -13,6 +13,8 @@ export interface A2aSummary {
   auth: "none" | "bearer";
   pinned: boolean;
   allowPrivate: boolean;
+  p2p?: boolean;
+  relayUrl?: string;
   skills: Array<{ id: string; name: string; description: string }>;
 }
 
@@ -55,6 +57,11 @@ export interface A2aInvite {
   certPin?: string;
   label?: string | null;
   wakeOnInbound?: boolean;
+  engineId?: string;
+  publicKey?: string;
+  relayUrl?: string;
+  relayCertPin?: string;
+  card?: string;
 }
 
 export interface A2aPreviewInput {
@@ -62,6 +69,9 @@ export interface A2aPreviewInput {
   token?: string;
   certPin?: string;
   allowPrivate?: boolean;
+  peerPublicKey?: string;
+  relayUrl?: string;
+  relayCertPin?: string;
 }
 
 export interface A2aPreviewResult {
@@ -512,7 +522,7 @@ export interface EngineIdentityInfo {
   /** SDK 1.4.22/1.5.4: every address a group link can use: `ssh`, `public`, and `relay` (C3 E2E key-dialed relay). */
   links?: Array<{ kind: "ssh" | "public" | "relay"; origin: string; certPin?: string }>;
   /** SDK 1.5.4 (C3): live status of this engine's configured P2P relay connection. */
-  relay?: { configured: boolean; connected: boolean; url?: string };
+  relay?: { configured: boolean; connected: boolean; url?: string; mode?: "external" | "local" };
 }
 
 /**
@@ -794,7 +804,7 @@ export interface ContactGroupInviteView {
 }
 export interface ContactGroupInviteAccepted { groupId: string; joinSeq: number; history: "all" | "from_join" }
 export type ContactInviteState = "open" | "used" | "revoked";
-export interface ContactInviteView { inviteId: string; state: ContactInviteState; expired: boolean; createdAt: number; expiresAt: number; note?: string }
+export interface ContactInviteView { inviteId: string; state: ContactInviteState; expired: boolean; createdAt: number; expiresAt: number; note?: string; reusable?: boolean }
 /** `code` is the contact card: ONE opaque string with a one-time secret. Hand it to one person; it is shown once. */
 export interface ContactInviteCreated { inviteId: string; code: string; expiresAt: number }
 /** What a card says, read locally by the caller's own engine; nothing is sent. `privateAddress`: connecting needs `allowPrivate`. */
@@ -804,7 +814,7 @@ export interface GroupHomeAddress { engineId: string; publicKey: string; origin:
 export interface GroupLinkGrant { engineId: string; token: string; expiresAt: number; home: GroupHomeAddress }
 export interface GroupLinkInfo { groupId: string; home: GroupHomeInfo; headSeq: number; pending: number }
 export type GroupInvitationState = "open" | "used" | "declined" | "revoked";
-export interface GroupInvitationView { invitationId: string; invitedBy: { kind: "human"; accountId: string; engineId?: string }; expiresAt: number; note?: string; state: GroupInvitationState; createdSeq: number; /** Open and past its time. */ expired: boolean }
+export interface GroupInvitationView { invitationId: string; invitedBy: { kind: "human"; accountId: string; engineId?: string }; expiresAt: number; note?: string; state: GroupInvitationState; createdSeq: number; reusable?: boolean; useCount?: number; /** Open and past its time. */ expired: boolean }
 /** `code` is ONE opaque string to copy to the invitee; it holds a one-time secret and is shown once. */
 export interface GroupInvitationCreated { invitationId: string; code: string; expiresAt: number }
 /** The invitation card, read from the home by the invitee's own engine. Nothing is joined by reading it. */
@@ -1265,7 +1275,7 @@ export interface AgentBackend {
    * invitation (one copyable `code`); the invitee's client asks the invitee's engine to preview it, then accept or decline. `allowPrivate` lets this engine call a home on a
    * private (LAN) address; loopback is always allowed, other private ranges only with it.
    */
-  createGroupInvitation?(groupId: string, input?: { note?: string; expiresInDays?: number }): Promise<GroupInvitationCreated>;
+  createGroupInvitation?(groupId: string, input?: { note?: string; expiresInDays?: number; reusable?: boolean; rotate?: boolean }): Promise<GroupInvitationCreated>;
   groupInvitations?(groupId: string): Promise<GroupInvitationView[]>;
   revokeGroupInvitation?(groupId: string, invitationId: string): Promise<void>;
   previewGroupInvitation?(code: string, options?: { allowPrivate?: boolean }): Promise<GroupInvitationCard>;
@@ -1278,7 +1288,7 @@ export interface AgentBackend {
    */
   listContacts?(): Promise<ContactView[]>;
   getContact?(contactId: string): Promise<ContactView>;
-  createContactInvite?(input?: { note?: string; expiresInDays?: number; /** SDK 1.5.10: for a friend request: whoever connects with it is a contact at once. */ friend?: boolean }): Promise<ContactInviteCreated>;
+  createContactInvite?(input?: { note?: string; expiresInDays?: number; /** SDK 1.5.10: for a friend request: whoever connects with it is a contact at once. */ friend?: boolean; reusable?: boolean; rotate?: boolean }): Promise<ContactInviteCreated>;
   contactInvites?(): Promise<ContactInviteView[]>;
   revokeContactInvite?(inviteId: string): Promise<ContactInviteView>;
   previewContactCard?(code: string, options?: { allowPrivate?: boolean }): Promise<ContactCardPreview>;

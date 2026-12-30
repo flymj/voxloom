@@ -13,9 +13,10 @@ export const CONTACT_CODE_PREFIX = "vxc1_";
 export const CONTACT_LINK_PATH = "/api/contact-link/v1";
 
 export const CONTACT_LIMITS = {
-  /** An invitation lives this long unless asked otherwise, and never longer than `maxDays`. */
+  /** An invitation lives this long unless asked otherwise, and never longer than `maxDays` (`reusableMaxDays` for reusable cards). */
   defaultDays: 7,
   maxDays: 30,
+  reusableMaxDays: 365,
   noteMaxChars: 280,
   displayNameMaxChars: 120,
   /** Open invitations per account. */
@@ -107,6 +108,7 @@ export interface ContactInviteView {
   createdAt: number;
   expiresAt: number;
   note?: string;
+  reusable?: boolean;
 }
 
 export interface ContactInviteCreated {

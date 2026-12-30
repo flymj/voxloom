@@ -16,8 +16,27 @@ import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
 import { isDisallowedSpecialAddress, isLoopback, isPrivateAddress, resolveAndCheckOutboundUrl, type NetPolicyDecision } from "./net-policy.ts";
 import { A2aTlsError, createPinnedTlsFetch, normalizeCertPin } from "./a2a-tls.ts";
+import { parseP2pA2aUrl, p2pA2aCardUrl } from "../../p2p/a2a-card.ts";
+import { normalizeRelayCertPin, normalizeRelayUrl } from "../../p2p/crypto.ts";
+import { isPublicKey } from "../../groups/identity.ts";
+import type { P2pDialTarget } from "../../p2p/transport.ts";
 import { commonAgentAwareness } from "../../runtime/agent-awareness.ts";
 import { personalTaskCreateSchema } from "./http-contract.ts";
+
+export interface A2aP2pConfig {
+  publicKey: string;
+  relayUrl: string;
+  relayCertPin?: string;
+  dial: (target: P2pDialTarget) => typeof fetch;
+}
+
+export interface A2aTargetPolicy {
+  certPin?: string;
+  allowPrivate?: boolean;
+  peerPublicKey?: string;
+  relayUrl?: string;
+  relayCertPin?: string;
+}
 
 export interface A2aTarget {
   ownerAccountId: string;
@@ -26,6 +45,9 @@ export interface A2aTarget {
   auth: "none" | "bearer";
   certPin?: string;
   allowPrivate?: boolean;
+  peerPublicKey?: string;
+  relayUrl?: string;
+  relayCertPin?: string;
 }
 /**
  * A readable local revision forwarded to a remote peer as an extra message part: text and json inline, a file either as
@@ -39,8 +61,10 @@ export interface A2aAdapterOptions {
   /** Where content a remote peer returned is saved; without it nothing is imported and every artifact stays a reference. */
   artifacts?: { publish(input: ArtifactPublishInput): ArtifactRecord } | null;
   token: (ownerAccountId: string, agentId: string) => string | null;
-  /** Look up stored TLS pin / private-LAN policy on restart reconciliation when rebuilding from agent_calls rows. */
-  targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null;
+  /** Look up stored TLS pin / private-LAN / P2P policy on restart reconciliation when rebuilding from agent_calls rows. */
+  targetPolicy?: (ownerAccountId: string, agentId: string) => A2aTargetPolicy | null;
+  /** Builds a P2P key-dialed `fetch` for `vxp2p://` A2A peers. */
+  p2pFetchFor?: (target: P2pDialTarget) => typeof fetch;
   /** Remote calls handled by another transport are reconciled by its own adapter. */
   skipReconcile?: (callId: string) => boolean;
   /** Wakes the coordinator's waiters after every state change. */
@@ -149,6 +173,7 @@ export class A2aCallAdapter {
   readonly #store: PersonalCollaborationStore;
   readonly #token: A2aAdapterOptions["token"];
   readonly #targetPolicy: A2aAdapterOptions["targetPolicy"];
+  readonly #p2pFetchFor: A2aAdapterOptions["p2pFetchFor"];
   readonly #onChange: (callId: string) => void;
   readonly #skipReconcile: NonNullable<A2aAdapterOptions["skipReconcile"]>;
   readonly #now: () => number;
@@ -167,6 +192,7 @@ export class A2aCallAdapter {
 
   constructor(options: A2aAdapterOptions) {
     this.#store = options.store; this.#token = options.token; this.#targetPolicy = options.targetPolicy;
+    this.#p2pFetchFor = options.p2pFetchFor;
     this.#onChange = options.onChange ?? (() => undefined);
     this.#skipReconcile = options.skipReconcile ?? (() => false);
     this.#now = options.now ?? Date.now;
@@ -558,7 +584,19 @@ export class A2aCallAdapter {
    * Downloads a url part under the same policy as the card: http or https, no credentials in the URL,
    * the card's own origin only, no redirects, bounded by size and time. The bearer goes along only because the origin is the target's.
    */
+  #p2pFor(target: A2aTarget): A2aP2pConfig | undefined {
+    const parsed = parseP2pA2aUrl(target.cardUrl);
+    if (parsed === null || this.#p2pFetchFor === undefined) return undefined;
+    const policy = this.#targetPolicy?.(target.ownerAccountId, target.agentId);
+    const publicKey = target.peerPublicKey || policy?.peerPublicKey || "";
+    const relayUrl = target.relayUrl || policy?.relayUrl || "";
+    const relayCertPin = target.relayCertPin || policy?.relayCertPin || undefined;
+    if (publicKey === "" || relayUrl === "") return undefined;
+    return { publicKey, relayUrl, ...(relayCertPin === undefined ? {} : { relayCertPin }), dial: this.#p2pFetchFor };
+  }
+
   async #fetchUrl(entry: Entry, raw: string): Promise<A2aUrlFetchResult> {
+    const p2p = this.#p2pFor(entry.target);
     return await fetchGuardedA2aUrl({
       rawUrl: raw,
       cardUrl: entry.target.cardUrl,
@@ -566,6 +604,7 @@ export class A2aCallAdapter {
       token: () => this.#token(entry.target.ownerAccountId, entry.target.agentId),
       ...(entry.target.certPin === undefined ? {} : { certPin: entry.target.certPin }),
       allowPrivate: entry.target.allowPrivate === true,
+      ...(p2p === undefined ? {} : { p2p }),
       policy: (url, priv) => this.#policy(url, priv),
       fetch: this.#fetch,
       signal: entry.abort.signal,
@@ -654,7 +693,8 @@ export class A2aCallAdapter {
   async #client(target: A2aTarget): Promise<Client> {
     const pin = target.certPin ?? "";
     const allowPrivate = target.allowPrivate === true;
-    const key = `${target.ownerAccountId}/${target.agentId}|${target.cardUrl}|${pin}|${allowPrivate ? "1" : "0"}`;
+    const p2p = this.#p2pFor(target);
+    const key = `${target.ownerAccountId}/${target.agentId}|${target.cardUrl}|${pin}|${allowPrivate ? "1" : "0"}|${p2p?.relayUrl ?? ""}|${p2p?.relayCertPin ?? ""}`;
     const cached = this.#clients.get(key);
     if (cached !== undefined && cached.expires > this.#now()) return cached.client;
     const refusal = { refused: false };
@@ -664,6 +704,7 @@ export class A2aCallAdapter {
       token: () => this.#token(target.ownerAccountId, target.agentId),
       ...(pin === "" ? {} : { certPin: pin }),
       allowPrivate,
+      ...(p2p === undefined ? {} : { p2p }),
       policy: (url, priv) => this.#policy(url, priv),
       fetch: this.#fetch,
       now: this.#now,
@@ -682,12 +723,36 @@ function wellKnownCardFallback(card: URL): URL | null {
   return new URL(`${card.origin}${trimmed}/.well-known/agent-card.json${card.search}`);
 }
 
+const P2P_INTERNAL_ORIGIN = "https://p2p.internal";
+
+function rewriteP2pCardInterfaces(bytes: Uint8Array, engineId: string): Uint8Array {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const prefix = `vxp2p://${engineId}`;
+    if (Array.isArray(parsed.supportedInterfaces)) {
+      parsed.supportedInterfaces = parsed.supportedInterfaces.map(item => {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) return item;
+        const entry = item as Record<string, unknown>;
+        if (typeof entry.url === "string" && entry.url.startsWith(`${prefix}/`)) {
+          return { ...entry, url: `${P2P_INTERNAL_ORIGIN}${entry.url.slice(prefix.length)}` };
+        }
+        return item;
+      });
+    }
+    return new TextEncoder().encode(JSON.stringify(parsed));
+  } catch {
+    return bytes;
+  }
+}
+
 export async function resolveGuardedA2aClient(options: {
   cardUrl: string;
   auth: "none" | "bearer";
   token: () => string | null;
   certPin?: string;
   allowPrivate?: boolean;
+  p2p?: A2aP2pConfig;
   policy?: (url: URL, allowPrivate: boolean) => Promise<PolicyResolution>;
   netResolve?: (hostname: string) => Promise<string[]>;
   fetch?: typeof fetch;
@@ -696,16 +761,92 @@ export async function resolveGuardedA2aClient(options: {
   onStatus?: (kind: "card" | "rpc", status: number) => void;
 }): Promise<{ client: Client; cardUrl: string; isPrivateAddress: boolean }> {
   const allowPrivate = options.allowPrivate === true;
+  const now = options.now ?? Date.now;
+  const baseFetch = options.fetch ?? fetch;
+  const resolvePolicy = options.policy ?? ((url: URL, priv: boolean) =>
+    resolveAndCheckOutboundUrl(url, { allowPrivate: priv, ...(options.netResolve === undefined ? {} : { resolve: options.netResolve }) }));
+
+  const parsedP2p = parseP2pA2aUrl(options.cardUrl);
+  if (parsedP2p !== null) {
+    if (options.certPin !== undefined && options.certPin !== "") throw new SetupError("remote_card_invalid");
+    const p2p = options.p2p;
+    if (p2p === undefined || !isPublicKey(p2p.publicKey)) throw new SetupError("remote_card_invalid");
+    const relayUrl = normalizeRelayUrl(p2p.relayUrl);
+    if (relayUrl === null) throw new SetupError("remote_card_invalid");
+    const relayCertPin = p2p.relayCertPin === undefined ? undefined : normalizeRelayCertPin(p2p.relayCertPin);
+    if (p2p.relayCertPin !== undefined && p2p.relayCertPin !== "" && relayCertPin === undefined) throw new SetupError("remote_card_invalid");
+    const relayCheck = await resolvePolicy(new URL(relayUrl), allowPrivate);
+    if (relayCheck.decision !== "ok") throw new SetupError(relayCheck.decision === "private" ? "remote_unreachable" : "remote_card_invalid");
+    const p2pFetch = p2p.dial({
+      engineId: parsedP2p.engineId,
+      publicKey: p2p.publicKey,
+      origin: parsedP2p.authority,
+      relayUrl,
+      ...(relayCertPin === undefined ? {} : { relayCertPin }),
+    });
+    const canonicalP2pUrl = p2pA2aCardUrl(parsedP2p.engineId, parsedP2p.agentId);
+    let activeCard = new URL(`${P2P_INTERNAL_ORIGIN}${parsedP2p.pathname}`);
+    let lastCardStatus: number | null = null;
+    let lastError: unknown = null;
+    const outcome: { failure: Failure | null } = { failure: null };
+    const fetchImpl = Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const requestUrl = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url);
+      const isCard = requestUrl.href === activeCard.href && (init?.method ?? "GET").toUpperCase() === "GET";
+      if (requestUrl.origin !== P2P_INTERNAL_ORIGIN) {
+        outcome.failure = isCard ? "card_invalid" : "unreachable";
+        options.onRefuse?.();
+        throw new Error("a2a_url_refused");
+      }
+      const headers = new Headers(init?.headers ?? (typeof input === "object" && "headers" in input ? input.headers : undefined));
+      if (options.auth === "bearer") {
+        const token = options.token();
+        if (!token) throw new SetupError("remote_auth_missing");
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      const signal = isCard ? (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)]) : AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)) : init?.signal;
+      const targetUrl = `${parsedP2p.authority}${requestUrl.pathname}${requestUrl.search}`;
+      let response: Response;
+      try { response = await p2pFetch(targetUrl, { ...init, headers, redirect: "error", ...(signal ? { signal } : {}) }); }
+      catch (error) { lastError = error; if (isCard) outcome.failure = "unreachable"; throw error; }
+      options.onStatus?.(isCard ? "card" : "rpc", response.status);
+      if (!isCard) return response;
+      lastCardStatus = response.status;
+      if (!response.ok) { outcome.failure = "unreachable"; return response; }
+      const bytes = await readCapped(response, A2A_CARD_MAX_BYTES);
+      if (bytes === null) { outcome.failure = "card_invalid"; throw new Error("a2a_card_too_large"); }
+      return new Response(rewriteP2pCardInterfaces(bytes, parsedP2p.engineId), { status: response.status, headers: { "content-type": response.headers.get("content-type") ?? "application/json" } });
+    }, { preconnect: () => undefined }) as typeof fetch;
+
+    const factory = new ClientFactory(ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
+      transports: [new JsonRpcTransportFactory({ fetchImpl }), new RestTransportFactory({ fetchImpl })],
+      cardResolver: new DefaultAgentCardResolver({ fetchImpl }),
+    }));
+    try {
+      const client = await factory.createFromUrl(activeCard.href, "");
+      return { client, cardUrl: canonicalP2pUrl, isPrivateAddress: relayCheck.hasPrivateAddress };
+    } catch (err) {
+      if (lastError === null) lastError = err;
+      const fallback = (lastCardStatus === 404 || lastCardStatus === 405) ? wellKnownCardFallback(activeCard) : null;
+      if (fallback !== null) {
+        activeCard = fallback;
+        outcome.failure = null;
+        try {
+          const client = await factory.createFromUrl(activeCard.href, "");
+          return { client, cardUrl: canonicalP2pUrl, isPrivateAddress: relayCheck.hasPrivateAddress };
+        } catch (err2) {
+          lastError = err2;
+        }
+      }
+      if (lastError instanceof A2aTlsError) throw lastError;
+      throw new SetupError(outcome.failure === "unreachable" ? "remote_unreachable" : "remote_card_invalid");
+    }
+  }
+
   const card = validateCardUrl(options.cardUrl, { allowPrivate });
   if (card === null) throw new SetupError("remote_card_invalid");
   const normalizedPin = options.certPin === undefined || options.certPin === "" ? null : normalizeCertPin(options.certPin);
   if (options.certPin !== undefined && options.certPin !== "" && normalizedPin === null) throw new SetupError("remote_card_invalid");
   if (normalizedPin !== null && card.protocol !== "https:") throw new SetupError("remote_card_invalid");
-
-  const now = options.now ?? Date.now;
-  const baseFetch = options.fetch ?? fetch;
-  const resolvePolicy = options.policy ?? ((url: URL, priv: boolean) =>
-    resolveAndCheckOutboundUrl(url, { allowPrivate: priv, ...(options.netResolve === undefined ? {} : { resolve: options.netResolve }) }));
 
   let isPrivateAddress = false;
   let activeCard = card;
@@ -798,44 +939,81 @@ export async function previewA2aTarget(input: {
   token?: string;
   certPin?: string;
   allowPrivate?: boolean;
+  peerPublicKey?: string;
+  relayUrl?: string;
+  relayCertPin?: string;
+  p2pFetchFor?: (target: P2pDialTarget) => typeof fetch;
   netResolve?: (hostname: string) => Promise<string[]>;
   fetch?: typeof fetch;
   now?: () => number;
 }): Promise<A2aPreviewResult> {
   const rawUrl = typeof input.cardUrl === "string" ? input.cardUrl.trim() : "";
   if (rawUrl === "" || rawUrl.length > A2A_CARD_URL_MAX) {
-    throw new A2aPreviewError("invalid_request", "cardUrl must be a valid http or https URL.");
+    throw new A2aPreviewError("invalid_request", "cardUrl must be a valid http, https, or vxp2p URL.");
   }
-  let parsedUrl: URL;
-  try { parsedUrl = new URL(rawUrl); } catch {
-    throw new A2aPreviewError("invalid_request", "cardUrl must be a valid http or https URL.");
-  }
-  if (parsedUrl.username !== "" || parsedUrl.password !== "") {
-    throw new A2aPreviewError("invalid_request", "cardUrl must not contain embedded credentials.");
-  }
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-    throw new A2aPreviewError("invalid_request", "cardUrl must use http or https.");
-  }
+  const parsedP2p = parseP2pA2aUrl(rawUrl);
   const allowPrivate = input.allowPrivate === true;
-  const rawPin = input.certPin === undefined ? "" : input.certPin.trim();
-  const normalizedPin = rawPin === "" ? null : normalizeCertPin(rawPin);
-  if (rawPin !== "" && normalizedPin === null) {
-    throw new A2aPreviewError("invalid_request", "certPin must be a 64-character SHA-256 hex fingerprint.");
-  }
-  if (normalizedPin !== null && parsedUrl.protocol !== "https:") {
-    throw new A2aPreviewError("invalid_request", "certPin requires an https cardUrl.");
-  }
+  let parsedUrl: URL;
+  let displayHost: string;
+  let p2pConfig: A2aP2pConfig | undefined;
+  let normalizedPin: string | null = null;
+  let net: PolicyResolution;
 
-  const net = await resolveAndCheckOutboundUrl(parsedUrl, { allowPrivate, ...(input.netResolve === undefined ? {} : { resolve: input.netResolve }) });
-  if (net.decision === "private") {
-    throw new A2aPreviewError(
-      "private_address_denied",
-      "The A2A peer resolves to a private network address; explicit LAN confirmation (allowPrivate: true) is required.",
-      true,
-    );
+  if (parsedP2p !== null) {
+    if (typeof input.certPin === "string" && input.certPin.trim() !== "") {
+      throw new A2aPreviewError("invalid_request", "certPin must not be set for a vxp2p Agent Card URL.");
+    }
+    const peerPublicKey = typeof input.peerPublicKey === "string" ? input.peerPublicKey.trim() : "";
+    const relayUrl = normalizeRelayUrl(input.relayUrl);
+    if (!isPublicKey(peerPublicKey) || relayUrl === null) {
+      throw new A2aPreviewError("invalid_request", "A vxp2p Agent Card requires valid peerPublicKey and relayUrl.");
+    }
+    const relayCertPin = input.relayCertPin === undefined || input.relayCertPin === "" ? undefined : normalizeRelayCertPin(input.relayCertPin);
+    if (input.relayCertPin !== undefined && input.relayCertPin !== "" && relayCertPin === undefined) {
+      throw new A2aPreviewError("invalid_request", "relayCertPin must be a 64-character SHA-256 hex fingerprint.");
+    }
+    if (input.p2pFetchFor === undefined) {
+      throw new A2aPreviewError("unreachable", "P2P relay transport is unavailable on this engine.");
+    }
+    parsedUrl = new URL(relayUrl);
+    displayHost = parsedUrl.host;
+    net = await resolveAndCheckOutboundUrl(parsedUrl, { allowPrivate, ...(input.netResolve === undefined ? {} : { resolve: input.netResolve }) });
+    if (net.decision === "private") {
+      throw new A2aPreviewError("private_address_denied", "The relay resolves to a private network address; allowPrivate: true is required.", true);
+    }
+    if (net.decision === "resolve") throw new A2aPreviewError("unreachable", "The P2P relay host could not be resolved.");
+    if (net.decision !== "ok") throw new A2aPreviewError("invalid_request", "The P2P relay URL is not allowed by outbound policy.");
+    p2pConfig = { publicKey: peerPublicKey, relayUrl, ...(relayCertPin === undefined ? {} : { relayCertPin }), dial: input.p2pFetchFor };
+  } else {
+    try { parsedUrl = new URL(rawUrl); } catch {
+      throw new A2aPreviewError("invalid_request", "cardUrl must be a valid http or https URL.");
+    }
+    if (parsedUrl.username !== "" || parsedUrl.password !== "") {
+      throw new A2aPreviewError("invalid_request", "cardUrl must not contain embedded credentials.");
+    }
+    if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+      throw new A2aPreviewError("invalid_request", "cardUrl must use http or https.");
+    }
+    const rawPin = input.certPin === undefined ? "" : input.certPin.trim();
+    normalizedPin = rawPin === "" ? null : normalizeCertPin(rawPin);
+    if (rawPin !== "" && normalizedPin === null) {
+      throw new A2aPreviewError("invalid_request", "certPin must be a 64-character SHA-256 hex fingerprint.");
+    }
+    if (normalizedPin !== null && parsedUrl.protocol !== "https:") {
+      throw new A2aPreviewError("invalid_request", "certPin requires an https cardUrl.");
+    }
+    displayHost = parsedUrl.host;
+    net = await resolveAndCheckOutboundUrl(parsedUrl, { allowPrivate, ...(input.netResolve === undefined ? {} : { resolve: input.netResolve }) });
+    if (net.decision === "private") {
+      throw new A2aPreviewError(
+        "private_address_denied",
+        "The A2A peer resolves to a private network address; explicit LAN confirmation (allowPrivate: true) is required.",
+        true,
+      );
+    }
+    if (net.decision === "resolve") throw new A2aPreviewError("unreachable", "The A2A host could not be resolved.");
+    if (net.decision !== "ok") throw new A2aPreviewError("invalid_request", "The A2A cardUrl is not allowed by outbound policy.");
   }
-  if (net.decision === "resolve") throw new A2aPreviewError("unreachable", "The A2A host could not be resolved.");
-  if (net.decision !== "ok") throw new A2aPreviewError("invalid_request", "The A2A cardUrl is not allowed by outbound policy.");
 
   const rawToken = typeof input.token === "string" ? input.token : undefined;
   const hasToken = rawToken !== undefined && rawToken !== "";
@@ -844,10 +1022,11 @@ export async function previewA2aTarget(input: {
   let resolvedClient: Awaited<ReturnType<typeof resolveGuardedA2aClient>>;
   try {
     resolvedClient = await resolveGuardedA2aClient({
-      cardUrl: parsedUrl.href,
+      cardUrl: parsedP2p !== null ? p2pA2aCardUrl(parsedP2p.engineId, parsedP2p.agentId) : parsedUrl.href,
       auth: hasToken ? "bearer" : "none",
       token: () => rawToken ?? null,
       ...(normalizedPin === null ? {} : { certPin: normalizedPin }),
+      ...(p2pConfig === undefined ? {} : { p2p: p2pConfig }),
       allowPrivate,
       ...(input.netResolve === undefined ? {} : { netResolve: input.netResolve }),
       ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
@@ -895,7 +1074,7 @@ export async function previewA2aTarget(input: {
   return {
     name: typeof card.name === "string" ? card.name : "",
     description: typeof card.description === "string" ? card.description : "",
-    host: parsedUrl.host,
+    host: displayHost,
     cardUrl: resolvedClient.cardUrl,
     skills: Array.isArray(card.skills) ? card.skills.map(skill => ({
       id: typeof skill.id === "string" ? skill.id : "",
@@ -951,6 +1130,7 @@ export async function fetchGuardedA2aUrl(options: {
   token: () => string | null;
   certPin?: string;
   allowPrivate?: boolean;
+  p2p?: A2aP2pConfig;
   policy?: (url: URL, allowPrivate: boolean) => Promise<PolicyResolution>;
   netResolve?: (hostname: string) => Promise<string[]>;
   fetch?: typeof fetch;
@@ -960,6 +1140,41 @@ export async function fetchGuardedA2aUrl(options: {
 }): Promise<A2aUrlFetchResult> {
   const allowPrivate = options.allowPrivate === true;
   const maxBytes = options.maxBytes ?? AGENT_ARTIFACT_LIMITS.fileMaxBytes;
+  const parsedP2pCard = parseP2pA2aUrl(options.cardUrl);
+  if (parsedP2pCard !== null) {
+    if (options.p2p === undefined || !options.rawUrl.startsWith(`${parsedP2pCard.authority}/`)) return { kind: "refused" };
+    const relayUrl = normalizeRelayUrl(options.p2p.relayUrl);
+    if (relayUrl === null || !isPublicKey(options.p2p.publicKey)) return { kind: "refused" };
+    const resolvePolicy = options.policy ?? ((target: URL, priv: boolean) =>
+      resolveAndCheckOutboundUrl(target, { allowPrivate: priv, ...(options.netResolve === undefined ? {} : { resolve: options.netResolve }) }));
+    const relayCheck = await resolvePolicy(new URL(relayUrl), allowPrivate);
+    if (relayCheck.decision !== "ok") return { kind: "refused" };
+    try {
+      const headers = new Headers();
+      if (options.auth === "bearer") {
+        const token = options.token();
+        if (!token) return { kind: "refused" };
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      const p2pFetch = options.p2p.dial({
+        engineId: parsedP2pCard.engineId,
+        publicKey: options.p2p.publicKey,
+        origin: parsedP2pCard.authority,
+        relayUrl,
+        ...(options.p2p.relayCertPin === undefined ? {} : { relayCertPin: options.p2p.relayCertPin }),
+      });
+      const timeout = AbortSignal.timeout(A2A_IMPORT_TIMEOUT_MS);
+      const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
+      const response = await p2pFetch(options.rawUrl, { headers, redirect: "error", signal });
+      if (response.status >= 300 && response.status < 400) { await response.body?.cancel().catch(() => undefined); return { kind: "refused" }; }
+      if (!response.ok) return { kind: "failed" };
+      const declared = Number(response.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > maxBytes) { await response.body?.cancel().catch(() => undefined); return { kind: "too_large", size: declared }; }
+      const bytes = await readCapped(response, maxBytes);
+      if (bytes === null) return { kind: "too_large", size: 0 };
+      return { kind: "ok", bytes, mediaType: (response.headers.get("content-type") ?? "").split(";")[0]!.trim() };
+    } catch { return { kind: "failed" }; }
+  }
   const url = validateCardUrl(options.rawUrl, { allowPrivate });
   const card = validateCardUrl(options.cardUrl, { allowPrivate });
   if (url === null || card === null || url.origin !== card.origin) return { kind: "refused" };

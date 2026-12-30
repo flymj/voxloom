@@ -17,6 +17,9 @@ export interface CatalogRow {
   /** Present only for `kind === "a2a"` rows: optional TLS SHA-256 fingerprint, LAN opt-in, and remote skills. */
   a2aCertPin?: string;
   a2aAllowPrivate?: boolean;
+  a2aPeerPublicKey?: string;
+  a2aRelayUrl?: string;
+  a2aRelayCertPin?: string;
   a2aSkills?: string[];
   /** Configured single-run time limit of this Agent; null means no time limit. */
   maxTaskRuntimeSeconds: number | null;
@@ -44,6 +47,9 @@ export class AgentCatalog {
           a2aSkills: [...agent.a2aSkills],
           ...(agent.a2aCertPin !== "" ? { a2aCertPin: agent.a2aCertPin } : {}),
           ...(agent.a2aAllowPrivate ? { a2aAllowPrivate: true } : {}),
+          ...(agent.a2aPeerPublicKey !== "" ? { a2aPeerPublicKey: agent.a2aPeerPublicKey } : {}),
+          ...(agent.a2aRelayUrl !== "" ? { a2aRelayUrl: agent.a2aRelayUrl } : {}),
+          ...(agent.a2aRelayCertPin !== "" ? { a2aRelayCertPin: agent.a2aRelayCertPin } : {}),
         } : {}),
       }));
     } catch { return []; }

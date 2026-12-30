@@ -70,7 +70,11 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
       if (engine !== undefined) { next.engines[engine.id] ??= engine.publicKey; if (engine.links !== undefined) next.engineLinks[engine.id] = engine.links.map(link => ({ ...link })); }
       if (consent !== undefined && member.kind === "human") {
         const used = next.invitations.find(item => item.invitationId === consent.statement.invitationId);
-        if (used !== undefined) used.state = "used", used.joined = { accountId: consent.statement.accountId, engineId: consent.statement.engineId, agents: consent.statement.agents.map(agentKey) };
+        if (used !== undefined) {
+          used.useCount = (used.useCount ?? 0) + 1;
+          used.joined = { accountId: consent.statement.accountId, engineId: consent.statement.engineId, agents: consent.statement.agents.map(agentKey) };
+          if (used.reusable !== true) used.state = "used";
+        }
       }
       if (next.members.some(item => memberKey(item.ref) === memberKey(member))) {
         // A human who was only there for an Agent and is now added in their own right keeps one entry, now `own`.
@@ -94,8 +98,8 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
     }
     case "member.left": next.members = withoutMember(next.members, event.body.member); break;
     case "member.removed": next.members = withoutMember(next.members, event.body.member); break;
-    case "member.invited": next.invitations.push({ invitationId: event.body.invitationId, invitedBy: event.body.invitedBy, expiresAt: event.body.expiresAt, ...(event.body.note === undefined ? {} : { note: event.body.note }), state: "open", createdSeq: event.seq }); break;
-    case "member.declined": { const found = next.invitations.find(item => item.invitationId === event.body.invitationId); if (found !== undefined) found.state = "declined"; break; }
+    case "member.invited": next.invitations.push({ invitationId: event.body.invitationId, invitedBy: event.body.invitedBy, expiresAt: event.body.expiresAt, ...(event.body.note === undefined ? {} : { note: event.body.note }), ...(event.body.reusable === true ? { reusable: true, useCount: 0 } : {}), state: "open", createdSeq: event.seq }); break;
+    case "member.declined": { const found = next.invitations.find(item => item.invitationId === event.body.invitationId); if (found !== undefined && found.reusable !== true) found.state = "declined"; break; }
     case "invitation.revoked": { const found = next.invitations.find(item => item.invitationId === event.body.invitationId); if (found !== undefined) found.state = "revoked"; break; }
     case "role.changed": { const target = humanHolder(next.members, event.body.member.accountId); if (target !== undefined) target.role = event.body.role; break; }
     case "pin.proposed": case "pin.added": case "pin.rejected": case "pin.removed": {

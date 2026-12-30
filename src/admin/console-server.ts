@@ -234,8 +234,10 @@ import { FriendLink } from "../friends/link.ts";
 import { TeamRelay } from "../teams/relay.ts";
 import { type TeamAgentPort, TeamService } from "../teams/service.ts";
 import { TeamStore } from "../teams/store.ts";
-import { createP2pRelay, type P2pRelayCore } from "../p2p/relay-server.ts";
+import { createP2pRelay, startLocalHttpRelay, type LocalHttpRelayHandle, type P2pRelayCore } from "../p2p/relay-server.ts";
+import { encodeA2aCard, parseP2pA2aUrl, p2pA2aCardUrl } from "../p2p/a2a-card.ts";
 import { P2pTransport, advertiseDirectOrigin, p2pRelayConfigFromEnv, type P2pRelayConfig } from "../p2p/transport.ts";
+import { p2pOriginOf } from "../p2p/crypto.ts";
 import { DingTalkBotService } from "../channels/dingtalk-bots/service.ts";
 import { FriendDesk } from "../friends/desk.ts";
 import { DingTalkBotStore } from "../channels/dingtalk-bots/store.ts";
@@ -783,6 +785,8 @@ export async function startAdminConsole(options: {
   personalOwnerId?: string;
   /** C3: optional self-hosted P2P relay configuration (defaults to VOXLOOM_P2P_RELAY_URL env). */
   p2pRelay?: P2pRelayConfig;
+  /** Built-in plain-HTTP P2P relay fallback when no fixed external relay or account-server relay is configured. */
+  localP2pRelay?: { enabled: boolean; port?: number; advertisedHost?: string };
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
   dwsGateHostEnv?: Readonly<Record<string, string | undefined>>;
@@ -1207,6 +1211,12 @@ export async function startAdminConsole(options: {
   const agentEvents = new AccountEventHub();
   const nudgeAgentEvents = (): void => agentEvents.nudge();
   const stopAgentEvents: Array<() => void> = [];
+  let p2pTransport: P2pTransport | null = null;
+  const p2pFetchFor = (target: import("../p2p/transport.ts").P2pDialTarget): typeof fetch => {
+    const t = p2pTransport;
+    if (t === null) throw new Error("p2p_unavailable");
+    return t.fetchFor(target);
+  };
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true, serveWebUi,
     ...(options.accountWorker === true ? {} : { agentEvents }),
@@ -1317,6 +1327,9 @@ export async function startAdminConsole(options: {
         kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth,
         ...(view.a2aCertPin ? { a2aCertPin: view.a2aCertPin } : {}),
         ...(view.a2aAllowPrivate ? { a2aAllowPrivate: true } : {}),
+        ...(view.a2aPeerPublicKey ? { a2aPeerPublicKey: view.a2aPeerPublicKey } : {}),
+        ...(view.a2aRelayUrl ? { a2aRelayUrl: view.a2aRelayUrl } : {}),
+        ...(view.a2aRelayCertPin ? { a2aRelayCertPin: view.a2aRelayCertPin } : {}),
         maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds,
         card: () => peerCardOfViewFor(viewerId, view) });
       const teamAdmission: TeamAdmissionDeps = {
@@ -1522,8 +1535,14 @@ export async function startAdminConsole(options: {
           }, targetPolicy: (owner, agentId) => {
             const row = agentCatalog?.get({ ownerAccountId: owner, agentId });
             if (row === null || row === undefined || row.kind !== "a2a") return null;
-            return { ...(row.a2aCertPin ? { certPin: row.a2aCertPin } : {}), ...(row.a2aAllowPrivate ? { allowPrivate: true } : {}) };
-          } } },
+            return {
+              ...(row.a2aCertPin ? { certPin: row.a2aCertPin } : {}),
+              ...(row.a2aAllowPrivate ? { allowPrivate: true } : {}),
+              ...(row.a2aPeerPublicKey ? { peerPublicKey: row.a2aPeerPublicKey } : {}),
+              ...(row.a2aRelayUrl ? { relayUrl: row.a2aRelayUrl } : {}),
+              ...(row.a2aRelayCertPin ? { relayCertPin: row.a2aRelayCertPin } : {}),
+            };
+          }, p2pFetchFor } },
         // Shared-UID multi-user operation requires an explicit trusted deployment opt-in.
         ...(options.nativeDws && options.hostEnvironment?.mode === "host" && options.registration === "closed" ? { nativeDws: options.nativeDws } : {}),
         nativeCliMultiUser: process.env.VOXLOOM_NATIVE_CLI_MULTI_USER === "1",
@@ -2053,13 +2072,17 @@ export async function startAdminConsole(options: {
         afterCall: nudgeAgentEvents,
       });
       const a2aAdmin: A2aAdminPort = {
-        preview: (input) => previewA2aTarget(input),
+        preview: (input) => previewA2aTarget({ ...input, p2pFetchFor }),
         importAgent: async (principal, input) => {
           const previewed = await previewA2aTarget({
             cardUrl: input.cardUrl,
             ...(input.bearerToken === undefined ? {} : { token: input.bearerToken }),
             ...(input.certPin === undefined ? {} : { certPin: input.certPin }),
+            ...(input.peerPublicKey === undefined ? {} : { peerPublicKey: input.peerPublicKey }),
+            ...(input.relayUrl === undefined ? {} : { relayUrl: input.relayUrl }),
+            ...(input.relayCertPin === undefined ? {} : { relayCertPin: input.relayCertPin }),
             allowPrivate: input.allowPrivate === true,
+            p2pFetchFor,
           });
           if (input.auth === "bearer" && !previewed.keyVerified) {
             throw new A2aPreviewError("invalid_request", "The peer rejected the provided A2A access key.");
@@ -2073,6 +2096,9 @@ export async function startAdminConsole(options: {
             a2aSkills: skills,
             a2aCertPin: input.certPin ?? "",
             a2aAllowPrivate: input.allowPrivate === true,
+            a2aPeerPublicKey: input.peerPublicKey ?? "",
+            a2aRelayUrl: input.relayUrl ?? "",
+            a2aRelayCertPin: input.relayCertPin ?? "",
             description,
             startDisabled: input.auth === "bearer",
           });
@@ -2125,7 +2151,11 @@ export async function startAdminConsole(options: {
             cardUrl: agent.a2aCardUrl,
             ...(token === undefined ? {} : { token }),
             ...(agent.a2aCertPin === "" ? {} : { certPin: agent.a2aCertPin }),
+            ...(agent.a2aPeerPublicKey === "" ? {} : { peerPublicKey: agent.a2aPeerPublicKey }),
+            ...(agent.a2aRelayUrl === "" ? {} : { relayUrl: agent.a2aRelayUrl }),
+            ...(agent.a2aRelayCertPin === "" ? {} : { relayCertPin: agent.a2aRelayCertPin }),
             allowPrivate: agent.a2aAllowPrivate,
+            p2pFetchFor,
           });
           const skills = previewed.skills.map(s => s.id || s.name).filter(Boolean).slice(0, 64);
           const updated = await tenantClient.invokeInternal(principal, "refresh_a2a_agent_record", {
@@ -2596,12 +2626,33 @@ export async function startAdminConsole(options: {
       // server the owner is signed in to (`friendLink`), which changes while we run.
       const ownRelay = accountServer === null || accountServerOrigin === null || computers === null ? undefined : { url: accountServerOrigin, dialUrl: `http://127.0.0.1:${accountServer.port}` };
       const fixedRelay = relayConfig ?? ownRelay;
+      let localRelayHandle: LocalHttpRelayHandle | undefined;
+      let localRelayConfig: P2pRelayConfig | undefined;
+      if (fixedRelay === undefined && options.localP2pRelay?.enabled === true) {
+        try {
+          localRelayHandle = startLocalHttpRelay({
+            ...(options.localP2pRelay.port === undefined ? {} : { preferredPort: options.localP2pRelay.port }),
+            ...(options.localP2pRelay.advertisedHost === undefined ? {} : { advertisedHost: options.localP2pRelay.advertisedHost }),
+          });
+          localRelayConfig = {
+            url: localRelayHandle.advertiseUrl(),
+            dialUrl: localRelayHandle.dialUrl,
+            mode: "local",
+            advertiseUrl: () => localRelayHandle!.advertiseUrl(),
+          };
+          stopAgentEvents.push(() => { void localRelayHandle?.close().catch(() => undefined); });
+        } catch {
+          localRelayHandle = undefined;
+          localRelayConfig = undefined;
+        }
+      }
       const friendLink = options.personalOwnerId === undefined ? undefined : new FriendLink({
         file: join(options.paths.root, "control", "friend-link.json"), ownerId: options.personalOwnerId, identity: engineIdentity,
-        onChange: state => { if (fixedRelay === undefined) p2p.setRelay(state === null ? null : { url: state.relayUrl }); },
+        onChange: state => { if (fixedRelay === undefined) p2p.setRelay(state === null ? (localRelayConfig ?? null) : { url: state.relayUrl }); },
       });
-      const firstRelay = fixedRelay ?? (friendLink?.state == null ? undefined : { url: friendLink.state.relayUrl });
+      const firstRelay = fixedRelay ?? (friendLink?.state == null ? localRelayConfig : { url: friendLink.state.relayUrl });
       const p2p = new P2pTransport({ identity: engineIdentity, ...(firstRelay === undefined ? {} : { relay: firstRelay }) });
+      p2pTransport = p2p;
       const friends = ownRelay === undefined ? undefined : new FriendDirectory({
         file: join(options.paths.root, "friends", "friends.db"), relayUrl: ownRelay.url, engine: engineIdentity,
         accounts: {
@@ -2642,6 +2693,7 @@ export async function startAdminConsole(options: {
           ...(link.homeRelayCertPin ? { relayCertPin: link.homeRelayCertPin } : {}),
         }),
         secrets: { get: id => linkCredentials.getGroupLinkToken(id), put: (id, token) => { linkCredentials.putGroupLinkToken(id, token); }, delete: id => linkCredentials.deleteGroupLinkToken(id) },
+        cardSecrets: { get: id => linkCredentials.getGroupCardSecret(id), put: (id, secret) => { linkCredentials.putGroupCardSecret(id, secret); }, delete: id => linkCredentials.deleteGroupCardSecret(id) },
         directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: publicLabel, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
@@ -2704,6 +2756,7 @@ export async function startAdminConsole(options: {
         return view === null || view.ownerAccountId !== accountId || view.kind !== "local" ? null : describeLocalAgent(view);
       };
       const contacts = new ContactService({
+        cardSecrets: { get: id => linkCredentials.getContactCardSecret(id), put: (id, secret) => { linkCredentials.putContactCardSecret(id, secret); }, delete: id => linkCredentials.deleteContactCardSecret(id) },
         friends: {
           owner: () => {
             const users = registry.accounts().listUsers().filter(user => !registry.accounts().isLinkedHistoryAccount(user.userId));
@@ -2781,7 +2834,13 @@ export async function startAdminConsole(options: {
         : a2aKeyLive(registry.accounts().getA2aInviteMetadata(userId, caller), userId, agentId));
       contacts.start();
       contactLinkHandler = createContactLinkHandler(contacts);
-      p2p.setHandler(async request => (await contacts.friendProfile(request)) ?? (await groupLinkHandler?.(request)) ?? (await contactLinkHandler?.(request)) ?? null);
+      p2p.setHandler(async request => {
+        if (accountContext.a2a != null) {
+          const answered = await accountContext.a2a.handle(request, p2pOriginOf(engineIdentity.id));
+          if (answered !== null) return answered;
+        }
+        return (await contacts.friendProfile(request)) ?? (await groupLinkHandler?.(request)) ?? (await contactLinkHandler?.(request)) ?? null;
+      });
       p2p.start();
       // Preallocate on first connection. The owner API retries if the relay is unavailable at startup.
       if (p2p.relayLink()) void p2p.friend("get").catch(() => undefined);
@@ -2793,10 +2852,12 @@ export async function startAdminConsole(options: {
         activeTwinHost.setDraftObserver((owner, draft) => agentEvents.publish(owner, { type: "twin.draft", draftId: draft.id, status: draft.status }));
         activeTwinHost.setActivityObserver((owner, taskId) => agentEvents.publish(owner, { type: "twin.draft", draftId: taskId, status: "pending" }));
       }
-      const issueA2aInvite = async (userId: string, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, inviteOptions?: { label?: string | null; wakeOnInbound?: boolean }) => {
+      const issueA2aInvite = async (userId: string, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, inviteOptions?: { label?: string | null; wakeOnInbound?: boolean; preferDirect?: boolean }) => {
+        const relay = !ssh && inviteOptions?.preferDirect !== true && accountContext.a2a != null ? p2p.relayLink() : undefined;
         const sharing = ssh ? options.sshA2aIngress : options.a2aIngress;
-        if (sharing === undefined) throw new AgentApiError("unavailable", "The requested personal A2A listener is disabled.");
-        if ((sharing.ownerId !== undefined && userId !== sharing.ownerId) || !agentResolver?.ownsAgent(userId, agentId)) {
+        if (relay === undefined && sharing === undefined) throw new AgentApiError("unavailable", "The requested personal A2A listener is disabled.");
+        const ownerPin = sharing?.ownerId ?? options.personalOwnerId;
+        if ((ownerPin !== undefined && userId !== ownerPin) || !agentResolver?.ownsAgent(userId, agentId)) {
           throw new AgentApiError("not_found", "Agent not found.");
         }
         const ref = { ownerAccountId: userId, agentId };
@@ -2805,7 +2866,7 @@ export async function startAdminConsole(options: {
           throw new AgentApiError("not_granted", "Only an enabled local Agent can be shared.");
         }
         if (agent.revision !== revision) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
-        const certPin = certSha256Hex(new X509Certificate(sharing.tls.cert).raw);
+        const certPin = relay === undefined && sharing !== undefined ? certSha256Hex(new X509Certificate(sharing.tls.cert).raw) : undefined;
         if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before publishing an Agent.");
         if (!ssh && !agent.a2aPublished) {
           if (accountContext.workers !== null) {
@@ -2838,7 +2899,40 @@ export async function startAdminConsole(options: {
           }
         }
         if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before creating an A2A Key.");
-        const issued = registry.accounts().issueAccessToken(userId, sharing.origin, Date.now(), {
+        if (relay !== undefined) {
+          const p2pOrigin = p2pOriginOf(engineIdentity.id);
+          const issued = registry.accounts().issueAccessToken(userId, p2pOrigin, Date.now(), {
+            scope: "a2a",
+            agents: [ref],
+            ttlMs: 365 * 86_400_000,
+            ...(inviteOptions?.label !== undefined ? { label: inviteOptions.label } : {}),
+            ...(inviteOptions?.wakeOnInbound !== undefined ? { wakeOnInbound: inviteOptions.wakeOnInbound } : {}),
+          });
+          const card = encodeA2aCard({
+            name: agent.name,
+            agentId,
+            engineId: engineIdentity.id,
+            publicKey: engineIdentity.publicKey,
+            relayUrl: relay.url,
+            ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }),
+            key: issued.token,
+          });
+          return {
+            name: agent.name,
+            address: p2pA2aCardUrl(engineIdentity.id, agentId),
+            key: issued.token,
+            expiresAt: issued.expiresAt,
+            tokenId: issued.tokenId,
+            label: issued.label ?? null,
+            wakeOnInbound: issued.wakeOnInbound === true,
+            engineId: engineIdentity.id,
+            publicKey: engineIdentity.publicKey,
+            relayUrl: relay.url,
+            ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }),
+            card,
+          };
+        }
+        const issued = registry.accounts().issueAccessToken(userId, sharing!.origin, Date.now(), {
           scope: "a2a",
           agents: [ref],
           ...(inviteOptions?.label !== undefined ? { label: inviteOptions.label } : {}),
@@ -2846,18 +2940,20 @@ export async function startAdminConsole(options: {
         });
         return {
           name: agent.name,
-          address: `${sharing.origin}/a2a/agents/${encodeURIComponent(agentId)}`,
+          address: `${sharing!.origin}/a2a/agents/${encodeURIComponent(agentId)}`,
           key: issued.token,
           expiresAt: issued.expiresAt,
           tokenId: issued.tokenId,
           label: issued.label ?? null,
           wakeOnInbound: issued.wakeOnInbound === true,
-          certPin,
+          ...(certPin === undefined ? {} : { certPin }),
         };
       };
       if (options.a2aIngress !== undefined && accountContext.a2a != null && stopA2aIngress !== null && serveWebUi) {
-        accountContext.issueWebA2aInvite = (userId, agentId, revision, authorized) =>
-          issueA2aInvite(userId, agentId, revision, authorized);
+        accountContext.issueWebA2aInvite = async (userId, agentId, revision, authorized) => {
+          const result = await issueA2aInvite(userId, agentId, revision, authorized, false, { preferDirect: true });
+          return { name: result.name, address: result.address, key: result.key, expiresAt: result.expiresAt, certPin: "certPin" in result && result.certPin !== undefined ? result.certPin : "" };
+        };
       }
       accountContext.agentApi = new AgentApiHttp({
         ...(activeTwinHost ? {
@@ -3069,12 +3165,12 @@ export async function startAdminConsole(options: {
         imagegenProviders: {
           list: ({ includeBaseUrl }) => presentImagegenProvisions(readProvisionsRoot(options.paths.root), { includeBaseUrl }),
         },
-        ...(stopA2aIngress === null ? {} : {
+        ...(accountContext.a2a != null && (stopA2aIngress !== null || p2p.relayLink() !== undefined || friendLink !== undefined) ? {
           a2aInvite: async (principal, agentId, revision, authorized, ssh, inviteOptions) => {
             const { name: _name, ...invite } = await issueA2aInvite(principal.userId, agentId, revision, authorized, ssh, inviteOptions);
             return invite;
           },
-        }),
+        } : {}),
         a2aPreview: (input) => a2aAdmin.preview(input),
         a2aInvites: {
           list: (principal) => a2aAdmin.listInvites(principal.userId),

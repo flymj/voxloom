@@ -21,6 +21,9 @@ function executeTenantInternalA2a(name: string, args: Record<string, unknown>, p
     const a2aAuth = args.a2aAuth === "bearer" ? "bearer" as const : "none" as const;
     const a2aCertPin = typeof args.a2aCertPin === "string" ? args.a2aCertPin.trim() : "";
     const a2aAllowPrivate = args.a2aAllowPrivate === true;
+    const a2aPeerPublicKey = typeof args.a2aPeerPublicKey === "string" ? args.a2aPeerPublicKey.trim() : "";
+    const a2aRelayUrl = typeof args.a2aRelayUrl === "string" ? args.a2aRelayUrl.trim() : "";
+    const a2aRelayCertPin = typeof args.a2aRelayCertPin === "string" ? args.a2aRelayCertPin.trim() : "";
     const a2aSkills = Array.isArray(args.a2aSkills) ? args.a2aSkills.filter((s): s is string => typeof s === "string" && s.trim() !== "") : [];
     const description = typeof args.description === "string" ? args.description.trim() : "";
     let created = deps.admin.createAgent({
@@ -32,6 +35,9 @@ function executeTenantInternalA2a(name: string, args: Record<string, unknown>, p
       a2aSkills,
       a2aCertPin,
       a2aAllowPrivate,
+      a2aPeerPublicKey,
+      a2aRelayUrl,
+      a2aRelayCertPin,
       ...(description === "" ? {} : {
         serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: description.slice(0, 600), tagline: description.slice(0, 100) },
       }),
@@ -50,6 +56,9 @@ function executeTenantInternalA2a(name: string, args: Record<string, unknown>, p
         a2aSkills: created.a2aSkills,
         a2aCertPin: created.a2aCertPin,
         a2aAllowPrivate: created.a2aAllowPrivate,
+        a2aPeerPublicKey: created.a2aPeerPublicKey,
+        a2aRelayUrl: created.a2aRelayUrl,
+        a2aRelayCertPin: created.a2aRelayCertPin,
       },
     };
   }

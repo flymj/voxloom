@@ -32,8 +32,11 @@ test("p2p crypto helpers normalize relay URLs, key-dialed origins, and reject ta
   expect(normalizeRelayUrl("https://relay.example.com")).toBe("https://relay.example.com");
   expect(normalizeRelayUrl("http://127.0.0.1:47830")).toBe("http://127.0.0.1:47830");
   expect(normalizeRelayUrl("ws://127.0.0.1:47830")).toBe("http://127.0.0.1:47830");
-  expect(normalizeRelayUrl("http://relay.example.com")).toBeNull(); // plaintext HTTP outside the internal network rejected
+  expect(normalizeRelayUrl("http://relay.example.com")).toBe("http://relay.example.com"); // plaintext HTTP allowed; payload is E2E encrypted
+  expect(normalizeRelayUrl("ws://relay.example.com:8080")).toBe("http://relay.example.com:8080");
   expect(normalizeRelayUrl("http://192.168.1.20:47825")).toBe("http://192.168.1.20:47825");
+  expect(normalizeRelayUrl("http://169.254.169.254")).toBeNull(); // metadata/link-local still blocked
+  expect(normalizeRelayUrl("http://0.0.0.0:47830")).toBeNull(); // unspecified still blocked
   expect(normalizeRelayUrl("https://user:pass@relay.example.com")).toBeNull();
   expect(normalizeRelayUrl("https://relay.example.com/extra")).toBeNull();
 
@@ -103,7 +106,7 @@ test("self-hostable relay carries E2E-encrypted JSON, SSE streams, and large mul
   tB.start();
   await Promise.all([tA.waitConnected(), tB.waitConnected()]);
   expect(relay.connectedEngines().sort()).toEqual([idA.id, idB.id].sort());
-  expect(tA.status()).toEqual({ configured: true, connected: true, url: relay.origin });
+  expect(tA.status()).toEqual({ configured: true, connected: true, url: relay.origin, mode: "external" });
 
   // 1. Multi-chunk binary/text POST (> 128 KiB chunk size) over key-dialed vxp2p:// origin.
   const bigBody = "SECRET_MARKER_01" + "x".repeat(300_000);

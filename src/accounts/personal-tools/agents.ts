@@ -9,6 +9,9 @@ export const personalAgentView = (row: CatalogRow): PersonalAgentView => ({
   ...(row.kind === "a2a" && row.a2aSkills !== undefined ? { a2aSkills: [...row.a2aSkills] } : {}),
   ...(row.kind === "a2a" && row.a2aCertPin !== undefined && row.a2aCertPin !== "" ? { a2aCertPin: row.a2aCertPin } : {}),
   ...(row.kind === "a2a" && row.a2aAllowPrivate === true ? { a2aAllowPrivate: true } : {}),
+  ...(row.kind === "a2a" && row.a2aPeerPublicKey !== undefined && row.a2aPeerPublicKey !== "" ? { a2aPeerPublicKey: row.a2aPeerPublicKey } : {}),
+  ...(row.kind === "a2a" && row.a2aRelayUrl !== undefined && row.a2aRelayUrl !== "" ? { a2aRelayUrl: row.a2aRelayUrl } : {}),
+  ...(row.kind === "a2a" && row.a2aRelayCertPin !== undefined && row.a2aRelayCertPin !== "" ? { a2aRelayCertPin: row.a2aRelayCertPin } : {}),
 });
 
 /**

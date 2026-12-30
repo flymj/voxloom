@@ -507,6 +507,11 @@ function tokenAudience(value: string): string {
   throw new AccountError("INVALID_INPUT");
 }
 
+function a2aTokenAudience(value: string): string {
+  if (/^vxp2p:\/\/eng_[A-Za-z0-9_-]{22}$/u.test(value)) return value;
+  return tokenAudience(value);
+}
+
 function identifier(value: string): string {
   if (typeof value !== "string" || value.length === 0 || value.length > 128) {
     throw new AccountError("INVALID_INPUT");
@@ -925,22 +930,26 @@ export class AccountStore {
     userId: string,
     audience: string,
     now = Date.now(),
-    options: { scope?: "chat" | "a2a" | "mcp"; preset?: AccessTokenPreset; agents?: AgentGrantRef[]; label?: string | null; wakeOnInbound?: boolean } = {},
+    options: { scope?: "chat" | "a2a" | "mcp"; preset?: AccessTokenPreset; agents?: AgentGrantRef[]; label?: string | null; wakeOnInbound?: boolean; ttlMs?: number } = {},
   ): AccountAccessTokenMetadata & { token: string; label?: string | null; wakeOnInbound?: boolean } {
     return guarded(() => {
       identifier(userId);
-      tokenAudience(audience);
-      timestamp(now);
       const scope = options.scope ?? "chat";
+      if (scope === "a2a") a2aTokenAudience(audience);
+      else tokenAudience(audience);
+      timestamp(now);
       const preset = options.preset ?? "management";
       if (scope !== "mcp" && options.preset !== undefined) throw new AccountError("INVALID_INPUT");
       const agents = scope === "a2a" ? a2aAgentRefs(options.agents) : [];
       if (scope !== "a2a" && options.agents !== undefined && options.agents.length > 0) throw new AccountError("INVALID_INPUT");
       if (scope !== "a2a" && (options.label !== undefined || options.wakeOnInbound !== undefined)) throw new AccountError("INVALID_INPUT");
+      if (options.ttlMs !== undefined && (scope !== "a2a" || !Number.isSafeInteger(options.ttlMs) || options.ttlMs <= 0 || options.ttlMs > 366 * 86_400_000)) {
+        throw new AccountError("INVALID_INPUT");
+      }
       const label = scope === "a2a" ? normalizeInviteLabel(options.label) : null;
       if (options.wakeOnInbound !== undefined && typeof options.wakeOnInbound !== "boolean") throw new AccountError("INVALID_INPUT");
       const wakeOnInbound = scope === "a2a" && options.wakeOnInbound === true;
-      const expiresAt = timestamp(now + SESSION_LIFETIME);
+      const expiresAt = timestamp(now + (options.ttlMs ?? SESSION_LIFETIME));
       return this.db.transaction(() => {
         const user = this.getUser(userId);
         if (user === null || !user.enabled || this.isLinkedHistoryAccount(userId)) throw new AccountError("INVALID_CREDENTIALS");
@@ -978,7 +987,7 @@ export class AccountStore {
   getA2aAccessToken(rawToken: string, audience: string, now = Date.now()): { tokenId: string; userId: string; agents: AgentGrantRef[] } | null {
     return guarded(() => {
       timestamp(now);
-      tokenAudience(audience);
+      a2aTokenAudience(audience);
       if (!validAccessToken(rawToken)) return null;
       const row = this.db.query(`SELECT t.token_id,t.user_id,t.agents_json
         FROM account_access_tokens t JOIN app_users u ON u.user_id=t.user_id

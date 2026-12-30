@@ -115,9 +115,10 @@ export function secretMatches(secret: string, digest: string): boolean {
 }
 
 /** The instant an invitation made at `now` ends: `days` of life, defaulted and bounded. */
-export function expiryOf(now: number, days: unknown): number {
-  if (days === undefined) return now + INVITATION_LIMITS.defaultDays * DAY_MS;
-  if (typeof days !== "number" || !Number.isFinite(days) || days <= 0 || days > INVITATION_LIMITS.maxDays) throw new GroupError("invalid_request", "invalid_expiry", `expiresInDays must be more than 0 and at most ${INVITATION_LIMITS.maxDays}.`);
+export function expiryOf(now: number, days: unknown, reusable = false): number {
+  const maxDays = reusable ? INVITATION_LIMITS.reusableMaxDays : INVITATION_LIMITS.maxDays;
+  if (days === undefined) return now + (reusable ? INVITATION_LIMITS.reusableMaxDays : INVITATION_LIMITS.defaultDays) * DAY_MS;
+  if (typeof days !== "number" || !Number.isFinite(days) || days <= 0 || days > maxDays) throw new GroupError("invalid_request", "invalid_expiry", `expiresInDays must be more than 0 and at most ${maxDays}.`);
   return now + Math.round(days * DAY_MS);
 }
 

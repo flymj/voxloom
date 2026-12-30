@@ -30,6 +30,7 @@ export interface CallableAgent {
   maxTaskRuntimeSeconds: number | null;
   /** Absent means "local" (a personal Agent run as a child task). */
   kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer"; a2aCertPin?: string; a2aAllowPrivate?: boolean;
+  a2aPeerPublicKey?: string; a2aRelayUrl?: string; a2aRelayCertPin?: string;
   /** Team role view (design 2026-10-08 §2.2): present only for a coordinator's team members; shown by agent_call.list. */
   role?: string; whenToCall?: string; expectedOutputs?: string; suggestedWaitSeconds?: number | null;
   /** The peer card as this caller may see it, built on demand (it can read the Agent's definition); absent: a card from the directory row alone. */
@@ -445,6 +446,9 @@ export class AgentCallCoordinator {
               ...target, cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none",
               ...(agent.a2aCertPin ? { certPin: agent.a2aCertPin } : {}),
               ...(agent.a2aAllowPrivate ? { allowPrivate: true } : {}),
+              ...(agent.a2aPeerPublicKey ? { peerPublicKey: agent.a2aPeerPublicKey } : {}),
+              ...(agent.a2aRelayUrl ? { relayUrl: agent.a2aRelayUrl } : {}),
+              ...(agent.a2aRelayCertPin ? { relayCertPin: agent.a2aRelayCertPin } : {}),
             } });
         } catch { this.#markUnknown(record.callId); }
         return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");

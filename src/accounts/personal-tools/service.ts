@@ -863,7 +863,7 @@ export interface PersonalToolsServiceOptions {
      */
     delegatedCallables?: (requesterId: string, surface: DelegatedSurface, lead: { ownerAccountId: string; agentId: string }) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
-    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null; /** Polling cadence override (tests). */ pollMs?: number;
+    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; targetPolicy?: (ownerAccountId: string, agentId: string) => import("./a2a-client.ts").A2aTargetPolicy | null; p2pFetchFor?: (target: import("../../p2p/transport.ts").P2pDialTarget) => typeof fetch; /** Polling cadence override (tests). */ pollMs?: number;
       /** Explicitly configured public origin of this deployment; files for remote Agents go out as download links on it, else inline (<= 8 MiB). */
       publicOrigin?: string | null; /** DNS lookup override for the address policy (tests). */ netResolve?: (hostname: string) => Promise<string[]> } };
   /** Collaboration artifacts (agent_artifacts). On by default whenever agentCalls is on; bytes live under `<platformRoot>/artifacts`. */
@@ -1312,6 +1312,7 @@ export class PersonalToolsService implements PersonalHttpService {
             return null;
           }),
           ...(a2aCfg?.targetPolicy === undefined ? {} : { targetPolicy: a2aCfg.targetPolicy }),
+          ...(a2aCfg?.p2pFetchFor === undefined ? {} : { p2pFetchFor: a2aCfg.p2pFetchFor }),
           ...(a2aCfg?.pollMs === undefined ? {} : { pollMs: a2aCfg.pollMs }),
           ...(a2aCfg?.netResolve === undefined ? {} : { netResolve: a2aCfg.netResolve }),
         });
@@ -1446,6 +1447,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
         skipReconcile: callId => this.#qcaOutbound?.owns(callId) === true,
         ...(a2a.targetPolicy === undefined ? {} : { targetPolicy: a2a.targetPolicy }),
+        ...(a2a.p2pFetchFor === undefined ? {} : { p2pFetchFor: a2a.p2pFetchFor }),
         ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), ...(a2a.netResolve === undefined ? {} : { netResolve: a2a.netResolve }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
       const bridge = this.#qcaOutbound!;

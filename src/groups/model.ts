@@ -205,8 +205,8 @@ export interface JoinConsent { statement: JoinStatement; signature: string }
 export const INVITATION_STATES = ["open", "used", "declined", "revoked"] as const;
 export type InvitationState = typeof INVITATION_STATES[number];
 /** G5: an invitation as the log shows it (never its secret). `joined` is who used it. */
-export interface GroupInvitation { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string; state: InvitationState; createdSeq: number; joined?: { accountId: string; engineId: string; agents: string[] } }
-export const INVITATION_LIMITS = { defaultDays: 7, maxDays: 30, noteMaxChars: 280, openMax: 20, idPattern: "^inv_[A-Za-z0-9_-]{16}$", failuresMax: 10 } as const;
+export interface GroupInvitation { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string; state: InvitationState; createdSeq: number; reusable?: boolean; useCount?: number; joined?: { accountId: string; engineId: string; agents: string[] } }
+export const INVITATION_LIMITS = { defaultDays: 7, maxDays: 30, reusableMaxDays: 365, noteMaxChars: 280, openMax: 20, idPattern: "^inv_[A-Za-z0-9_-]{16}$", failuresMax: 10 } as const;
 
 export type GroupEventBody =
   | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: HumanRef; /** G2: the home engine at creation and its key. */ engine?: EngineKey } }
@@ -215,7 +215,7 @@ export type GroupEventBody =
   | { type: "member.joined"; body: MemberJoinedBody }
   | { type: "member.left"; body: { member: MemberRef; reason: "left" | "owner_follows_agent" } }
   /** G5: an admin invited a person to the group (the one-time code is never logged). */
-  | { type: "member.invited"; body: { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string } }
+  | { type: "member.invited"; body: { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string; reusable?: boolean } }
   /** G5: the invitee declined (logged by the home on the invitee's word, which only the secret's holder can give). */
   | { type: "member.declined"; body: { invitationId: string } }
   | { type: "invitation.revoked"; body: { invitationId: string; by: HumanRef } }
