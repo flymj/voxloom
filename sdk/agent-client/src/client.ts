@@ -322,6 +322,8 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
         ...(options?.ssh === true ? { ssh: true } : {}),
         ...(options?.label !== undefined ? { label: options.label } : {}),
         ...(options?.wakeOnInbound !== undefined ? { wakeOnInbound: options.wakeOnInbound } : {}),
+        ...(options?.reusable !== undefined ? { reusable: options.reusable } : {}),
+        ...(options?.rotate === true ? { rotate: true } : {}),
       },
     }),
     previewA2a: async (input) => await json<A2aPreviewResult>("/a2a/preview", {

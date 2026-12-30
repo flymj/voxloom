@@ -229,7 +229,7 @@ export interface AgentApiOptions {
       }>;
     };
   };
-  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, options?: { label?: string | null; wakeOnInbound?: boolean }): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string; label?: string | null; wakeOnInbound?: boolean; engineId?: string; publicKey?: string; relayUrl?: string; relayCertPin?: string; card?: string }>;
+  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, options?: { label?: string | null; wakeOnInbound?: boolean; reusable?: boolean; rotate?: boolean }): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string; label?: string | null; wakeOnInbound?: boolean; engineId?: string; publicKey?: string; relayUrl?: string; relayCertPin?: string; card?: string }>;
   /** Preview an external A2A Agent Card URL and optionally verify an access key without creating any remote task. */
   a2aPreview?(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean; peerPublicKey?: string; relayUrl?: string; relayCertPin?: string }): Promise<A2aPreviewResult>;
   /** List, update and revoke A2A sharing invites owned by the caller. */
@@ -687,13 +687,19 @@ export class AgentApiHttp {
           throw new AgentApiError("not_found", "Agent not found.");
         }
         if (this.options.a2aInvite === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not have a personal A2A listener.");
-        const body = await this.body(request, ["expectedRevision", "ssh", "label", "wakeOnInbound"]);
+        const body = await this.body(request, ["expectedRevision", "ssh", "label", "wakeOnInbound", "reusable", "rotate"]);
         if (body.ssh !== undefined && typeof body.ssh !== "boolean") throw new AgentApiError("invalid_request", "ssh must be a boolean.");
         if (body.label !== undefined && body.label !== null && (typeof body.label !== "string" || body.label.trim().length > 64 || /[\u0000-\u001f\u007f-\u009f]/u.test(body.label))) {
           throw new AgentApiError("invalid_request", "label must be a single line of at most 64 characters.");
         }
         if (body.wakeOnInbound !== undefined && typeof body.wakeOnInbound !== "boolean") {
           throw new AgentApiError("invalid_request", "wakeOnInbound must be a boolean.");
+        }
+        if (body.reusable !== undefined && typeof body.reusable !== "boolean") {
+          throw new AgentApiError("invalid_request", "reusable must be a boolean.");
+        }
+        if (body.rotate !== undefined && typeof body.rotate !== "boolean") {
+          throw new AgentApiError("invalid_request", "rotate must be a boolean.");
         }
         const authorized = () => {
           const current = this.options.authenticate(request);
@@ -703,6 +709,8 @@ export class AgentApiHttp {
         const inviteOptions = {
           ...(body.label !== undefined ? { label: body.label as string | null } : {}),
           ...(body.wakeOnInbound !== undefined ? { wakeOnInbound: body.wakeOnInbound as boolean } : {}),
+          ...(body.reusable !== undefined ? { reusable: body.reusable as boolean } : {}),
+          ...(body.rotate !== undefined ? { rotate: body.rotate as boolean } : {}),
         };
         return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized, body.ssh === true, Object.keys(inviteOptions).length > 0 ? inviteOptions : undefined), 201);
       }

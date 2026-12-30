@@ -2852,7 +2852,7 @@ export async function startAdminConsole(options: {
         activeTwinHost.setDraftObserver((owner, draft) => agentEvents.publish(owner, { type: "twin.draft", draftId: draft.id, status: draft.status }));
         activeTwinHost.setActivityObserver((owner, taskId) => agentEvents.publish(owner, { type: "twin.draft", draftId: taskId, status: "pending" }));
       }
-      const issueA2aInvite = async (userId: string, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, inviteOptions?: { label?: string | null; wakeOnInbound?: boolean; preferDirect?: boolean }) => {
+      const issueA2aInvite = async (userId: string, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean, inviteOptions?: { label?: string | null; wakeOnInbound?: boolean; preferDirect?: boolean; reusable?: boolean; rotate?: boolean }) => {
         const relay = !ssh && inviteOptions?.preferDirect !== true && accountContext.a2a != null ? p2p.relayLink() : undefined;
         const sharing = ssh ? options.sshA2aIngress : options.a2aIngress;
         if (relay === undefined && sharing === undefined) throw new AgentApiError("unavailable", "The requested personal A2A listener is disabled.");
@@ -2901,13 +2901,43 @@ export async function startAdminConsole(options: {
         if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before creating an A2A Key.");
         if (relay !== undefined) {
           const p2pOrigin = p2pOriginOf(engineIdentity.id);
-          const issued = registry.accounts().issueAccessToken(userId, p2pOrigin, Date.now(), {
-            scope: "a2a",
-            agents: [ref],
-            ttlMs: 365 * 86_400_000,
-            ...(inviteOptions?.label !== undefined ? { label: inviteOptions.label } : {}),
-            ...(inviteOptions?.wakeOnInbound !== undefined ? { wakeOnInbound: inviteOptions.wakeOnInbound } : {}),
-          });
+          const reusable = inviteOptions?.reusable !== false;
+          const rotate = inviteOptions?.rotate === true;
+          const cardKey = `${userId}/${agentId}`;
+          const saved = credentials.getAgentCardSecret(cardKey);
+          if (rotate && saved !== null) {
+            try { registry.accounts().revokeA2aInvite(userId, saved.tokenId); } catch { /* already revoked or missing */ }
+            credentials.deleteAgentCardSecret(cardKey);
+          }
+          let tokenId: string;
+          let token: string;
+          let expiresAt: number;
+          let label: string | null = null;
+          let wakeOnInbound = false;
+          const live = reusable && !rotate && saved !== null
+            ? registry.accounts().getA2aInviteMetadata(userId, saved.tokenId)
+            : null;
+          if (live !== null && live.revokedAt === null && live.expiresAt > Date.now() + 60_000) {
+            tokenId = live.tokenId;
+            token = saved!.token;
+            expiresAt = live.expiresAt;
+            label = live.label;
+            wakeOnInbound = live.wakeOnInbound;
+          } else {
+            const issued = registry.accounts().issueAccessToken(userId, p2pOrigin, Date.now(), {
+              scope: "a2a",
+              agents: [ref],
+              ttlMs: 365 * 86_400_000,
+              ...(inviteOptions?.label !== undefined ? { label: inviteOptions.label } : {}),
+              ...(inviteOptions?.wakeOnInbound !== undefined ? { wakeOnInbound: inviteOptions.wakeOnInbound } : {}),
+            });
+            tokenId = issued.tokenId;
+            token = issued.token;
+            expiresAt = issued.expiresAt;
+            label = issued.label ?? null;
+            wakeOnInbound = issued.wakeOnInbound === true;
+            if (reusable) credentials.putAgentCardSecret(cardKey, { tokenId, token });
+          }
           const card = encodeA2aCard({
             name: agent.name,
             agentId,
@@ -2915,16 +2945,16 @@ export async function startAdminConsole(options: {
             publicKey: engineIdentity.publicKey,
             relayUrl: relay.url,
             ...(relay.certPin === undefined ? {} : { relayCertPin: relay.certPin }),
-            key: issued.token,
+            key: token,
           });
           return {
             name: agent.name,
             address: p2pA2aCardUrl(engineIdentity.id, agentId),
-            key: issued.token,
-            expiresAt: issued.expiresAt,
-            tokenId: issued.tokenId,
-            label: issued.label ?? null,
-            wakeOnInbound: issued.wakeOnInbound === true,
+            key: token,
+            expiresAt,
+            tokenId,
+            label,
+            wakeOnInbound,
             engineId: engineIdentity.id,
             publicKey: engineIdentity.publicKey,
             relayUrl: relay.url,

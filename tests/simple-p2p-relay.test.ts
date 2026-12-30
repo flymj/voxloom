@@ -373,3 +373,18 @@ test("live P2P A2A vxa1_ export -> zero-approval preview -> JSON-RPC round-trip 
   } as never);
   expect(result).toBeDefined();
 });
+
+test("CredentialStore stores and rotates reusable Agent card secrets", () => {
+  const dir = tempDir();
+  const store = CredentialStore.open(join(dir, "agent-creds.json"));
+  const ref = "acct-a/helper-1";
+  expect(store.getAgentCardSecret(ref)).toBeNull();
+  store.putAgentCardSecret(ref, { tokenId: "tok_1", token: "vlu_first" });
+  expect(store.getAgentCardSecret(ref)).toEqual({ tokenId: "tok_1", token: "vlu_first" });
+  store.putAgentCardSecret(ref, { tokenId: "tok_2", token: "vlu_second" });
+  expect(store.getAgentCardSecret(ref)).toEqual({ tokenId: "tok_2", token: "vlu_second" });
+  expect(store.deleteAgentCardSecret(ref)).toBe(true);
+  expect(store.deleteAgentCardSecret(ref)).toBe(false);
+  expect(store.getAgentCardSecret(ref)).toBeNull();
+  expect(() => store.putAgentCardSecret("bad ref", { tokenId: "tok", token: "vlu_x" })).toThrow();
+});

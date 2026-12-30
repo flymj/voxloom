@@ -802,6 +802,43 @@ export class CredentialStore {
     });
   }
 
+  /** Reusable P2P A2A Agent card secret (`agent-card:<ownerAccountId>/<agentId>`) so sharing always re-encodes the same card with the live relay URL. */
+  putAgentCardSecret(ref: string, value: { tokenId: string; token: string }): void {
+    if (!/^[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._-]{1,128}$/u.test(ref)) throw new Error("agent card ref is invalid");
+    if (value.tokenId === "" || value.token === "" || value.token.length > 256) throw new Error("agent card secret is invalid");
+    const key = `agent-card:${ref}`;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      document.values[key] = { value: JSON.stringify({ tokenId: value.tokenId, token: value.token }), generation: (document.values[key]?.generation ?? 0) + 1 };
+      this.writeDocument(document);
+    });
+  }
+  getAgentCardSecret(ref: string): { tokenId: string; token: string } | null {
+    if (!/^[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._-]{1,128}$/u.test(ref)) return null;
+    const raw = this.read().values[`agent-card:${ref}`]?.value;
+    if (raw === undefined) return null;
+    try {
+      const parsed = JSON.parse(raw) as { tokenId?: unknown; token?: unknown };
+      if (typeof parsed.tokenId === "string" && parsed.tokenId !== "" && typeof parsed.token === "string" && parsed.token !== "") {
+        return { tokenId: parsed.tokenId, token: parsed.token };
+      }
+      return null;
+    } catch { return null; }
+  }
+  deleteAgentCardSecret(ref: string): boolean {
+    if (!/^[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._-]{1,128}$/u.test(ref)) return false;
+    const key = `agent-card:${ref}`;
+    let removed = false;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+      removed = true;
+    });
+    return removed;
+  }
+
   /** `voxloom my` session JSON (secret = session cookie value) under `cli-session:<sha256(origin)>`; returns the generation. */
   putCliSession(origin: string, value: string): number {
     const key = cliSessionRef(origin);
