@@ -74,6 +74,8 @@ const REASONS: Record<string, Reason> = {
   cancel_stop_unconfirmed: { sentence: "已请求取消，执行端尚未确认停止。请在 Console 查看执行轨迹，确认后再重试。", resumable: false },
   runtime_failed: { sentence: "任务执行失败。", resumable: true },
   model_refusal: { sentence: "模型拒绝回答，未生成有效答案。请检查备用模型配置后重试。", resumable: true },
+  provider_timeout: { sentence: "等待模型响应超时，已保留当前进度。", resumable: true },
+  provider_transport_error: { sentence: "模型网络连接中断，已保留当前进度。", resumable: true },
   provider_stream_failed: { sentence: "模型连接中断，任务未完成。", resumable: true },
   runtime_partial: { sentence: "任务只完成了一部分就结束了。", resumable: true },
   runtime_cancelled: { sentence: "任务被中止了。", resumable: true },

@@ -34,7 +34,7 @@ export interface ModelRelayOptions {
 }
 
 const ROUTE = /^\/(?:p|u)\/[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._\-/]*$/u;
-const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", "x-opencode-session"];
+const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", "x-opencode-session", "x-voxloom-fresh-connection"];
 
 const fail = (status: number, code: string): Response => Response.json({ error: { message: code, type: "relay_error" } }, { status });
 

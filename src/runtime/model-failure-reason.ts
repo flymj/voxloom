@@ -13,6 +13,7 @@ export interface AttemptFailure {
   hop?: string | undefined;
   name?: string | undefined;
   causeCode?: string | undefined;
+  phase?: string | undefined;
   localIdleTimeout?: boolean | undefined;
   elapsedMs?: number | undefined;
   firstTokenMs?: number | undefined;
@@ -35,6 +36,7 @@ export function attemptFailureFromData(data: unknown): AttemptFailure {
   return {
     status: num(d.status) ?? num(d.status_code), code: safe(d.code), retryDecision: safe(d.retry_decision), providerAttempt: num(d.provider_attempt),
     hop: safe(cause.hop), name: safe(cause.name), causeCode: safe(cause.code),
+    phase: safe(cause.phase),
     localIdleTimeout: cause.local_idle_timeout === true ? true : undefined,
     elapsedMs: num(cause.elapsed_ms) ?? num(timing.elapsed_ms), firstTokenMs: num(timing.first_token_ms), bytes: num(cause.bytes) ?? num(timing.bytes),
     upstreamType: safe(upstream.type),
@@ -78,6 +80,7 @@ export function modelFailureReasonLine(attempts: readonly AttemptFailure[]): str
   }
   const at = last.elapsedMs === undefined ? "" : ` @${(last.elapsedMs / 1000).toFixed(1)}s`;
   const tokens = last.firstTokenMs === undefined ? "0 token" : "已有部分输出";
+  if (last.phase === "headers") return `等待模型响应超时：${hop === "" ? "" : `${hop} `}${what}${at}，${tokens}${tail}`;
   return `模型流中断：${hop === "" ? "" : `${hop} `}${what}${at}，${tokens}${tail}`;
 }
 

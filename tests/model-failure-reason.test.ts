@@ -82,6 +82,12 @@ test("model.error with a specific code produces a fallback line when status and 
   expect(t.line()).toBe("模型调用失败：provider_timeout（未重试）");
 });
 
+test("headers timeout phase renders waiting-for-response copy distinct from mid-stream interruption", () => {
+  const base = { status: 0, transport_cause: { hop: "runtime", name: "TimeoutError", phase: "headers", elapsed_ms: 30000 } };
+  expect(modelFailureReasonLine([a({ ...base, retry_decision: "retry" }), a({ ...base, retry_decision: "retry" }), a({ ...base, retry_decision: "exhausted" })]))
+    .toBe("等待模型响应超时：运行时 TimeoutError @30.0s，0 token（已重试 2 次）");
+});
+
 test("workspace contention survives the generic input rejection in the trace", () => {
   const busy = { kind: "executor.workspace_busy", detail: { reason: "workspace_busy" } };
   const expected = "工作区正被另一个运行占用（workspace_busy）";

@@ -144,3 +144,78 @@ for (const route of ["shared", "private"] as const) {
     });
   }
 }
+
+for (const route of ["shared", "private"] as const) {
+  test(`aborting a ${route} request before upstream headers arrives aborts doFetch signal and forwards fresh-connection hint`, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-proxy-abort-")));
+    let upstreamAborted = false;
+    let seenConnection: string | null | undefined;
+    let seenInternalHint: string | null | undefined;
+    let proxy: LlmProxyHandle | undefined;
+    const seen = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const fetchImpl = (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const headers = new Headers(init?.headers);
+      seenConnection = headers.get("connection");
+      seenInternalHint = headers.get("x-voxloom-fresh-connection");
+      seen.resolve();
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          reject(new Error("missing abort signal"));
+          return;
+        }
+        signal.addEventListener("abort", () => {
+          upstreamAborted = true;
+          aborted.resolve();
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      });
+    }) as unknown as typeof fetch;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [{
+        providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:9",
+        apiKey: "", apiFormat: "openai", models: ["model"], sharedModels: ["model"],
+      }] });
+      proxy = startLlmProxy(root, { fetchImpl });
+      let path = "/p/fixture/chat/completions";
+      if (route === "private") {
+        const tenantRoot = join(root, "users", "alice");
+        mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+        writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+          providers: { fixture: { base_url: "http://127.0.0.1:9", credential_ref: "file:key", api_format: "openai" } },
+          catalog: { "fixture.model": { provider: "fixture", model: "model", api_format: "openai" } },
+        }));
+        writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: "fixture-key" }));
+        const grant = proxy.grantPrivateModel({ principal: "executor", route: { tenantRoot, modelId: "fixture.model", providerId: "fixture", model: "model" } });
+        path = `/u/${grant}/chat/completions`;
+      }
+      const req = fetch(`${proxy.url}${path}`, {
+        method: "POST", signal: abort.signal,
+        headers: {
+          authorization: `Bearer ${proxy.issueToken("executor")}`,
+          "content-type": "application/json",
+          "x-voxloom-fresh-connection": "1",
+        },
+        body: JSON.stringify({ model: "model", stream: true }),
+      });
+      await seen.promise;
+      expect(seenConnection).toBe("close" as string | null | undefined);
+      expect(seenInternalHint).toBeNull();
+      abort.abort();
+      await req.catch(() => {});
+      await Promise.race([
+        aborted.promise,
+        new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("Upstream fetch signal did not abort")), 1_000); }),
+      ]);
+      expect(upstreamAborted).toBe(true);
+    } finally {
+      clearTimeout(timer);
+      abort.abort();
+      await proxy?.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

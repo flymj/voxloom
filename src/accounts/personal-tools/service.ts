@@ -430,6 +430,11 @@ interface ChangeSettled {
 }
 // Runtime-authored guard reasons only: a failed task may carry bounded evidence,
 // while ordinary failures and completion-gate rejections never publish a body.
+const TIMEOUT_PARTIAL_REASONS = new Set([
+  "provider_timeout",
+  "provider_transport_error",
+  "provider_stream_failed",
+]);
 const PARTIAL_FINAL_REASONS = new Set([
   "no_effective_progress",
   "run_work_budget_exhausted",
@@ -437,6 +442,7 @@ const PARTIAL_FINAL_REASONS = new Set([
   "termination_goal_unconfirmed",
   "completion_repair_budget_exhausted",
   "repeated_completion_rejection",
+  ...TIMEOUT_PARTIAL_REASONS,
   // A local ACP CLI that stopped before its work was complete.
   "runtime_partial",
 ]);
@@ -5864,7 +5870,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
       // `partial` is how the Runtime reports a run cut short, most often by the wall-clock limit of the Agent definition.
-      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopePinnedBeforeUpgrade === true ? "park_scope_pinned_before_upgrade" : tracked.scopeRevoked === true ? "park_scope_revoked" : status.startsWith("verbatim_delivery_") ? status : `runtime_${status}`;
+      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopePinnedBeforeUpgrade === true ? "park_scope_pinned_before_upgrade" : tracked.scopeRevoked === true ? "park_scope_revoked" : status.startsWith("verbatim_delivery_") ? status : status === "partial" && TIMEOUT_PARTIAL_REASONS.has(tracked.diagnosticReason ?? "") ? tracked.diagnosticReason! : `runtime_${status}`;
       if (final !== "completed" && tracked.deliveryInterrupt !== undefined && tracked.runtimeClosureProven && !this.#revoked(tracked)) {
         final = "cancelled"; reason = "reply_interrupted";
       }

@@ -122,6 +122,9 @@ function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: st
     if (!FORWARDED_REQUEST_HEADERS.has(name) && !anthropicHeader && !((profile === "opencode-zen" || profile === "opencode-go") && ZEN_REQUEST_HEADERS.has(name))) continue;
     result.set(name, value);
   }
+  if (headers.get("x-voxloom-fresh-connection") === "1" || headers.get("connection")?.toLowerCase() === "close") {
+    result.set("connection", "close");
+  }
   if (upstreamKey === "x-api-key" && !result.has("anthropic-version")) result.set("anthropic-version", DEFAULT_ANTHROPIC_VERSION);
   if (upstreamValue !== null) result.set(upstreamKey, upstreamValue);
   return result;
@@ -228,8 +231,10 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
             headers,
             body: buffer,
             redirect: "manual",
+            signal: request.signal,
           });
         } catch (error) {
+          if (request.signal.aborted) return new Response(null, { status: 499 });
           logUpstreamFetchFailure({ hop: "llm-proxy", providerId: "private", model: grant.route.model, baseUrlHost: hostOnly(upstreamUrl) }, error);
           return jsonError(502, "Upstream private model unreachable");
         }
@@ -310,8 +315,10 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
           headers,
           body: buffer,
           redirect: "manual",
+          signal: request.signal,
         });
       } catch (error) {
+        if (request.signal.aborted) return new Response(null, { status: 499 });
         logUpstreamFetchFailure({ hop: "llm-proxy", providerId, model: requestedModel, baseUrlHost: hostOnly(upstream) }, error);
         return jsonError(502, `Upstream ${providerId} unreachable`);
       }

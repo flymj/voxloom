@@ -25,6 +25,9 @@ const PARTIAL_REASON_LEADS: Record<string, string> = {
   no_effective_progress: "连续排查未获得新的有效证据，已结束本轮并保留已有结果。",
   completion_repair_budget_exhausted: "本轮已达到收尾修复上限，已保留当前草稿。",
   repeated_completion_rejection: "本轮多次未通过完成度校验，已提前结束并保留当前草稿。",
+  provider_timeout: "等待模型响应超时，本轮已保存当前进度与上下文断点，可点击“继续重试”接着处理。",
+  provider_transport_error: "模型网络连接中断，本轮已保存当前进度与上下文断点，可点击“继续重试”接着处理。",
+  provider_stream_failed: "模型输出流中断，本轮已保存当前进度与上下文断点，可点击“继续重试”接着处理。",
 };
 
 /** Reasons for which `run.partial` may carry a user-useful draft or outstanding gap list. */
